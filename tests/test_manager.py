@@ -178,6 +178,33 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual((self.book.snapshot(), self.ledger.orders(),
                                   self.venue.open_orders()), before)
 
+    def _assert_first_witnessed_dispatch_rejects_bad_age(self, observation, now):
+        source = EntryCandidate(
+            "SPY", D("50"), D("40"), observation, "WATCHLIST", "VERIFIED",
+            D("50"), "SPY", True)
+        plan = propose_entry(
+            self.account(), source, as_of=observation,
+            expected_session_id="2026-11-02", reserved_cash=D(0),
+            reconciled=True)
+        self.assertTrue(plan.permitted)
+        self.assertEqual(plan.proposal.quantity, D("50"))
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        # The plan was internally consistent at its own planning time.
+        # A freshly reconciled book is not evidence of fresh quote data.
+        with self.assertRaisesRegex(ValueError, "STALE_OR_FUTURE_DATA"):
+            self.mgr.execute_entry(plan, self.account(), recon=self.recon(now),
+                                   now=now, reconciled=True)
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         before)
+
+    def test_first_witnessed_entry_rejects_stale_plan(self):
+        self._assert_first_witnessed_dispatch_rejects_bad_age(at(), at(121))
+
+    def test_first_witnessed_entry_rejects_future_plan(self):
+        self._assert_first_witnessed_dispatch_rejects_bad_age(at(1), at())
+
     def test_generated_quote_aliases_do_not_duplicate_paper_dispatch(self):
         # The historical entry hash uses raw timestamp/Decimal spellings.
         # Plan all three encodings against the SAME pre-reservation snapshot:
