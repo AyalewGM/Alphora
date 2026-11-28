@@ -245,6 +245,51 @@ class ManagerTests(unittest.TestCase):
         self.mgr.cancel(key, now=at(122))
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
+    def test_stale_witnessed_reservation_only_explicit_recovery(self):
+        """Crash between book commit and ledger create; serial local fixture."""
+        from unittest.mock import patch
+
+        plan = self._witnessed_plan(at())
+        key = plan.intent_key
+        with patch.object(OrderLedger, "create",
+                          side_effect=RuntimeError("INJECTED_LEDGER_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_LEDGER_FAILURE"):
+                self.mgr.execute_entry(
+                    plan, self.account(), recon=self.recon(), now=at(),
+                    reconciled=True)
+        self.reopen()
+        self.assertIsNone(self.ledger.get(key))
+        self.assertIsNone(self.venue.order_by_client(key))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        certificate = self.recon(at(121))
+        self.assertEqual(certificate.status, "WARN")
+        self.assertIn(("UNLINKED_RESERVATION", key),
+                      {(d.kind, d.detail) for d in certificate.diffs})
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        with self.assertRaisesRegex(ValueError, "STALE_OR_FUTURE_DATA"):
+            self.mgr.execute_entry(plan, self.account(), recon=certificate,
+                                   now=at(121), reconciled=True)
+        self.mgr.sync(now=at(121))
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         before)
+
+        # Explicit operator recovery in this *quiescent* local fixture
+        # must verify absence, not release a hold merely because it aged.
+        # A production correction must also serialize concurrent create/send.
+        self.mgr.cancel(key, now=at(122))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertIsNone(self.venue.order_by_client(key))
+        self.assertEqual(self.recon(at(123)).status, "CLEAN")
+        self.reopen()
+        recovered = (self.book.snapshot(), self.ledger.orders(),
+                     self.venue.account_snapshot())
+        self.mgr.cancel(key, now=at(124))
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.account_snapshot()), recovered)
+
     def test_generated_quote_aliases_do_not_duplicate_paper_dispatch(self):
         # The historical entry hash uses raw timestamp/Decimal spellings.
         # Plan all three encodings against the SAME pre-reservation snapshot:
