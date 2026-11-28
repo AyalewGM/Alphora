@@ -266,6 +266,7 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
                 with sqlite3.connect(path) as db:
                     self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
                     if version == 1:
+                        db.execute("ALTER TABLE buy_intents DROP COLUMN entry_witnessed")
                         db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
                         db.execute("PRAGMA user_version=1")
                     db.execute("DELETE FROM reconciliation_guard")
@@ -276,6 +277,7 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM reconciliation_guard").fetchone()[0], 0)
                     columns = {row[1] for row in db.execute("PRAGMA table_info(buy_intents)")}
                     self.assertEqual("entry_receipt" in columns, version == 2)
+                    self.assertEqual("entry_witnessed" in columns, version == 2)
 
     def test_v1_fatal_guard_is_preserved_on_upgrade(self):
         token = self.book.begin_reconciliation()
@@ -284,6 +286,7 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
         self.book.close()
         self.ledger.close()
         with sqlite3.connect(self.book_path) as db:
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_witnessed")
             db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
             db.execute("PRAGMA user_version=1")
         self._open()
@@ -313,6 +316,7 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
         self.ledger.close()
         with sqlite3.connect(self.book_path) as db:
             db.execute("DROP TABLE reconciliation_guard")
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_witnessed")
             db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
             db.execute("PRAGMA user_version=0")
         self._open()
@@ -388,6 +392,7 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
         self.book.close()
         with sqlite3.connect(self.book_path) as db:
             db.execute("DROP TABLE reconciliation_guard")
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_witnessed")
             db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
             db.execute("PRAGMA user_version=0")
             db.execute("DELETE FROM book_meta")

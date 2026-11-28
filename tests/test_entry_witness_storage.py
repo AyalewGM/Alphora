@@ -60,26 +60,28 @@ class EntryWitnessStorageTests(unittest.TestCase):
         book.begin_reconciliation()
         guard = self.read("SELECT * FROM reconciliation_guard")
         with sqlite3.connect(self.path) as db:
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_witnessed")
             db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
             db.execute("PRAGMA user_version=1")
         reopened = self.open_book()
         self.assertTrue(reopened.reconciliation_guarded())
         self.assertEqual(self.read("SELECT * FROM reconciliation_guard"), guard)
         self.assertEqual(self.read("PRAGMA user_version"), [(2,)])
-        self.assertEqual(self.read("SELECT id,entry_receipt FROM buy_intents"),
-                         [("legacy", None)])
+        self.assertEqual(self.read("SELECT id,entry_receipt,entry_witnessed FROM buy_intents"),
+                         [("legacy", None, 0)])
 
     def test_invalid_migration_rolls_back_schema_and_version(self):
         self.open_book()
         with sqlite3.connect(self.path) as db:
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_witnessed")
             db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
             db.execute("PRAGMA user_version=1")
             db.execute("UPDATE book_meta SET value='broken' WHERE key='cash'")
         with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
             OfflineReservations(self.path, session_id=SESSION)
         self.assertEqual(self.read("PRAGMA user_version"), [(1,)])
-        self.assertNotIn("entry_receipt",
-                         [r[1] for r in self.read("PRAGMA table_info(buy_intents)")])
+        columns = {r[1] for r in self.read("PRAGMA table_info(buy_intents)")}
+        self.assertFalse({"entry_receipt", "entry_witnessed"} & columns)
 
     def test_tampered_persisted_witness_fails_closed(self):
         ident = entry_intent_key(SESSION, PROPOSAL, OBS)
@@ -90,3 +92,52 @@ class EntryWitnessStorageTests(unittest.TestCase):
                 [OBS.isoformat(), "50.0", (OBS + timedelta(minutes=1)).isoformat()]),))
         with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
             OfflineReservations(self.path, session_id=SESSION)
+
+    def test_deleted_witness_is_not_legacy_on_snapshot_or_restart(self):
+        ident = entry_intent_key(SESSION, PROPOSAL, OBS)
+        book = self.open_book()
+        book.reserve_buy(ident, ACCOUNT, PROPOSAL, reconciled=True, observed_at=OBS)
+        self.assertEqual(self.read("SELECT entry_witnessed FROM buy_intents"), [(1,)])
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE buy_intents SET entry_receipt=NULL")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            book.snapshot()
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(self.path, session_id=SESSION)
+        self.assertEqual(self.read("SELECT entry_receipt,entry_witnessed FROM buy_intents"),
+                         [(None, 1)])
+
+    def test_unknown_classification_cannot_claim_witness(self):
+        ident = entry_intent_key(SESSION, PROPOSAL, OBS)
+        book = self.open_book()
+        book.reserve_buy(ident, ACCOUNT, PROPOSAL, reconciled=True, observed_at=OBS)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE buy_intents SET entry_witnessed=0")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(self.path, session_id=SESSION)
+
+    def test_v1_with_v2_receipt_columns_rejected_without_migration(self):
+        self.open_book()
+        with sqlite3.connect(self.path) as db:
+            db.execute("PRAGMA user_version=1")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(self.path, session_id=SESSION)
+        self.assertEqual(self.read("PRAGMA user_version"), [(1,)])
+        self.assertEqual(self.read("SELECT state FROM reconciliation_guard"), [("CLEAR",)])
+
+    def test_v2_missing_classification_rejected(self):
+        self.open_book()
+        with sqlite3.connect(self.path) as db:
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_witnessed")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(self.path, session_id=SESSION)
+        self.assertEqual(self.read("PRAGMA user_version"), [(2,)])
+
+    def test_versioned_missing_intent_table_is_not_recreated(self):
+        self.open_book()
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE buy_intents")
+            db.execute("PRAGMA user_version=1")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(self.path, session_id=SESSION)
+        self.assertEqual(self.read("SELECT name FROM sqlite_master WHERE name='buy_intents'"), [])

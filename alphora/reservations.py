@@ -47,7 +47,14 @@ def _entry_receipt(intent_id, session_id, proposal, observed_at):
                        canonical.isoformat()], separators=(",", ":"))
 
 
-def _check_entry_receipt(receipt, ident, session_id, symbol, qty, limit, stop):
+def _check_entry_receipt(receipt, witnessed, ident, session_id, symbol, qty, limit, stop):
+    # A lost receipt is corruption, not a historical/manual unknown. This
+    # independent classification detects inconsistent local storage, not
+    # coordinated tampering or authenticated market provenance.
+    if type(witnessed) is not int or witnessed not in (0, 1):
+        raise ValueError("BOOK_STATE_CORRUPT")
+    if (receipt is not None) != bool(witnessed):
+        raise ValueError("BOOK_STATE_CORRUPT")
     if receipt is None:
         return
     try:
@@ -115,6 +122,13 @@ class OfflineReservations:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
+                schema_version = self._db.execute("PRAGMA user_version").fetchone()[0]
+                if schema_version in (1, 2):
+                    tables = {row[0] for row in self._db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")}
+                    if not {"book_meta", "buy_intents", "hypothetical_fills",
+                            "hypothetical_sells", "reconciliation_guard"} <= tables:
+                        raise ValueError("BOOK_STATE_CORRUPT")
                 self._db.execute("CREATE TABLE IF NOT EXISTS book_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 self._db.execute("""CREATE TABLE IF NOT EXISTS buy_intents (
                     id TEXT PRIMARY KEY, symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
@@ -157,7 +171,6 @@ class OfflineReservations:
                 # Migration of legacy single-session books. Do not silently
                 # recreate a missing guard on a versioned book: losing that
                 # row could otherwise erase an interrupted/FATAL observation.
-                schema_version = self._db.execute("PRAGMA user_version").fetchone()[0]
                 self._db.execute("""CREATE TABLE IF NOT EXISTS reconciliation_guard (
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     state TEXT NOT NULL CHECK(state IN ('CLEAR','CHECKING','FATAL')),
@@ -184,13 +197,20 @@ class OfflineReservations:
                 self._guard_state()
                 columns = {row[1] for row in self._db.execute(
                     "PRAGMA table_info(buy_intents)")}
+                receipt_columns = {"entry_receipt", "entry_witnessed"}
                 if schema_version in (0, 1):
-                    if "entry_receipt" not in columns:
-                        self._db.execute(
-                            "ALTER TABLE buy_intents ADD COLUMN entry_receipt TEXT")
-                    # All old rows remain unknown; do not guess or backfill.
+                    if receipt_columns & columns:
+                        raise ValueError("BOOK_STATE_CORRUPT")
+                    self._db.execute(
+                        "ALTER TABLE buy_intents ADD COLUMN entry_receipt TEXT")
+                    self._db.execute(
+                        "ALTER TABLE buy_intents ADD COLUMN entry_witnessed "
+                        "INTEGER NOT NULL DEFAULT 0 CHECK(entry_witnessed IN (0,1))")
+                    # Historical rows remain explicitly unknown; never infer
+                    # a witness from an old order identity. Draft v2 layouts
+                    # lacking classification are rejected, not backfilled.
                     self._db.execute("PRAGMA user_version=2")
-                elif "entry_receipt" not in columns:
+                elif not receipt_columns <= columns:
                     raise ValueError("BOOK_STATE_CORRUPT")
                 # Reopening a corrupted persisted book must fail before any
                 # new reservations or hypothetical fills can be recorded.
@@ -296,11 +316,11 @@ class OfflineReservations:
         active = []
         reserved = D(0)
         intents = {}
-        for ident, symbol, qty, limit, stop, budget, filled, paid, status, receipt in self._db.execute(
-            "SELECT id,symbol,qty,limit_price,stop_price,fee_budget,filled,fees_paid,status,entry_receipt "
+        for ident, symbol, qty, limit, stop, budget, filled, paid, status, receipt, witnessed in self._db.execute(
+            "SELECT id,symbol,qty,limit_price,stop_price,fee_budget,filled,fees_paid,status,entry_receipt,entry_witnessed "
             "FROM buy_intents ORDER BY id"
         ):
-            _check_entry_receipt(receipt, ident, self._meta("session_id"),
+            _check_entry_receipt(receipt, witnessed, ident, self._meta("session_id"),
                                  symbol, qty, limit, stop)
             limit, stop, budget, paid = map(_decimal, (limit, stop, budget, paid))
             if (not isinstance(ident, str) or not _ID.fullmatch(ident)
@@ -646,10 +666,10 @@ class OfflineReservations:
                 if reserve > snapshot.available_cash:
                     raise ValueError("INSUFFICIENT_UNRESERVED_CASH")
                 self._db.execute(
-                    "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget,entry_receipt) "
-                    "VALUES(?,?,?,?,?,?,?)",
+                    "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget,entry_receipt,entry_witnessed) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
                     (intent_id, proposal.symbol, quantity, str(proposal.price),
-                     str(proposal.stop_price), str(fee_budget), receipt),
+                     str(proposal.stop_price), str(fee_budget), receipt, int(receipt is not None)),
                 )
                 return self._snapshot()
         # The only successful transaction without a reservation is the
