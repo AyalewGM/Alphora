@@ -256,13 +256,45 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
         self.assertFalse(self.book.reconciliation_guarded())
 
     def test_missing_versioned_guard_does_not_silently_reseed_clear(self):
+        for version in (1, 2):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "missing-guard.sqlite"
+                book = OfflineReservations(path, session_id=SESSION)
+                token = book.begin_reconciliation()
+                self.assertIsNotNone(token)
+                book.close()
+                with sqlite3.connect(path) as db:
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+                    if version == 1:
+                        db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
+                        db.execute("PRAGMA user_version=1")
+                    db.execute("DELETE FROM reconciliation_guard")
+                with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                    OfflineReservations(path, session_id=SESSION)
+                with sqlite3.connect(path) as db:
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM reconciliation_guard").fetchone()[0], 0)
+                    columns = {row[1] for row in db.execute("PRAGMA table_info(buy_intents)")}
+                    self.assertEqual("entry_receipt" in columns, version == 2)
+
+    def test_v1_fatal_guard_is_preserved_on_upgrade(self):
+        token = self.book.begin_reconciliation()
+        self.assertTrue(self.book.finish_reconciliation(token, fatal=True))
+        prior = self.book.snapshot()
         self.book.close()
+        self.ledger.close()
         with sqlite3.connect(self.book_path) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
-            db.execute("DELETE FROM reconciliation_guard")
-        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
-            OfflineReservations(self.book_path, session_id=SESSION)
-        self.book = None
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
+            db.execute("PRAGMA user_version=1")
+        self._open()
+        self.assertEqual(self.book.snapshot(), prior)
+        with sqlite3.connect(self.book_path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT state,token FROM reconciliation_guard").fetchone(),
+                             ("FATAL", None))
+        self._restart()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertIsNone(self.book.begin_reconciliation())
 
     def test_concurrent_check_cannot_clear_other_check_token(self):
         first = self.book.begin_reconciliation()
@@ -276,18 +308,19 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
 
 
     def _simulate_existing_v0_book(self):
-        """Remove only the proposed guard schema, retaining legacy history."""
+        """Restore the historical v0 schema, retaining legacy history."""
         self.book.close()
         self.ledger.close()
         with sqlite3.connect(self.book_path) as db:
             db.execute("DROP TABLE reconciliation_guard")
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
             db.execute("PRAGMA user_version=0")
         self._open()
 
     def test_pristine_new_book_starts_clear_with_versioned_guard(self):
         self.assertFalse(self.book.reconciliation_guarded())
         with sqlite3.connect(self.book_path) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertEqual(
                 db.execute("SELECT state,token FROM reconciliation_guard").fetchone(),
                 ("CLEAR", None),
@@ -355,6 +388,7 @@ class DurableReconciliationQuarantineTests(unittest.TestCase):
         self.book.close()
         with sqlite3.connect(self.book_path) as db:
             db.execute("DROP TABLE reconciliation_guard")
+            db.execute("ALTER TABLE buy_intents DROP COLUMN entry_receipt")
             db.execute("PRAGMA user_version=0")
             db.execute("DELETE FROM book_meta")
         with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
