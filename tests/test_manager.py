@@ -290,6 +290,45 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((self.book.snapshot(), self.ledger.orders(),
                           self.venue.account_snapshot()), recovered)
 
+    def test_created_cancel_racing_ack_preserves_exposure_hold(self):
+        """Deterministic interleaving: dispatch wins after cancel reads CREATED."""
+        from unittest.mock import patch
+
+        plan = self._witnessed_plan(at())
+        key = plan.intent_key
+        self.book.reserve_buy(key, self.account(), plan.proposal,
+                              reconciled=True, observed_at=plan.observed_at)
+        self.ledger.create(key, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        request_cancel = self.ledger.request_cancel
+        competing_dispatch = []
+
+        def dispatch_then_cancel(client_order_id, *, now):
+            # A second logical manager operation takes the dispatch path
+            # before the first operation obtains the ledger write lock.
+            acked = self.mgr.execute_entry(
+                plan, self.account(), recon=self.recon(at(1)),
+                now=at(1), reconciled=True)
+            competing_dispatch.append(acked.status)
+            return request_cancel(client_order_id, now=now)
+
+        with patch.object(self.ledger, "request_cancel",
+                          side_effect=dispatch_then_cancel):
+            self.mgr.cancel(key, now=at(2))
+
+        self.assertEqual(competing_dispatch, ["ACKED"])
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        venue = self.venue.order_by_client(key)
+        self.assertIsNotNone(venue)
+        # No release while the venue order is still capable of filling.
+        # A correction may either retain the hold for reconciliation or
+        # complete venue cancellation before releasing it.
+        if venue.status == "CANCELLED":
+            self.assertEqual(self.ledger.get(key).status, "CANCELLED")
+            self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        else:
+            self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+
     def test_generated_quote_aliases_do_not_duplicate_paper_dispatch(self):
         # The historical entry hash uses raw timestamp/Decimal spellings.
         # Plan all three encodings against the SAME pre-reservation snapshot:
