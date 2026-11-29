@@ -18,6 +18,7 @@ from alphora.orders import OrderLedger
 from alphora.paper_config import PaperRiskConfig
 from alphora.research.session_calendar import VenueDay, inspect_session_calendar
 from alphora.reservations import OfflineReservations, PaperBookSnapshot
+from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_rollover_flat import (
     FlatBoundaryView, preflight_flat_opening, recheck_flat_opening_on_book,
@@ -497,4 +498,105 @@ os._exit(73)
                 close, opening = self.views(state)
                 with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_BOOK_POLICY_MISMATCH"):
                     recheck(state, close, opening)
+                self.assertEqual(store.snapshot(), state)
+
+
+    def test_two_store_recheck_rejects_unsettled_terminal_fills(self):
+        # Ledger-only offsetting BUY/SELL fills can leave the same apparent
+        # cash, no open orders and no positions. That is not settlement.
+        with tempfile.TemporaryDirectory() as folder:
+            with closing_db(OfflineReservations(Path(folder) / "book.db",
+                                                session_id=PRIOR)) as book, closing_db(
+                    OrderLedger(Path(folder) / "ledger.db", session_id=PRIOR)) as ledger:
+                store = SessionEquityCheckpoint(book._db)
+                initial = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                      expected_revision=initial.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+                def recheck():
+                    return recheck_flat_opening_on_book(
+                        book, close, opening, expected_candidate=candidate,
+                        calendar=self.calendar, expected_calendar_sha256=self.calendar.sha256,
+                        expected_venue_mic="XNYS", next_session=NEXT,
+                        expected_final_mark_receipt=B, expected_opening_receipt=E,
+                        expected_policy_receipt=state.policy_receipt, ledger=ledger)
+
+                self.assertEqual(recheck(), candidate)
+                now = at(27, 10)
+                ledger.create("buy", symbol="SPY", side="BUY", qty=1,
+                              limit_price=D("100"), stop_price=D("99"), now=now)
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_EXPOSURE_UNSUPPORTED"):
+                    recheck()
+                ledger.mark_sent("buy", now=now)
+                ledger.mark_acked("buy", "venue-buy", now=now)
+                ledger.record_fill("buy", "buy-fill", 1, D("100"),
+                                   occurred_at=now, now=now)
+                ledger.create("sell", symbol="SPY", side="SELL", qty=1,
+                              limit_price=D("100"), now=now)
+                ledger.mark_sent("sell", now=now)
+                ledger.mark_acked("sell", "venue-sell", now=now)
+                ledger.record_fill("sell", "sell-fill", 1, D("100"),
+                                   occurred_at=now, now=now)
+                self.assertEqual(ledger.open_orders(), ())
+                self.assertEqual(book.snapshot(), close.book)
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_SETTLEMENT_MISMATCH"):
+                    recheck()
+                self.assertEqual(store.snapshot(), state)
+
+                # Apply matching synthetic accounting receipts (no venue calls).
+                book.reserve_buy("buy", PaperAccount(
+                    D("100000"), D("100000"), D("100000"), D(0), PRIOR),
+                    BuyProposal("SPY", D(1), D("100"), D("99")), reconciled=True)
+                book.record_hypothetical_fill("buy", "buy-fill", 1, D("100"))
+                book.record_hypothetical_sell("sell-fill", "SPY", 1, D("100"))
+                self.assertEqual(book.snapshot(), close.book)
+                self.assertEqual(recheck(), candidate)
+                # Economically equal but differently identified receipts fail.
+                with ledger._write():
+                    ledger._db.execute("UPDATE order_fills SET fill_id='wrong' "
+                                       "WHERE fill_id='sell-fill'")
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_SETTLEMENT_MISMATCH"):
+                    recheck()
+                self.assertEqual(store.snapshot(), state)
+
+    def test_two_store_recheck_locks_both_and_rejects_wrong_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book_path, ledger_path = Path(folder) / "book.db", Path(folder) / "ledger.db"
+            with closing_db(OfflineReservations(book_path, session_id=PRIOR)) as book, closing_db(
+                    OrderLedger(ledger_path, session_id=PRIOR)) as ledger:
+                store = SessionEquityCheckpoint(book._db)
+                initial = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                      expected_revision=initial.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+                def recheck(actual_ledger):
+                    return recheck_flat_opening_on_book(
+                        book, close, opening, expected_candidate=candidate,
+                        calendar=self.calendar, expected_calendar_sha256=self.calendar.sha256,
+                        expected_venue_mic="XNYS", next_session=NEXT,
+                        expected_final_mark_receipt=B, expected_opening_receipt=E,
+                        expected_policy_receipt=state.policy_receipt, ledger=actual_ledger)
+                verify = ledger._verify
+                with closing_db(sqlite3.connect(book_path, timeout=0,
+                                               isolation_level=None)) as book_writer, closing_db(
+                        sqlite3.connect(ledger_path, timeout=0,
+                                        isolation_level=None)) as ledger_writer:
+                    def verify_locked():
+                        for writer in (book_writer, ledger_writer):
+                            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                                writer.execute("BEGIN IMMEDIATE")
+                        return verify()
+                    with patch.object(ledger, "_verify", side_effect=verify_locked):
+                        self.assertEqual(recheck(ledger), candidate)
+                    for writer in (book_writer, ledger_writer):
+                        writer.execute("BEGIN IMMEDIATE")
+                        writer.execute("ROLLBACK")
+                with closing_db(OrderLedger(Path(folder) / "other.db",
+                                            session_id=NEXT)) as other:
+                    with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_LEDGER_SESSION_MISMATCH"):
+                        recheck(other)
                 self.assertEqual(store.snapshot(), state)
