@@ -4,6 +4,8 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D, localcontext
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -158,6 +160,114 @@ class FlatOpeningTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "CONFLICTING_SESSION_REPLAY"):
                     store.rollover(**dict(args, opening_receipt="f" * 64))
                 self.assertTrue(store.snapshot().halted)
+
+    def test_process_death_at_checkpoint_commit_boundary(self):
+        # Real child-process termination on a local temporary SQLite file.
+        # No venue/OMS calls; this proves isolated checkpoint durability only.
+        child = """
+import os
+import sqlite3
+import sys
+from decimal import Decimal as D
+from alphora.session_equity import SessionEquityCheckpoint
+
+path, phase, previous, following, equity, receipt, revision = sys.argv[1:]
+db = sqlite3.connect(path, isolation_level=None)
+db.execute("PRAGMA synchronous=FULL")
+store = SessionEquityCheckpoint(db)
+db.execute("BEGIN IMMEDIATE")
+if phase == "halt":
+    result = store.observe(session_id=following, equity=D("102900"),
+                           receipt="1" * 64, expected_revision=int(revision),
+                           reconciled=True, marks_verified=True)
+    assert result.halted
+else:
+    result = store.rollover(previous_session=previous, next_session=following,
+                            opening_equity=D(equity), opening_receipt=receipt,
+                            expected_revision=int(revision), reconciled=True,
+                            zero_pending=True, verified_calendar=True)
+    assert result.session_id == following
+if phase != "uncommitted":
+    db.execute("COMMIT")
+os._exit(73)
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "crash.db"
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=FULL")
+                store = SessionEquityCheckpoint(db)
+                genesis = store.bootstrap(PRIOR, D("100000"), A,
+                                          proven_new_book=True)
+                state = store.observe(session_id=PRIOR, equity=D("105000"),
+                                      receipt=B, expected_revision=genesis.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+            args = dict(previous_session=PRIOR, next_session=NEXT,
+                        opening_equity=candidate.opening_equity,
+                        opening_receipt=candidate.receipt,
+                        expected_revision=candidate.expected_revision,
+                        reconciled=True, zero_pending=True, verified_calendar=True)
+
+            def crash(phase, revision):
+                result = subprocess.run(
+                    [sys.executable, "-c", child, str(path), phase, PRIOR, NEXT,
+                     str(candidate.opening_equity), candidate.receipt, str(revision)],
+                    capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 73, result.stderr)
+
+            crash("uncommitted", candidate.expected_revision)
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                self.assertEqual(SessionEquityCheckpoint(db).snapshot(), state)
+            crash("committed", candidate.expected_revision)
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                store = SessionEquityCheckpoint(db)
+                rolled = store.snapshot()
+                self.assertEqual(rolled.session_id, NEXT)
+                self.assertEqual(rolled.opening_equity, D("105000"))
+                self.assertEqual(rolled.revision, state.revision + 1)
+                self.assertEqual(store.rollover(**args), rolled)
+            crash("halt", rolled.revision)
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                store = SessionEquityCheckpoint(db)
+                halted = store.snapshot()
+                self.assertTrue(halted.halted)
+                self.assertEqual(halted.last_equity, D("102900"))
+                self.assertEqual(halted.revision, rolled.revision + 1)
+                self.assertEqual(store.rollover(**args), halted)
+                with self.assertRaisesRegex(ValueError, "CONFLICTING_SESSION_REPLAY"):
+                    store.rollover(**dict(args, opening_receipt="f" * 64))
+                self.assertEqual(store.snapshot(), halted)
+
+    def test_stale_candidate_rejected_after_second_connection_observes_mark(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "cas.db"
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as first, closing_db(
+                    sqlite3.connect(path, isolation_level=None)) as second:
+                store = SessionEquityCheckpoint(first)
+                other = SessionEquityCheckpoint(second)
+                genesis = store.bootstrap(PRIOR, D("100000"), A,
+                                          proven_new_book=True)
+                state = store.observe(session_id=PRIOR, equity=D("105000"),
+                                      receipt=B, expected_revision=genesis.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+                # Identical equity, different receipt: comparing cash alone
+                # cannot establish that the close evidence is still current.
+                newer = other.observe(session_id=PRIOR, equity=state.last_equity,
+                                      receipt="2" * 64, expected_revision=state.revision,
+                                      reconciled=True, marks_verified=True)
+                with self.assertRaisesRegex(ValueError, "STALE_SESSION_REVISION"):
+                    store.rollover(previous_session=PRIOR, next_session=NEXT,
+                                   opening_equity=candidate.opening_equity,
+                                   opening_receipt=candidate.receipt,
+                                   expected_revision=candidate.expected_revision,
+                                   reconciled=True, zero_pending=True,
+                                   verified_calendar=True)
+                self.assertEqual(store.snapshot(), newer)
+                self.assertEqual(other.snapshot(), newer)
 
     def test_any_held_position_or_open_order_fails_closed(self):
         for change in (
