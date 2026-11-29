@@ -525,19 +525,20 @@ os._exit(73)
 
                 self.assertEqual(recheck(), candidate)
                 now = at(27, 10)
-                ledger.create("buy", symbol="SPY", side="BUY", qty=1,
+                buy_id, sell_id = "a" * 64, "b" * 64
+                ledger.create(buy_id, symbol="SPY", side="BUY", qty=1,
                               limit_price=D("100"), stop_price=D("99"), now=now)
                 with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_EXPOSURE_UNSUPPORTED"):
                     recheck()
-                ledger.mark_sent("buy", now=now)
-                ledger.mark_acked("buy", "venue-buy", now=now)
-                ledger.record_fill("buy", "buy-fill", 1, D("100"),
+                ledger.mark_sent(buy_id, now=now)
+                ledger.mark_acked(buy_id, "venue-buy", now=now)
+                ledger.record_fill(buy_id, "buy-fill", 1, D("100"),
                                    occurred_at=now, now=now)
-                ledger.create("sell", symbol="SPY", side="SELL", qty=1,
+                ledger.create(sell_id, symbol="SPY", side="SELL", qty=1,
                               limit_price=D("100"), now=now)
-                ledger.mark_sent("sell", now=now)
-                ledger.mark_acked("sell", "venue-sell", now=now)
-                ledger.record_fill("sell", "sell-fill", 1, D("100"),
+                ledger.mark_sent(sell_id, now=now)
+                ledger.mark_acked(sell_id, "venue-sell", now=now)
+                ledger.record_fill(sell_id, "sell-fill", 1, D("100"),
                                    occurred_at=now, now=now)
                 self.assertEqual(ledger.open_orders(), ())
                 self.assertEqual(book.snapshot(), close.book)
@@ -546,10 +547,10 @@ os._exit(73)
                 self.assertEqual(store.snapshot(), state)
 
                 # Apply matching synthetic accounting receipts (no venue calls).
-                book.reserve_buy("buy", PaperAccount(
+                book.reserve_buy(buy_id, PaperAccount(
                     D("100000"), D("100000"), D("100000"), D(0), PRIOR),
                     BuyProposal("SPY", D(1), D("100"), D("99")), reconciled=True)
-                book.record_hypothetical_fill("buy", "buy-fill", 1, D("100"))
+                book.record_hypothetical_fill(buy_id, "buy-fill", 1, D("100"))
                 book.record_hypothetical_sell("sell-fill", "SPY", 1, D("100"))
                 self.assertEqual(book.snapshot(), close.book)
                 self.assertEqual(recheck(), candidate)
