@@ -990,6 +990,45 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), settled)
         self.assertEqual(self.recon(at(3)).status, "CLEAN")
 
+    def test_local_cancel_retry_recovers_hold_without_sync(self):
+        from unittest.mock import patch
+        self._created_for_local_rejection()
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("injected interruption")):
+            with self.assertRaisesRegex(OSError, "injected interruption"):
+                self.mgr.cancel(KEY, now=at(1))
+        cancelled = self.ledger.get(KEY)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertEqual(self.mgr.cancel(KEY, now=at(2)), cancelled)
+        settled = self.book.snapshot()
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.cash, D("100000"))
+        self.assertEqual(settled.positions, ())
+        self.reopen()
+        self.assertEqual(self.mgr.cancel(KEY, now=at(3)), cancelled)
+        self.assertEqual(self.book.snapshot(), settled)
+
+    def test_local_cancel_retry_does_not_release_ambiguous_sent(self):
+        self._created_for_local_rejection()
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.ledger.mark_cancelled(KEY, now=at(2), confirmed_absent=True)
+        self.reopen()
+        self.assertEqual(self.mgr.cancel(KEY, now=at(3)).status, "CANCELLED")
+        self.assertIsNone(self.ledger.local_cancellation_receipt(KEY))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+
+    def test_local_cancel_retry_preserves_hold_on_venue_conflict(self):
+        self._created_for_local_rejection()
+        self.ledger.request_cancel(KEY, now=at(1), require_created=True)
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        self.reopen()
+        with self.assertRaisesRegex(RuntimeError, "LOCAL_CANCEL_DIVERGENCE"):
+            self.mgr.cancel(KEY, now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
     def test_local_cancel_recovery_excludes_sent_absence(self):
         self._created_for_local_rejection()
         self.ledger.mark_sent(KEY, now=at(1))

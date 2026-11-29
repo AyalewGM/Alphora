@@ -351,6 +351,13 @@ class PaperOrderManager:
             self._ledger.request_cancel(client_order_id, now=now)
             self._adapter.cancel(view.broker_order_id)
             self.sync(now=now)
+        elif (view.status == "CANCELLED" and view.side == "BUY"
+                and any(ident == client_order_id for ident, *_rest
+                        in self._book.snapshot().pending)):
+            # An interrupted local cancellation can leave a terminal ledger
+            # row with a live hold. A direct retry must use the same receipt
+            # guard as sync, never infer release from terminal status alone.
+            self._recover_local_cancellation_hold(view)
         return self._ledger.get(client_order_id)
 
     # ---- venue events / recovery ---------------------------------------------
@@ -465,13 +472,16 @@ class PaperOrderManager:
         for view in self._ledger.orders():
             if (view.client_order_id in pending and view.side == "BUY"
                     and view.status == "CANCELLED"):
-                try:
-                    receipt = self._ledger.local_cancellation_receipt(view.client_order_id)
-                except (ValueError, RuntimeError):
-                    self._book.finish_reconciliation(None, fatal=True)
-                    raise
-                if receipt is not None:
-                    self._release_proven_local_cancellation(view)
+                self._recover_local_cancellation_hold(view)
+
+    def _recover_local_cancellation_hold(self, view):
+        try:
+            receipt = self._ledger.local_cancellation_receipt(view.client_order_id)
+        except (ValueError, RuntimeError):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
+        if receipt is not None:
+            self._release_proven_local_cancellation(view)
 
     def _recover_terminal_buy_fills(self):
         """Replay only ledger-terminal BUYs with outstanding book holds.
