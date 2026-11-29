@@ -10,7 +10,8 @@ from zoneinfo import ZoneInfo
 from alphora.broker.base import DispatchAck, DispatchRequest
 from alphora.broker.manager import PaperOrderManager
 from alphora.broker.paper import PaperBrokerAdapter
-from alphora.decision import EntryPlan, ExitPlan
+from alphora.decision import (EntryCandidate, EntryPlan, ExitPlan, propose_entry,
+                              verified_entry_observation)
 from alphora.orders import OrderLedger
 from alphora.reconcile import reconcile
 from alphora.reservations import OfflineReservations
@@ -113,6 +114,125 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(len(self.venue.open_orders()), 1)
         self.assertEqual(len(self.ledger.orders()), 1)
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+
+    def test_legacy_semantic_entry_collision_never_reaches_paper_venue(self):
+        original = self.entry(qty="20", price="50", stop="49")
+        first = self.mgr.execute_entry(original, self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(first.status, "ACKED")
+        before_book = self.book.snapshot()
+        before_ledger = self.ledger.orders()
+        before_venue = self.venue.open_orders()
+        # Same order terms, a different ID (as generated from alternate
+        # timestamp/Decimal spellings by the historical decision hash).
+        alias = self.entry("b" * 64, qty="20", price="50.00", stop="49.00")
+        with self.assertRaisesRegex(ValueError, "AMBIGUOUS_LEGACY_ENTRY_INTENT"):
+            self.mgr.execute_entry(alias, self.account(),
+                                   recon=self.recon(at(1)), now=at(1),
+                                   reconciled=True)
+        self.assertEqual(self.book.snapshot(), before_book)
+        self.assertEqual(self.ledger.orders(), before_ledger)
+        self.assertEqual(self.venue.open_orders(), before_venue)
+        self.reopen()
+        with self.assertRaisesRegex(ValueError, "AMBIGUOUS_LEGACY_ENTRY_INTENT"):
+            self.mgr.execute_entry(alias, self.account(),
+                                   recon=self.recon(at(2)), now=at(2),
+                                   reconciled=True)
+        self.assertEqual(self.book.snapshot(), before_book)
+        self.assertEqual(self.ledger.orders(), before_ledger)
+        self.assertEqual(self.venue.open_orders(), before_venue)
+
+    def test_entry_observation_witness_is_bound_to_existing_key(self):
+        source = EntryCandidate(
+            "SPY", D("50"), D("40"), at(), "WATCHLIST", "VERIFIED",
+            D("50"), "SPY", True)
+        def plan(candidate, now):
+            return propose_entry(
+                self.account(), candidate, as_of=now,
+                expected_session_id="2026-11-02", reserved_cash=D(0),
+                reconciled=True)
+        original = plan(source, at())
+        alias = plan(replace(source, observed_at=at().astimezone(
+            ZoneInfo("America/New_York"))), at())
+        later = plan(replace(source, observed_at=at(60)), at(60))
+        for p in (original, alias, later):
+            self.assertTrue(p.permitted)
+        witness = lambda p: verified_entry_observation(
+            p, expected_session_id="2026-11-02")
+        self.assertNotEqual(original.intent_key, alias.intent_key)
+        self.assertEqual(witness(original), witness(alias))
+        self.assertEqual(witness(original), at())
+        self.assertEqual(witness(later), at(60))
+        self.assertIsNone(witness(self.entry()))
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders())
+        for forged in (replace(original, observed_at=at(60)),
+                       replace(original, observed_at=at().replace(tzinfo=None)),
+                       replace(original, intent_key="b" * 64)):
+            with self.subTest(forged=forged):
+                with self.assertRaisesRegex(ValueError, "INVALID_ENTRY_OBSERVATION"):
+                    self.mgr.execute_entry(
+                        forged, self.account(), recon=self.recon(), now=at(),
+                        reconciled=True)
+                self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                                  self.venue.open_orders()), before)
+
+    def test_generated_quote_aliases_do_not_duplicate_paper_dispatch(self):
+        # The historical entry hash uses raw timestamp/Decimal spellings.
+        # Plan all three encodings against the SAME pre-reservation snapshot:
+        # both independently fit the 10% cap, so an allocation veto alone
+        # cannot demonstrate cross-encoding replay safety.
+        source = EntryCandidate(
+            "SPY", D("50"), D("40"), at(), "WATCHLIST", "VERIFIED",
+            D("50"), "SPY", True)
+        variants = (
+            source,
+            replace(source, observed_at=at().astimezone(
+                ZoneInfo("America/New_York"))),
+            replace(source, price=D("50.00"), ask=D("50.00"),
+                    stop_price=D("40.00")),
+        )
+        def make_plan(candidate):
+            plan = propose_entry(
+                self.account(), candidate, as_of=at(),
+                expected_session_id="2026-11-02", reserved_cash=D(0),
+                reconciled=True)
+            self.assertTrue(plan.permitted)
+            self.assertEqual(plan.proposal.quantity, D("50"))
+            return plan
+        original, *aliases = (make_plan(candidate) for candidate in variants)
+        self.assertTrue(all(p.proposal == original.proposal for p in aliases))
+        first = self.mgr.execute_entry(
+            original, self.account(), recon=self.recon(), now=at(),
+            reconciled=True)
+        self.assertEqual(first.status, "ACKED")
+        before_book = self.book.snapshot()
+        before_ledger = self.ledger.orders()
+        before_venue = self.venue.open_orders()
+        self.assertEqual(before_book.reserved_cash, D("2500"))
+        # A future canonical key may match the original, in which case
+        # normal exact-ID replay is appropriate. With legacy distinct IDs,
+        # the book must quarantine the ambiguity before venue dispatch.
+        for restart in (False, True):
+            if restart:
+                self.reopen()
+            for alias in aliases:
+                if alias.intent_key == original.intent_key:
+                    self.assertEqual(
+                        self.mgr.execute_entry(
+                            alias, self.account(), recon=self.recon(at(2)),
+                            now=at(2), reconciled=True),
+                        first)
+                else:
+                    with self.assertRaisesRegex(
+                            ValueError, "AMBIGUOUS_LEGACY_ENTRY_INTENT"):
+                        self.mgr.execute_entry(
+                            alias, self.account(), recon=self.recon(at(2)),
+                            now=at(2), reconciled=True)
+                self.assertEqual(self.book.snapshot(), before_book)
+                self.assertEqual(self.ledger.orders(), before_ledger)
+                self.assertEqual(self.venue.open_orders(), before_venue)
 
     def test_entry_venue_reject_releases_reservation(self):
         class RejectingVenue(PaperBrokerAdapter):
@@ -296,6 +416,120 @@ class ManagerTests(unittest.TestCase):
         self.assertIn(f"ABSENT:{KEY}", actions)
         self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+
+    def test_terminal_fill_recovers_after_book_write_failure(self):
+        """An ACKed final fill must settle exactly once after a book fault."""
+        from unittest.mock import patch
+
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(),
+                                      reconciled=True)
+        self.assertEqual(view.status, "ACKED")
+        before = self.book.snapshot()
+        # Inject the failure at the second persistence boundary only.
+        # Keep the simulated venue alive, as in the existing reopen fixture.
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.venue.account_snapshot().cash, D("95100"))
+
+        self.reopen()
+        self.mgr.sync(now=at(2))
+        settled = self.book.snapshot()
+        self.assertEqual(settled.cash, D("95100"))
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.positions, (("SPY", 100, D("4900")),))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+
+    def test_terminal_buy_recovery_rejects_conflicting_venue_receipt(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        before = self.book.snapshot()
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        view = self.ledger.get(KEY)
+        receipt, = self.venue.fills(view.broker_order_id)
+        self.reopen()
+        with patch.object(self.venue, "fills",
+                          return_value=(replace(receipt, price=D("48.99")),)):
+            with self.assertRaisesRegex(RuntimeError, "TERMINAL_BUY_FILL_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+
+    def _assert_terminal_buy_reservation_divergence(self, field, value):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        # A structurally valid but contradictory durable reservation.
+        self.assertIn(field, ("symbol", "qty", "limit_price", "stop_price"))
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute(f"UPDATE buy_intents SET {field}=? WHERE id=?",
+                           (value, KEY))
+        self.reopen()
+        before = self.book.snapshot()
+        self.assertFalse(before.halted)
+        with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_terminal_buy_recovery_rejects_wrong_book_symbol(self):
+        self._assert_terminal_buy_reservation_divergence("symbol", "QQQ")
+
+    def test_terminal_buy_recovery_rejects_wrong_book_quantity(self):
+        self._assert_terminal_buy_reservation_divergence("qty", 101)
+
+    def test_terminal_buy_recovery_rejects_wrong_book_limit(self):
+        self._assert_terminal_buy_reservation_divergence("limit_price", "51")
+
+    def test_terminal_buy_recovery_rejects_wrong_book_stop(self):
+        self._assert_terminal_buy_reservation_divergence("stop_price", "47")
+
+    def test_terminal_buy_recovery_retains_loss_halt(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.book.halt()
+        self.reopen()
+        before = self.book.snapshot()
+        self.assertTrue(before.halted)
+        # Deliberately retains the existing fail-closed bookkeeping veto.
+        # Post-halt settlement needs its own reviewed receipt capability.
+        with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
 
     def test_restart_reopens_book_and_ledger_then_syncs(self):
         self.mgr.execute_entry(self.entry(), self.account(),
