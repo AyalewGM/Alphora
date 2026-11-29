@@ -106,8 +106,10 @@ class ReconcileTests(unittest.TestCase):
         recon = self.recon()
         self.assertEqual(recon.status, "WARN")
         self.assertIn("LOST_ACK", kinds(recon))
-        self.mgr.sync(now=at(2))  # absent at venue -> confirmed absent
-        self.assertEqual(self.recon().status, "CLEAN")
+        self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}", self.mgr.sync(now=at(2)))
+        self.assertEqual(self.recon().status, "WARN")
+        self.assertIn("LOST_ACK", kinds(self.recon()))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("500"))
 
     def test_cancel_pending_warns_in_flight(self):
         self.enter()
