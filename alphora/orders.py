@@ -589,8 +589,11 @@ class OrderLedger:
                 view, "CANCELLED", now, kind="CANCELLED",
                 detail={"confirmed_absent": confirmed_absent})
 
-    def mark_rejected(self, client_order_id, reason, *, now):
-        """Terminal venue or pre-dispatch rejection with an auditable reason."""
+    def mark_rejected(self, client_order_id, reason, *, now,
+                      require_created=False):
+        """Terminal rejection; local vetoes must require an unsent order."""
+        if type(require_created) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 256:
             raise ValueError("INVALID_REASON")
         if not _aware(now):
@@ -598,6 +601,8 @@ class OrderLedger:
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
+            if require_created and view.status != "CREATED":
+                raise ValueError("REJECT_STATE_CHANGED")
             if view.status == "REJECTED":
                 if view.terminal_reason != reason:
                     raise ValueError("CONFLICTING_TERMINAL_REASON")
