@@ -1262,7 +1262,8 @@ class ManagerTests(unittest.TestCase):
     def test_sync_rejects_duplicate_fill_id_before_any_batch_write(self):
         self._assert_foreign_fill_batch_rejected()
 
-    def _assert_invalid_fill_economics_rejected(self, **changes):
+    def _assert_invalid_fill_economics_rejected(
+            self, *, reason="VENUE_FILL_LEDGER_DIVERGENCE", **changes):
         from unittest.mock import patch
 
         self.mgr.execute_entry(self.entry(), self.account(),
@@ -1273,7 +1274,7 @@ class ManagerTests(unittest.TestCase):
         second = replace(second, **changes)
         before = self.book.snapshot()
         with patch.object(self.venue, "fills", return_value=(first, second)):
-            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_LEDGER_DIVERGENCE"):
+            with self.assertRaisesRegex(RuntimeError, reason):
                 self.mgr.sync(now=at(2))
         self.assertEqual(self.ledger.fills(KEY), ())
         self.assertEqual(self.ledger.get(KEY).status, "ACKED")
@@ -1290,6 +1291,38 @@ class ManagerTests(unittest.TestCase):
 
     def test_sync_preflights_invalid_fill_fee(self):
         self._assert_invalid_fill_economics_rejected(fee=D("-1"))
+
+    def test_sync_preflights_cumulative_buy_fee_budget(self):
+        self._assert_invalid_fill_economics_rejected(
+            reason="VENUE_FILL_BOOK_DIVERGENCE", fee=D("0.01"))
+
+    def test_sync_preflights_buy_stop_boundary(self):
+        self._assert_invalid_fill_economics_rejected(
+            reason="VENUE_FILL_BOOK_DIVERGENCE", price=D("48"))
+
+    def test_buy_book_preflight_rolls_back_success_and_replay(self):
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-fill", qty=60, fee=D(0))
+        order = ("SPY", 100, D("50"), D("48"))
+        before = self.book.snapshot()
+        self.book.preflight_buy_fill_batch(KEY, (first, second),
+                                           expected_order=order)
+        self.assertEqual(self.book.snapshot(), before)
+        self.book.record_hypothetical_fill(KEY, first.fill_id, first.qty,
+                                           first.price, fee=first.fee)
+        partial = self.book.snapshot()
+        self.book.preflight_buy_fill_batch(KEY, (first, second),
+                                           expected_order=order)
+        self.assertEqual(self.book.snapshot(), partial)
+        self.reopen()
+        self.assertEqual(self.book.snapshot(), partial)
+        self.book.record_hypothetical_fill(KEY, second.fill_id, second.qty,
+                                           second.price, fee=second.fee)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
     def test_sync_preflights_conflicting_persisted_fill(self):
         from unittest.mock import patch

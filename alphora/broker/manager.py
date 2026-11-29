@@ -427,6 +427,15 @@ class PaperOrderManager:
                 except ValueError as exc:
                     self._book.finish_reconciliation(None, fatal=True)
                     raise RuntimeError("VENUE_FILL_LEDGER_DIVERGENCE") from exc
+                if view.side == "BUY":
+                    try:
+                        self._book.preflight_buy_fill_batch(
+                            view.client_order_id, fills,
+                            expected_order=(view.symbol, view.qty,
+                                            view.limit_price, view.stop_price))
+                    except ValueError as exc:
+                        self._book.finish_reconciliation(None, fatal=True)
+                        raise RuntimeError("VENUE_FILL_BOOK_DIVERGENCE") from exc
             for fill in fills:
                 self._record_fill(view, fill, now)
                 view = self._ledger.get(view.client_order_id)
