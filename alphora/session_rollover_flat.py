@@ -6,6 +6,7 @@ provenance and clock. A flat portfolio is deliberately the only supported
 case: prior closing equity is not generally next opening equity for holdings.
 No mutation, order dispatch, halt clearing or runtime integration.
 """
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal as D, DecimalException, Inexact, localcontext
@@ -14,6 +15,7 @@ import json
 import re
 
 from .broker.base import BrokerAccountSnapshot
+from .orders import OrderLedger
 from .paper_config import PaperRiskConfig
 from .reservations import OfflineReservations, PaperBookSnapshot
 from .session_equity import SessionEquityCheckpoint, SessionEquityState
@@ -186,11 +188,53 @@ def preflight_flat_opening(
                                 state.revision, receipt)
 
 
+def _verify_flat_ledger_locked(book, ledger, session_id):
+    """Compare actual terminal ledger and accounting receipts under both locks.
+
+    This is deliberately a read-only consistency check, not a recovery
+    mechanism or proof of venue settlement. Never repair a missing receipt.
+    """
+    orders = ledger._verify()
+    session = ledger._db.execute(
+        "SELECT value FROM ledger_meta WHERE key='session_id'"
+    ).fetchone()
+    if session != (session_id,) or ledger.session_id != session_id:
+        raise ValueError("FLAT_ROLLOVER_LEDGER_SESSION_MISMATCH")
+    if any(order.status not in ("FILLED", "CANCELLED", "REJECTED", "EXPIRED")
+           for order in orders.values()):
+        raise ValueError("FLAT_ROLLOVER_EXPOSURE_UNSUPPORTED")
+    expected = {}
+    for row in ledger._db.execute(
+        "SELECT fill_id,client_order_id,qty,price,fee,occurred_at FROM order_fills"
+    ):
+        fill = ledger._fill_view(row)
+        order = orders[fill.client_order_id]
+        expected[fill.fill_id] = (
+            order.side, order.symbol,
+            order.client_order_id if order.side == "BUY" else None,
+            fill.qty, fill.price, fill.fee,
+        )
+    actual = {}
+    for ident, intent, symbol, qty, price, fee in book._db.execute(
+        "SELECT f.id,f.intent_id,b.symbol,f.qty,f.price,f.fee "
+        "FROM hypothetical_fills f JOIN buy_intents b ON b.id=f.intent_id"
+    ):
+        actual[ident] = ("BUY", symbol, intent, qty, D(price), D(fee))
+    for ident, symbol, qty, price, fee in book._db.execute(
+        "SELECT id,symbol,qty,price,fee FROM hypothetical_sells"
+    ):
+        if ident in actual:
+            raise ValueError("FLAT_ROLLOVER_SETTLEMENT_MISMATCH")
+        actual[ident] = ("SELL", symbol, None, qty, D(price), D(fee))
+    if expected != actual:
+        raise ValueError("FLAT_ROLLOVER_SETTLEMENT_MISMATCH")
+
+
 def recheck_flat_opening_on_book(
     book, closing, opening, *, expected_candidate, calendar,
     expected_calendar_sha256, expected_venue_mic, next_session,
     expected_final_mark_receipt, expected_opening_receipt,
-    expected_policy_receipt,
+    expected_policy_receipt, ledger=None,
 ):
     """Inert same-store recheck, not a cross-store fence or rollover.
 
@@ -199,6 +243,9 @@ def recheck_flat_opening_on_book(
     Do not bootstrap missing state or accept a caller-supplied checkpoint.
     The returned candidate is only evidence as of this transaction; the
     separate ledger and venue still need a shared settlement/dispatch fence.
+    If an actual OrderLedger is supplied, additionally hold its write lock
+    and check every terminal fill against durable book receipts. Both locks
+    are released on return; even this stronger check is not a venue fence.
     No session, halt, receipt or book metadata is changed here.
     """
     if (type(book) is not OfflineReservations
@@ -209,7 +256,12 @@ def recheck_flat_opening_on_book(
     # The current book owns this connection and transaction. The checkpoint
     # joins it using its savepoint mechanism; a second database connection
     # or independently captured book snapshot would not provide this lock.
-    with book._write():
+    if ledger is not None and type(ledger) is not OrderLedger:
+        raise ValueError("FLAT_ROLLOVER_LEDGER_EVIDENCE_REQUIRED")
+    with ExitStack() as locks:
+        locks.enter_context(book._write())
+        if ledger is not None:
+            locks.enter_context(ledger._write())
         state = SessionEquityCheckpoint(book._db).snapshot()
         if (state.revision != expected_candidate.expected_revision
                 or state.session_id != expected_candidate.previous_session):
@@ -233,4 +285,6 @@ def recheck_flat_opening_on_book(
         )
         if candidate != expected_candidate:
             raise ValueError("FLAT_ROLLOVER_CANDIDATE_MISMATCH")
+        if ledger is not None:
+            _verify_flat_ledger_locked(book, ledger, state.session_id)
         return candidate
