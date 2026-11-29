@@ -178,6 +178,56 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual((self.book.snapshot(), self.ledger.orders(),
                                   self.venue.open_orders()), before)
 
+    def _witnessed_age_plan(self, observation):
+        source = EntryCandidate(
+            "SPY", D("50"), D("40"), observation, "WATCHLIST", "VERIFIED",
+            D("50"), "SPY", True)
+        plan = propose_entry(
+            self.account(), source, as_of=observation,
+            expected_session_id="2026-11-02", reserved_cash=D(0),
+            reconciled=True)
+        self.assertTrue(plan.permitted)
+        self.assertEqual(plan.proposal.quantity, D("50"))
+        return plan
+
+    def _assert_witness_age_rejected(self, plan, now):
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        with self.assertRaisesRegex(ValueError, "STALE_OR_FUTURE_DATA"):
+            self.mgr.execute_entry(plan, self.account(), recon=self.recon(now),
+                                   now=now, reconciled=True)
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         before)
+
+    def test_first_witnessed_entry_rejects_stale_plan(self):
+        self._assert_witness_age_rejected(self._witnessed_age_plan(at()), at(121))
+
+    def test_first_witnessed_entry_rejects_future_plan(self):
+        self._assert_witness_age_rejected(self._witnessed_age_plan(at(1)), at())
+
+    def test_witnessed_entry_allows_exact_age_ceiling(self):
+        plan = self._witnessed_age_plan(
+            at().astimezone(ZoneInfo("America/New_York")))
+        view = self.mgr.execute_entry(
+            plan, self.account(), recon=self.recon(at(120)), now=at(120),
+            reconciled=True)
+        self.assertEqual(view.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(len(self.venue.open_orders()), 1)
+
+    def test_stale_witnessed_created_retry_preserves_hold(self):
+        plan = self._witnessed_age_plan(at())
+        key = plan.intent_key
+        self.book.reserve_buy(key, self.account(), plan.proposal, reconciled=True)
+        self.ledger.create(key, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        self.reopen()
+        self._assert_witness_age_rejected(plan, at(121))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(self.ledger.get(key).status, "CREATED")
+        self.assertEqual(len(self.venue.open_orders()), 0)
+
     def test_generated_quote_aliases_do_not_duplicate_paper_dispatch(self):
         # The historical entry hash uses raw timestamp/Decimal spellings.
         # Plan all three encodings against the SAME pre-reservation snapshot:
@@ -254,6 +304,114 @@ class ManagerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CANCELLED_INTENT_ID"):
             mgr.execute_entry(plan, self.account(), recon=self.recon(at(1)),
                               now=at(1), reconciled=True)
+
+    def _created_for_local_rejection(self):
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        return self.ledger.create(
+            KEY, symbol="SPY", side="BUY", qty=100,
+            limit_price=D("50"), stop_price=D("48"), now=at())
+
+    def test_local_reject_after_concurrent_sent_preserves_reservation(self):
+        stale = self._created_for_local_rejection()
+        other = OrderLedger(Path(self.tmp.name) / "orders.sqlite",
+                            session_id="2026-11-02")
+        try:
+            other.mark_sent(KEY, now=at(1))
+            with self.assertRaisesRegex(ValueError, "REJECT_STATE_CHANGED"):
+                self.mgr._settle_local_reject(stale, "RISK_VETO", at(2))
+            self.assertEqual(self.ledger.get(KEY).status, "SENT")
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            self.assertEqual(self.venue.open_orders(), ())
+        finally:
+            other.close()
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+
+    def test_local_reject_after_concurrent_ack_preserves_reservation(self):
+        stale = self._created_for_local_rejection()
+        other = OrderLedger(Path(self.tmp.name) / "orders.sqlite",
+                            session_id="2026-11-02")
+        try:
+            second = PaperOrderManager(book=self.book, ledger=other,
+                                       adapter=self.venue)
+            acked = second._send(stale, now=at(1))
+            self.assertEqual(acked.status, "ACKED")
+            for view in (stale, acked):
+                with self.assertRaisesRegex(ValueError, "REJECT_STATE_CHANGED"):
+                    self.mgr._settle_local_reject(view, "RISK_VETO", at(2))
+                self.assertEqual(self.ledger.get(KEY), acked)
+                self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+                self.assertEqual(len(self.venue.open_orders()), 1)
+        finally:
+            other.close()
+
+    def test_local_reject_commits_before_releasing_and_blocks_late_send(self):
+        created = self._created_for_local_rejection()
+        self.mgr._settle_local_reject(created, "RISK_VETO", at(1))
+        rejected = self.ledger.get(KEY)
+        self.assertEqual((rejected.status, rejected.terminal_reason),
+                         ("REJECTED", "RISK_VETO"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        with self.assertRaisesRegex(ValueError, "DISPATCH_STATE_CHANGED"):
+            self.mgr._send(created, now=at(2))
+        self.assertEqual(self.venue.open_orders(), ())
+        self.assertEqual(self.ledger.get(KEY), rejected)
+
+    def test_local_reject_recovers_hold_after_commit_before_release(self):
+        from unittest.mock import patch
+        created = self._created_for_local_rejection()
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=RuntimeError("simulated crash")):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                self.mgr._settle_local_reject(created, "RISK_VETO", at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.mgr.sync(now=at(2))
+        settled = self.book.snapshot()
+        self.assertEqual(settled.cash, D("100000"))
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.available_cash, D("100000"))
+        self.assertEqual(settled.positions, ())
+        self.assertEqual(self.venue.open_orders(), ())
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot(), settled)
+
+    def test_local_rejection_recovery_does_not_release_sent_rejection(self):
+        self._created_for_local_rejection()
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.ledger.mark_rejected(KEY, "VENUE_REJECTED", now=at(2))
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIsNone(self.ledger.local_rejection_receipt(KEY))
+
+    def test_local_rejection_recovery_preserves_mismatched_hold(self):
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal, reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("47"), now=at())
+        self.ledger.mark_rejected(KEY, "RISK_VETO", now=at(1), require_created=True)
+        self.reopen()
+        with self.assertRaisesRegex(ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_local_rejection_recovery_preserves_hold_on_venue_conflict(self):
+        self._created_for_local_rejection()
+        self.ledger.mark_rejected(KEY, "RISK_VETO", now=at(1), require_created=True)
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        self.reopen()
+        with self.assertRaisesRegex(RuntimeError, "LOCAL_REJECTION_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
 
     def test_entry_risk_veto_never_creates_order(self):
         bad = self.entry(stop="44")  # (50-44)*100 = 600 > $500 cap
@@ -405,16 +563,107 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((view.status, view.broker_order_id),
                          ("ACKED", "paper-00000001"))
 
-    def test_never_sent_order_confirmed_absent_and_released(self):
-        # Crash between mark_sent and dispatch: venue never saw it.
+    def test_missing_sent_order_retains_hold_and_blocks_cancel(self):
+        # Crash or dispatch in flight: absence is not a terminal receipt.
         proposal = BuyProposal("SPY", D("100"), D("50"), D("48"))
         self.book.reserve_buy(KEY, self.account(), proposal, reconciled=True)
         self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
                            limit_price=D("50"), stop_price=D("48"), now=at())
         self.ledger.mark_sent(KEY, now=at(1))
         actions = self.mgr.sync(now=at(2))
-        self.assertIn(f"ABSENT:{KEY}", actions)
-        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}", actions)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+            self.mgr.cancel(KEY, now=at(3))
+        self.reopen()
+        self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}", self.mgr.sync(now=at(4)))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIn("LOST_ACK", [d.kind for d in self.recon(at(4)).diffs])
+
+    def test_cached_clean_cannot_bypass_persisted_sent(self):
+        cached = self.recon()
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("48"), now=at())
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}", self.mgr.sync(now=at(2)))
+        self.reopen()
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders())
+        for candidate in (plan, self.entry("d" * 64, symbol="QQQ")):
+            with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                self.mgr.execute_entry(candidate, self.account(),
+                                       recon=cached, now=at(3), reconciled=True)
+            self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                              self.venue.open_orders()), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        # A positive matching acknowledgment clears this SENT slot.
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        self.mgr.sync(now=at(4))
+        clean = self.recon(at(4))
+        self.assertEqual(clean.status, "CLEAN")
+        result = self.mgr.execute_entry(self.entry("d" * 64, symbol="QQQ"),
+                                        self.account(), recon=clean,
+                                        now=at(5), reconciled=True)
+        self.assertEqual(result.status, "ACKED")
+
+    def test_dispatch_slot_checks_other_connection_after_precheck(self):
+        from unittest.mock import patch
+
+        other = OrderLedger(Path(self.tmp.name) / "orders.sqlite",
+                            session_id="2026-11-02")
+        original = self.ledger.mark_sent
+        key2 = "d" * 64
+
+        def interleave(key, **kwargs):
+            # A second writer claims SENT after the early certificate check
+            # and first manager's reservation/CREATED commit.
+            other.create(key2, symbol="QQQ", side="SELL", qty=1,
+                         limit_price=D("50"), now=at())
+            other.mark_sent(key2, now=at(), require_dispatch_slot=True)
+            return original(key, **kwargs)
+
+        try:
+            with patch.object(self.ledger, "mark_sent", side_effect=interleave):
+                with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                    self.mgr.execute_entry(self.entry(), self.account(),
+                                           recon=self.recon(), now=at(),
+                                           reconciled=True)
+            self.assertEqual(other.get(key2).status, "SENT")
+            self.assertEqual(self.ledger.get(KEY).status, "CREATED")
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            self.assertEqual(self.venue.open_orders(), ())
+            with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                other.mark_sent(key2, now=at(1), require_dispatch_slot=True)
+        finally:
+            other.close()
+
+    def test_sync_during_dispatch_does_not_release_hold(self):
+        from unittest.mock import patch
+
+        dispatch = self.venue.dispatch
+
+        def sync_before_venue_commit(request, *, client_order_id):
+            self.assertEqual(self.ledger.get(KEY).status, "SENT")
+            self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}",
+                          self.mgr.sync(now=at(1)))
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            return dispatch(request, client_order_id=client_order_id)
+
+        with patch.object(self.venue, "dispatch",
+                          side_effect=sync_before_venue_commit):
+            result = self.mgr.execute_entry(
+                self.entry(), self.account(), recon=self.recon(),
+                now=at(), reconciled=True)
+        self.assertEqual(result.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(len(self.venue.open_orders()), 1)
+        self.assertEqual(self.recon(at(2)).status, "CLEAN")
+        self.assertEqual(self.mgr.cancel(KEY, now=at(3)).status, "CANCELLED")
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
     def test_terminal_fill_recovers_after_book_write_failure(self):
@@ -648,6 +897,74 @@ class ManagerTests(unittest.TestCase):
             self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("45"),
                                   recon=self.recon(), now=at())
         self.assertIsNone(self.ledger.get("b" * 64))
+
+    def test_created_cancel_racing_dispatch_retains_reserved_cash(self):
+        """Reuse the #102 interleaving on current main, without its stack."""
+        from unittest.mock import patch
+
+        plan = self.entry(qty="50", stop="40")
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        request_cancel = self.ledger.request_cancel
+
+        def dispatch_then_cancel(client_order_id, *, now, **kwargs):
+            ack = self.mgr.execute_entry(
+                plan, self.account(), recon=self.recon(at(1)),
+                now=at(1), reconciled=True)
+            self.assertEqual(ack.status, "ACKED")
+            return request_cancel(client_order_id, now=now, **kwargs)
+
+        with patch.object(self.ledger, "request_cancel",
+                          side_effect=dispatch_then_cancel):
+            with self.assertRaisesRegex(ValueError, "CANCEL_STATE_CHANGED"):
+                self.mgr.cancel(KEY, now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(len(self.venue.open_orders()), 1)
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(self.mgr.cancel(KEY, now=at(3)).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.venue.open_orders(), ())
+
+    def test_created_cancel_racing_sent_retains_reserved_cash(self):
+        from unittest.mock import patch
+
+        plan = self.entry(qty="50", stop="40")
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        request_cancel = self.ledger.request_cancel
+
+        def sent_then_cancel(client_order_id, *, now, **kwargs):
+            self.ledger.mark_sent(KEY, now=at(1))
+            return request_cancel(client_order_id, now=now, **kwargs)
+
+        with patch.object(self.ledger, "request_cancel",
+                          side_effect=sent_then_cancel):
+            with self.assertRaisesRegex(ValueError, "CANCEL_STATE_CHANGED"):
+                self.mgr.cancel(KEY, now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+
+    def test_created_cancel_releases_only_after_local_terminal_commit(self):
+        plan = self.entry(qty="50", stop="40")
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        result = self.mgr.cancel(KEY, now=at(1))
+        self.assertEqual(result.status, "CANCELLED")
+        self.assertIsNone(result.broker_order_id)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertIsNone(self.venue.order_by_client(KEY))
+        self.assertEqual(self.mgr.cancel(KEY, now=at(2)), result)
 
     def test_cancel_order_venue_path_releases_reservation(self):
         self.mgr.execute_entry(self.entry(), self.account(),

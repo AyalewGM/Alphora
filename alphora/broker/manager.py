@@ -8,9 +8,9 @@ immediately before every dispatch — the risk gate stays physically in the
 order path.
 
 Paper-only: construction rejects any adapter whose mode is not "paper".
-Crash recovery is `sync()`: it is idempotent and safe to re-run after any
-interruption, resolving lost acknowledgments against venue truth (which, for
-the paper adapter, is complete). Ledger and book fills are recorded in two
+Crash recovery is `sync()`: it is idempotent and resolves positive lost
+acknowledgment evidence. A missing SENT order is ambiguous: dispatch may
+still be in flight or the local venue may have lost its history. Ledger and book fills are recorded in two
 separate databases; a crash between them leaves the ledger ahead, which the
 next idempotent sync heals — divergence beyond that is reconciliation's job.
 """
@@ -18,7 +18,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D, DecimalException, localcontext
 
-from ..decision import EntryPlan, ExitPlan, verified_entry_observation
+from ..decision import (EntryPlan, ExitPlan, MAX_QUOTE_AGE_SECONDS,
+                        verified_entry_observation)
 from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
@@ -96,6 +97,12 @@ class PaperOrderManager:
         if (recon.status == "FATAL" or
                 any(d.kind == "LOST_ACK" for d in recon.diffs)):
             raise ValueError("STALE_OR_UNCLEAN_RECONCILIATION")
+        # Certificates are snapshots. A persisted SENT is unresolved even
+        # when the supplied certificate predates it. Block before reserving
+        # or journaling, including on same-intent retry after restart.
+        if any(order.status == "SENT"
+               for order in self._ledger.pending_reconcile()):
+            raise ValueError("UNRESOLVED_DISPATCH")
 
     def _assert_dispatchable(self, *, reduce_only=False):
         if self._switch is not None:
@@ -148,7 +155,21 @@ class PaperOrderManager:
         # Before any durable intent, reject a supplied observation that is
         # inconsistent with the historical raw key. Legacy plans stay on
         # the conservative path; this step does not loosen book deduplication.
-        verified_entry_observation(plan, expected_session_id=self._ledger.session_id)
+        observation = verified_entry_observation(
+            plan, expected_session_id=self._ledger.session_id)
+        # Bound witnessed new exposure at the supplied simulation instant.
+        # Already acknowledged/terminal intents do not dispatch in _send.
+        # An uncertain SENT order must reconcile instead of stale redispatch.
+        # Legacy/manual plans retain the existing conservative path.
+        if observation is not None:
+            existing = self._ledger.get(plan.intent_key)
+            if existing is None or existing.status in ("CREATED", "SENT"):
+                try:
+                    age = now.astimezone(timezone.utc) - observation
+                except (OverflowError, ValueError) as exc:
+                    raise ValueError("STALE_OR_FUTURE_DATA") from exc
+                if not 0 <= age.total_seconds() <= MAX_QUOTE_AGE_SECONDS:
+                    raise ValueError("STALE_OR_FUTURE_DATA")
         snap0 = self._book.snapshot()
         if snap0.halted:
             raise ValueError("PAPER_BOOK_HALTED")
@@ -235,12 +256,15 @@ class PaperOrderManager:
     def _send(self, view, *, now):
         """mark_sent -> adapter.dispatch -> ack/reject, crash-safe.
 
-        CREATED orders are marked SENT immediately before dispatch; a crash
-        anywhere in here is healed by sync() (lost ack) or by an idempotent
-        retry of execute_entry/execute_exit (never-sent CREATED).
+        CREATED orders claim the durable SENT slot immediately before
+        dispatch. A crash after that claim requires positive reconciliation
+        evidence; retry cannot claim an ambiguous SENT a second time.
         """
+        if view.status == "SENT":
+            raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
-            view = self._ledger.mark_sent(view.client_order_id, now=now)
+            view = self._ledger.mark_sent(
+                view.client_order_id, now=now, require_dispatch_slot=True)
         if view.status != "SENT":
             # Already dispatched (or terminal) on an earlier attempt.
             self.sync(now=now)
@@ -261,10 +285,32 @@ class PaperOrderManager:
                                        ack.broker_order_id, now=now)
 
     def _settle_local_reject(self, view, reason, now):
-        """Terminal-reject an unsent order and release its reservation."""
-        if view.status == "CREATED":
-            self._ledger.mark_rejected(view.client_order_id, reason, now=now)
-        self._release_reservation(view)
+        """Release only after committing an unsent local rejection."""
+        if view.status != "CREATED":
+            raise ValueError("REJECT_STATE_CHANGED")
+        rejected = self._ledger.mark_rejected(
+            view.client_order_id, reason, now=now, require_created=True)
+        if (rejected.status != "REJECTED" or rejected.broker_order_id is not None
+                or rejected.filled != 0):
+            raise RuntimeError("LOCAL_REJECTION_DIVERGENCE")
+        if rejected.side == "BUY":
+            self._release_proven_local_rejection(rejected)
+        else:
+            self._release_reservation(rejected)
+
+    def _release_proven_local_rejection(self, view):
+        receipt = self._ledger.local_rejection_receipt(view.client_order_id)
+        if receipt != view or self._adapter.order_by_client(view.client_order_id) is not None:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("LOCAL_REJECTION_DIVERGENCE")
+        try:
+            self._book.cancel_remaining(
+                view.client_order_id,
+                expected_unfilled_order=(view.symbol, view.qty,
+                                         view.limit_price, view.stop_price))
+        except ValueError:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
 
     def _release_reservation(self, view):
         if view.side == "BUY":
@@ -289,8 +335,15 @@ class PaperOrderManager:
             if view.status == "SENT":
                 raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
-            self._ledger.request_cancel(client_order_id, now=now)
-            self._release_reservation(view)
+            # The prior read is not a cancellation receipt. If dispatch won
+            # before the ledger write lock, fail closed and retain exposure.
+            cancelled = self._ledger.request_cancel(
+                client_order_id, now=now, require_created=True)
+            if (cancelled.status != "CANCELLED"
+                    or cancelled.broker_order_id is not None
+                    or cancelled.filled != 0):
+                raise RuntimeError("UNCONFIRMED_LOCAL_CANCEL")
+            self._release_reservation(cancelled)
         elif view.status in ("ACKED", "PARTIALLY_FILLED"):
             self._ledger.request_cancel(client_order_id, now=now)
             self._adapter.cancel(view.broker_order_id)
@@ -314,25 +367,27 @@ class PaperOrderManager:
     def sync(self, *, now):
         """Idempotently reconcile ledger orders against asserted venue truth.
 
-        Applies fills to ledger then book, resolves SENT lost-acks (for the
-        paper venue, absence is confirmed absence), and releases reservations
-        on venue-terminal orders. Safe to re-run after any crash; any residual
-        divergence is for the reconcile layer, not silent repair.
+        Applies fills to ledger then book, resolves positive SENT lost-ack
+        evidence, and releases reservations on venue-terminal orders. Missing
+        SENT orders remain unresolved: a lookup cannot fence in-flight
+        dispatch. Reconciliation continues to block new dispatch.
         """
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         actions = []
         self._recover_terminal_buy_fills()
+        self._recover_local_rejection_holds()
         for view in self._ledger.open_orders():
             venue = (self._adapter.order_status(view.broker_order_id)
                      if view.broker_order_id else
                      self._adapter.order_by_client(view.client_order_id))
             if venue is None:
                 if view.status == "SENT":
-                    self._ledger.mark_cancelled(view.client_order_id, now=now,
-                                                confirmed_absent=True)
-                    self._release_reservation(view)
-                    actions.append(f"ABSENT:{view.client_order_id}")
+                    # SENT precedes adapter.dispatch. A concurrent lookup
+                    # may see no order before dispatch commits; an in-memory
+                    # venue restart can also lose the history. Neither is a
+                    # terminal receipt. Retain the hold and LOST_ACK gate.
+                    actions.append(f"UNRESOLVED_DISPATCH:{view.client_order_id}")
                 elif view.status == "CREATED":
                     continue  # reserved but never sent; caller may retry
                 else:
@@ -367,6 +422,19 @@ class PaperOrderManager:
                 self._release_reservation(view)
                 actions.append(f"EXPIRED:{view.client_order_id}")
         return tuple(actions)
+
+    def _recover_local_rejection_holds(self):
+        """Heal a crash after a marked local veto, not ambiguous venue absence."""
+        pending = {ident for ident, _sym, _qty, _value
+                   in self._book.snapshot().pending}
+        if not pending:
+            return
+        for view in self._ledger.orders():
+            if (view.client_order_id in pending and view.side == "BUY"
+                    and view.status == "REJECTED"
+                    and self._ledger.local_rejection_receipt(view.client_order_id)
+                        is not None):
+                self._release_proven_local_rejection(view)
 
     def _recover_terminal_buy_fills(self):
         """Replay only ledger-terminal BUYs with outstanding book holds.

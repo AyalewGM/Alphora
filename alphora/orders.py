@@ -476,13 +476,27 @@ class OrderLedger:
                 "time_in_force": time_in_force}, now)
             return self._order_row(client_order_id)
 
-    def mark_sent(self, client_order_id, *, now):
-        """Assert the intent was handed to an adapter; ack still pending."""
+    def mark_sent(self, client_order_id, *, now, require_dispatch_slot=False):
+        """Assert handoff; manager claims an exclusive unresolved dispatch slot.
+
+        The strict path never reclaims SENT, including the same intent.
+        Check and transition under one SQLite write transaction so a second
+        manager cannot acquire the slot from a cached CLEAN certificate.
+        """
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
+        if type(require_dispatch_slot) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
+            if require_dispatch_slot:
+                if self._db.execute(
+                        "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
+                ).fetchone():
+                    raise ValueError("UNRESOLVED_DISPATCH")
+                if view.status != "CREATED":
+                    raise ValueError("DISPATCH_STATE_CHANGED")
             if view.status == "SENT":
                 return view
             return self._transition(view, "SENT", now, kind="SENT", detail={})
@@ -557,13 +571,22 @@ class OrderLedger:
             return self._transition(view, "PARTIALLY_FILLED", now, kind="FILL",
                                     detail=detail, filled=filled)
 
-    def request_cancel(self, client_order_id, *, now):
-        """CREATED cancels locally; ACKED/PARTIAL moves to CANCEL_PENDING."""
+    def request_cancel(self, client_order_id, *, now, require_created=False):
+        """Cancel locally or request venue cancellation under the write lock.
+
+        A manager acting on a previously observed CREATED order may require
+        that state to still hold. A raced dispatch must not silently turn
+        local cancellation into a venue cancellation request.
+        """
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
+        if type(require_created) is not bool:
+            raise ValueError("INVALID_CANCEL_PRECONDITION")
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
+            if require_created and view.status != "CREATED":
+                raise ValueError("CANCEL_STATE_CHANGED")
             if view.status in ("CANCEL_PENDING", "CANCELLED"):
                 return view
             if view.status == "CREATED":
@@ -589,8 +612,11 @@ class OrderLedger:
                 view, "CANCELLED", now, kind="CANCELLED",
                 detail={"confirmed_absent": confirmed_absent})
 
-    def mark_rejected(self, client_order_id, reason, *, now):
-        """Terminal venue or pre-dispatch rejection with an auditable reason."""
+    def mark_rejected(self, client_order_id, reason, *, now,
+                      require_created=False):
+        """Terminal rejection; local vetoes must require an unsent order."""
+        if type(require_created) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 256:
             raise ValueError("INVALID_REASON")
         if not _aware(now):
@@ -598,12 +624,17 @@ class OrderLedger:
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
+            if require_created and view.status != "CREATED":
+                raise ValueError("REJECT_STATE_CHANGED")
             if view.status == "REJECTED":
                 if view.terminal_reason != reason:
                     raise ValueError("CONFLICTING_TERMINAL_REASON")
                 return view
+            detail = {"reason": reason}
+            if require_created:
+                detail["local_created_veto"] = True
             return self._transition(view, "REJECTED", now, kind="REJECTED",
-                                    detail={"reason": reason},
+                                    detail=detail,
                                     terminal_reason=reason, set_reason=True)
 
     def mark_expired(self, client_order_id, *, now):
@@ -624,6 +655,43 @@ class OrderLedger:
 
     def orders(self):
         return self._select(None)
+
+    def local_rejection_receipt(self, client_order_id):
+        """Return a proven CREATED-only local BUY rejection, never a venue veto.
+
+        Read the validated event chain and immutable order in one snapshot.
+        Old/unmarked rejections and any prior SENT are deliberately excluded.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            events = [json.loads(row[0]) for row in self._db.execute(
+                "SELECT canonical FROM order_events WHERE client_order_id=? "
+                "ORDER BY sequence", (client_order_id,))]
+            receipt = None
+            if (view.side == "BUY" and view.status == "REJECTED"
+                    and view.filled == 0 and view.broker_order_id is None
+                    and len(events) == 2
+                    and [event["kind"] for event in events] == ["CREATED", "REJECTED"]
+                    and events[1]["detail"].get("local_created_veto") is True):
+                created = {
+                    "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                    "limit_price": str(view.limit_price),
+                    "stop_price": str(view.stop_price) if view.stop_price is not None else None,
+                    "time_in_force": view.time_in_force,
+                }
+                if (events[0]["detail"] != created
+                        or events[1]["detail"].get("reason") != view.terminal_reason
+                        or events[0]["occurred_at"] != _iso(view.created_at)
+                        or events[1]["occurred_at"] != _iso(view.updated_at)):
+                    raise LedgerIntegrityError("LOCAL_REJECTION_DIVERGENCE")
+                receipt = view
+            self._db.execute("COMMIT")
+            return receipt
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
 
     def open_orders(self):
         return self._select(_OPEN)
