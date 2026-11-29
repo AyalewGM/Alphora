@@ -548,6 +548,61 @@ class ManagerTests(unittest.TestCase):
                                    reconciled=True)
         self.assertIsNone(self.ledger.get(KEY))
 
+    def test_foreign_dispatch_ack_preserves_sent_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck("b" * 64, "paper-00000001", True, "ACCEPTED")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id), ("SENT", None))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_foreign_dispatch_rejection_preserves_sent_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck("b" * 64, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id), ("SENT", None))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_lost_ack_rejects_conflicting_order_terms_without_fills(self):
+        from unittest.mock import patch
+        self.book.reserve_buy(KEY, self.account(), self.entry().proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("48"), now=at())
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        genuine = self.venue.order_by_client(KEY)
+        self.assertEqual(self.venue.fills(genuine.broker_order_id), ())
+        before = self.ledger.get(KEY)
+        for change in ({"client_order_id": "b" * 64}, {"symbol": "QQQ"},
+                       {"side": "SELL"}, {"qty": 99}, {"limit_price": D("51")},
+                       {"broker_order_id": "other-order"}):
+            with self.subTest(change=change):
+                with patch.object(self.venue, "order_by_client",
+                                  return_value=replace(genuine, **change)):
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "VENUE_ORDER_IDENTITY_DIVERGENCE"):
+                        self.mgr.sync(now=at(2))
+                self.assertEqual(self.ledger.get(KEY), before)
+                self.assertEqual(self.ledger.fills(KEY), ())
+                self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_lost_ack_recovers_via_client_key(self):
         # Simulate a crash after dispatch: venue has the order, ledger is SENT.
         proposal = BuyProposal("SPY", D("100"), D("50"), D("48"))
