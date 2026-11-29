@@ -104,12 +104,19 @@ class FlatOpeningTests(unittest.TestCase):
                        expected_opening_receipt=B)
         original = self.check()
         for state in (replace(self.state, opening_receipt="c" * 64),
-                      replace(self.state, opening_equity=D("101000")),
-                      replace(self.state, observations=2)):
+                      replace(self.state, opening_equity=D("101000"))):
             close, opening = self.views(state)
             with self.subTest(state=state):
                 self.assertNotEqual(original.receipt, self.check(
                     state=state, closing=close, opening=opening).receipt)
+        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_CHECKPOINT_MISMATCH"):
+            self.check(state=replace(self.state, observations=2))
+        # Compare shape-valid synthetic states at the same revision to
+        # isolate the observation-count contribution to the receipt.
+        one = replace(self.state, revision=2)
+        two = replace(one, observations=2)
+        self.assertNotEqual(self.check(state=one).receipt,
+                            self.check(state=two).receipt)
         self.assertEqual(self.store.snapshot(), self.state)
 
     def test_candidate_rollover_outer_rollback_and_file_restart(self):
