@@ -576,6 +576,57 @@ class ManagerTests(unittest.TestCase):
         self.reopen()
         self.assertTrue(self.book.reconciliation_guarded())
 
+    def test_same_key_negative_ack_with_live_order_preserves_hold(self):
+        from unittest.mock import patch
+        dispatch = self.venue.dispatch
+
+        def accept_then_reject(req, *, client_order_id):
+            dispatch(req, client_order_id=client_order_id)
+            return DispatchAck(client_order_id, None, False,
+                               "INSUFFICIENT_CASH")
+
+        with patch.object(self.venue, "dispatch", side_effect=accept_then_reject):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_REJECTION_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertIsNone(self.ledger.get(KEY).broker_order_id)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIsNotNone(self.venue.order_by_client(KEY))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_ambiguous_negative_ack_without_lookup_preserves_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck(KEY, None, False, "CLIENT_ORDER_ID_CONFLICT")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_REJECTION_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_malformed_lost_ack_view_latches_guard(self):
+        from unittest.mock import patch
+        self.book.reserve_buy(KEY, self.account(), self.entry().proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("48"), now=at())
+        self.ledger.mark_sent(KEY, now=at(1))
+        before = self.ledger.get(KEY)
+        with patch.object(self.venue, "order_by_client", return_value=object()):
+            with self.assertRaisesRegex(RuntimeError,
+                                        "VENUE_ORDER_IDENTITY_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_lost_ack_rejects_conflicting_order_terms_without_fills(self):
         from unittest.mock import patch
         self.book.reserve_buy(KEY, self.account(), self.entry().proposal,
