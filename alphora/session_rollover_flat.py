@@ -188,7 +188,7 @@ def preflight_flat_opening(
                                 state.revision, receipt)
 
 
-def _verify_flat_ledger_locked(book, ledger, session_id):
+def _verify_flat_ledger_locked(book, ledger, session_id, previous_close):
     """Compare actual terminal ledger and accounting receipts under both locks.
 
     This is deliberately a read-only consistency check, not a recovery
@@ -203,11 +203,25 @@ def _verify_flat_ledger_locked(book, ledger, session_id):
     if any(order.status not in ("FILLED", "CANCELLED", "REJECTED", "EXPIRED")
            for order in orders.values()):
         raise ValueError("FLAT_ROLLOVER_EXPOSURE_UNSUPPORTED")
+    # A currently flat, terminal ledger cannot retroactively prove the
+    # previous close if any persisted activity is later than that cutoff.
+    # Even a zero-fill rejection can hide an intervening dispatch attempt.
+    # Inspect the verified event history, not only mutable order timestamps.
+    cutoff = _utc(previous_close)
+    if any(_utc(order.created_at) > cutoff or _utc(order.updated_at) > cutoff
+           for order in orders.values()):
+        raise ValueError("FLAT_ROLLOVER_POST_CLOSE_ACTIVITY")
+    for (canonical,) in ledger._db.execute("SELECT canonical FROM order_events"):
+        occurred = datetime.fromisoformat(json.loads(canonical)["occurred_at"])
+        if _utc(occurred) > cutoff:
+            raise ValueError("FLAT_ROLLOVER_POST_CLOSE_ACTIVITY")
     expected = {}
     for row in ledger._db.execute(
         "SELECT fill_id,client_order_id,qty,price,fee,occurred_at FROM order_fills"
     ):
         fill = ledger._fill_view(row)
+        if _utc(fill.occurred_at) > cutoff:
+            raise ValueError("FLAT_ROLLOVER_POST_CLOSE_ACTIVITY")
         order = orders[fill.client_order_id]
         expected[fill.fill_id] = (
             order.side, order.symbol,
@@ -244,7 +258,8 @@ def recheck_flat_opening_on_book(
     The returned candidate is only evidence as of this transaction; the
     separate ledger and venue still need a shared settlement/dispatch fence.
     If an actual OrderLedger is supplied, additionally hold its write lock
-    and check every terminal fill against durable book receipts. Both locks
+    and check every terminal fill against durable book receipts, rejecting
+    ledger activity after the pinned previous close. Both locks
     are released on return; even this stronger check is not a venue fence.
     No session, halt, receipt or book metadata is changed here.
     """
@@ -286,5 +301,5 @@ def recheck_flat_opening_on_book(
         if candidate != expected_candidate:
             raise ValueError("FLAT_ROLLOVER_CANDIDATE_MISMATCH")
         if ledger is not None:
-            _verify_flat_ledger_locked(book, ledger, state.session_id)
+            _verify_flat_ledger_locked(book, ledger, state.session_id, closing.as_of)
         return candidate
