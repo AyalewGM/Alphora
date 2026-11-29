@@ -1,0 +1,167 @@
+"""Synthetic close/open evidence; no runtime rollover or venue authorization."""
+from dataclasses import replace
+from datetime import date, datetime, timezone
+from decimal import Decimal as D, localcontext
+import sqlite3
+import unittest
+from zoneinfo import ZoneInfo
+
+from alphora.broker.base import BrokerAccountSnapshot
+from alphora.paper_config import PaperRiskConfig
+from alphora.research.session_calendar import VenueDay, inspect_session_calendar
+from alphora.reservations import PaperBookSnapshot
+from alphora.session_equity import SessionEquityCheckpoint
+from alphora.session_rollover_flat import FlatBoundaryView, preflight_flat_opening
+
+ET = ZoneInfo("America/New_York")
+A, B, C, E = (letter * 64 for letter in "abce")
+PRIOR, NEXT = "2026-11-27", "2026-11-30"
+
+
+def at(day, hour, minute=0):
+    return datetime(2026, 11, day, hour, minute, tzinfo=ET)
+
+
+class FlatOpeningTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(self.conn.close)
+        self.store = SessionEquityCheckpoint(self.conn)
+        days = (
+            VenueDay(date(2026, 11, 27), "EARLY_CLOSE", at(27, 9, 30),
+                     at(27, 13), at(26, 12)),
+            VenueDay(date(2026, 11, 28), "CLOSED", None, None, at(26, 12), "WEEKEND"),
+            VenueDay(date(2026, 11, 29), "CLOSED", None, None, at(26, 12), "WEEKEND"),
+            VenueDay(date(2026, 11, 30), "REGULAR", at(30, 9, 30),
+                     at(30, 16), at(26, 12)),
+        )
+        self.calendar = inspect_session_calendar(
+            days, venue_mic="XNYS", start=days[0].day, end=days[-1].day,
+            source="synthetic", revision="1", license_claim="synthetic",
+            as_of=at(26, 13))
+        initial = self.store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+        self.state = self.store.observe(
+            session_id=PRIOR, equity=D("105000"), receipt=B,
+            expected_revision=initial.revision, reconciled=True, marks_verified=True)
+        self.close, self.open = self.views(self.state)
+
+    def views(self, state):
+        cash = state.last_equity
+        pnl = cash - state.opening_equity
+        book = PaperBookSnapshot(cash=cash, reserved_cash=D(0),
+                                 available_cash=cash, positions=(), pending=(),
+                                 halted=False, session_id=state.session_id,
+                                 realized_pnl=pnl)
+        venue = BrokerAccountSnapshot(mode="paper", equity=cash,
+                                      session_open_equity=state.opening_equity,
+                                      cash=cash, reserved_cash=D(0),
+                                      available_cash=cash, day_pnl=pnl)
+        return (FlatBoundaryView(at(27, 13), book, venue, (), (), (), C),
+                FlatBoundaryView(at(30, 9, 30), book, venue, (), (), (), E))
+
+    def check(self, **overrides):
+        params = dict(state=self.state, closing=self.close, opening=self.open,
+                      calendar=self.calendar, expected_calendar_sha256=self.calendar.sha256,
+                      expected_venue_mic="XNYS", next_session=NEXT,
+                      expected_final_mark_receipt=B,
+                      expected_policy_receipt=self.state.policy_receipt)
+        params.update(overrides)
+        return preflight_flat_opening(**params)
+
+    def test_cash_only_opening_exact_replay_and_utc_alias(self):
+        result = self.check()
+        self.assertEqual(result.opening_equity, D("105000.00"))
+        self.assertEqual(result.expected_revision, self.state.revision)
+        self.assertEqual(self.store.snapshot(), self.state)
+        with localcontext() as ctx:
+            ctx.prec = 3
+            self.assertEqual(result, self.check(
+                closing=replace(self.close, as_of=self.close.as_of.astimezone(timezone.utc)),
+                opening=replace(self.open, as_of=self.open.as_of.astimezone(timezone.utc))))
+        self.assertNotEqual(result.receipt, self.check(
+            opening=replace(self.open, source_receipt="f" * 64)).receipt)
+
+    def test_close_cannot_substitute_for_open_and_evidence_must_be_distinct(self):
+        for changed in (replace(self.open, as_of=at(30, 9, 29)),
+                        replace(self.open, as_of=at(30, 9, 31)),
+                        replace(self.open, as_of=self.close.as_of),
+                        replace(self.open, source_receipt=C)):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.check(opening=changed)
+        self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_any_held_position_or_open_order_fails_closed(self):
+        for change in (
+            {"book": replace(self.open.book, positions=(("SPY", 1, D("50")),))},
+            {"book": replace(self.open.book, pending=(("a", "SPY", 1, D("50")),))},
+            {"venue_positions": ("position",)},
+            {"venue_open_orders": ("order",)},
+            {"ledger_open_orders": ("order",)},
+            {"ledger_open_orders": []},
+        ):
+            for key, view in (("closing", self.close), ("opening", self.open)):
+                with self.subTest(change=change, boundary=key), self.assertRaisesRegex(
+                    ValueError, "FLAT_ROLLOVER_EXPOSURE_UNSUPPORTED"):
+                    self.check(**{key: replace(view, **change)})
+        self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_cash_fees_halt_and_policy_conflicts_fail_closed(self):
+        for changed in (
+            replace(self.open, book=replace(self.open.book, cash=D("104999.99"))),
+            replace(self.open, book=replace(self.open.book, realized_pnl=D("4999.99"))),
+            replace(self.open, book=replace(self.open.book, reserved_cash=D(".01"))),
+            replace(self.open, book=replace(self.open.book, halted=True)),
+            replace(self.open, venue=replace(self.open.venue, equity=D("105000.001"))),
+            replace(self.open, venue=replace(self.open.venue, day_pnl=D("4999.99"))),
+            replace(self.open, venue=replace(self.open.venue, mode="live")),
+            replace(self.open, book=replace(self.open.book, session_id=NEXT)),
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.check(opening=changed)
+        for changes in ({"expected_policy_receipt": A},
+                        {"expected_final_mark_receipt": A},
+                        {"state": replace(self.state, halted=True)}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                ValueError, "FLAT_ROLLOVER_CHECKPOINT_MISMATCH"):
+                self.check(**changes)
+        self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_synthetic_checkpoint_105k_and_95k_opening_halt_boundaries(self):
+        # Only the inert checkpoint is mutated here. The flags intentionally
+        # remain synthetic; this does not exercise runner/OMS rollover.
+        for start, close, safe, floor, loss in (
+            ("100000", "105000", "102900.01", "102900.00", "102000.00"),
+            ("95000", "95000", "93100.01", "93100.00", "93099.99"),
+        ):
+            with self.subTest(start=start), sqlite3.connect(
+                    ":memory:", isolation_level=None) as db:
+                store = SessionEquityCheckpoint(db)
+                old = store.bootstrap(
+                    PRIOR, D(start), A, proven_new_book=True,
+                    policy=PaperRiskConfig(starting_equity_usd=D(start)))
+                state = store.observe(session_id=PRIOR, equity=D(close), receipt=B,
+                                      expected_revision=old.revision,
+                                      reconciled=True, marks_verified=True)
+                closing, opening = self.views(state)
+                candidate = self.check(state=state, closing=closing, opening=opening,
+                                       expected_policy_receipt=state.policy_receipt)
+                args = dict(previous_session=candidate.previous_session,
+                            next_session=candidate.next_session,
+                            opening_equity=candidate.opening_equity,
+                            opening_receipt=candidate.receipt,
+                            expected_revision=candidate.expected_revision,
+                            reconciled=True, zero_pending=True, verified_calendar=True)
+                rolled = store.rollover(**args)
+                self.assertEqual(store.rollover(**args), rolled)
+                self.assertEqual(rolled.opening_equity, D(close))
+                with localcontext() as ctx:
+                    ctx.prec = 3
+                    for index, (value, halted) in enumerate((
+                        (safe, False), (floor, True), (loss, True), (close, True),
+                    ), start=1):
+                        current = store.snapshot()
+                        next_state = store.observe(
+                            session_id=NEXT, equity=D(value), receipt=str(index) * 64,
+                            expected_revision=current.revision, reconciled=True,
+                            marks_verified=True)
+                        self.assertIs(next_state.halted, halted)
