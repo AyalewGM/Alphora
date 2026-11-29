@@ -1,0 +1,124 @@
+"""Synthetic isolated P0 #42 journal tests; no runtime dispatch."""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from alphora.session_writer_fence import SessionWriterFence
+
+SESSION = "2026-11-27"
+GENESIS = "a" * 64
+WORK = "b" * 64
+COMMAND = "c" * 64
+SETTLEMENT = "d" * 64
+TRANSITION = "e" * 64
+OTHER = "f" * 64
+
+
+class SessionWriterFenceTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.path = Path(self.folder.name) / "fence.db"
+
+    def connection(self):
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=0)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        return db
+
+    def fence(self, db, session=SESSION):
+        return SessionWriterFence(db, session_id=session, genesis_receipt=GENESIS)
+
+    def test_missing_state_and_explicit_genesis(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_UNAVAILABLE"):
+                fence.snapshot()
+            self.assertFalse(db.in_transaction)
+            initial = fence.bootstrap()
+            self.assertEqual(initial.revision, 1)
+            self.assertEqual(initial.pending, ())
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ALREADY_EXISTS"):
+                fence.bootstrap()
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_CORRUPT"):
+                self.fence(db, "2026-11-30").snapshot()
+            self.assertEqual(fence.snapshot(), initial)
+
+    def test_unresolved_claim_survives_restart_and_prevents_freeze(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            initial = fence.bootstrap()
+            admitted = fence.claim(WORK, COMMAND, expected_revision=initial.revision)
+            self.assertEqual(admitted.pending, (WORK,))
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            self.assertEqual(fence.snapshot(), admitted)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_UNRESOLVED_WORK"):
+                fence.freeze(TRANSITION, expected_revision=admitted.revision)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_WORK_REQUIRES_RECOVERY"):
+                fence.claim(WORK, COMMAND, expected_revision=admitted.revision)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_UNKNOWN_WORK"):
+                fence.complete(OTHER, SETTLEMENT)
+            self.assertEqual(fence.snapshot(), admitted)
+            completed = fence.complete(WORK, SETTLEMENT)
+            self.assertEqual(completed.pending, ())
+            self.assertEqual(fence.complete(WORK, SETTLEMENT), completed)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_CONFLICTING_COMPLETION"):
+                fence.complete(WORK, OTHER)
+            frozen = fence.freeze(TRANSITION, expected_revision=completed.revision)
+            self.assertEqual(frozen.freeze_receipt, TRANSITION)
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            self.assertEqual(fence.snapshot(), frozen)
+            self.assertEqual(fence.freeze(TRANSITION, expected_revision=completed.revision), frozen)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_CONFLICTING_FREEZE"):
+                fence.freeze(OTHER, expected_revision=completed.revision)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_FROZEN"):
+                fence.claim(OTHER, COMMAND, expected_revision=frozen.revision)
+            self.assertEqual(fence.complete(WORK, SETTLEMENT), frozen)
+            self.assertEqual(fence.snapshot(), frozen)
+
+    def test_stale_revision_after_offsetting_work_and_competing_writer(self):
+        with closing(self.connection()) as first, closing(self.connection()) as second:
+            a, b = self.fence(first), self.fence(second)
+            initial = a.bootstrap()
+            first.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    b.claim(WORK, COMMAND, expected_revision=initial.revision)
+                with self.assertRaisesRegex(ValueError, "SESSION_FENCE_OUTER_TRANSACTION"):
+                    a.claim(WORK, COMMAND, expected_revision=initial.revision)
+            finally:
+                first.rollback()
+            self.assertEqual(b.snapshot(), initial)
+            b.claim(WORK, COMMAND, expected_revision=initial.revision)
+            complete = b.complete(WORK, SETTLEMENT)
+            self.assertEqual(complete.pending, initial.pending)
+            with self.assertRaisesRegex(ValueError, "STALE_SESSION_FENCE_REVISION"):
+                a.freeze(TRANSITION, expected_revision=initial.revision)
+            with self.assertRaisesRegex(ValueError, "STALE_SESSION_FENCE_REVISION"):
+                a.claim(OTHER, COMMAND, expected_revision=initial.revision)
+            frozen = a.freeze(TRANSITION, expected_revision=complete.revision)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_FROZEN"):
+                b.claim(OTHER, COMMAND, expected_revision=frozen.revision)
+
+    def test_corrupt_journal_cannot_admit_or_freeze(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            fence.bootstrap()
+            state = fence.claim(WORK, COMMAND, expected_revision=1)
+            # A freeze with unresolved work is not a valid journal history.
+            db.execute("INSERT INTO session_writer_events VALUES(3, ?, 'FREEZE', NULL, ?)",
+                       (SESSION, TRANSITION))
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_CORRUPT"):
+                fence.snapshot()
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_CORRUPT"):
+                fence.complete(WORK, SETTLEMENT)
+            db.execute("DELETE FROM session_writer_events WHERE sequence=3")
+            self.assertEqual(fence.snapshot(), state)
+            db.execute("UPDATE session_writer_events SET sequence=4 WHERE sequence=2")
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_CORRUPT"):
+                fence.claim(OTHER, COMMAND, expected_revision=state.revision)
+            self.assertFalse(db.in_transaction)
