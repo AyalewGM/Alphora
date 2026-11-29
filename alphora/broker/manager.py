@@ -358,6 +358,8 @@ class PaperOrderManager:
             # row with a live hold. A direct retry must use the same receipt
             # guard as sync, never infer release from terminal status alone.
             self._recover_local_cancellation_hold(view)
+            if view.broker_order_id is not None and view.filled == 0:
+                self._recover_unfilled_venue_terminal_hold(view)
         return self._ledger.get(client_order_id)
 
     # ---- venue events / recovery ---------------------------------------------
@@ -388,6 +390,7 @@ class PaperOrderManager:
         self._recover_terminal_buy_fills()
         self._recover_local_rejection_holds()
         self._recover_local_cancellation_holds()
+        self._recover_unfilled_venue_terminal_holds()
         for view in self._ledger.open_orders():
             venue = (self._adapter.order_status(view.broker_order_id)
                      if view.broker_order_id else
@@ -482,6 +485,53 @@ class PaperOrderManager:
             raise
         if receipt is not None:
             self._release_proven_local_cancellation(view)
+
+    def _recover_unfilled_venue_terminal_holds(self):
+        """Recover a terminal ledger commit followed by a failed book release.
+
+        Only acknowledged BUYs with zero fills and a positive matching
+        simulated terminal receipt qualify. Partial fills and dispatch
+        rejections without a venue ID require separate recovery.
+        """
+        pending = {ident for ident, _sym, _qty, _value
+                   in self._book.snapshot().pending}
+        if not pending:
+            return
+        for view in self._ledger.orders():
+            if (view.client_order_id in pending and view.side == "BUY"
+                    and view.status in ("CANCELLED", "REJECTED", "EXPIRED")
+                    and view.broker_order_id is not None and view.filled == 0):
+                self._recover_unfilled_venue_terminal_hold(view)
+
+    def _recover_unfilled_venue_terminal_hold(self, view):
+        # Ledger and book are separate stores. Verify positive terminal
+        # evidence before a write, never treat missing venue history as proof.
+        try:
+            current = self._ledger.get(view.client_order_id)
+            venue = self._adapter.order_status(view.broker_order_id)
+            by_client = self._adapter.order_by_client(view.client_order_id)
+            if (current != view or view.side != "BUY"
+                    or view.status not in ("CANCELLED", "REJECTED", "EXPIRED")
+                    or view.broker_order_id is None or view.filled != 0
+                    or venue is None or by_client != venue
+                    or venue.broker_order_id != view.broker_order_id
+                    or venue.client_order_id != view.client_order_id
+                    or venue.symbol != view.symbol or venue.side != view.side
+                    or venue.qty != view.qty or venue.limit_price != view.limit_price
+                    or venue.status != view.status or venue.filled != 0
+                    or venue.avg_fill_price is not None
+                    or self._ledger.fills(view.client_order_id)
+                    or self._adapter.fills(view.broker_order_id)):
+                raise RuntimeError("VENUE_TERMINAL_HOLD_DIVERGENCE")
+            # The same transaction checks book identity and zero recorded
+            # fills/fees. Replaying a matching already-released hold is safe.
+            self._book.cancel_remaining(
+                view.client_order_id,
+                expected_unfilled_order=(view.symbol, view.qty,
+                                         view.limit_price, view.stop_price))
+        except (ValueError, RuntimeError):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
 
     def _recover_terminal_buy_fills(self):
         """Replay only ledger-terminal BUYs with outstanding book holds.
