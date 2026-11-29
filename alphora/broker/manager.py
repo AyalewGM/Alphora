@@ -8,9 +8,9 @@ immediately before every dispatch — the risk gate stays physically in the
 order path.
 
 Paper-only: construction rejects any adapter whose mode is not "paper".
-Crash recovery is `sync()`: it is idempotent and safe to re-run after any
-interruption, resolving lost acknowledgments against venue truth (which, for
-the paper adapter, is complete). Ledger and book fills are recorded in two
+Crash recovery is `sync()`: it is idempotent and resolves positive lost
+acknowledgment evidence. A missing SENT order is ambiguous: dispatch may
+still be in flight or the local venue may have lost its history. Ledger and book fills are recorded in two
 separate databases; a crash between them leaves the ledger ahead, which the
 next idempotent sync heals — divergence beyond that is reconciliation's job.
 """
@@ -314,10 +314,10 @@ class PaperOrderManager:
     def sync(self, *, now):
         """Idempotently reconcile ledger orders against asserted venue truth.
 
-        Applies fills to ledger then book, resolves SENT lost-acks (for the
-        paper venue, absence is confirmed absence), and releases reservations
-        on venue-terminal orders. Safe to re-run after any crash; any residual
-        divergence is for the reconcile layer, not silent repair.
+        Applies fills to ledger then book, resolves positive SENT lost-ack
+        evidence, and releases reservations on venue-terminal orders. Missing
+        SENT orders remain unresolved: a lookup cannot fence in-flight
+        dispatch. Reconciliation continues to block new dispatch.
         """
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
@@ -329,10 +329,11 @@ class PaperOrderManager:
                      self._adapter.order_by_client(view.client_order_id))
             if venue is None:
                 if view.status == "SENT":
-                    self._ledger.mark_cancelled(view.client_order_id, now=now,
-                                                confirmed_absent=True)
-                    self._release_reservation(view)
-                    actions.append(f"ABSENT:{view.client_order_id}")
+                    # SENT precedes adapter.dispatch. A concurrent lookup
+                    # may see no order before dispatch commits; an in-memory
+                    # venue restart can also lose the history. Neither is a
+                    # terminal receipt. Retain the hold and LOST_ACK gate.
+                    actions.append(f"UNRESOLVED_DISPATCH:{view.client_order_id}")
                 elif view.status == "CREATED":
                     continue  # reserved but never sent; caller may retry
                 else:
