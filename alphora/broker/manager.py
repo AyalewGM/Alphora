@@ -96,6 +96,12 @@ class PaperOrderManager:
         if (recon.status == "FATAL" or
                 any(d.kind == "LOST_ACK" for d in recon.diffs)):
             raise ValueError("STALE_OR_UNCLEAN_RECONCILIATION")
+        # Certificates are snapshots. A persisted SENT is unresolved even
+        # when the supplied certificate predates it. Block before reserving
+        # or journaling, including on same-intent retry after restart.
+        if any(order.status == "SENT"
+               for order in self._ledger.pending_reconcile()):
+            raise ValueError("UNRESOLVED_DISPATCH")
 
     def _assert_dispatchable(self, *, reduce_only=False):
         if self._switch is not None:
@@ -235,12 +241,15 @@ class PaperOrderManager:
     def _send(self, view, *, now):
         """mark_sent -> adapter.dispatch -> ack/reject, crash-safe.
 
-        CREATED orders are marked SENT immediately before dispatch; a crash
-        anywhere in here is healed by sync() (lost ack) or by an idempotent
-        retry of execute_entry/execute_exit (never-sent CREATED).
+        CREATED orders claim the durable SENT slot immediately before
+        dispatch. A crash after that claim requires positive reconciliation
+        evidence; retry cannot claim an ambiguous SENT a second time.
         """
+        if view.status == "SENT":
+            raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
-            view = self._ledger.mark_sent(view.client_order_id, now=now)
+            view = self._ledger.mark_sent(
+                view.client_order_id, now=now, require_dispatch_slot=True)
         if view.status != "SENT":
             # Already dispatched (or terminal) on an earlier attempt.
             self.sync(now=now)

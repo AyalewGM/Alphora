@@ -476,13 +476,27 @@ class OrderLedger:
                 "time_in_force": time_in_force}, now)
             return self._order_row(client_order_id)
 
-    def mark_sent(self, client_order_id, *, now):
-        """Assert the intent was handed to an adapter; ack still pending."""
+    def mark_sent(self, client_order_id, *, now, require_dispatch_slot=False):
+        """Assert handoff; manager claims an exclusive unresolved dispatch slot.
+
+        The strict path never reclaims SENT, including the same intent.
+        Check and transition under one SQLite write transaction so a second
+        manager cannot acquire the slot from a cached CLEAN certificate.
+        """
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
+        if type(require_dispatch_slot) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
+            if require_dispatch_slot:
+                if self._db.execute(
+                        "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
+                ).fetchone():
+                    raise ValueError("UNRESOLVED_DISPATCH")
+                if view.status != "CREATED":
+                    raise ValueError("DISPATCH_STATE_CHANGED")
             if view.status == "SENT":
                 return view
             return self._transition(view, "SENT", now, kind="SENT", detail={})
