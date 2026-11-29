@@ -1262,6 +1262,61 @@ class ManagerTests(unittest.TestCase):
     def test_sync_rejects_duplicate_fill_id_before_any_batch_write(self):
         self._assert_foreign_fill_batch_rejected()
 
+    def _assert_invalid_fill_economics_rejected(self, **changes):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-fill", qty=60, fee=D(0))
+        second = replace(second, **changes)
+        before = self.book.snapshot()
+        with patch.object(self.venue, "fills", return_value=(first, second)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_LEDGER_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_sync_preflights_aggregate_fill_quantity(self):
+        self._assert_invalid_fill_economics_rejected(qty=70)
+
+    def test_sync_preflights_fill_limit_price(self):
+        self._assert_invalid_fill_economics_rejected(price=D("51"))
+
+    def test_sync_preflights_invalid_fill_fee(self):
+        self._assert_invalid_fill_economics_rejected(fee=D("-1"))
+
+    def test_sync_preflights_conflicting_persisted_fill(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        old = replace(receipt, qty=10, fee=D(0))
+        self.ledger.record_fill(KEY, old.fill_id, old.qty, old.price,
+                                fee=old.fee, occurred_at=old.occurred_at, now=at(1))
+        self.book.record_hypothetical_fill(KEY, old.fill_id, old.qty, old.price,
+                                           fee=old.fee)
+        new = replace(receipt, fill_id="new-fill", qty=40, fee=D(0))
+        before = self.book.snapshot()
+        prior = self.ledger.fills(KEY)
+        # Exact replay plus new quantity is admissible in the ledger snapshot.
+        self.ledger.preflight_fill_batch(KEY, (new, old))
+        self.assertEqual(self.ledger.fills(KEY), prior)
+        conflict = replace(old, price=D("48"))
+        with patch.object(self.venue, "fills", return_value=(new, conflict)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_LEDGER_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.fills(KEY), prior)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),

@@ -520,6 +520,52 @@ class OrderLedger:
                 detail={"broker_order_id": broker_order_id},
                 broker_order_id=broker_order_id, set_broker=True)
 
+    def preflight_fill_batch(self, client_order_id, fills):
+        """Read-only ledger validation of a batch before any individual write.
+
+        Uses one consistent ledger snapshot, including global persisted fill
+        IDs. Does not lock later writes or validate the separate cash book or
+        authenticity/completeness of venue history.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            remaining = view.qty - view.filled
+            seen = set()
+            for fill in fills:
+                if (not isinstance(fill.fill_id, str)
+                        or not _ID.fullmatch(fill.fill_id)
+                        or fill.fill_id in seen
+                        or fill.client_order_id != client_order_id
+                        or not _shares(fill.qty) or not _money(fill.price)
+                        or not _money(fill.fee, positive=False)
+                        or not _aware(fill.occurred_at)):
+                    raise ValueError("INVALID_FILL")
+                seen.add(fill.fill_id)
+                existing = self._db.execute(
+                    "SELECT client_order_id,qty,price,fee,occurred_at "
+                    "FROM order_fills WHERE fill_id=?", (fill.fill_id,)).fetchone()
+                if existing is not None:
+                    if (existing[0] != client_order_id or existing[1] != fill.qty
+                            or _decimal(existing[2]) != fill.price
+                            or _decimal(existing[3]) != fill.fee
+                            or _parse_dt(existing[4])
+                                != fill.occurred_at.astimezone(timezone.utc)):
+                        raise ValueError("CONFLICTING_FILL_ID")
+                    continue  # exact durable replay is not new exposure
+                if view.status not in _FILLABLE:
+                    raise ValueError("INVALID_TRANSITION")
+                if (fill.qty > remaining
+                        or (view.side == "BUY" and fill.price > view.limit_price)
+                        or (view.side == "SELL" and fill.price < view.limit_price)):
+                    raise ValueError("FILL_EXCEEDS_LIMITS")
+                remaining -= fill.qty
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
     def record_fill(self, client_order_id, fill_id, qty, price, *,
                     fee=D(0), occurred_at, now):
         """Record a caller-asserted fill; price must respect the side's limit."""

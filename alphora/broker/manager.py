@@ -422,6 +422,11 @@ class PaperOrderManager:
             else:
                 fills = tuple(self._adapter.fills(venue.broker_order_id))
                 self._require_fill_batch_identity(view, fills)
+                try:
+                    self._ledger.preflight_fill_batch(view.client_order_id, fills)
+                except ValueError as exc:
+                    self._book.finish_reconciliation(None, fatal=True)
+                    raise RuntimeError("VENUE_FILL_LEDGER_DIVERGENCE") from exc
             for fill in fills:
                 self._record_fill(view, fill, now)
                 view = self._ledger.get(view.client_order_id)
