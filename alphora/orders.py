@@ -589,8 +589,11 @@ class OrderLedger:
                 view, "CANCELLED", now, kind="CANCELLED",
                 detail={"confirmed_absent": confirmed_absent})
 
-    def mark_rejected(self, client_order_id, reason, *, now):
-        """Terminal venue or pre-dispatch rejection with an auditable reason."""
+    def mark_rejected(self, client_order_id, reason, *, now,
+                      require_created=False):
+        """Terminal rejection; local vetoes must require an unsent order."""
+        if type(require_created) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 256:
             raise ValueError("INVALID_REASON")
         if not _aware(now):
@@ -598,12 +601,17 @@ class OrderLedger:
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
+            if require_created and view.status != "CREATED":
+                raise ValueError("REJECT_STATE_CHANGED")
             if view.status == "REJECTED":
                 if view.terminal_reason != reason:
                     raise ValueError("CONFLICTING_TERMINAL_REASON")
                 return view
+            detail = {"reason": reason}
+            if require_created:
+                detail["local_created_veto"] = True
             return self._transition(view, "REJECTED", now, kind="REJECTED",
-                                    detail={"reason": reason},
+                                    detail=detail,
                                     terminal_reason=reason, set_reason=True)
 
     def mark_expired(self, client_order_id, *, now):
@@ -624,6 +632,43 @@ class OrderLedger:
 
     def orders(self):
         return self._select(None)
+
+    def local_rejection_receipt(self, client_order_id):
+        """Return a proven CREATED-only local BUY rejection, never a venue veto.
+
+        Read the validated event chain and immutable order in one snapshot.
+        Old/unmarked rejections and any prior SENT are deliberately excluded.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            events = [json.loads(row[0]) for row in self._db.execute(
+                "SELECT canonical FROM order_events WHERE client_order_id=? "
+                "ORDER BY sequence", (client_order_id,))]
+            receipt = None
+            if (view.side == "BUY" and view.status == "REJECTED"
+                    and view.filled == 0 and view.broker_order_id is None
+                    and len(events) == 2
+                    and [event["kind"] for event in events] == ["CREATED", "REJECTED"]
+                    and events[1]["detail"].get("local_created_veto") is True):
+                created = {
+                    "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                    "limit_price": str(view.limit_price),
+                    "stop_price": str(view.stop_price) if view.stop_price is not None else None,
+                    "time_in_force": view.time_in_force,
+                }
+                if (events[0]["detail"] != created
+                        or events[1]["detail"].get("reason") != view.terminal_reason
+                        or events[0]["occurred_at"] != _iso(view.created_at)
+                        or events[1]["occurred_at"] != _iso(view.updated_at)):
+                    raise LedgerIntegrityError("LOCAL_REJECTION_DIVERGENCE")
+                receipt = view
+            self._db.execute("COMMIT")
+            return receipt
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
 
     def open_orders(self):
         return self._select(_OPEN)
