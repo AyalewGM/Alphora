@@ -14,6 +14,7 @@ import json
 import re
 
 from .broker.base import BrokerAccountSnapshot
+from .paper_config import PaperRiskConfig
 from .reservations import PaperBookSnapshot
 from .session_equity import SessionEquityState
 from .session_rollover_calendar import verify_rollover_calendar
@@ -130,11 +131,19 @@ def preflight_flat_opening(
     if (type(state) is not SessionEquityState or state.halted is not False
             or type(state.revision) is not int or state.revision < 1
             or type(state.observations) is not int or state.observations < 1
+            or state.revision < state.observations
             or state.last_mark_receipt != expected_final_mark_receipt
-            or state.policy_receipt != expected_policy_receipt):
+            or state.policy_receipt != expected_policy_receipt
+            or type(state.policy) is not PaperRiskConfig
+            or state.policy.receipt() != expected_policy_receipt):
         raise ValueError("FLAT_ROLLOVER_CHECKPOINT_MISMATCH")
-    _cents(state.opening_equity)
-    _cents(state.last_equity)
+    prior_open = _cents(state.opening_equity)
+    final_cash = _cents(state.last_equity)
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ctx.traps[Inexact] = True
+        if prior_open <= 0 or final_cash <= prior_open * (D(1) - state.policy.daily_loss_fraction):
+            raise ValueError("FLAT_ROLLOVER_CHECKPOINT_MISMATCH")
     if type(closing) is not FlatBoundaryView or type(opening) is not FlatBoundaryView:
         raise ValueError("FLAT_ROLLOVER_BOUNDARY_MISMATCH")
     window = verify_rollover_calendar(
@@ -143,6 +152,8 @@ def preflight_flat_opening(
         next_session=next_session, final_mark_at=closing.as_of,
         rollover_at=opening.as_of,
     )
+    if closing.source_receipt != expected_final_mark_receipt:
+        raise ValueError("FLAT_ROLLOVER_FINAL_RECEIPT_MISMATCH")
     if closing.source_receipt == opening.source_receipt:
         raise ValueError("FLAT_ROLLOVER_REUSED_BOUNDARY_RECEIPT")
     cash, realized = _boundary(closing, state, window.previous_close_utc)
