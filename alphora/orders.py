@@ -557,13 +557,22 @@ class OrderLedger:
             return self._transition(view, "PARTIALLY_FILLED", now, kind="FILL",
                                     detail=detail, filled=filled)
 
-    def request_cancel(self, client_order_id, *, now):
-        """CREATED cancels locally; ACKED/PARTIAL moves to CANCEL_PENDING."""
+    def request_cancel(self, client_order_id, *, now, require_created=False):
+        """Cancel locally or request venue cancellation under the write lock.
+
+        A manager acting on a previously observed CREATED order may require
+        that state to still hold. A raced dispatch must not silently turn
+        local cancellation into a venue cancellation request.
+        """
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
+        if type(require_created) is not bool:
+            raise ValueError("INVALID_CANCEL_PRECONDITION")
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
+            if require_created and view.status != "CREATED":
+                raise ValueError("CANCEL_STATE_CHANGED")
             if view.status in ("CANCEL_PENDING", "CANCELLED"):
                 return view
             if view.status == "CREATED":
