@@ -310,6 +310,59 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.venue.open_orders(), ())
         self.assertEqual(self.ledger.get(KEY), rejected)
 
+    def test_local_reject_recovers_hold_after_commit_before_release(self):
+        from unittest.mock import patch
+        created = self._created_for_local_rejection()
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=RuntimeError("simulated crash")):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                self.mgr._settle_local_reject(created, "RISK_VETO", at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.mgr.sync(now=at(2))
+        settled = self.book.snapshot()
+        self.assertEqual(settled.cash, D("100000"))
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.available_cash, D("100000"))
+        self.assertEqual(settled.positions, ())
+        self.assertEqual(self.venue.open_orders(), ())
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot(), settled)
+
+    def test_local_rejection_recovery_does_not_release_sent_rejection(self):
+        self._created_for_local_rejection()
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.ledger.mark_rejected(KEY, "VENUE_REJECTED", now=at(2))
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIsNone(self.ledger.local_rejection_receipt(KEY))
+
+    def test_local_rejection_recovery_preserves_mismatched_hold(self):
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal, reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("47"), now=at())
+        self.ledger.mark_rejected(KEY, "RISK_VETO", now=at(1), require_created=True)
+        self.reopen()
+        with self.assertRaisesRegex(ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_local_rejection_recovery_preserves_hold_on_venue_conflict(self):
+        self._created_for_local_rejection()
+        self.ledger.mark_rejected(KEY, "RISK_VETO", now=at(1), require_created=True)
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        self.reopen()
+        with self.assertRaisesRegex(RuntimeError, "LOCAL_REJECTION_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
     def test_entry_risk_veto_never_creates_order(self):
         bad = self.entry(stop="44")  # (50-44)*100 = 600 > $500 cap
         with self.assertRaisesRegex(ValueError, "TRADE_RISK_EXCEEDED"):
