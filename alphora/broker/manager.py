@@ -420,7 +420,8 @@ class PaperOrderManager:
                 # The terminal release guard revalidates zero fills after commit.
                 fills = ()
             else:
-                fills = self._adapter.fills(venue.broker_order_id)
+                fills = tuple(self._adapter.fills(venue.broker_order_id))
+                self._require_fill_batch_identity(view, fills)
             for fill in fills:
                 self._record_fill(view, fill, now)
                 view = self._ledger.get(view.client_order_id)
@@ -619,6 +620,24 @@ class PaperOrderManager:
                         # reconciliation guard so subsequent dispatch is denied.
                         self._book.finish_reconciliation(None, fatal=True)
                     raise
+
+    def _require_fill_batch_identity(self, view, fills):
+        """Reject foreign or repeated receipts before applying any batch fill.
+
+        This is an identity preflight, not proof of venue authenticity,
+        cross-store atomicity, or completeness of a fill history.
+        """
+        seen = set()
+        for fill in fills:
+            if (not isinstance(fill.fill_id, str) or not fill.fill_id
+                    or fill.fill_id in seen
+                    or view.broker_order_id is None
+                    or fill.broker_order_id != view.broker_order_id
+                    or fill.client_order_id != view.client_order_id
+                    or fill.symbol != view.symbol or fill.side != view.side):
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_FILL_IDENTITY_DIVERGENCE")
+            seen.add(fill.fill_id)
 
     def _record_fill(self, view, fill, now):
         """Record a venue fill in ledger then book; both dedupe by fill id."""
