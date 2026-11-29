@@ -416,7 +416,12 @@ class PaperOrderManager:
             if (view.side == "BUY" and venue.status in
                     ("CANCELLED", "REJECTED", "EXPIRED") and venue.filled == 0):
                 self._require_unfilled_venue_terminal_evidence(view, venue.status)
-            for fill in self._adapter.fills(venue.broker_order_id):
+                # Do not consume a second, potentially contradictory fill list.
+                # The terminal release guard revalidates zero fills after commit.
+                fills = ()
+            else:
+                fills = self._adapter.fills(venue.broker_order_id)
+            for fill in fills:
                 self._record_fill(view, fill, now)
                 view = self._ledger.get(view.client_order_id)
             if (venue.status == "CANCELLED" and view.status

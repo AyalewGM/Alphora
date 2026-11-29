@@ -1188,6 +1188,24 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(snap.positions, ())
         self.assertTrue(snap.halted)
 
+    def test_initial_zero_fill_terminal_changed_receipt_retains_hold(self):
+        from unittest.mock import patch
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(), reconciled=True)
+        self.venue.cancel(view.broker_order_id)
+        fill = FillEvent("f" * 64, view.broker_order_id, KEY, "SPY", "BUY",
+                         10, D("49"), D("1"), at(1))
+        with patch.object(self.venue, "fills", side_effect=[(), (fill,)]):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        snap = self.book.snapshot()
+        self.assertEqual(snap.cash, D("100000"))
+        self.assertEqual(snap.reserved_cash, D("5000"))
+        self.assertEqual(snap.positions, ())
+        self.assertTrue(snap.halted)
+
     def test_initial_venue_rejection_wrong_book_identity_preserves_hold(self):
         from unittest.mock import patch
         self.book.reserve_buy(KEY, self.account(), self.entry().proposal,
