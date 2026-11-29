@@ -115,7 +115,7 @@ def _boundary(view, state, when):
 def preflight_flat_opening(
     state, closing, opening, *, calendar, expected_calendar_sha256,
     expected_venue_mic, next_session, expected_final_mark_receipt,
-    expected_policy_receipt,
+    expected_opening_receipt, expected_policy_receipt,
 ):
     """Compare independently captured *pre-transition* close/open views.
 
@@ -124,9 +124,11 @@ def preflight_flat_opening(
     reconciled cash and realized P&L. The next-session ledger/book has not
     been switched yet. Deposits, withdrawals, corporate actions, unknown
     receipts, FATAL reconciliation and concurrency still require independent
-    durable verification. A returned candidate NEVER authorizes rollover.
+    durable verification. Both boundary receipt pins must be obtained
+    independently of the views. A returned candidate NEVER authorizes rollover.
     """
     _hash(expected_final_mark_receipt)
+    _hash(expected_opening_receipt)
     _hash(expected_policy_receipt)
     if (type(state) is not SessionEquityState or state.halted is not False
             or type(state.revision) is not int or state.revision < 1
@@ -137,6 +139,7 @@ def preflight_flat_opening(
             or type(state.policy) is not PaperRiskConfig
             or state.policy.receipt() != expected_policy_receipt):
         raise ValueError("FLAT_ROLLOVER_CHECKPOINT_MISMATCH")
+    _hash(state.opening_receipt)
     prior_open = _cents(state.opening_equity)
     final_cash = _cents(state.last_equity)
     with localcontext() as ctx:
@@ -154,6 +157,8 @@ def preflight_flat_opening(
     )
     if closing.source_receipt != expected_final_mark_receipt:
         raise ValueError("FLAT_ROLLOVER_FINAL_RECEIPT_MISMATCH")
+    if opening.source_receipt != expected_opening_receipt:
+        raise ValueError("FLAT_ROLLOVER_OPENING_RECEIPT_MISMATCH")
     if closing.source_receipt == opening.source_receipt:
         raise ValueError("FLAT_ROLLOVER_REUSED_BOUNDARY_RECEIPT")
     cash, realized = _boundary(closing, state, window.previous_close_utc)
@@ -161,10 +166,11 @@ def preflight_flat_opening(
         raise ValueError("FLAT_ROLLOVER_CASH_MISMATCH")
     # Domain-separated deterministic consistency receipt; it is not a
     # signature or an authentication of any caller-provided evidence.
-    payload = ["flat-opening-candidate-v1", window.venue_mic,
+    payload = ["flat-opening-candidate-v2", window.venue_mic,
                window.calendar_sha256, state.session_id, next_session,
                window.previous_close_utc.isoformat(), window.next_open_utc.isoformat(),
-               state.revision, expected_final_mark_receipt, expected_policy_receipt,
+               state.revision, state.observations, state.opening_receipt,
+               format(prior_open, "f"), expected_final_mark_receipt, expected_policy_receipt,
                closing.source_receipt, opening.source_receipt,
                format(cash, "f"), format(realized, "f")]
     receipt = hashlib.sha256(json.dumps(

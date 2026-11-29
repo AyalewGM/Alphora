@@ -4,6 +4,8 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D, localcontext
 import sqlite3
+import tempfile
+from pathlib import Path
 import unittest
 from zoneinfo import ZoneInfo
 
@@ -64,7 +66,7 @@ class FlatOpeningTests(unittest.TestCase):
         params = dict(state=self.state, closing=self.close, opening=self.open,
                       calendar=self.calendar, expected_calendar_sha256=self.calendar.sha256,
                       expected_venue_mic="XNYS", next_session=NEXT,
-                      expected_final_mark_receipt=B,
+                      expected_final_mark_receipt=B, expected_opening_receipt=E,
                       expected_policy_receipt=self.state.policy_receipt)
         params.update(overrides)
         return preflight_flat_opening(**params)
@@ -80,7 +82,8 @@ class FlatOpeningTests(unittest.TestCase):
                 closing=replace(self.close, as_of=self.close.as_of.astimezone(timezone.utc)),
                 opening=replace(self.open, as_of=self.open.as_of.astimezone(timezone.utc))))
         self.assertNotEqual(result.receipt, self.check(
-            opening=replace(self.open, source_receipt="f" * 64)).receipt)
+            opening=replace(self.open, source_receipt="f" * 64),
+            expected_opening_receipt="f" * 64).receipt)
 
     def test_close_cannot_substitute_for_open_and_evidence_must_be_distinct(self):
         for changed in (replace(self.open, as_of=at(30, 9, 29)),
@@ -92,6 +95,62 @@ class FlatOpeningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_FINAL_RECEIPT_MISMATCH"):
             self.check(closing=replace(self.close, source_receipt=A))
         self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_both_boundary_receipts_are_pinned_and_prior_baseline_is_bound(self):
+        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_OPENING_RECEIPT_MISMATCH"):
+            self.check(opening=replace(self.open, source_receipt="f" * 64))
+        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_REUSED_BOUNDARY_RECEIPT"):
+            self.check(opening=replace(self.open, source_receipt=B),
+                       expected_opening_receipt=B)
+        original = self.check()
+        for state in (replace(self.state, opening_receipt="c" * 64),
+                      replace(self.state, opening_equity=D("101000")),
+                      replace(self.state, observations=2)):
+            close, opening = self.views(state)
+            with self.subTest(state=state):
+                self.assertNotEqual(original.receipt, self.check(
+                    state=state, closing=close, opening=opening).receipt)
+        self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_candidate_rollover_outer_rollback_and_file_restart(self):
+        # Synthetic candidate only: verify actual SQLite durability, not
+        # a runtime OMS/calendar authority or process-death simulation.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "checkpoint.db"
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                store = SessionEquityCheckpoint(db)
+                old = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                state = store.observe(session_id=PRIOR, equity=D("105000"), receipt=B,
+                                      expected_revision=old.revision, reconciled=True,
+                                      marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+                args = dict(previous_session=candidate.previous_session,
+                            next_session=candidate.next_session,
+                            opening_equity=candidate.opening_equity,
+                            opening_receipt=candidate.receipt,
+                            expected_revision=candidate.expected_revision,
+                            reconciled=True, zero_pending=True, verified_calendar=True)
+                db.execute("BEGIN IMMEDIATE")
+                store.rollover(**args)
+                db.execute("ROLLBACK")
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                store = SessionEquityCheckpoint(db)
+                self.assertEqual(store.snapshot(), state)
+                rolled = store.rollover(**args)
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                store = SessionEquityCheckpoint(db)
+                self.assertEqual(store.rollover(**args), rolled)
+                halted = store.observe(session_id=NEXT, equity=D("102900"),
+                                       receipt="1" * 64, expected_revision=rolled.revision,
+                                       reconciled=True, marks_verified=True)
+                self.assertTrue(halted.halted)
+            with closing_db(sqlite3.connect(path, isolation_level=None)) as db:
+                store = SessionEquityCheckpoint(db)
+                self.assertEqual(store.rollover(**args), halted)
+                with self.assertRaisesRegex(ValueError, "CONFLICTING_SESSION_REPLAY"):
+                    store.rollover(**dict(args, opening_receipt="f" * 64))
+                self.assertTrue(store.snapshot().halted)
 
     def test_any_held_position_or_open_order_fails_closed(self):
         for change in (
