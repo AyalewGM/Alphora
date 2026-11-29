@@ -261,10 +261,15 @@ class PaperOrderManager:
                                        ack.broker_order_id, now=now)
 
     def _settle_local_reject(self, view, reason, now):
-        """Terminal-reject an unsent order and release its reservation."""
-        if view.status == "CREATED":
-            self._ledger.mark_rejected(view.client_order_id, reason, now=now)
-        self._release_reservation(view)
+        """Release only after committing an unsent local rejection."""
+        if view.status != "CREATED":
+            raise ValueError("REJECT_STATE_CHANGED")
+        rejected = self._ledger.mark_rejected(
+            view.client_order_id, reason, now=now, require_created=True)
+        if (rejected.status != "REJECTED" or rejected.broker_order_id is not None
+                or rejected.filled != 0):
+            raise RuntimeError("LOCAL_REJECTION_DIVERGENCE")
+        self._release_reservation(rejected)
 
     def _release_reservation(self, view):
         if view.side == "BUY":
