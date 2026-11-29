@@ -18,7 +18,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D, DecimalException, localcontext
 
-from ..decision import EntryPlan, ExitPlan, verified_entry_observation
+from ..decision import (EntryPlan, ExitPlan, MAX_QUOTE_AGE_SECONDS,
+                        verified_entry_observation)
 from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
@@ -148,7 +149,22 @@ class PaperOrderManager:
         # Before any durable intent, reject a supplied observation that is
         # inconsistent with the historical raw key. Legacy plans stay on
         # the conservative path; this step does not loosen book deduplication.
-        verified_entry_observation(plan, expected_session_id=self._ledger.session_id)
+        observation = verified_entry_observation(
+            plan, expected_session_id=self._ledger.session_id)
+        # Bound a witnessed intent's age at the supplied simulation instant.
+        # An already acknowledged/terminal order does not create new exposure
+        # via _send. For an unresolved SENT intent, refuse stale redispatch:
+        # sync() must resolve venue truth rather than release a possible hold.
+        # Legacy/manual plans retain their existing conservative path.
+        if observation is not None:
+            existing = self._ledger.get(plan.intent_key)
+            if existing is None or existing.status in ("CREATED", "SENT"):
+                try:
+                    age = now.astimezone(timezone.utc) - observation
+                except (OverflowError, ValueError) as exc:
+                    raise ValueError("STALE_OR_FUTURE_DATA") from exc
+                if not 0 <= age.total_seconds() <= MAX_QUOTE_AGE_SECONDS:
+                    raise ValueError("STALE_OR_FUTURE_DATA")
         snap0 = self._book.snapshot()
         if snap0.halted:
             raise ValueError("PAPER_BOOK_HALTED")
