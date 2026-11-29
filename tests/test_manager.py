@@ -932,6 +932,65 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), replace(before, halted=True))
         self.assertTrue(self.book.reconciliation_guarded())
 
+    def _synthetic_partial_sell_ledger_ahead(self, *, cancel_pending=False,
+                                             booked=False):
+        # The current local venue does not generate partial fills. Model a
+        # prospective partial receipt directly in the ledger, with a CLEAN
+        # certificate predating that receipt. No venue fill is manufactured.
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        key = "b" * 64
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        key, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        cached = self.recon(at(2))
+        self.assertEqual(cached.status, "CLEAN")
+        self.ledger.record_fill(key, "synthetic-partial-sell", 40, D("50"),
+                                fee=D("1"), occurred_at=at(3), now=at(3))
+        if booked:
+            self.book.record_hypothetical_sell("synthetic-partial-sell",
+                                                "SPY", 40, D("50"), fee=D("1"))
+        if cancel_pending:
+            self.ledger.request_cancel(key, now=at(3))
+        self.assertEqual(self.ledger.get(key).status,
+                         "CANCEL_PENDING" if cancel_pending else "PARTIALLY_FILLED")
+        before = self.book.snapshot()
+        self.reopen()
+        return cached, before
+
+    def test_partial_sell_missing_receipt_vetoes_cached_clean_exit(self):
+        cached, before = self._synthetic_partial_sell_ledger_ahead()
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("40"),
+                        "c" * 64, "SPY")
+        orders = self.ledger.orders()
+        with self.assertRaisesRegex(RuntimeError, "OPEN_SELL_BOOK_DIVERGENCE"):
+            self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                                  recon=cached, now=at(4))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_cancel_pending_sell_missing_receipt_quarantines_sync(self):
+        _cached, before = self._synthetic_partial_sell_ledger_ahead(
+            cancel_pending=True)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "OPEN_SELL_BOOK_DIVERGENCE"):
+                self.mgr.sync(now=at(4))
+            self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_exact_partial_sell_receipt_passes_receipt_gate(self):
+        cached, before = self._synthetic_partial_sell_ledger_ahead(booked=True)
+        # This tests the receipt gate only, not venue reconciliation or
+        # authorization to dispatch against synthetic venue history.
+        self.mgr._require_clean_recon(cached, at(4), 120)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertFalse(self.book.reconciliation_guarded())
+
     def test_direct_exit_rejects_subcent_limit_before_ledger_write(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
