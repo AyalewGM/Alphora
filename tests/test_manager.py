@@ -261,7 +261,7 @@ class ManagerTests(unittest.TestCase):
             self.mgr.execute_entry(bad, self.account(), recon=self.recon(),
                                    now=at(), reconciled=True)
         self.assertIsNone(self.ledger.get(KEY))
-        self.assertEqual(len(self.venue.open_orders()), 0)
+        self.assertEqual(self.venue.open_orders(), ())
         self.assertEqual(self.book.snapshot().pending, ())
 
     def test_direct_entry_rejects_subcent_ticks_before_book_or_ledger_writes(self):
