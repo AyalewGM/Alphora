@@ -296,6 +296,19 @@ class PaperOrderManager:
                 expected_broker_id=ack.broker_order_id,
                 reason="VENUE_ACK_IDENTITY_DIVERGENCE")
         if not ack.accepted:
+            # Only the current local venue's explicit pre-admission refusal
+            # is eligible for release. A missing lookup alone is never proof
+            # of rejection; conflicts or unknown reasons are ambiguous.
+            expected_reason = ("INSUFFICIENT_CASH" if view.side == "BUY"
+                               else "INSUFFICIENT_SHARES")
+            try:
+                existing = self._adapter.order_by_client(view.client_order_id)
+            except Exception as exc:
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE") from exc
+            if ack.reason != expected_reason or existing is not None:
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE")
             self._ledger.mark_rejected(view.client_order_id,
                                        ack.reason or "VENUE_REJECTED", now=now)
             self._release_reservation(view)
@@ -430,6 +443,9 @@ class PaperOrderManager:
             # Validate immutable identity before binding a lost ACK or
             # accepting a zero-fill working response. Terminal BUYs retain
             # their existing explicit error contract.
+            if not isinstance(venue, BrokerOrderView):
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_ORDER_IDENTITY_DIVERGENCE")
             reason = ("VENUE_TERMINAL_HOLD_DIVERGENCE"
                       if view.side == "BUY" and venue.status in
                       ("CANCELLED", "REJECTED", "EXPIRED") and venue.filled == 0
