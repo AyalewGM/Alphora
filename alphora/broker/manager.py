@@ -18,7 +18,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D, DecimalException, localcontext
 
-from ..decision import EntryPlan, ExitPlan
+from ..decision import EntryPlan, ExitPlan, verified_entry_observation
 from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
@@ -145,6 +145,10 @@ class PaperOrderManager:
             raise ValueError("INEXACT_PAPER_STOP")
         if not proposal.quantity == proposal.quantity.to_integral_value():
             raise ValueError("INVALID_QUANTITY")
+        # Before any durable intent, reject a supplied observation that is
+        # inconsistent with the historical raw key. Legacy plans stay on
+        # the conservative path; this step does not loosen book deduplication.
+        verified_entry_observation(plan, expected_session_id=self._ledger.session_id)
         snap0 = self._book.snapshot()
         if snap0.halted:
             raise ValueError("PAPER_BOOK_HALTED")
@@ -318,6 +322,7 @@ class PaperOrderManager:
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         actions = []
+        self._recover_terminal_buy_fills()
         for view in self._ledger.open_orders():
             venue = (self._adapter.order_status(view.broker_order_id)
                      if view.broker_order_id else
@@ -362,6 +367,66 @@ class PaperOrderManager:
                 self._release_reservation(view)
                 actions.append(f"EXPIRED:{view.client_order_id}")
         return tuple(actions)
+
+    def _recover_terminal_buy_fills(self):
+        """Replay only ledger-terminal BUYs with outstanding book holds.
+
+        A final ledger commit can precede a failed book commit. Require the
+        same terminal order and complete immutable receipts from the local
+        simulated venue before touching the book. Keep the existing book
+        vetoes (including daily-loss halt) and receipt deduplication intact.
+        This narrow recovery does not authorize dispatch or resolve SELLs.
+        """
+        pending = {ident for ident, _sym, _qty, _value
+                   in self._book.snapshot().pending}
+        if not pending:
+            return
+        for view in self._ledger.orders():
+            if view.status != "FILLED" or view.side != "BUY":
+                continue
+            if view.client_order_id not in pending:
+                continue
+            venue = (self._adapter.order_status(view.broker_order_id)
+                     if view.broker_order_id else None)
+            if (venue is None or venue.status != "FILLED"
+                    or venue.broker_order_id != view.broker_order_id
+                    or venue.client_order_id != view.client_order_id
+                    or venue.symbol != view.symbol or venue.side != view.side
+                    or venue.qty != view.qty or venue.filled != view.qty
+                    or venue.limit_price != view.limit_price):
+                raise RuntimeError("TERMINAL_BUY_ORDER_DIVERGENCE")
+            recorded = self._ledger.fills(view.client_order_id)
+            asserted = self._adapter.fills(view.broker_order_id)
+            by_id = {fill.fill_id: fill for fill in asserted}
+            if (len(by_id) != len(asserted) or len(by_id) != len(recorded)
+                    or not recorded or sum(f.qty for f in recorded) != view.qty):
+                raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
+            for receipt in recorded:
+                fill = by_id.get(receipt.fill_id)
+                if (fill is None or fill.client_order_id != view.client_order_id
+                        or fill.broker_order_id != view.broker_order_id
+                        or fill.symbol != view.symbol or fill.side != view.side
+                        or fill.qty != receipt.qty or fill.price != receipt.price
+                        or fill.fee != receipt.fee
+                        or not _aware(fill.occurred_at)
+                        or fill.occurred_at.astimezone(timezone.utc)
+                           != receipt.occurred_at.astimezone(timezone.utc)):
+                    raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
+            # All receipts were checked before any write. Existing receipts
+            # are harmless replays; an unapplied receipt consumes its hold.
+            for receipt in recorded:
+                try:
+                    self._book.record_hypothetical_fill(
+                        view.client_order_id, receipt.fill_id, receipt.qty,
+                        receipt.price, fee=receipt.fee,
+                        expected_order=(view.symbol, view.qty, view.limit_price,
+                                        view.stop_price))
+                except ValueError as exc:
+                    if str(exc) == "TERMINAL_BUY_RESERVATION_DIVERGENCE":
+                        # The failed book write rolled back. Latch the existing
+                        # reconciliation guard so subsequent dispatch is denied.
+                        self._book.finish_reconciliation(None, fatal=True)
+                    raise
 
     def _record_fill(self, view, fill, now):
         """Record a venue fill in ledger then book; both dedupe by fill id."""
