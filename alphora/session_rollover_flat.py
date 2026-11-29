@@ -109,6 +109,12 @@ def _boundary(view, state, when):
         ctx.traps[Inexact] = True
         if _cents(venue.day_pnl, signed=True) != cash - state.opening_equity:
             raise ValueError("FLAT_ROLLOVER_CASH_MISMATCH")
+        # A flat book with no external flows has cumulative realized P&L
+        # equal to cash minus the original capital, not the current
+        # session's opening equity. Identical but inconsistent close/open
+        # P&L views must not be accepted simply because they agree.
+        if realized != cash - _cents(state.policy.starting_equity_usd):
+            raise ValueError("FLAT_ROLLOVER_REALIZED_PNL_MISMATCH")
     return cash, realized
 
 
@@ -121,7 +127,8 @@ def preflight_flat_opening(
 
     Requires the exact next open (not an earlier close substituted for
     opening), no held positions or open/pending orders anywhere, unchanged
-    reconciled cash and realized P&L. The next-session ledger/book has not
+    reconciled cash and cumulative realized P&L consistent with the original
+    capital (no external flows). The next-session ledger/book has not
     been switched yet. Deposits, withdrawals, corporate actions, unknown
     receipts, FATAL reconciliation and concurrency still require independent
     durable verification. Both boundary receipt pins must be obtained
