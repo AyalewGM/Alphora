@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from alphora.broker.base import BrokerAccountSnapshot
@@ -18,7 +19,9 @@ from alphora.paper_config import PaperRiskConfig
 from alphora.research.session_calendar import VenueDay, inspect_session_calendar
 from alphora.reservations import OfflineReservations, PaperBookSnapshot
 from alphora.session_equity import SessionEquityCheckpoint
-from alphora.session_rollover_flat import FlatBoundaryView, preflight_flat_opening
+from alphora.session_rollover_flat import (
+    FlatBoundaryView, preflight_flat_opening, recheck_flat_opening_on_book,
+)
 
 ET = ZoneInfo("America/New_York")
 A, B, E = (letter * 64 for letter in "abe")
@@ -396,3 +399,102 @@ os._exit(73)
                             expected_revision=current.revision, reconciled=True,
                             marks_verified=True)
                         self.assertIs(next_state.halted, halted)
+
+
+    def test_same_store_recheck_locks_book_and_rejects_stale_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "book.db"
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                store = SessionEquityCheckpoint(book._db)
+                genesis = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                      expected_revision=genesis.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+                args = dict(expected_candidate=candidate, calendar=self.calendar,
+                            expected_calendar_sha256=self.calendar.sha256,
+                            expected_venue_mic="XNYS", next_session=NEXT,
+                            expected_final_mark_receipt=B, expected_opening_receipt=E,
+                            expected_policy_receipt=state.policy_receipt)
+                def recheck(**changes):
+                    return recheck_flat_opening_on_book(
+                        book, close, opening, **dict(args, **changes))
+
+                before = book.snapshot()
+                snapshot = book._snapshot
+                with closing_db(sqlite3.connect(path, timeout=0,
+                                               isolation_level=None)) as contender:
+                    def locked_snapshot():
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                            contender.execute("BEGIN IMMEDIATE")
+                        return snapshot()
+                    with patch.object(book, "_snapshot", side_effect=locked_snapshot):
+                        self.assertEqual(recheck(), candidate)
+                    # The recheck must not leave any transaction behind.
+                    contender.execute("BEGIN IMMEDIATE")
+                    contender.execute("ROLLBACK")
+                self.assertEqual(book.snapshot(), before)
+                self.assertEqual(store.snapshot(), state)
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_CANDIDATE_MISMATCH"):
+                    recheck(expected_candidate=replace(candidate, receipt="f" * 64))
+                # Cached preflight evidence cannot conceal a new guard.
+                self.assertIsNotNone(book.begin_reconciliation())
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_UNSAFE_STATE"):
+                    recheck()
+                book.finish_reconciliation(None, fatal=True)
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_UNSAFE_STATE"):
+                    recheck()
+                self.assertEqual(store.snapshot(), state)
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as reopened:
+                self.assertTrue(reopened.reconciliation_guarded())
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_UNSAFE_STATE"):
+                    recheck_flat_opening_on_book(reopened, close, opening, **args)
+
+    def test_same_store_recheck_rejects_missing_mismatched_and_stale_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with closing_db(OfflineReservations(Path(folder) / "book.db",
+                                                session_id=PRIOR)) as book:
+                store = SessionEquityCheckpoint(book._db)
+                def recheck(state, close, opening):
+                    candidate = self.check(state=state, closing=close, opening=opening,
+                                           expected_policy_receipt=state.policy_receipt)
+                    return recheck_flat_opening_on_book(
+                        book, close, opening, expected_candidate=candidate,
+                        calendar=self.calendar, expected_calendar_sha256=self.calendar.sha256,
+                        expected_venue_mic="XNYS", next_session=NEXT,
+                        expected_final_mark_receipt=B, expected_opening_receipt=E,
+                        expected_policy_receipt=state.policy_receipt)
+                with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+                    recheck(self.state, self.close, self.open)
+                self.assertIsNone(book._db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='session_equity_checkpoint'"
+                ).fetchone())
+                genesis = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                state = store.observe(session_id=PRIOR, equity=D("105000"), receipt=B,
+                                      expected_revision=genesis.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                # Both synthetic boundaries agree, but actual durable cash
+                # is still 100k; equality between asserted views is insufficient.
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_BOOK_SNAPSHOT_MISMATCH"):
+                    recheck(state, close, opening)
+                newer = store.observe(session_id=PRIOR, equity=D("105000"),
+                                      receipt="2" * 64, expected_revision=state.revision,
+                                      reconciled=True, marks_verified=True)
+                with self.assertRaisesRegex(ValueError, "STALE_SESSION_REVISION"):
+                    recheck(state, close, opening)
+                self.assertEqual(store.snapshot(), newer)
+            with closing_db(OfflineReservations(Path(folder) / "other.db",
+                                                session_id=PRIOR)) as book:
+                store = SessionEquityCheckpoint(book._db)
+                genesis = store.bootstrap(
+                    PRIOR, D("100000"), A, proven_new_book=True,
+                    policy=PaperRiskConfig(daily_loss_fraction=D(".01")))
+                state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                      expected_revision=genesis.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_BOOK_POLICY_MISMATCH"):
+                    recheck(state, close, opening)
+                self.assertEqual(store.snapshot(), state)
