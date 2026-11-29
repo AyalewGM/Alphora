@@ -11,8 +11,9 @@ Paper-only: construction rejects any adapter whose mode is not "paper".
 Crash recovery is `sync()`: it is idempotent and resolves positive lost
 acknowledgment evidence. A missing SENT order is ambiguous: dispatch may
 still be in flight or the local venue may have lost its history. Ledger and book fills are recorded in two
-separate databases; a crash between them leaves the ledger ahead, which the
-next idempotent sync heals — divergence beyond that is reconciliation's job.
+separate databases; a crash between them can leave the ledger ahead. Sync
+recovers certain BUY holds and quarantines unsettled terminal SELLs; durable
+cross-store settlement recovery is not yet implemented.
 """
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -97,6 +98,9 @@ class PaperOrderManager:
         if (recon.status == "FATAL" or
                 any(d.kind == "LOST_ACK" for d in recon.diffs)):
             raise ValueError("STALE_OR_UNCLEAN_RECONCILIATION")
+        # A cached CLEAN receipt cannot authorize new orders after a
+        # terminal SELL was journaled but not fully booked.
+        self._require_terminal_sell_receipts()
         # Certificates are snapshots. A persisted SENT is unresolved even
         # when the supplied certificate predates it. Block before reserving
         # or journaling, including on same-intent retry after restart.
@@ -387,6 +391,7 @@ class PaperOrderManager:
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         actions = []
+        self._require_terminal_sell_receipts()
         self._recover_terminal_buy_fills()
         self._recover_local_rejection_holds()
         self._recover_local_cancellation_holds()
@@ -574,6 +579,27 @@ class PaperOrderManager:
                 view.client_order_id,
                 expected_unfilled_order=(view.symbol, view.qty,
                                          view.limit_price, view.stop_price))
+        except (ValueError, RuntimeError):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
+
+    def _require_terminal_sell_receipts(self):
+        """Quarantine terminal SELL ledger/book divergence before new work.
+
+        This is containment, not automatic SELL recovery. Without a durable
+        settlement sequence, replay may change basis retirement chronology.
+        Do not infer accounting truth from a terminal ledger status alone.
+        """
+        try:
+            for view in self._ledger.orders():
+                if (view.side != "SELL" or view.status not in
+                        ("FILLED", "CANCELLED", "REJECTED", "EXPIRED")):
+                    continue
+                receipts = self._ledger.fills(view.client_order_id)
+                if (sum(fill.qty for fill in receipts) != view.filled
+                        or (receipts and not self._book.has_exact_sell_receipts(
+                            view.symbol, receipts))):
+                    raise RuntimeError("TERMINAL_SELL_BOOK_DIVERGENCE")
         except (ValueError, RuntimeError):
             self._book.finish_reconciliation(None, fatal=True)
             raise

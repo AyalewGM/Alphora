@@ -816,6 +816,10 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(book.positions, (("SPY", 40, D("1960")),))
         venue_pos = self.venue.positions()
         self.assertEqual(venue_pos[0].qty, 40)
+        self.reopen()
+        self.assertEqual(self.mgr.sync(now=at(5)), ())
+        self.assertEqual(self.book.snapshot(), book)
+        self.assertFalse(self.book.reconciliation_guarded())
 
     def test_sync_preflights_sell_fee_before_any_batch_write(self):
         from unittest.mock import patch
@@ -868,6 +872,65 @@ class ManagerTests(unittest.TestCase):
                                            second.qty, second.price, fee=second.fee)
         self.assertEqual(self.book.snapshot().cash, D("100099"))
         self.assertEqual(self.book.snapshot().positions, ())
+
+    def _interrupt_terminal_sell_book_write(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        key = "b" * 64
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        key, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        cached = self.recon(at(2))
+        self.assertEqual(cached.status, "CLEAN")
+        before = self.book.snapshot()
+        receipt, = self.venue.advance({"SPY": D("50")}, at=at(3))
+        with patch.object(self.book, "record_hypothetical_sell",
+                          side_effect=RuntimeError("INJECTED_BOOK_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_FAILURE"):
+                self.mgr.sync(now=at(3))
+        self.assertEqual(self.ledger.get(key).status, "FILLED")
+        self.assertEqual(self.book.snapshot(), before)
+        self.reopen()
+        return receipt, before, cached
+
+    def test_terminal_sell_missing_receipt_quarantines_sync_after_reopen(self):
+        _receipt, before, _cached = self._interrupt_terminal_sell_book_write()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError,
+                                        "TERMINAL_SELL_BOOK_DIVERGENCE"):
+                self.mgr.sync(now=at(4))
+            self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_terminal_sell_missing_receipt_vetoes_cached_clean_exit(self):
+        _receipt, before, cached = self._interrupt_terminal_sell_book_write()
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("10"),
+                        "c" * 64, "SPY")
+        orders = self.ledger.orders()
+        with self.assertRaisesRegex(RuntimeError,
+                                    "TERMINAL_SELL_BOOK_DIVERGENCE"):
+            self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                                  recon=cached, now=at(4))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_terminal_sell_conflicting_book_receipt_is_not_replayed(self):
+        receipt, _before, _cached = self._interrupt_terminal_sell_book_write()
+        self.book.record_hypothetical_sell(
+            receipt.fill_id, receipt.symbol, receipt.qty, receipt.price,
+            fee=receipt.fee + D("1"))
+        before = self.book.snapshot()
+        with self.assertRaisesRegex(RuntimeError,
+                                    "TERMINAL_SELL_BOOK_DIVERGENCE"):
+            self.mgr.sync(now=at(4))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
 
     def test_direct_exit_rejects_subcent_limit_before_ledger_write(self):
         self.mgr.execute_entry(self.entry(), self.account(),

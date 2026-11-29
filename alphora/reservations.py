@@ -707,6 +707,31 @@ class OfflineReservations:
         return self._snapshot()
 
 
+    def has_exact_sell_receipts(self, symbol, fills):
+        """Read-only comparison of immutable local ledger SELL receipts.
+
+        A missing receipt is not authorization to replay an old sale:
+        intervening sales may change the cost-basis retirement sequence.
+        This snapshot is not a cross-store lock or venue attestation.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._snapshot()
+            for fill in fills:
+                row = self._db.execute(
+                    "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
+                    (fill.fill_id,)).fetchone()
+                if (row is None or row[0] != symbol or row[1] != fill.qty
+                        or _decimal(row[2]) != fill.price
+                        or _decimal(row[3]) != fill.fee):
+                    self._db.execute("COMMIT")
+                    return False
+            self._db.execute("COMMIT")
+            return True
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
     def record_hypothetical_sell(self, fill_id: str, symbol: str,
                                  qty: int, price: D, *, fee: D = D(0),
                                  allow_halted: bool = False):
