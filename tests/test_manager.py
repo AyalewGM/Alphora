@@ -178,6 +178,56 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual((self.book.snapshot(), self.ledger.orders(),
                                   self.venue.open_orders()), before)
 
+    def _witnessed_age_plan(self, observation):
+        source = EntryCandidate(
+            "SPY", D("50"), D("40"), observation, "WATCHLIST", "VERIFIED",
+            D("50"), "SPY", True)
+        plan = propose_entry(
+            self.account(), source, as_of=observation,
+            expected_session_id="2026-11-02", reserved_cash=D(0),
+            reconciled=True)
+        self.assertTrue(plan.permitted)
+        self.assertEqual(plan.proposal.quantity, D("50"))
+        return plan
+
+    def _assert_witness_age_rejected(self, plan, now):
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        with self.assertRaisesRegex(ValueError, "STALE_OR_FUTURE_DATA"):
+            self.mgr.execute_entry(plan, self.account(), recon=self.recon(now),
+                                   now=now, reconciled=True)
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         before)
+
+    def test_first_witnessed_entry_rejects_stale_plan(self):
+        self._assert_witness_age_rejected(self._witnessed_age_plan(at()), at(121))
+
+    def test_first_witnessed_entry_rejects_future_plan(self):
+        self._assert_witness_age_rejected(self._witnessed_age_plan(at(1)), at())
+
+    def test_witnessed_entry_allows_exact_age_ceiling(self):
+        plan = self._witnessed_age_plan(
+            at().astimezone(ZoneInfo("America/New_York")))
+        view = self.mgr.execute_entry(
+            plan, self.account(), recon=self.recon(at(120)), now=at(120),
+            reconciled=True)
+        self.assertEqual(view.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(len(self.venue.open_orders()), 1)
+
+    def test_stale_witnessed_created_retry_preserves_hold(self):
+        plan = self._witnessed_age_plan(at())
+        key = plan.intent_key
+        self.book.reserve_buy(key, self.account(), plan.proposal, reconciled=True)
+        self.ledger.create(key, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        self.reopen()
+        self._assert_witness_age_rejected(plan, at(121))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(self.ledger.get(key).status, "CREATED")
+        self.assertEqual(len(self.venue.open_orders()), 0)
+
     def test_generated_quote_aliases_do_not_duplicate_paper_dispatch(self):
         # The historical entry hash uses raw timestamp/Decimal spellings.
         # Plan all three encodings against the SAME pre-reservation snapshot:
