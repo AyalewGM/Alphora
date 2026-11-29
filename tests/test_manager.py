@@ -7,7 +7,7 @@ from decimal import Decimal as D
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from alphora.broker.base import DispatchAck, DispatchRequest
+from alphora.broker.base import DispatchAck, DispatchRequest, FillEvent
 from alphora.broker.manager import PaperOrderManager
 from alphora.broker.paper import PaperBrokerAdapter
 from alphora.decision import (EntryCandidate, EntryPlan, ExitPlan, propose_entry,
@@ -1087,8 +1087,8 @@ class ManagerTests(unittest.TestCase):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(), reconciled=True)
         with patch.object(self.book, "cancel_remaining",
-                          side_effect=RuntimeError("SIMULATED_INTERRUPTION")):
-            with self.assertRaisesRegex(RuntimeError, "SIMULATED_INTERRUPTION"):
+                          side_effect=OSError("SIMULATED_INTERRUPTION")):
+            with self.assertRaisesRegex(OSError, "SIMULATED_INTERRUPTION"):
                 if status == "CANCELLED":
                     self.mgr.cancel(KEY, now=at(1))
                 else:
@@ -1140,6 +1140,70 @@ class ManagerTests(unittest.TestCase):
                 patch.object(self.venue, "order_by_client", return_value=wrong):
             with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
                 self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_initial_venue_cancel_wrong_quantity_preserves_hold(self):
+        from unittest.mock import patch
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(), reconciled=True)
+        self.venue.cancel(view.broker_order_id)
+        wrong = replace(self.venue.order_by_client(KEY), qty=view.qty + 1)
+        with patch.object(self.venue, "order_status", return_value=wrong), \
+                patch.object(self.venue, "order_by_client", return_value=wrong):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY), view)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_initial_venue_expiry_disagreeing_lookup_preserves_hold(self):
+        from unittest.mock import patch
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(), reconciled=True)
+        self.venue.expire_session(at=at(1))
+        with patch.object(self.venue, "order_by_client", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY), view)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_initial_zero_fill_terminal_conflicting_fill_does_not_settle(self):
+        from unittest.mock import patch
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(), reconciled=True)
+        self.venue.cancel(view.broker_order_id)
+        fill = FillEvent("f" * 64, view.broker_order_id, KEY, "SPY", "BUY",
+                         10, D("49"), D("1"), at(1))
+        with patch.object(self.venue, "fills", return_value=(fill,)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY), view)
+        self.assertEqual(self.ledger.fills(KEY), ())
+        snap = self.book.snapshot()
+        self.assertEqual(snap.cash, D("100000"))
+        self.assertEqual(snap.reserved_cash, D("5000"))
+        self.assertEqual(snap.positions, ())
+        self.assertTrue(snap.halted)
+
+    def test_initial_venue_rejection_wrong_book_identity_preserves_hold(self):
+        from unittest.mock import patch
+        self.book.reserve_buy(KEY, self.account(), self.entry().proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("47"), now=at())
+        self.ledger.mark_sent(KEY, now=at(1))
+        ack = self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                                  client_order_id=KEY)
+        self.ledger.mark_acked(KEY, ack.broker_order_id, now=at(1))
+        terminal = replace(self.venue.order_by_client(KEY), status="REJECTED")
+        with patch.object(self.venue, "order_status", return_value=terminal), \
+                patch.object(self.venue, "order_by_client", return_value=terminal):
+            with self.assertRaisesRegex(ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertTrue(self.book.snapshot().halted)
 
