@@ -817,6 +817,58 @@ class ManagerTests(unittest.TestCase):
         venue_pos = self.venue.positions()
         self.assertEqual(venue_pos[0].qty, 40)
 
+    def test_sync_preflights_sell_fee_before_any_batch_write(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        key = "b" * 64
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        key, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        receipt, = self.venue.advance({"SPY": D("50")}, at=at(3))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-sell", qty=60,
+                         fee=D("3000.01"))
+        before = self.book.snapshot()
+        with patch.object(self.venue, "fills", return_value=(first, second)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_BOOK_DIVERGENCE"):
+                self.mgr.sync(now=at(4))
+        self.assertEqual(self.ledger.fills(key), ())
+        self.assertEqual(self.ledger.get(key).status, "ACKED")
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_sell_book_preflight_rolls_back_and_allows_exact_replay(self):
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        "b" * 64, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        receipt, = self.venue.advance({"SPY": D("50")}, at=at(3))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-sell", qty=60, fee=D("1"))
+        before = self.book.snapshot()
+        self.book.preflight_sell_fill_batch((first, second))
+        self.assertEqual(self.book.snapshot(), before)
+        self.book.record_hypothetical_sell(first.fill_id, first.symbol,
+                                           first.qty, first.price, fee=first.fee)
+        partial = self.book.snapshot()
+        self.book.preflight_sell_fill_batch((first, second))
+        self.assertEqual(self.book.snapshot(), partial)
+        self.reopen()
+        self.assertEqual(self.book.snapshot(), partial)
+        self.book.record_hypothetical_sell(second.fill_id, second.symbol,
+                                           second.qty, second.price, fee=second.fee)
+        self.assertEqual(self.book.snapshot().cash, D("100099"))
+        self.assertEqual(self.book.snapshot().positions, ())
+
     def test_direct_exit_rejects_subcent_limit_before_ledger_write(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
