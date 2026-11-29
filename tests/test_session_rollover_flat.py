@@ -601,3 +601,50 @@ os._exit(73)
                     with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_LEDGER_SESSION_MISMATCH"):
                         recheck(other)
                 self.assertEqual(store.snapshot(), state)
+
+    def test_two_store_recheck_rejects_post_close_ledger_history(self):
+        # Flat balances and terminal status cannot establish the prior close
+        # if the durable ledger has activity after the pinned close instant.
+        # All operations below are local ledger records, not venue dispatch.
+        for case in ("exact_close", "late_rejection", "hidden_late_event"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                with closing_db(OfflineReservations(Path(folder) / "book.db",
+                                                    session_id=PRIOR)) as book, closing_db(
+                        OrderLedger(Path(folder) / "ledger.db", session_id=PRIOR)) as ledger:
+                    store = SessionEquityCheckpoint(book._db)
+                    initial = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                    state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                          expected_revision=initial.revision,
+                                          reconciled=True, marks_verified=True)
+                    close, opening = self.views(state)
+                    candidate = self.check(state=state, closing=close, opening=opening)
+                    order_id = "d" * 64
+                    ledger.create(order_id, symbol="SPY", side="BUY", qty=1,
+                                  limit_price=D("100"), stop_price=D("99"), now=at(27, 10))
+                    cutoff = close.as_of.astimezone(timezone.utc)
+                    late = cutoff.replace(microsecond=1)
+                    if case == "hidden_late_event":
+                        # Current ledger allows an asserted event time to go
+                        # backwards. The final row alone hides the late SENT.
+                        ledger.mark_sent(order_id, now=late)
+                    ledger.mark_rejected(order_id, "synthetic rejection",
+                                         now=late if case == "late_rejection" else cutoff)
+                    self.assertEqual(ledger.open_orders(), ())
+                    self.assertEqual(book.snapshot(), close.book)
+
+                    def recheck():
+                        return recheck_flat_opening_on_book(
+                            book, close, opening, expected_candidate=candidate,
+                            calendar=self.calendar,
+                            expected_calendar_sha256=self.calendar.sha256,
+                            expected_venue_mic="XNYS", next_session=NEXT,
+                            expected_final_mark_receipt=B, expected_opening_receipt=E,
+                            expected_policy_receipt=state.policy_receipt, ledger=ledger)
+
+                    if case == "exact_close":
+                        self.assertEqual(recheck(), candidate)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_POST_CLOSE_ACTIVITY"):
+                            recheck()
+                    self.assertEqual(store.snapshot(), state)
+                    self.assertEqual(book.snapshot(), close.book)
