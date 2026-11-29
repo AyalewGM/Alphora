@@ -966,6 +966,62 @@ class ManagerTests(unittest.TestCase):
         self.assertIsNone(self.venue.order_by_client(KEY))
         self.assertEqual(self.mgr.cancel(KEY, now=at(2)), result)
 
+    def test_local_cancel_recovers_hold_after_commit_before_release(self):
+        from unittest.mock import patch
+        self._created_for_local_rejection()
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("injected interruption")):
+            with self.assertRaisesRegex(OSError, "injected interruption"):
+                self.mgr.cancel(KEY, now=at(1))
+        cancelled = self.ledger.get(KEY)
+        self.assertEqual(cancelled.status, "CANCELLED")
+        self.assertEqual(self.ledger.local_cancellation_receipt(KEY), cancelled)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.mgr.sync(now=at(2))
+        settled = self.book.snapshot()
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.cash, D("100000"))
+        self.assertEqual(settled.positions, ())
+        self.assertEqual(self.ledger.get(KEY), cancelled)
+        self.assertIsNone(self.venue.order_by_client(KEY))
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertEqual(self.recon(at(3)).status, "CLEAN")
+
+    def test_local_cancel_recovery_excludes_sent_absence(self):
+        self._created_for_local_rejection()
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.ledger.mark_cancelled(KEY, now=at(2), confirmed_absent=True)
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.assertIsNone(self.ledger.local_cancellation_receipt(KEY))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+
+    def test_local_cancel_recovery_preserves_mismatched_hold(self):
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal, reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("47"), now=at())
+        self.ledger.request_cancel(KEY, now=at(1), require_created=True)
+        self.reopen()
+        with self.assertRaisesRegex(ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_local_cancel_recovery_preserves_hold_on_venue_conflict(self):
+        self._created_for_local_rejection()
+        self.ledger.request_cancel(KEY, now=at(1), require_created=True)
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        self.reopen()
+        with self.assertRaisesRegex(RuntimeError, "LOCAL_CANCEL_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
     def test_cancel_order_venue_path_releases_reservation(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
