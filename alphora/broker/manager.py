@@ -8,9 +8,9 @@ immediately before every dispatch — the risk gate stays physically in the
 order path.
 
 Paper-only: construction rejects any adapter whose mode is not "paper".
-Crash recovery is `sync()`: it is idempotent and safe to re-run after any
-interruption, resolving lost acknowledgments against venue truth (which, for
-the paper adapter, is complete). Ledger and book fills are recorded in two
+Crash recovery is `sync()`: it is idempotent and resolves positive lost
+acknowledgment evidence. A missing SENT order is ambiguous: dispatch may
+still be in flight or the local venue may have lost its history. Ledger and book fills are recorded in two
 separate databases; a crash between them leaves the ledger ahead, which the
 next idempotent sync heals — divergence beyond that is reconciliation's job.
 """
@@ -96,6 +96,12 @@ class PaperOrderManager:
         if (recon.status == "FATAL" or
                 any(d.kind == "LOST_ACK" for d in recon.diffs)):
             raise ValueError("STALE_OR_UNCLEAN_RECONCILIATION")
+        # Certificates are snapshots. A persisted SENT is unresolved even
+        # when the supplied certificate predates it. Block before reserving
+        # or journaling, including on same-intent retry after restart.
+        if any(order.status == "SENT"
+               for order in self._ledger.pending_reconcile()):
+            raise ValueError("UNRESOLVED_DISPATCH")
 
     def _assert_dispatchable(self, *, reduce_only=False):
         if self._switch is not None:
@@ -235,12 +241,15 @@ class PaperOrderManager:
     def _send(self, view, *, now):
         """mark_sent -> adapter.dispatch -> ack/reject, crash-safe.
 
-        CREATED orders are marked SENT immediately before dispatch; a crash
-        anywhere in here is healed by sync() (lost ack) or by an idempotent
-        retry of execute_entry/execute_exit (never-sent CREATED).
+        CREATED orders claim the durable SENT slot immediately before
+        dispatch. A crash after that claim requires positive reconciliation
+        evidence; retry cannot claim an ambiguous SENT a second time.
         """
+        if view.status == "SENT":
+            raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
-            view = self._ledger.mark_sent(view.client_order_id, now=now)
+            view = self._ledger.mark_sent(
+                view.client_order_id, now=now, require_dispatch_slot=True)
         if view.status != "SENT":
             # Already dispatched (or terminal) on an earlier attempt.
             self.sync(now=now)
@@ -314,10 +323,10 @@ class PaperOrderManager:
     def sync(self, *, now):
         """Idempotently reconcile ledger orders against asserted venue truth.
 
-        Applies fills to ledger then book, resolves SENT lost-acks (for the
-        paper venue, absence is confirmed absence), and releases reservations
-        on venue-terminal orders. Safe to re-run after any crash; any residual
-        divergence is for the reconcile layer, not silent repair.
+        Applies fills to ledger then book, resolves positive SENT lost-ack
+        evidence, and releases reservations on venue-terminal orders. Missing
+        SENT orders remain unresolved: a lookup cannot fence in-flight
+        dispatch. Reconciliation continues to block new dispatch.
         """
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
@@ -329,10 +338,11 @@ class PaperOrderManager:
                      self._adapter.order_by_client(view.client_order_id))
             if venue is None:
                 if view.status == "SENT":
-                    self._ledger.mark_cancelled(view.client_order_id, now=now,
-                                                confirmed_absent=True)
-                    self._release_reservation(view)
-                    actions.append(f"ABSENT:{view.client_order_id}")
+                    # SENT precedes adapter.dispatch. A concurrent lookup
+                    # may see no order before dispatch commits; an in-memory
+                    # venue restart can also lose the history. Neither is a
+                    # terminal receipt. Retain the hold and LOST_ACK gate.
+                    actions.append(f"UNRESOLVED_DISPATCH:{view.client_order_id}")
                 elif view.status == "CREATED":
                     continue  # reserved but never sent; caller may retry
                 else:
