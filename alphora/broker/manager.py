@@ -25,7 +25,7 @@ from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
 from ..risk import PaperAccount, validate_buy
-from .base import BrokerAdapter, DispatchRequest
+from .base import BrokerAdapter, BrokerOrderView, DispatchAck, DispatchRequest
 
 MAX_RECON_AGE_SECONDS = 120
 
@@ -280,6 +280,21 @@ class PaperOrderManager:
             DispatchRequest(view.symbol, view.side, view.qty,
                             view.limit_price),
             client_order_id=view.client_order_id)
+        # A foreign or malformed synchronous receipt is not evidence of
+        # either acceptance or rejection. Keep the durable SENT claim/hold.
+        if (not isinstance(ack, DispatchAck)
+                or ack.client_order_id != view.client_order_id
+                or type(ack.accepted) is not bool
+                or (ack.accepted and (not isinstance(ack.broker_order_id, str)
+                                      or not ack.broker_order_id))
+                or (not ack.accepted and ack.broker_order_id is not None)):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("VENUE_ACK_IDENTITY_DIVERGENCE")
+        if ack.accepted:
+            self._require_venue_order_identity(
+                view, self._adapter.order_by_client(view.client_order_id),
+                expected_broker_id=ack.broker_order_id,
+                reason="VENUE_ACK_IDENTITY_DIVERGENCE")
         if not ack.accepted:
             self._ledger.mark_rejected(view.client_order_id,
                                        ack.reason or "VENUE_REJECTED", now=now)
@@ -412,7 +427,20 @@ class PaperOrderManager:
                 else:
                     raise RuntimeError("VENUE_ORDER_MISSING")
                 continue
+            # Validate immutable identity before binding a lost ACK or
+            # accepting a zero-fill working response. Terminal BUYs retain
+            # their existing explicit error contract.
+            reason = ("VENUE_TERMINAL_HOLD_DIVERGENCE"
+                      if view.side == "BUY" and venue.status in
+                      ("CANCELLED", "REJECTED", "EXPIRED") and venue.filled == 0
+                      else "VENUE_ORDER_IDENTITY_DIVERGENCE")
+            self._require_venue_order_identity(
+                view, venue, expected_broker_id=view.broker_order_id,
+                reason=reason)
             if view.status == "SENT":
+                self._require_venue_order_identity(
+                    view, self._adapter.order_status(venue.broker_order_id),
+                    expected_broker_id=venue.broker_order_id, reason=reason)
                 view = self._ledger.mark_acked(view.client_order_id,
                                                venue.broker_order_id, now=now)
                 actions.append(f"ACKED:{view.client_order_id}")
@@ -666,6 +694,26 @@ class PaperOrderManager:
                         # reconciliation guard so subsequent dispatch is denied.
                         self._book.finish_reconciliation(None, fatal=True)
                     raise
+
+    def _require_venue_order_identity(self, view, venue, *,
+                                      expected_broker_id, reason):
+        """Check immutable asserted venue terms before ACK/settlement writes.
+
+        The local adapter is not an authenticated or durable venue. Matching
+        observations do not establish a cross-store lock or fill completeness.
+        """
+        if (not isinstance(venue, BrokerOrderView)
+                or not isinstance(venue.broker_order_id, str)
+                or not venue.broker_order_id
+                or (expected_broker_id is not None
+                    and venue.broker_order_id != expected_broker_id)
+                or venue.client_order_id != view.client_order_id
+                or venue.symbol != view.symbol or venue.side != view.side
+                or type(venue.qty) is not int or venue.qty != view.qty
+                or not _money(venue.limit_price)
+                or venue.limit_price != view.limit_price):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError(reason)
 
     def _require_fill_batch_identity(self, view, fills):
         """Reject foreign or repeated receipts before applying any batch fill.
