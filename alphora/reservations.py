@@ -753,14 +753,25 @@ class OfflineReservations:
                 (str(new_cash),))
             return self._snapshot()
 
-    def cancel_remaining(self, intent_id: str):
+    def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None):
+        """Release a hold; local rejection recovery supplies immutable identity.
+
+        The optional identity check is atomic with release and forbids any
+        recorded fill. Ordinary venue cancellation behavior is unchanged.
+        """
         if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
             raise ValueError("INVALID_INTENT_ID")
         with self._write():
-            row = self._db.execute("SELECT status FROM buy_intents WHERE id=?",
-                                   (intent_id,)).fetchone()
+            row = self._db.execute(
+                "SELECT status,symbol,qty,limit_price,stop_price,filled,fees_paid "
+                "FROM buy_intents WHERE id=?", (intent_id,)).fetchone()
             if row is None:
                 raise ValueError("UNKNOWN_INTENT")
+            if expected_unfilled_order is not None:
+                identity = (row[1], row[2], _decimal(row[3]), _decimal(row[4]))
+                if (identity != expected_unfilled_order or row[5] != 0
+                        or _decimal(row[6]) != 0 or row[0] == "FILLED"):
+                    raise ValueError("LOCAL_REJECTION_RESERVATION_DIVERGENCE")
             if row[0] == "OPEN":
                 self._db.execute("UPDATE buy_intents SET status='CANCELLED' WHERE id=?", (intent_id,))
             return self._snapshot()
