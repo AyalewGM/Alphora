@@ -1,4 +1,5 @@
 """Synthetic close/open evidence; no runtime rollover or venue authorization."""
+from contextlib import closing as closing_db
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D, localcontext
@@ -14,7 +15,7 @@ from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_rollover_flat import FlatBoundaryView, preflight_flat_opening
 
 ET = ZoneInfo("America/New_York")
-A, B, C, E = (letter * 64 for letter in "abce")
+A, B, E = (letter * 64 for letter in "abe")
 PRIOR, NEXT = "2026-11-27", "2026-11-30"
 
 
@@ -56,7 +57,7 @@ class FlatOpeningTests(unittest.TestCase):
                                       session_open_equity=state.opening_equity,
                                       cash=cash, reserved_cash=D(0),
                                       available_cash=cash, day_pnl=pnl)
-        return (FlatBoundaryView(at(27, 13), book, venue, (), (), (), C),
+        return (FlatBoundaryView(at(27, 13), book, venue, (), (), (), B),
                 FlatBoundaryView(at(30, 9, 30), book, venue, (), (), (), E))
 
     def check(self, **overrides):
@@ -85,9 +86,11 @@ class FlatOpeningTests(unittest.TestCase):
         for changed in (replace(self.open, as_of=at(30, 9, 29)),
                         replace(self.open, as_of=at(30, 9, 31)),
                         replace(self.open, as_of=self.close.as_of),
-                        replace(self.open, source_receipt=C)):
+                        replace(self.open, source_receipt=B)):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 self.check(opening=changed)
+        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_FINAL_RECEIPT_MISMATCH"):
+            self.check(closing=replace(self.close, source_receipt=A))
         self.assertEqual(self.store.snapshot(), self.state)
 
     def test_any_held_position_or_open_order_fails_closed(self):
@@ -120,7 +123,8 @@ class FlatOpeningTests(unittest.TestCase):
                 self.check(opening=changed)
         for changes in ({"expected_policy_receipt": A},
                         {"expected_final_mark_receipt": A},
-                        {"state": replace(self.state, halted=True)}):
+                        {"state": replace(self.state, halted=True)},
+                        {"state": replace(self.state, last_equity=D("98000"))}):
             with self.subTest(changes=changes), self.assertRaisesRegex(
                 ValueError, "FLAT_ROLLOVER_CHECKPOINT_MISMATCH"):
                 self.check(**changes)
@@ -133,8 +137,8 @@ class FlatOpeningTests(unittest.TestCase):
             ("100000", "105000", "102900.01", "102900.00", "102000.00"),
             ("95000", "95000", "93100.01", "93100.00", "93099.99"),
         ):
-            with self.subTest(start=start), sqlite3.connect(
-                    ":memory:", isolation_level=None) as db:
+            with self.subTest(start=start), closing_db(sqlite3.connect(
+                    ":memory:", isolation_level=None)) as db:
                 store = SessionEquityCheckpoint(db)
                 old = store.bootstrap(
                     PRIOR, D(start), A, proven_new_book=True,
