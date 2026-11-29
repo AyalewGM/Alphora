@@ -15,8 +15,8 @@ import re
 
 from .broker.base import BrokerAccountSnapshot
 from .paper_config import PaperRiskConfig
-from .reservations import PaperBookSnapshot
-from .session_equity import SessionEquityState
+from .reservations import OfflineReservations, PaperBookSnapshot
+from .session_equity import SessionEquityCheckpoint, SessionEquityState
 from .session_rollover_calendar import verify_rollover_calendar
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -184,3 +184,53 @@ def preflight_flat_opening(
         payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
     return FlatOpeningCandidate(state.session_id, next_session, cash,
                                 state.revision, receipt)
+
+
+def recheck_flat_opening_on_book(
+    book, closing, opening, *, expected_candidate, calendar,
+    expected_calendar_sha256, expected_venue_mic, next_session,
+    expected_final_mark_receipt, expected_opening_receipt,
+    expected_policy_receipt,
+):
+    """Inert same-store recheck, not a cross-store fence or rollover.
+
+    Hold the actual book's SQLite write lock while reading its durable
+    checkpoint, reconciliation guard, policy and reconstructed portfolio.
+    Do not bootstrap missing state or accept a caller-supplied checkpoint.
+    The returned candidate is only evidence as of this transaction; the
+    separate ledger and venue still need a shared settlement/dispatch fence.
+    No session, halt, receipt or book metadata is changed here.
+    """
+    if (type(book) is not OfflineReservations
+            or type(expected_candidate) is not FlatOpeningCandidate):
+        raise ValueError("FLAT_ROLLOVER_BOOK_EVIDENCE_REQUIRED")
+    if type(closing) is not FlatBoundaryView or type(opening) is not FlatBoundaryView:
+        raise ValueError("FLAT_ROLLOVER_BOUNDARY_MISMATCH")
+    # The current book owns this connection and transaction. The checkpoint
+    # joins it using its savepoint mechanism; a second database connection
+    # or independently captured book snapshot would not provide this lock.
+    with book._write():
+        state = SessionEquityCheckpoint(book._db).snapshot()
+        if (state.revision != expected_candidate.expected_revision
+                or state.session_id != expected_candidate.previous_session):
+            raise ValueError("STALE_SESSION_REVISION")
+        actual = book._snapshot()
+        if book._guard_state()[0] != "CLEAR" or actual.halted:
+            raise ValueError("FLAT_ROLLOVER_UNSAFE_STATE")
+        if (book._meta("risk_policy") != state.policy.risk_policy().fingerprint()
+                or _cents(D(book._meta("starting_cash"))) !=
+                _cents(state.policy.starting_equity_usd)):
+            raise ValueError("FLAT_ROLLOVER_BOOK_POLICY_MISMATCH")
+        if actual != opening.book or actual != closing.book:
+            raise ValueError("FLAT_ROLLOVER_BOOK_SNAPSHOT_MISMATCH")
+        candidate = preflight_flat_opening(
+            state, closing, opening, calendar=calendar,
+            expected_calendar_sha256=expected_calendar_sha256,
+            expected_venue_mic=expected_venue_mic, next_session=next_session,
+            expected_final_mark_receipt=expected_final_mark_receipt,
+            expected_opening_receipt=expected_opening_receipt,
+            expected_policy_receipt=expected_policy_receipt,
+        )
+        if candidate != expected_candidate:
+            raise ValueError("FLAT_ROLLOVER_CANDIDATE_MISMATCH")
+        return candidate
