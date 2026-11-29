@@ -1225,6 +1225,43 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertTrue(self.book.snapshot().halted)
 
+    def _assert_foreign_fill_batch_rejected(self, field=None, value=None):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        before = self.book.snapshot()
+        # A correct receipt first must not be written if a later receipt
+        # belongs to another order or duplicates an ID in the same batch.
+        invalid = receipt if field is None else replace(
+            receipt, fill_id="other-fill", **{field: value})
+        with patch.object(self.venue, "fills", return_value=(receipt, invalid)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_IDENTITY_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_sync_rejects_foreign_fill_client_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("client_order_id", "b" * 64)
+
+    def test_sync_rejects_foreign_fill_venue_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("broker_order_id", "paper-other")
+
+    def test_sync_rejects_foreign_fill_symbol_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("symbol", "QQQ")
+
+    def test_sync_rejects_foreign_fill_side_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("side", "SELL")
+
+    def test_sync_rejects_duplicate_fill_id_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected()
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
