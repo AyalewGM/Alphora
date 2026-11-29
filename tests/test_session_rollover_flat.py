@@ -12,9 +12,11 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from alphora.broker.base import BrokerAccountSnapshot
+from alphora.broker.paper import PaperBrokerAdapter
+from alphora.orders import OrderLedger
 from alphora.paper_config import PaperRiskConfig
 from alphora.research.session_calendar import VenueDay, inspect_session_calendar
-from alphora.reservations import PaperBookSnapshot
+from alphora.reservations import OfflineReservations, PaperBookSnapshot
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_rollover_flat import FlatBoundaryView, preflight_flat_opening
 
@@ -56,7 +58,7 @@ class FlatOpeningTests(unittest.TestCase):
         book = PaperBookSnapshot(cash=cash, reserved_cash=D(0),
                                  available_cash=cash, positions=(), pending=(),
                                  halted=False, session_id=state.session_id,
-                                 realized_pnl=pnl)
+                                 realized_pnl=cash - state.policy.starting_equity_usd)
         venue = BrokerAccountSnapshot(mode="paper", equity=cash,
                                       session_open_equity=state.opening_equity,
                                       cash=cash, reserved_cash=D(0),
@@ -305,6 +307,55 @@ os._exit(73)
                 ValueError, "FLAT_ROLLOVER_CHECKPOINT_MISMATCH"):
                 self.check(**changes)
         self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_matching_but_impossible_realized_pnl_fails_closed(self):
+        for pnl in (D("0"), D("4999.99"), D("5000.01")):
+            with self.subTest(pnl=pnl):
+                close = replace(self.close, book=replace(self.close.book, realized_pnl=pnl))
+                opening = replace(self.open, book=replace(self.open.book, realized_pnl=pnl))
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_REALIZED_PNL_MISMATCH"):
+                    self.check(closing=close, opening=opening)
+                self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_actual_flat_book_guard_survives_reopen_and_blocks_candidate(self):
+        # A real durable flat book and ledger plus the offline paper
+        # venue: no dispatch, no live data, no runtime rollover mutation.
+        with tempfile.TemporaryDirectory() as folder, closing_db(
+                sqlite3.connect(":memory:", isolation_level=None)) as db:
+            path = Path(folder) / "book.db"
+            store = SessionEquityCheckpoint(db)
+            genesis = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+            state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                  expected_revision=genesis.revision,
+                                  reconciled=True, marks_verified=True)
+            venue = PaperBrokerAdapter()
+            with closing_db(OrderLedger(Path(folder) / "ledger.db", session_id=PRIOR)) as ledger:
+                def view(book, when, receipt):
+                    return FlatBoundaryView(when, book.snapshot(), venue.account_snapshot(),
+                                            venue.positions(), venue.open_orders(),
+                                            ledger.open_orders(), receipt)
+
+                with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                    close = view(book, at(27, 13), B)
+                    opening = view(book, at(30, 9, 30), E)
+                    result = self.check(state=state, closing=close, opening=opening)
+                    self.assertEqual(result.opening_equity, D("100000"))
+                    self.assertIsNotNone(book.begin_reconciliation())
+                # Interrupted CHECKING must remain guarded across reopen.
+                with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                    self.assertTrue(book.reconciliation_guarded())
+                    for phase in ("checking", "fatal"):
+                        if phase == "fatal":
+                            book.finish_reconciliation(None, fatal=True)
+                        with self.subTest(phase=phase):
+                            opening = view(book, at(30, 9, 30), E)
+                            self.assertTrue(opening.book.halted)
+                            with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_UNSAFE_STATE"):
+                                self.check(state=state, closing=close, opening=opening)
+                    self.assertEqual(store.snapshot(), state)
+                with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                    self.assertTrue(book.reconciliation_guarded())
+                    self.assertTrue(book.snapshot().halted)
 
     def test_synthetic_checkpoint_105k_and_95k_opening_halt_boundaries(self):
         # Only the inert checkpoint is mutated here. The flags intentionally
