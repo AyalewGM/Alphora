@@ -1082,6 +1082,67 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
+    def _interrupt_unfilled_venue_terminal_release(self, status):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=RuntimeError("SIMULATED_INTERRUPTION")):
+            with self.assertRaisesRegex(RuntimeError, "SIMULATED_INTERRUPTION"):
+                if status == "CANCELLED":
+                    self.mgr.cancel(KEY, now=at(1))
+                else:
+                    self.mgr.expire_session(at=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, status)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+
+    def test_venue_cancel_terminal_hold_recovers_on_sync(self):
+        self._interrupt_unfilled_venue_terminal_release("CANCELLED")
+        self.mgr.sync(now=at(2))
+        settled = self.book.snapshot()
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.cash, D("100000"))
+        self.assertEqual(settled.positions, ())
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot(), settled)
+
+    def test_venue_expiry_terminal_hold_recovers_on_sync(self):
+        self._interrupt_unfilled_venue_terminal_release("EXPIRED")
+        self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
+    def test_venue_cancel_terminal_hold_recovers_on_direct_retry(self):
+        self._interrupt_unfilled_venue_terminal_release("CANCELLED")
+        self.assertEqual(self.mgr.cancel(KEY, now=at(2)).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
+    def test_venue_terminal_hold_missing_evidence_preserves_cash(self):
+        from unittest.mock import patch
+        self._interrupt_unfilled_venue_terminal_release("CANCELLED")
+        with patch.object(self.venue, "order_status", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+        self.reopen()
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_venue_terminal_hold_conflicting_identity_preserves_cash(self):
+        from unittest.mock import patch
+        self._interrupt_unfilled_venue_terminal_release("EXPIRED")
+        venue = self.venue.order_by_client(KEY)
+        wrong = replace(venue, qty=venue.qty + 1)
+        with patch.object(self.venue, "order_status", return_value=wrong), \
+                patch.object(self.venue, "order_by_client", return_value=wrong):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.snapshot().halted)
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
