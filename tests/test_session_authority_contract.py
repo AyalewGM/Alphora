@@ -1,5 +1,6 @@
 """Contract-only tests; no external authority or runtime admission."""
 from dataclasses import replace
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 from alphora.session_authority import OfflineIntentAuthority, PendingIntent
 from alphora.session_authority_contract import (
     AuthorityCASProposal, AuthorityStateCandidate, compare_current_read,
-    current_read_challenge_bytes,
+    current_read_challenge_bytes, decode_cas_proposal,
 )
 from alphora.session_writer_fence import SessionWriterFence
 
@@ -120,3 +121,42 @@ class AuthorityContractTest(unittest.TestCase):
             compare_current_read(forged_claim, challenge,
                                  current_read_challenge_bytes(forged_claim,
                                                               challenge))
+
+
+    def test_cas_wire_round_trip_and_reject_untrusted_payloads(self):
+        claim = AuthorityCASProposal(self.initial, self.claimed, "b"*64, "CLAIM")
+        drain = AuthorityCASProposal(self.claimed, self.drained, "e"*64, "DRAIN")
+        for proposal in (claim, drain):
+            payload = proposal.canonical_bytes()
+            self.assertEqual(decode_cas_proposal(payload), proposal)
+            self.assertEqual(decode_cas_proposal(payload).canonical_bytes(), payload)
+
+        raw = claim.canonical_bytes()
+        def mutate(edit):
+            obj = json.loads(raw)
+            edit(obj)
+            return json.dumps(obj, separators=(",", ":")).encode("ascii")
+
+        bad = [
+            None, raw.decode("ascii"), bytearray(raw), b"",
+            raw + b" ", b" " + raw, b"\xff", b"[" * 2000 + b"]" * 2000,
+            b"[" * 4097, b"{}", b"null", raw[:-1],
+            json.dumps(json.loads(raw)).encode("ascii"),
+            mutate(lambda p: p.__setitem__(0, "alphora.unknown.v1")),
+            mutate(lambda p: p.__setitem__(2, "COMPLETE")),
+            mutate(lambda p: p[3].__setitem__(3, True)),
+            mutate(lambda p: p[4].__setitem__(2, 8)),
+            mutate(lambda p: p[4].__setitem__(6, 0)),
+            mutate(lambda p: p[4][4].__setitem__(3, "f"*64)),
+            mutate(lambda p: p[4][5].__setitem__(4, "f"*64)),
+            mutate(lambda p: p[4][5][1].__setitem__(3, "f"*64)),
+            mutate(lambda p: p[3].__setitem__(4, {"revision": 1})),
+            mutate(lambda p: p[4][5].append("extra")),
+            mutate(lambda p: p.append("extra")),
+        ]
+        for i, payload in enumerate(bad):
+            with self.subTest(case=i), self.assertRaisesRegex(
+                    ValueError, "AUTHORITY_CONTRACT_WIRE"):
+                decode_cas_proposal(payload)
+        # A valid decoded proposal is still only data, never proof of authority.
+        self.assertEqual(decode_cas_proposal(raw), claim)
