@@ -234,16 +234,18 @@ class SessionWriterFence:
             return self._read()[0]
 
     def _candidate_anchor(self, state):
+        return self._anchor_rows(self._rows(), state.revision)
+
+    def _anchor_rows(self, rows, revision):
         # Bind the entire ordered history, including completed work and
         # receipt identities, rather than only the derived pending set.
         # The domain string versions the deterministic serialization.
-        rows = self._rows()
         encoded = json.dumps(
             ["alphora.session-writer-events.v1", rows],
             ensure_ascii=True, separators=(",", ":"), allow_nan=False,
         ).encode("ascii")
         return JournalAnchor(
-            self._session, self._genesis, state.revision,
+            self._session, self._genesis, revision,
             hashlib.sha256(encoded).hexdigest(),
         )
 
@@ -277,6 +279,50 @@ class SessionWriterFence:
             if self._candidate_anchor(state) != expected:
                 raise ValueError("SESSION_FENCE_ANCHOR_MISMATCH")
             return state
+
+    def propose_anchored_append(self, expected, *, action, work_id, receipt):
+        """Compute the exact next anchor without writing or admitting work.
+
+        The caller must obtain the expected anchor from an independent
+        authority. This is only a proposal for an eventual durable CAS
+        intent; it does not authenticate, publish, or authorize anything.
+        Replays are not new appends. The external authority must reconcile
+        an existing intent rather than proposing a second event.
+        """
+        if (type(expected) is not JournalAnchor
+                or type(expected.revision) is not int
+                or expected.revision < 1):
+            raise ValueError("SESSION_FENCE_INVALID_ANCHOR")
+        _session(expected.session_id)
+        _digest(expected.genesis_receipt)
+        _digest(expected.history_digest)
+        _digest(receipt)
+        if type(action) is not str or action not in ("CLAIM", "COMPLETE", "FREEZE"):
+            raise ValueError("SESSION_FENCE_INVALID_ACTION")
+        if action == "FREEZE":
+            if work_id is not None:
+                raise ValueError("SESSION_FENCE_INVALID_ACTION")
+        else:
+            _digest(work_id)
+        with self._transaction():
+            state, claims, completed = self._read()
+            rows = self._rows()
+            if self._anchor_rows(rows, state.revision) != expected:
+                raise ValueError("SESSION_FENCE_ANCHOR_MISMATCH")
+            if state.freeze_receipt is not None:
+                raise ValueError("SESSION_FENCE_FROZEN")
+            if action == "CLAIM" and work_id in claims:
+                raise ValueError("SESSION_FENCE_WORK_REQUIRES_RECOVERY")
+            if action == "COMPLETE":
+                if work_id not in claims:
+                    raise ValueError("SESSION_FENCE_UNKNOWN_WORK")
+                if work_id in completed:
+                    raise ValueError("SESSION_FENCE_WORK_REQUIRES_RECOVERY")
+            if action == "FREEZE" and state.pending:
+                raise ValueError("SESSION_FENCE_UNRESOLVED_WORK")
+            revision = state.revision + 1
+            event = (revision, self._session, action, work_id, receipt)
+            return self._anchor_rows(rows + [event], revision)
 
     def claim(self, work_id, command_receipt, *, expected_revision):
         """Admit new work once; duplicate claims must enter recovery instead."""
