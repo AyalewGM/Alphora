@@ -8,10 +8,12 @@ import unittest
 from alphora.session_authority import PendingIntent
 from alphora.session_authority_contract import (
     AuthorityCASProposal, AuthorityStateCandidate, compare_current_read,
+    current_read_challenge_bytes,
 )
 from alphora.session_authority_exchange import (
     AuthorityExchangeRequest, committed_receipt_bytes,
-    compare_committed_receipt,
+    compare_committed_receipt, AuthorityCurrentReadRequest,
+    current_state_receipt_bytes, compare_current_state_receipt,
 )
 from alphora.session_writer_fence import SessionWriterFence
 
@@ -91,3 +93,39 @@ class AuthorityExchangeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             committed_receipt_bytes(replace(
                 self.request, proposal=replace(self.claim, action="COMPLETE")))
+
+
+    def test_current_state_receipt_binds_enrollment_and_read_scope(self):
+        before, after = self.claim.expected, self.claim.successor
+        request = AuthorityCurrentReadRequest("1"*64, "2"*64, "3"*64,
+                                              "4"*64, before.account_digest,
+                                              before.generation)
+        receipt = current_state_receipt_bytes(request, before)
+        self.assertIsNone(compare_current_state_receipt(request, before, receipt))
+        for field in ("authority_id", "enrollment_digest", "principal_digest",
+                      "challenge"):
+            variant = replace(request, **{field: "f"*64})
+            with self.subTest(field=field):
+                self.assertNotEqual(current_state_receipt_bytes(variant, before),
+                                    receipt)
+                with self.assertRaisesRegex(ValueError, "RECEIPT_MISMATCH"):
+                    compare_current_state_receipt(variant, before, receipt)
+        for variant in (replace(request, account_digest="f"*64),
+                        replace(request, generation=8)):
+            with self.assertRaisesRegex(ValueError, "CURRENT_READ_SCOPE"):
+                current_state_receipt_bytes(variant, before)
+        for bad_generation in (True, 0, -1, "7"):
+            with self.assertRaisesRegex(ValueError, "CURRENT_READ_GENERATION"):
+                replace(request, generation=bad_generation).canonical_bytes()
+        for wrong in (receipt + b" ", None, receipt.decode("ascii"),
+                      committed_receipt_bytes(self.request),
+                      current_read_challenge_bytes(before, request.challenge)):
+            with self.assertRaisesRegex(ValueError, "RECEIPT_MISMATCH"):
+                compare_current_state_receipt(request, before, wrong)
+        newer_receipt = current_state_receipt_bytes(request, after)
+        with self.assertRaisesRegex(ValueError, "RECEIPT_MISMATCH"):
+            compare_current_state_receipt(request, after, receipt)
+        with self.assertRaisesRegex(ValueError, "RECEIPT_MISMATCH"):
+            compare_current_state_receipt(request, before, newer_receipt)
+        self.assertIsNone(compare_current_state_receipt(request, after,
+                                                        newer_receipt))
