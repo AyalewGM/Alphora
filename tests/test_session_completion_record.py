@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 from alphora.session_authority import OfflineIntentAuthority
-from alphora.session_completion_record import CompletionRecordCandidate
+from alphora.session_completion_record import (
+    CompletionRecordCandidate, check_offline_completion_candidate)
 from alphora.session_writer_fence import SessionWriterFence
 
 
@@ -106,3 +107,60 @@ class CompletionRecordCandidateTest(unittest.TestCase):
                         b"null", b"\\xff", json.dumps(wrong_domain).encode("ascii")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 CompletionRecordCandidate.from_canonical_bytes(invalid)
+
+
+    def _check(self, candidate, **overrides):
+        expected = dict(expected_account_digest="e"*64, expected_generation=1,
+                        expected_authority_sequence=3,
+                        expected_witness=self.record.previous_witness)
+        expected.update(overrides)
+        return check_offline_completion_candidate(
+            candidate, self.store, self.journal, **expected)
+
+    def test_preflight_matches_pending_and_recomputes_exact_successor(self):
+        before = self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone()
+        anchor = self.fence.candidate_anchor()
+        self.assertIsNone(self._check(self.record))
+        for bad, error in (
+            (replace(self.record, account_digest="f"*64), "CONTEXT_MISMATCH"),
+            (replace(self.record, generation=2), "CONTEXT_MISMATCH"),
+            (replace(self.record, authority_sequence=4), "CONTEXT_MISMATCH"),
+            (replace(self.record, claim=replace(
+                self.record.claim, receipt="f"*64)), "PENDING_MISMATCH"),
+            (replace(self.record, settlement_evidence_digest="f"*64),
+             "SUCCESSOR_MISMATCH"),
+            (replace(self.record, completed_anchor=replace(
+                self.record.completed_anchor, history_digest="f"*64)),
+             "SUCCESSOR_MISMATCH"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                self._check(bad)
+        with self.assertRaisesRegex(ValueError, "CONTEXT_MISMATCH"):
+            self._check(self.record, expected_generation=True)
+        stale = replace(self.record, previous_witness="f"*64)
+        with self.assertRaisesRegex(ValueError, "AUTHORITY_WITNESS_MISMATCH"):
+            self._check(stale, expected_witness="f"*64)
+        self.assertEqual(self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone(), before)
+        self.assertEqual(self.fence.candidate_anchor(), anchor)
+        self.assertEqual(self.fence.snapshot().pending, ("b"*64,))
+        with self.assertRaisesRegex(ValueError, "AUTHORITY_DRAINING"):
+            self.store.reserve_claim(
+                self.record.previous_witness, anchor, self.journal,
+                work_id="f"*64, command_receipt="c"*64)
+
+    def test_preflight_rejects_already_advanced_journal_without_clearing_pending(self):
+        # Direct test-only append simulates the interrupted completion gap;
+        # this is not an authority-approved completion or settlement.
+        self.fence.reconcile_anchored_append(
+            self.record.claim.successor, self.record.completed_anchor,
+            action="COMPLETE", work_id=self.record.claim.work_id,
+            receipt=self.record.settlement_evidence_digest)
+        before = self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone()
+        with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ANCHOR_MISMATCH"):
+            self._check(self.record)
+        self.assertEqual(self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone(), before)
+        self.assertEqual(self.fence.candidate_anchor(), self.record.completed_anchor)
