@@ -309,3 +309,79 @@ class SessionWriterFenceTests(unittest.TestCase):
             self.assertEqual(fence.verify_anchored_snapshot(current), admitted)
             self.assertNotEqual(current.history_digest, old.history_digest)
             self.assertFalse(db.in_transaction)
+
+    def test_anchor_proposal_matches_exact_append_and_is_inert(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            initial = fence.bootstrap()
+            anchor = fence.candidate_anchor()
+            proposed = fence.propose_anchored_append(
+                anchor, action="CLAIM", work_id=WORK, receipt=COMMAND)
+            self.assertEqual(proposed.revision, 2)
+            self.assertEqual(fence.snapshot(), initial)
+            self.assertEqual(fence.candidate_anchor(), anchor)
+            self.assertEqual(proposed, fence.propose_anchored_append(
+                anchor, action="CLAIM", work_id=WORK, receipt=COMMAND))
+            self.assertNotEqual(proposed, fence.propose_anchored_append(
+                anchor, action="CLAIM", work_id=WORK, receipt=OTHER))
+            fence.claim(WORK, COMMAND, expected_revision=1)
+            self.assertEqual(fence.candidate_anchor(), proposed)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ANCHOR_MISMATCH"):
+                fence.propose_anchored_append(
+                    anchor, action="CLAIM", work_id=OTHER, receipt=COMMAND)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_WORK_REQUIRES_RECOVERY"):
+                fence.propose_anchored_append(
+                    proposed, action="CLAIM", work_id=WORK, receipt=COMMAND)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_UNRESOLVED_WORK"):
+                fence.propose_anchored_append(
+                    proposed, action="FREEZE", work_id=None, receipt=TRANSITION)
+            completion = fence.propose_anchored_append(
+                proposed, action="COMPLETE", work_id=WORK, receipt=SETTLEMENT)
+            self.assertEqual(fence.candidate_anchor(), proposed)
+            fence.complete(WORK, SETTLEMENT)
+            self.assertEqual(fence.candidate_anchor(), completion)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_WORK_REQUIRES_RECOVERY"):
+                fence.propose_anchored_append(
+                    completion, action="COMPLETE", work_id=WORK, receipt=SETTLEMENT)
+            freeze = fence.propose_anchored_append(
+                completion, action="FREEZE", work_id=None, receipt=TRANSITION)
+            self.assertEqual(fence.candidate_anchor(), completion)
+            fence.freeze(TRANSITION, expected_revision=3)
+            self.assertEqual(fence.candidate_anchor(), freeze)
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            self.assertEqual(fence.verify_anchored_snapshot(freeze).freeze_receipt,
+                             TRANSITION)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_FROZEN"):
+                fence.propose_anchored_append(
+                    freeze, action="CLAIM", work_id=OTHER, receipt=COMMAND)
+
+    def test_anchor_proposal_refuses_tampering_and_invalid_event(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            fence.bootstrap()
+            fence.claim(WORK, COMMAND, expected_revision=1)
+            expected = fence.candidate_anchor()
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_UNKNOWN_WORK"):
+                fence.propose_anchored_append(
+                    expected, action="COMPLETE", work_id=OTHER, receipt=SETTLEMENT)
+            for action, work_id in (("GENESIS", None), ("FREEZE", WORK),
+                                    ("CLAIM", None), ("COMPLETE", None)):
+                with self.subTest(action=action, work_id=work_id):
+                    with self.assertRaises(ValueError):
+                        fence.propose_anchored_append(
+                            expected, action=action, work_id=work_id, receipt=OTHER)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_INVALID_ANCHOR"):
+                fence.propose_anchored_append(
+                    replace(expected, revision=True), action="COMPLETE",
+                    work_id=WORK, receipt=SETTLEMENT)
+            self.assertEqual(fence.candidate_anchor(), expected)
+            db.execute("UPDATE session_writer_events SET receipt=? WHERE sequence=2",
+                       (OTHER,))
+            tampered = fence.candidate_anchor()
+            self.assertEqual(tampered.revision, expected.revision)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ANCHOR_MISMATCH"):
+                fence.propose_anchored_append(
+                    expected, action="COMPLETE", work_id=WORK, receipt=SETTLEMENT)
+            self.assertEqual(fence.candidate_anchor(), tampered)
+            self.assertFalse(db.in_transaction)
