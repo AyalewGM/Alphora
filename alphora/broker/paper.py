@@ -87,8 +87,9 @@ class PaperBrokerAdapter:
 
     Cash accounting: dispatching a BUY reserves qty*limit + fee; a fill debits
     the actual qty*price + fee; cancel/expiry releases the reservation. A SELL
-    reserves shares (long-only: no naked short); a fill credits qty*price - fee
-    and reduces cost basis at average cost. Equity is available only if every held position has a mark from the
+    reserves shares (long-only: no naked short) plus cash for any fee shortfall
+    at its limit price; a fill credits qty*price - fee and reduces cost basis
+    at average cost. Equity is available only if every held position has a mark from the
     latest advance. Missing/stale marks fail closed, never fall back to cost.
     """
 
@@ -215,6 +216,18 @@ class PaperBrokerAdapter:
 
     # ---- order entry / cancel -------------------------------------------
 
+    def _cash_hold(self, side, qty, limit_price):
+        """Worst-case cash debit at an executable limit, in exact cents."""
+        try:
+            with localcontext() as ctx:
+                ctx.prec = 50
+                ctx.traps[Inexact] = True
+                notional = qty * limit_price
+                return (notional + self._fee if side == "BUY" else
+                        max(D(0), self._fee - notional))
+        except DecimalException as exc:
+            raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+
     def dispatch(self, req: DispatchRequest, *,
                  client_order_id: str) -> DispatchAck:
         """Accept an intent to work at the paper venue or reject it.
@@ -252,65 +265,63 @@ class PaperBrokerAdapter:
                 return DispatchAck(client_order_id, existing_id, True, "DUPLICATE")
             return DispatchAck(client_order_id, None, False,
                                "CLIENT_ORDER_ID_CONFLICT")
-        if req.side == "BUY":
-            # Reservations are the cash-only overspend boundary. Ambient
-            # Decimal precision must not round an over-budget BUY down or
-            # silently round the sum of pending holds up/down.
-            try:
-                with localcontext() as ctx:
-                    ctx.prec = 50
-                    ctx.traps[Inexact] = True
-                    hold = req.qty * req.limit_price + self._fee
-                    available = self._cash - self._reserved
-                    next_reserved = self._reserved + hold
-            except DecimalException as exc:
-                raise ValueError("INEXACT_PAPER_RESERVATION") from exc
-            if hold > available:
-                ack = DispatchAck(client_order_id, None, False,
-                                  "INSUFFICIENT_CASH")
-                self._refused[client_order_id] = (terms, ack)
-                return ack
-        else:
+        if req.side == "SELL":
             held_qty, _ = self._position(req.symbol)
             if req.qty > held_qty - self._reserved_shares.get(req.symbol, 0):
                 ack = DispatchAck(client_order_id, None, False,
                                   "INSUFFICIENT_SHARES")
                 self._refused[client_order_id] = (terms, ack)
                 return ack
+        # BUY reserves maximum notional plus fee. SELL reserves only the
+        # worst-case net debit: proceeds at the executable limit fund the
+        # rest of the fee. Never spend cash held for another working order.
+        try:
+            with localcontext() as ctx:
+                ctx.prec = 50
+                ctx.traps[Inexact] = True
+                hold = self._cash_hold(req.side, req.qty, req.limit_price)
+                available = self._cash - self._reserved
+                next_reserved = self._reserved + hold
+        except DecimalException as exc:
+            raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+        if hold > available:
+            ack = DispatchAck(client_order_id, None, False,
+                              "INSUFFICIENT_CASH")
+            self._refused[client_order_id] = (terms, ack)
+            return ack
         broker_id = f"paper-{len(self._sequence) + 1:08d}"
         order = _Order(broker_id, client_order_id, req.symbol, req.side,
                        req.qty, req.limit_price)
         self._orders[broker_id] = order
         self._by_client[client_order_id] = broker_id
         self._sequence.append(broker_id)
-        if req.side == "BUY":
-            self._reserved = next_reserved
-        else:
+        self._reserved = next_reserved
+        if req.side == "SELL":
             self._reserved_shares[req.symbol] = (
                 self._reserved_shares.get(req.symbol, 0) + req.qty)
         return DispatchAck(client_order_id, broker_id, True, "ACCEPTED")
 
     def _release(self, order):
-        if order.side == "BUY":
-            # A cancelled/expired/filled order must release exactly the
-            # cents it held, independent of the caller's Decimal context.
-            try:
-                with localcontext() as ctx:
-                    ctx.prec = 50
-                    ctx.traps[Inexact] = True
-                    hold = order.qty * order.limit_price + self._fee
-                    remaining = self._reserved - hold
-            except DecimalException as exc:
-                raise ValueError("INEXACT_PAPER_RESERVATION") from exc
-            if remaining < 0:
-                raise ValueError("PAPER_RESERVATION_UNDERFLOW")
-            self._reserved = remaining
-        else:
+        # Validate both reservation components before mutating either.
+        try:
+            with localcontext() as ctx:
+                ctx.prec = 50
+                ctx.traps[Inexact] = True
+                hold = self._cash_hold(order.side, order.qty, order.limit_price)
+                remaining = self._reserved - hold
+        except DecimalException as exc:
+            raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+        if remaining < 0:
+            raise ValueError("PAPER_RESERVATION_UNDERFLOW")
+        if order.side == "SELL":
             left = self._reserved_shares.get(order.symbol, 0) - order.qty
+            if left < 0:
+                raise ValueError("PAPER_RESERVATION_UNDERFLOW")
             if left:
                 self._reserved_shares[order.symbol] = left
             else:
                 self._reserved_shares.pop(order.symbol, None)
+        self._reserved = remaining
 
     def cancel(self, broker_order_id: str) -> CancelAck:
         """Cancel a working order; terminal orders return their status."""
