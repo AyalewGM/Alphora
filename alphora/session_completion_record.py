@@ -101,18 +101,9 @@ def check_offline_completion_candidate(candidate, authority, journal_db, *,
     their locks are released before returning; a future completion CAS must
     revalidate under its own transaction and require positive settlement.
     """
-    if type(candidate) is not CompletionRecordCandidate:
-        raise ValueError("COMPLETION_INVALID_RECORD")
-    candidate.canonical_bytes()
-    if (type(expected_generation) is not int
-            or type(expected_authority_sequence) is not int
-            or candidate.account_digest != expected_account_digest
-            or candidate.generation != expected_generation
-            or candidate.authority_sequence != expected_authority_sequence
-            or candidate.previous_witness != expected_witness):
-        raise ValueError("COMPLETION_CONTEXT_MISMATCH")
-    if type(authority) is not OfflineIntentAuthority:
-        raise ValueError("COMPLETION_OFFLINE_AUTHORITY_REQUIRED")
+    _check_context(candidate, authority, expected_account_digest,
+                   expected_generation, expected_authority_sequence,
+                   expected_witness)
     # Follow the existing authority-before-journal lock order. In particular,
     # never refresh expected_witness using recover_published_claim().
     with authority._locked():
@@ -127,3 +118,58 @@ def check_offline_completion_candidate(candidate, authority, journal_db, *,
             receipt=candidate.settlement_evidence_digest)
         if actual != candidate.completed_anchor:
             raise ValueError("COMPLETION_SUCCESSOR_MISMATCH")
+
+
+def _check_context(candidate, authority, expected_account_digest,
+                   expected_generation, expected_authority_sequence,
+                   expected_witness):
+    if type(candidate) is not CompletionRecordCandidate:
+        raise ValueError("COMPLETION_INVALID_RECORD")
+    candidate.canonical_bytes()
+    if (type(expected_generation) is not int
+            or type(expected_authority_sequence) is not int
+            or candidate.account_digest != expected_account_digest
+            or candidate.generation != expected_generation
+            or candidate.authority_sequence != expected_authority_sequence
+            or candidate.previous_witness != expected_witness):
+        raise ValueError("COMPLETION_CONTEXT_MISMATCH")
+    if type(authority) is not OfflineIntentAuthority:
+        raise ValueError("COMPLETION_OFFLINE_AUTHORITY_REQUIRED")
+
+
+def check_offline_completion_gap(candidate, authority, journal_db, *,
+                                 expected_account_digest,
+                                 expected_generation,
+                                 expected_authority_sequence,
+                                 expected_witness):
+    """Compare an already-appended COMPLETE with a retained candidate.
+
+    Read-only quarantine diagnostics for a journal-ahead crash. Success is
+    None, not settlement proof, recovery authorization, or a fresh witness.
+    Candidate and context must be independently retained, never reconstructed
+    from a potentially restored store. No append, redispatch, pending-clear,
+    freeze, halt change, or runtime activation is performed. A future CAS
+    must repeat verification under its own locks with authenticated receipts.
+    """
+    _check_context(candidate, authority, expected_account_digest,
+                   expected_generation, expected_authority_sequence,
+                   expected_witness)
+    with authority._locked():
+        anchor, pending, _, _ = authority._read(expected_witness)
+        if pending != candidate.claim or anchor != candidate.claim.predecessor:
+            raise ValueError("COMPLETION_PENDING_MISMATCH")
+        journal = authority._journal(journal_db, anchor)
+        with journal._transaction():
+            state, _, _ = journal._read()
+            rows = journal._rows()
+            event = (candidate.completed_anchor.revision,
+                     pending.successor.session_id, "COMPLETE",
+                     pending.work_id, candidate.settlement_evidence_digest)
+            if (journal._anchor_rows(rows, state.revision)
+                    != candidate.completed_anchor):
+                raise ValueError("COMPLETION_GAP_ANCHOR_MISMATCH")
+            if (rows[-1] != event or
+                    journal._anchor_rows(rows[:-1], pending.successor.revision)
+                    != pending.successor or
+                    pending.work_id in state.pending):
+                raise ValueError("COMPLETION_GAP_TRANSITION_MISMATCH")
