@@ -249,6 +249,14 @@ class PaperOrderManager:
         if not callable(checker):
             raise ValueError("UNVERIFIED_OR_STALE_MARK")
         checker(symbol, at=now)
+        # The current book cannot reserve SELL cash or settle negative net
+        # proceeds. Reject BEFORE creating a durable intent, even when the
+        # standalone simulator has enough cash. A supplied fee_budget is
+        # not authoritative; require the configured venue's read-only check.
+        fee_checker = getattr(self._adapter, "require_sell_proceeds_fund_fee", None)
+        if not callable(fee_checker):
+            raise ValueError("UNVERIFIED_SELL_FEE_FUNDING")
+        fee_checker(qty, limit_price)
         view = self._ledger.create(
             plan.intent_key, symbol=symbol, side="SELL", qty=qty,
             limit_price=limit_price, stop_price=None, now=now)
