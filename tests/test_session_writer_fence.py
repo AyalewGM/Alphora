@@ -122,3 +122,63 @@ class SessionWriterFenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SESSION_FENCE_CORRUPT"):
                 fence.claim(OTHER, COMMAND, expected_revision=state.revision)
             self.assertFalse(db.in_transaction)
+
+    @unittest.skipUnless(hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"),
+                         "explicit autocommit modes require Python 3.12+")
+    def test_explicit_transaction_modes_commit_before_return_and_reject_outer(self):
+        for mode in (sqlite3.LEGACY_TRANSACTION_CONTROL, True):
+            with self.subTest(mode=mode):
+                path = self.path.with_name(f"mode-{mode}.db")
+                with closing(sqlite3.connect(path, isolation_level=None,
+                                             autocommit=mode)) as db:
+                    fence = self.fence(db)
+                    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+                        other = self.fence(reader)
+                        initial = fence.bootstrap()
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(other.snapshot(), initial)
+                        admitted = fence.claim(WORK, COMMAND, expected_revision=1)
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(other.snapshot(), admitted)
+                        completed = fence.complete(WORK, SETTLEMENT)
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(other.snapshot(), completed)
+                        frozen = fence.freeze(TRANSITION, expected_revision=3)
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(other.snapshot(), frozen)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    self.assertEqual(self.fence(db).snapshot(), frozen)
+                with closing(sqlite3.connect(path, autocommit=False)) as db:
+                    with self.assertRaisesRegex(ValueError, "SESSION_FENCE_.*TRANSACTION"):
+                        self.fence(db).snapshot()
+                    self.assertTrue(db.in_transaction)
+
+    @unittest.skipUnless(hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"),
+                         "explicit autocommit modes require Python 3.12+")
+    def test_commit_failure_rolls_back_claim_in_both_supported_modes(self):
+        for mode in (sqlite3.LEGACY_TRANSACTION_CONTROL, True):
+            with self.subTest(mode=mode):
+                path = self.path.with_name(f"rollback-{mode}.db")
+                with closing(sqlite3.connect(path, isolation_level=None,
+                                             autocommit=mode)) as db:
+                    fence = self.fence(db)
+                    initial = fence.bootstrap()
+
+                    def deny_commit(action, arg1, arg2, database, source):
+                        if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT":
+                            return sqlite3.SQLITE_DENY
+                        return sqlite3.SQLITE_OK
+
+                    db.set_authorizer(deny_commit)
+                    try:
+                        with self.assertRaises(sqlite3.DatabaseError):
+                            fence.claim(WORK, COMMAND, expected_revision=1)
+                        self.assertFalse(db.in_transaction)
+                    finally:
+                        db.set_authorizer(None)
+                    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+                        self.assertEqual(self.fence(reader).snapshot(), initial)
+                    self.assertEqual(fence.snapshot(), initial)
+                    admitted = fence.claim(WORK, COMMAND, expected_revision=1)
+                with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+                    self.assertEqual(self.fence(reader).snapshot(), admitted)
