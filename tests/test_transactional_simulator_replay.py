@@ -217,3 +217,74 @@ class TransactionalSimulatorReplayTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "FIXTURE_HISTORY_MISMATCH"):
                     store.execute("new", buy("new", 1))
                 self.assertFalse(db.in_transaction)
+
+
+    def test_same_operation_concurrent_replay_has_one_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixture.db"
+            with closing(connect(path)) as db:
+                FixtureReplay(db)
+            gate = Barrier(2)
+
+            def repeat(_):
+                with closing(connect(path)) as db:
+                    store = FixtureReplay(db)
+                    gate.wait(timeout=10)
+                    return store.execute("same-operation", buy("same-client", 50))
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = pool.map(repeat, (0, 1))
+            self.assertTrue(first["accepted"])
+            self.assertEqual(first, second)
+            self.assertEqual(first["reason"], "ACCEPTED")
+            with closing(connect(path)) as db:
+                store = FixtureReplay(db)
+                self.assertEqual(db.execute("SELECT count(*) FROM fixture_event").fetchone(),
+                                 (1,))
+                with self.assertRaisesRegex(ValueError, "FIXTURE_OPERATION_CONFLICT"):
+                    store.execute("same-operation", buy("same-client", 51))
+                venue = store.rebuild()
+                snap = venue.account_snapshot()
+                self.assertEqual((snap.cash, snap.reserved_cash, snap.available_cash),
+                                 (D("100000"), D("5001"), D("94999")))
+                self.assertEqual(len(venue.open_orders()), 1)
+                self.assertEqual(venue.positions(), ())
+                self.assertEqual(venue.fills(first["broker_order_id"]), ())
+                self.assertFalse(db.in_transaction)
+
+    def test_lost_refusal_response_then_resources_change_before_first_retry(self):
+        root = Path(__file__).resolve().parents[1]
+        for mode in ("delete", "wal"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "fixture.db"
+                with closing(connect(path)) as db:
+                    self.assertEqual(db.execute(
+                        "PRAGMA journal_mode=" + mode).fetchone(), (mode,))
+                    self.assertTrue(FixtureReplay(db).execute(
+                        "hold", buy("hold", 950))["accepted"])
+                child = subprocess.run(
+                    [sys.executable, "-c", _CHILD, str(path), "after"],
+                    cwd=root, capture_output=True, text=True, timeout=20)
+                self.assertEqual(child.returncode, 84, child.stderr)
+                # A different caller changes resources before the first retry
+                # of the unacknowledged operation. Never recreate its decision.
+                with closing(connect(path)) as db:
+                    store = FixtureReplay(db)
+                    persisted = db.execute(
+                        "SELECT receipt FROM fixture_event WHERE operation = 'refuse'"
+                    ).fetchone()
+                    self.assertIsNotNone(persisted)
+                    store.execute("release", ["cancel", "paper-00000001"])
+                    self.assertEqual(store.rebuild().account_snapshot().available_cash,
+                                     D("100000"))
+                with closing(connect(path)) as db:
+                    store = FixtureReplay(db)
+                    recovered = store.execute("refuse", buy("refused", 100))
+                    self.assertEqual(recovered, json.loads(persisted[0]))
+                    self.assertFalse(recovered["accepted"])
+                    self.assertEqual(recovered["reason"], "INSUFFICIENT_CASH")
+                    self.assertEqual(db.execute(
+                        "SELECT count(*) FROM fixture_event").fetchone(), (3,))
+                    self.assertEqual(store.rebuild().open_orders(), ())
+                    self.assertEqual(store.rebuild().positions(), ())
+                    self.assertTrue(store.execute("fresh", buy("fresh", 100))["accepted"])
