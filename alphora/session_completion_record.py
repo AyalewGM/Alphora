@@ -85,3 +85,45 @@ class CompletionRecordCandidate:
         except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
             raise ValueError("COMPLETION_INVALID_RECORD") from exc
         return result
+
+def check_offline_completion_candidate(candidate, authority, journal_db, *,
+                                       expected_account_digest,
+                                       expected_generation,
+                                       expected_authority_sequence,
+                                       expected_witness):
+    """Reject mismatched proposals before the future settlement integration.
+
+    This is a read-only, single-generation test-double preflight. The expected
+    identity and witness must be retained outside the local stores; the offline
+    authority does not authenticate their provenance or freshness. The digest
+    in the candidate remains UNVERIFIED financial evidence. Success returns
+    None, not an authorization or a CAS token. Neither store is mutated and
+    their locks are released before returning; a future completion CAS must
+    revalidate under its own transaction and require positive settlement.
+    """
+    if type(candidate) is not CompletionRecordCandidate:
+        raise ValueError("COMPLETION_INVALID_RECORD")
+    candidate.canonical_bytes()
+    if (type(expected_generation) is not int
+            or type(expected_authority_sequence) is not int
+            or candidate.account_digest != expected_account_digest
+            or candidate.generation != expected_generation
+            or candidate.authority_sequence != expected_authority_sequence
+            or candidate.previous_witness != expected_witness):
+        raise ValueError("COMPLETION_CONTEXT_MISMATCH")
+    if type(authority) is not OfflineIntentAuthority:
+        raise ValueError("COMPLETION_OFFLINE_AUTHORITY_REQUIRED")
+    # Follow the existing authority-before-journal lock order. In particular,
+    # never refresh expected_witness using recover_published_claim().
+    with authority._locked():
+        anchor, pending, _, _ = authority._read(expected_witness)
+        if pending != candidate.claim or anchor != candidate.claim.predecessor:
+            raise ValueError("COMPLETION_PENDING_MISMATCH")
+        # Require the exact admitted CLAIM already in the journal. A missing
+        # append or a journal already advanced to COMPLETE is not a preflight
+        # success; interrupted completion needs a different recovery protocol.
+        actual = authority._journal(journal_db, anchor).propose_anchored_append(
+            pending.successor, action="COMPLETE", work_id=pending.work_id,
+            receipt=candidate.settlement_evidence_digest)
+        if actual != candidate.completed_anchor:
+            raise ValueError("COMPLETION_SUCCESSOR_MISMATCH")
