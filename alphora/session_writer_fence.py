@@ -280,22 +280,18 @@ class SessionWriterFence:
                 raise ValueError("SESSION_FENCE_ANCHOR_MISMATCH")
             return state
 
-    def propose_anchored_append(self, expected, *, action, work_id, receipt):
-        """Compute the exact next anchor without writing or admitting work.
-
-        The caller must obtain the expected anchor from an independent
-        authority. This is only a proposal for an eventual durable CAS
-        intent; it does not authenticate, publish, or authorize anything.
-        Replays are not new appends. The external authority must reconcile
-        an existing intent rather than proposing a second event.
-        """
-        if (type(expected) is not JournalAnchor
-                or type(expected.revision) is not int
-                or expected.revision < 1):
+    @staticmethod
+    def _validate_anchor(anchor):
+        if (type(anchor) is not JournalAnchor
+                or type(anchor.revision) is not int
+                or anchor.revision < 1):
             raise ValueError("SESSION_FENCE_INVALID_ANCHOR")
-        _session(expected.session_id)
-        _digest(expected.genesis_receipt)
-        _digest(expected.history_digest)
+        _session(anchor.session_id)
+        _digest(anchor.genesis_receipt)
+        _digest(anchor.history_digest)
+
+    @staticmethod
+    def _validate_event(action, work_id, receipt):
         _digest(receipt)
         if type(action) is not str or action not in ("CLAIM", "COMPLETE", "FREEZE"):
             raise ValueError("SESSION_FENCE_INVALID_ACTION")
@@ -304,25 +300,85 @@ class SessionWriterFence:
                 raise ValueError("SESSION_FENCE_INVALID_ACTION")
         else:
             _digest(work_id)
+
+    def _proposed_locked(self, state, claims, completed, rows, *,
+                         action, work_id, receipt):
+        if state.freeze_receipt is not None:
+            raise ValueError("SESSION_FENCE_FROZEN")
+        if action == "CLAIM" and work_id in claims:
+            raise ValueError("SESSION_FENCE_WORK_REQUIRES_RECOVERY")
+        if action == "COMPLETE":
+            if work_id not in claims:
+                raise ValueError("SESSION_FENCE_UNKNOWN_WORK")
+            if work_id in completed:
+                raise ValueError("SESSION_FENCE_WORK_REQUIRES_RECOVERY")
+        if action == "FREEZE" and state.pending:
+            raise ValueError("SESSION_FENCE_UNRESOLVED_WORK")
+        revision = state.revision + 1
+        event = (revision, self._session, action, work_id, receipt)
+        return self._anchor_rows(rows + [event], revision)
+
+    def propose_anchored_append(self, expected, *, action, work_id, receipt):
+        """Compute the exact next anchor without writing or admitting work.
+
+        The caller must obtain the expected anchor from an independent
+        authority. This is only a proposal for an eventual durable CAS
+        intent; it does not authenticate, publish, or authorize anything.
+        Replays must reconcile the existing intent, not propose another event.
+        """
+        self._validate_anchor(expected)
+        self._validate_event(action, work_id, receipt)
         with self._transaction():
             state, claims, completed = self._read()
             rows = self._rows()
             if self._anchor_rows(rows, state.revision) != expected:
                 raise ValueError("SESSION_FENCE_ANCHOR_MISMATCH")
-            if state.freeze_receipt is not None:
-                raise ValueError("SESSION_FENCE_FROZEN")
-            if action == "CLAIM" and work_id in claims:
-                raise ValueError("SESSION_FENCE_WORK_REQUIRES_RECOVERY")
-            if action == "COMPLETE":
-                if work_id not in claims:
-                    raise ValueError("SESSION_FENCE_UNKNOWN_WORK")
-                if work_id in completed:
-                    raise ValueError("SESSION_FENCE_WORK_REQUIRES_RECOVERY")
-            if action == "FREEZE" and state.pending:
-                raise ValueError("SESSION_FENCE_UNRESOLVED_WORK")
-            revision = state.revision + 1
-            event = (revision, self._session, action, work_id, receipt)
-            return self._anchor_rows(rows + [event], revision)
+            return self._proposed_locked(
+                state, claims, completed, rows,
+                action=action, work_id=work_id, receipt=receipt)
+
+    def reconcile_anchored_append(self, predecessor, successor, *,
+                                  action, work_id, receipt):
+        """Local half of a durable publication protocol, not writer admission.
+
+        The coordinator must already have authenticated a current durable
+        authority intent binding both anchors and the exact event. This
+        method neither authenticates that intent nor publishes completion.
+        Under one local write lock, append only the pinned transition or
+        recognize its exact already-committed successor. The returned anchor
+        is local evidence only; replay must never redispatch an effect.
+        Any other history requires quarantine by the coordinator.
+        """
+        self._validate_anchor(predecessor)
+        self._validate_anchor(successor)
+        self._validate_event(action, work_id, receipt)
+        if (successor.session_id != predecessor.session_id
+                or successor.genesis_receipt != predecessor.genesis_receipt
+                or successor.revision != predecessor.revision + 1):
+            raise ValueError("SESSION_FENCE_INVALID_TRANSITION")
+        event = (successor.revision, self._session, action, work_id, receipt)
+        with self._transaction():
+            state, claims, completed = self._read()
+            rows = self._rows()
+            actual = self._anchor_rows(rows, state.revision)
+            if actual == successor:
+                if (rows[-1] != event or
+                        self._anchor_rows(rows[:-1], predecessor.revision)
+                        != predecessor):
+                    raise ValueError("SESSION_FENCE_TRANSITION_MISMATCH")
+                return actual
+            if actual != predecessor:
+                raise ValueError("SESSION_FENCE_ANCHOR_MISMATCH")
+            proposed = self._proposed_locked(
+                state, claims, completed, rows,
+                action=action, work_id=work_id, receipt=receipt)
+            if proposed != successor:
+                raise ValueError("SESSION_FENCE_TRANSITION_MISMATCH")
+            appended = self._append(state, action, work_id, receipt)
+            actual = self._candidate_anchor(appended)
+            if actual != successor:
+                raise ValueError("SESSION_FENCE_TRANSITION_MISMATCH")
+            return actual
 
     def claim(self, work_id, command_receipt, *, expected_revision):
         """Admit new work once; duplicate claims must enter recovery instead."""
