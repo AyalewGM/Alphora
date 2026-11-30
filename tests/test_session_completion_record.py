@@ -8,7 +8,8 @@ from pathlib import Path
 
 from alphora.session_authority import OfflineIntentAuthority
 from alphora.session_completion_record import (
-    CompletionRecordCandidate, check_offline_completion_candidate)
+    CompletionRecordCandidate, check_offline_completion_candidate,
+    check_offline_completion_gap)
 from alphora.session_writer_fence import SessionWriterFence
 
 
@@ -164,3 +165,53 @@ class CompletionRecordCandidateTest(unittest.TestCase):
         self.assertEqual(self.authority.execute(
             "SELECT payload FROM session_authority").fetchone(), before)
         self.assertEqual(self.fence.candidate_anchor(), self.record.completed_anchor)
+
+
+    def test_completion_gap_read_only_exact_match_and_rejects_wrong_history(self):
+        record = self.record
+        def check(candidate, **overrides):
+            context = dict(expected_account_digest="e"*64,
+                           expected_generation=1,
+                           expected_authority_sequence=3,
+                           expected_witness=record.previous_witness)
+            context.update(overrides)
+            return check_offline_completion_gap(
+                candidate, self.store, self.journal, **context)
+
+        before = self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone()
+        with self.assertRaisesRegex(ValueError, "GAP_ANCHOR_MISMATCH"):
+            check(record)
+        self.assertEqual(self.fence.candidate_anchor(), record.claim.successor)
+        self.fence.reconcile_anchored_append(
+            record.claim.successor, record.completed_anchor,
+            action="COMPLETE", work_id=record.claim.work_id,
+            receipt=record.settlement_evidence_digest)
+        for _ in range(2):
+            self.assertIsNone(check(record))
+        with self.assertRaisesRegex(ValueError, "GAP_TRANSITION_MISMATCH"):
+            check(replace(record, settlement_evidence_digest="f"*64))
+        with self.assertRaisesRegex(ValueError, "GAP_ANCHOR_MISMATCH"):
+            check(replace(record, completed_anchor=replace(
+                record.completed_anchor, history_digest="f"*64)))
+        with self.assertRaisesRegex(ValueError, "PENDING_MISMATCH"):
+            check(replace(record, claim=replace(record.claim, receipt="f"*64)))
+        with self.assertRaisesRegex(ValueError, "CONTEXT_MISMATCH"):
+            check(record, expected_generation=2)
+        stale = replace(record, previous_witness="f"*64)
+        with self.assertRaisesRegex(ValueError, "AUTHORITY_WITNESS_MISMATCH"):
+            check(stale, expected_witness="f"*64)
+        self.assertEqual(self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone(), before)
+        self.assertEqual(self.fence.candidate_anchor(), record.completed_anchor)
+        with self.assertRaisesRegex(ValueError, "AUTHORITY_DRAINING"):
+            self.store.reserve_claim(
+                record.previous_witness, record.claim.predecessor,
+                self.journal, work_id="f"*64, command_receipt="c"*64)
+        # Even a structurally valid later history is not the retained cut.
+        self.fence.claim("f"*64, "c"*64,
+                         expected_revision=record.completed_anchor.revision)
+        with self.assertRaisesRegex(ValueError, "GAP_ANCHOR_MISMATCH"):
+            check(record)
+        self.assertEqual(self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone(), before)
