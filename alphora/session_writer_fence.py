@@ -59,14 +59,27 @@ class SessionWriterFence:
 
     @contextmanager
     def _transaction(self):
+        # Python 3.12+ autocommit=True makes Connection.commit() and
+        # rollback() no-ops even after an explicit SQL BEGIN. Use matching
+        # SQL boundaries in both that mode and legacy transaction control.
+        # PEP 249 autocommit=False maintains an outer transaction and is
+        # deliberately unsupported by this transaction-owning journal.
+        if getattr(self._db, "autocommit", None) is False:
+            raise ValueError("SESSION_FENCE_UNSUPPORTED_TRANSACTION")
         if self._db.in_transaction:
             raise ValueError("SESSION_FENCE_OUTER_TRANSACTION")
         self._db.execute("BEGIN IMMEDIATE")
         try:
             yield
-            self._db.commit()
+            self._db.execute("COMMIT")
+            if self._db.in_transaction:
+                raise ValueError("SESSION_FENCE_UNCOMMITTED_TRANSACTION")
         except BaseException:
-            self._db.rollback()
+            # SQLite can roll back automatically on certain errors.
+            # Never return an admission after a failed commit; if rollback
+            # itself fails, the owner must discard the connection.
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
             raise
 
     def bootstrap(self):
