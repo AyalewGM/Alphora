@@ -1,10 +1,13 @@
 """Offline intent authority tests; no settlement or trading call sites."""
+from dataclasses import replace
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from alphora.session_authority import OfflineIntentAuthority
+from alphora.session_authority import OfflineIntentAuthority, PendingIntent
 from alphora.session_writer_fence import SessionWriterFence
 
 
@@ -73,3 +76,69 @@ class OfflineIntentAuthorityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ANCHOR_MISMATCH"):
             self.store.reconcile_local(pending, self.journal)
         self.assertEqual(self.fence.candidate_anchor(), actual)
+
+    def proposal(self):
+        work, receipt = "b"*64, "c"*64
+        successor = self.fence.propose_anchored_append(
+            self.genesis, action="CLAIM", work_id=work, receipt=receipt)
+        return PendingIntent(self.genesis, successor, "CLAIM", work, receipt)
+
+    def test_pinned_publication_and_exact_operation_lookup(self):
+        initial = self.store.enroll(self.genesis, self.journal)
+        intent = self.proposal()
+        with self.assertRaisesRegex(ValueError, "OPERATION_NOT_FOUND"):
+            self.store.recover_published_claim(self.genesis, intent)
+        bad = replace(intent, successor=replace(intent.successor, history_digest="f"*64))
+        with self.assertRaisesRegex(ValueError, "PROPOSAL_MISMATCH"):
+            self.store.publish_claim(initial, bad, self.journal)
+        self.assertEqual(self.fence.candidate_anchor(), self.genesis)
+        witness, _ = self.store.publish_claim(initial, intent, self.journal)
+        other = OfflineIntentAuthority(self.connect("authority.db"))
+        self.assertEqual(other.recover_published_claim(self.genesis, intent),
+                         (witness, intent))
+        with self.assertRaisesRegex(ValueError, "OPERATION_CONFLICT"):
+            other.recover_published_claim(self.genesis, replace(intent, receipt="d"*64))
+        with self.assertRaisesRegex(ValueError, "OPERATION_NOT_FOUND"):
+            other.recover_published_claim(self.genesis, replace(intent, work_id="d"*64))
+        with self.assertRaisesRegex(ValueError, "ENROLLMENT_MISMATCH"):
+            other.recover_published_claim(
+                replace(self.genesis, history_digest="f"*64), intent)
+        with self.assertRaisesRegex(ValueError, "WITNESS_MISMATCH"):
+            other.publish_claim(initial, intent, self.journal)
+        self.assertEqual(self.fence.candidate_anchor(), self.genesis)
+        self.assertEqual(other.reconcile_local(witness, self.journal), intent.successor)
+        self.assertEqual(other.recover_published_claim(self.genesis, intent),
+                         (witness, intent))
+
+    def test_process_exit_after_publication_before_response_or_append(self):
+        initial = self.store.enroll(self.genesis, self.journal)
+        intent = self.proposal()
+        # Separate process really exits after authority commit, without returning
+        # a witness to the parent or closing SQLite via Python cleanup.
+        script = """
+import os, sqlite3, sys
+from alphora.session_authority import OfflineIntentAuthority, PendingIntent
+from alphora.session_writer_fence import SessionWriterFence
+authority, journal = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
+authority.execute("PRAGMA synchronous=FULL")
+journal.execute("PRAGMA synchronous=FULL")
+fence = SessionWriterFence(journal, session_id="2026-11-30", genesis_receipt="a"*64)
+anchor = fence.candidate_anchor()
+work, receipt = "b"*64, "c"*64
+successor = fence.propose_anchored_append(anchor, action="CLAIM", work_id=work, receipt=receipt)
+OfflineIntentAuthority(authority).publish_claim(
+    sys.argv[3], PendingIntent(anchor, successor, "CLAIM", work, receipt), journal)
+os._exit(73)
+"""
+        child = subprocess.run(
+            [sys.executable, "-c", script, str(self.root / "authority.db"),
+             str(self.root / "journal.db"), initial],
+            capture_output=True, text=True, timeout=20)
+        self.assertEqual(child.returncode, 73, child.stderr)
+        other = OfflineIntentAuthority(self.connect("authority.db"))
+        self.assertEqual(self.fence.candidate_anchor(), self.genesis)
+        witness, recovered = other.recover_published_claim(self.genesis, intent)
+        self.assertEqual(recovered, intent)
+        self.assertEqual(other.reconcile_local(witness, self.journal), intent.successor)
+        self.assertEqual(other.reconcile_local(witness, self.journal), intent.successor)
+        self.assertEqual(self.fence.snapshot().pending, ("b"*64,))

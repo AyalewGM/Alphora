@@ -105,15 +105,12 @@ class OfflineIntentAuthority:
             "SELECT singleton,payload FROM main.session_authority"
         ).fetchall()
 
-    def _read(self, expected_witness):
+    def _read_record(self):
         rows = self._rows()
         if (len(rows) != 1 or rows[0][0] != 1
                 or type(rows[0][1]) is not str):
             raise ValueError("AUTHORITY_UNAVAILABLE")
         payload = rows[0][1]
-        if (type(expected_witness) is not str
-                or _witness(payload) != expected_witness):
-            raise ValueError("AUTHORITY_WITNESS_MISMATCH")
         try:
             domain, raw_anchor, raw_intent = json.loads(payload)
             anchor = JournalAnchor(*raw_anchor)
@@ -135,6 +132,25 @@ class OfflineIntentAuthority:
         except (TypeError, ValueError, KeyError) as exc:
             raise ValueError("AUTHORITY_INVALID_RECORD") from exc
         return anchor, intent, payload
+
+    def _read(self, expected_witness):
+        anchor, intent, payload = self._read_record()
+        if (type(expected_witness) is not str
+                or _witness(payload) != expected_witness):
+            raise ValueError("AUTHORITY_WITNESS_MISMATCH")
+        return anchor, intent, payload
+
+    @staticmethod
+    def _validate_claim_intent(intent):
+        if type(intent) is not PendingIntent or intent.action != "CLAIM":
+            raise ValueError("AUTHORITY_INVALID_INTENT")
+        _anchor_list(intent.predecessor)
+        _anchor_list(intent.successor)
+        SessionWriterFence._validate_event(intent.action, intent.work_id, intent.receipt)
+        if (intent.successor.session_id != intent.predecessor.session_id
+                or intent.successor.genesis_receipt != intent.predecessor.genesis_receipt
+                or intent.successor.revision != intent.predecessor.revision + 1):
+            raise ValueError("AUTHORITY_INVALID_INTENT")
 
     def _journal(self, journal_db, anchor):
         if os.path.samefile(self._file(self._db), self._file(journal_db)):
@@ -162,6 +178,24 @@ class OfflineIntentAuthority:
     def reserve_claim(self, expected_witness, predecessor, journal_db, *,
                       work_id, command_receipt):
         """CAS pins a single local proposal; does not grant a dispatch permit."""
+        return self._reserve_claim(expected_witness, predecessor, journal_db,
+                                   work_id=work_id, command_receipt=command_receipt)
+
+    def publish_claim(self, expected_witness, intent, journal_db):
+        """Offline reference CAS of the full immutable intent before append.
+
+        Caller retains the proposed intent and stable work ID before calling.
+        A missing response must be recovered by exact read, not new publication.
+        The SQLite file is only a test double for an independent authority.
+        """
+        self._validate_claim_intent(intent)
+        return self._reserve_claim(
+            expected_witness, intent.predecessor, journal_db,
+            work_id=intent.work_id, command_receipt=intent.receipt,
+            pinned_intent=intent)
+
+    def _reserve_claim(self, expected_witness, predecessor, journal_db, *,
+                       work_id, command_receipt, pinned_intent=None):
         with self._locked():
             anchor, pending, old = self._read(expected_witness)
             if pending is not None:
@@ -171,6 +205,8 @@ class OfflineIntentAuthority:
             successor = self._journal(journal_db, anchor).propose_anchored_append(
                 anchor, action="CLAIM", work_id=work_id, receipt=command_receipt)
             intent = PendingIntent(anchor, successor, "CLAIM", work_id, command_receipt)
+            if pinned_intent is not None and pinned_intent != intent:
+                raise ValueError("AUTHORITY_PROPOSAL_MISMATCH")
             payload = _encode(anchor, intent)
             updated = self._db.execute(
                 "UPDATE main.session_authority SET payload=? "
@@ -178,6 +214,30 @@ class OfflineIntentAuthority:
             if updated.rowcount != 1 or self._rows() != [(1, payload)]:
                 raise ValueError("AUTHORITY_WRITE_MISMATCH")
             return _witness(payload), intent
+
+    def recover_published_claim(self, enrollment_genesis, expected_intent):
+        """Read-only exact operation recovery in the offline authority double.
+
+        The full expected intent and enrollment must have been retained before
+        publication. No local journal is consulted or modified. This is NOT
+        authenticated latest-state evidence: the test double cannot detect
+        restoration of its own store. Never use this to refresh a production
+        witness or authorize effects. Missing records are not retry permission.
+        """
+        self._validate_claim_intent(expected_intent)
+        _anchor_list(enrollment_genesis)
+        if enrollment_genesis.revision != 1:
+            raise ValueError("AUTHORITY_GENESIS_REQUIRED")
+        with self._locked():
+            anchor, pending, payload = self._read_record()
+            # This prototype supports only the initial, single pending claim.
+            if anchor != enrollment_genesis:
+                raise ValueError("AUTHORITY_ENROLLMENT_MISMATCH")
+            if pending is None or pending.work_id != expected_intent.work_id:
+                raise ValueError("AUTHORITY_OPERATION_NOT_FOUND")
+            if pending != expected_intent:
+                raise ValueError("AUTHORITY_OPERATION_CONFLICT")
+            return _witness(payload), pending
 
     def reconcile_local(self, expected_witness, journal_db):
         """Reconcile exact pending append; retain the unresolved authority intent.
