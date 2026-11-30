@@ -3,7 +3,8 @@
 Separate file demonstrates local CAS and interrupted append reconciliation,
 NOT an independently administered monotonic witness. Caller must supply the
 latest externally retained witness. No completion, settlement, runtime admission,
-DRAINING, freeze authorization, or successor activation is provided here.
+freeze authorization, or successor activation is provided here. DRAINING is a
+one-way offline admission veto, not a settlement or freeze permit.
 Never recover a missing witness by reading or re-enrolling this store.
 """
 from contextlib import contextmanager
@@ -31,9 +32,10 @@ def _anchor_list(anchor):
             anchor.history_digest]
 
 
-def _encode(anchor, intent):
+def _encode(anchor, intent, draining=False):
     return json.dumps(
-        ["alphora.session-authority.v1", _anchor_list(anchor),
+        ["alphora.session-authority.draining.v1" if draining else
+         "alphora.session-authority.v1", _anchor_list(anchor),
          None if intent is None else [
              _anchor_list(intent.successor), intent.action,
              intent.work_id, intent.receipt]],
@@ -127,18 +129,21 @@ class OfflineIntentAuthority:
                         or successor.revision != anchor.revision + 1):
                     raise ValueError("AUTHORITY_INVALID_INTENT")
                 intent = PendingIntent(anchor, successor, action, work_id, receipt)
-            if domain != "alphora.session-authority.v1" or _encode(anchor, intent) != payload:
+            draining = domain == "alphora.session-authority.draining.v1"
+            if (domain not in ("alphora.session-authority.v1",
+                               "alphora.session-authority.draining.v1")
+                    or _encode(anchor, intent, draining) != payload):
                 raise ValueError("AUTHORITY_INVALID_RECORD")
         except (TypeError, ValueError, KeyError) as exc:
             raise ValueError("AUTHORITY_INVALID_RECORD") from exc
-        return anchor, intent, payload
+        return anchor, intent, payload, draining
 
     def _read(self, expected_witness):
-        anchor, intent, payload = self._read_record()
+        anchor, intent, payload, draining = self._read_record()
         if (type(expected_witness) is not str
                 or _witness(payload) != expected_witness):
             raise ValueError("AUTHORITY_WITNESS_MISMATCH")
-        return anchor, intent, payload
+        return anchor, intent, payload, draining
 
     @staticmethod
     def _validate_claim_intent(intent):
@@ -197,7 +202,9 @@ class OfflineIntentAuthority:
     def _reserve_claim(self, expected_witness, predecessor, journal_db, *,
                        work_id, command_receipt, pinned_intent=None):
         with self._locked():
-            anchor, pending, old = self._read(expected_witness)
+            anchor, pending, old, draining = self._read(expected_witness)
+            if draining:
+                raise ValueError("AUTHORITY_DRAINING")
             if pending is not None:
                 raise ValueError("AUTHORITY_INTENT_PENDING")
             if anchor != predecessor:
@@ -229,7 +236,7 @@ class OfflineIntentAuthority:
         if enrollment_genesis.revision != 1:
             raise ValueError("AUTHORITY_GENESIS_REQUIRED")
         with self._locked():
-            anchor, pending, payload = self._read_record()
+            anchor, pending, payload, _ = self._read_record()
             # This prototype supports only the initial, single pending claim.
             if anchor != enrollment_genesis:
                 raise ValueError("AUTHORITY_ENROLLMENT_MISMATCH")
@@ -239,6 +246,38 @@ class OfflineIntentAuthority:
                 raise ValueError("AUTHORITY_OPERATION_CONFLICT")
             return _witness(payload), pending
 
+    def propose_draining(self, expected_witness):
+        """Compute an exact successor witness without changing either store.
+
+        Retain this witness independently before the CAS. A lost response
+        permits verification of that exact state, not a fresh enrollment.
+        This is a local reference, not independent rollback protection.
+        """
+        with self._locked():
+            anchor, pending, _, _ = self._read(expected_witness)
+            return _witness(_encode(anchor, pending, True))
+
+    def begin_draining(self, expected_witness, proposed_witness):
+        """One-way CAS admission veto, preserving any pending immutable intent.
+
+        No journal access, settlement, release, freeze or rollover permission.
+        A replay requires the exact current draining witness; an obsolete
+        predecessor witness is deliberately rejected.
+        """
+        with self._locked():
+            anchor, pending, old, draining = self._read(expected_witness)
+            payload = _encode(anchor, pending, True)
+            successor = _witness(payload)
+            if type(proposed_witness) is not str or proposed_witness != successor:
+                raise ValueError("AUTHORITY_DRAIN_PROPOSAL_MISMATCH")
+            if not draining:
+                updated = self._db.execute(
+                    "UPDATE main.session_authority SET payload=? "
+                    "WHERE singleton=1 AND payload=?", (payload, old))
+                if updated.rowcount != 1 or self._rows() != [(1, payload)]:
+                    raise ValueError("AUTHORITY_WRITE_MISMATCH")
+            return successor
+
     def reconcile_local(self, expected_witness, journal_db):
         """Reconcile exact pending append; retain the unresolved authority intent.
 
@@ -246,7 +285,7 @@ class OfflineIntentAuthority:
         recovered by exact replay. No external effect or completion is allowed.
         """
         with self._locked():
-            anchor, pending, _ = self._read(expected_witness)
+            anchor, pending, _, _ = self._read(expected_witness)
             if pending is None:
                 raise ValueError("AUTHORITY_NO_PENDING_INTENT")
             return self._journal(journal_db, anchor).reconcile_anchored_append(

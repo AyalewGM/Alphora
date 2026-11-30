@@ -142,3 +142,42 @@ os._exit(73)
         self.assertEqual(other.reconcile_local(witness, self.journal), intent.successor)
         self.assertEqual(other.reconcile_local(witness, self.journal), intent.successor)
         self.assertEqual(self.fence.snapshot().pending, ("b"*64,))
+
+    def test_draining_veto_persists_without_pending_claim(self):
+        initial = self.store.enroll(self.genesis, self.journal)
+        proposed = self.store.propose_draining(initial)
+        self.assertNotEqual(proposed, initial)
+        with self.assertRaisesRegex(ValueError, "DRAIN_PROPOSAL_MISMATCH"):
+            self.store.begin_draining(initial, "f"*64)
+        self.assertEqual(self.store.propose_draining(initial), proposed)
+        self.assertEqual(self.store.begin_draining(initial, proposed), proposed)
+        reopened = OfflineIntentAuthority(self.connect("authority.db"))
+        with self.assertRaisesRegex(ValueError, "WITNESS_MISMATCH"):
+            reopened.begin_draining(initial, proposed)
+        self.assertEqual(reopened.begin_draining(proposed, proposed), proposed)
+        with self.assertRaisesRegex(ValueError, "DRAINING"):
+            reopened.publish_claim(proposed, self.proposal(), self.journal)
+        with self.assertRaisesRegex(ValueError, "DRAINING"):
+            self.reserve(proposed)
+        with self.assertRaisesRegex(ValueError, "NO_PENDING_INTENT"):
+            reopened.reconcile_local(proposed, self.journal)
+        self.assertEqual(self.fence.candidate_anchor(), self.genesis)
+
+    def test_draining_preserves_pending_and_exact_local_replay(self):
+        initial = self.store.enroll(self.genesis, self.journal)
+        pending, intent = self.reserve(initial)
+        proposed = self.store.propose_draining(pending)
+        self.store.begin_draining(pending, proposed)
+        reopened = OfflineIntentAuthority(self.connect("authority.db"))
+        with self.assertRaisesRegex(ValueError, "WITNESS_MISMATCH"):
+            reopened.reconcile_local(pending, self.journal)
+        self.assertEqual(reopened.recover_published_claim(self.genesis, intent),
+                         (proposed, intent))
+        self.assertEqual(reopened.reconcile_local(proposed, self.journal),
+                         intent.successor)
+        self.assertEqual(reopened.reconcile_local(proposed, self.journal),
+                         intent.successor)
+        self.assertEqual(self.fence.snapshot().pending, ("b"*64,))
+        with self.assertRaisesRegex(ValueError, "DRAINING"):
+            self.reserve(proposed, "d")
+        self.assertEqual(reopened.begin_draining(proposed, proposed), proposed)
