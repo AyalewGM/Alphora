@@ -88,3 +88,35 @@ class AuthorityContractTest(unittest.TestCase):
                 compare_current_read(self.drained, challenge, response)
         # An equal response is only a comparison; a caller can construct it.
         # No authentication or admission is implied by the None return.
+
+    def test_shape_valid_but_forged_history_cannot_be_proposed(self):
+        # Reconstruct genuine history from the actual writer fence.
+        for state in (self.initial, self.claimed, self.drained):
+            self.assertIsNone(state.validate_history())
+        forged_genesis = replace(self.initial.genesis, history_digest="f"*64)
+        forged_initial = replace(self.initial, genesis=forged_genesis)
+        forged_drain = replace(forged_initial, sequence=2, draining=True)
+        forged_successor = replace(self.intent.successor, history_digest="f"*64)
+        forged_intent = replace(self.intent, successor=forged_successor)
+        forged_claim = replace(self.claimed, pending=forged_intent)
+        changed_receipt = replace(self.claimed,
+                                  pending=replace(self.intent, receipt="f"*64))
+        for before, after, operation, action, error in (
+            (forged_initial, forged_drain, "e"*64, "DRAIN", "GENESIS_HISTORY"),
+            (self.initial, forged_claim, "b"*64, "CLAIM", "CLAIM_HISTORY"),
+            (self.initial, changed_receipt, "b"*64, "CLAIM", "CLAIM_HISTORY"),
+            (forged_claim, replace(forged_claim, sequence=3, draining=True),
+             "e"*64, "DRAIN", "CLAIM_HISTORY"),
+        ):
+            with self.subTest(action=action, error=error):
+                before.canonical_bytes()
+                after.canonical_bytes()
+                with self.assertRaisesRegex(ValueError, error):
+                    AuthorityCASProposal(before, after, operation,
+                                         action).canonical_bytes()
+        # Even matching bytes cannot validate a forged expected state.
+        challenge = "1"*64
+        with self.assertRaisesRegex(ValueError, "CLAIM_HISTORY"):
+            compare_current_read(forged_claim, challenge,
+                                 current_read_challenge_bytes(forged_claim,
+                                                              challenge))
