@@ -154,3 +154,57 @@ def compare_current_read(expected, challenge, response_bytes):
     if (type(response_bytes) is not bytes or
             response_bytes != current_read_challenge_bytes(expected, challenge)):
         raise ValueError("AUTHORITY_CONTRACT_CURRENT_READ_MISMATCH")
+
+
+# The supported one-generation contract has a fixed small shape. Bound input
+# before parsing untrusted wire data; no network endpoint consumes this yet.
+_MAX_CAS_WIRE_BYTES = 4096
+
+
+def _wire_list(value, length):
+    if type(value) is not list or len(value) != length:
+        raise ValueError("AUTHORITY_CONTRACT_WIRE_SHAPE")
+    return value
+
+
+def _wire_state(value):
+    domain, account, generation, sequence, genesis, raw_claim, draining = (
+        _wire_list(value, 7))
+    if domain != "alphora.authority-state-candidate.v1":
+        raise ValueError("AUTHORITY_CONTRACT_WIRE_DOMAIN")
+    anchor = JournalAnchor(*_wire_list(genesis, 4))
+    claim = None
+    if raw_claim is not None:
+        before, after, action, work, receipt = _wire_list(raw_claim, 5)
+        claim = PendingIntent(JournalAnchor(*_wire_list(before, 4)),
+                              JournalAnchor(*_wire_list(after, 4)),
+                              action, work, receipt)
+    state = AuthorityStateCandidate(account, generation, sequence, anchor,
+                                    claim, draining)
+    state.validate_history()
+    return state
+
+
+def decode_cas_proposal(payload):
+    """Bounded canonical wire decoding, not authentication or a CAS service.
+
+    Reconstruct typed states, recompute both histories, validate the exact
+    transition and reject alternate encodings. A provider must authenticate
+    the request and compare against its independently enrolled current state
+    atomically; parsing never grants admission or clears obligations.
+    """
+    if (type(payload) is not bytes or not payload
+            or len(payload) > _MAX_CAS_WIRE_BYTES):
+        raise ValueError("AUTHORITY_CONTRACT_WIRE_SIZE_OR_TYPE")
+    try:
+        domain, operation, action, before, after = _wire_list(
+            json.loads(payload.decode("ascii")), 5)
+        if domain != "alphora.authority-cas-proposal.v1":
+            raise ValueError("AUTHORITY_CONTRACT_WIRE_DOMAIN")
+        proposal = AuthorityCASProposal(_wire_state(before), _wire_state(after),
+                                        operation, action)
+        if proposal.canonical_bytes() != payload:
+            raise ValueError("AUTHORITY_CONTRACT_WIRE_NONCANONICAL")
+        return proposal
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise ValueError("AUTHORITY_CONTRACT_WIRE_INVALID") from exc
