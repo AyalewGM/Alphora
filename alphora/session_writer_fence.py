@@ -57,6 +57,53 @@ class SessionWriterFence:
         self._session = _session(session_id)
         self._genesis = _digest(genesis_receipt)
 
+    _SCHEMA = """CREATE TABLE session_writer_events (
+                sequence INTEGER PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                work_id TEXT,
+                receipt TEXT NOT NULL
+            )"""
+
+    def _verify_storage(self):
+        # This is a local consistency guard, not authentication of the file
+        # or protection against restoration of an older valid journal.
+        databases = self._db.execute("PRAGMA database_list").fetchall()
+        if not any(name == "main" and filename for _, name, filename in databases):
+            raise ValueError("SESSION_FENCE_DURABLE_FILE_REQUIRED")
+        mode = self._db.execute("PRAGMA main.journal_mode").fetchone()
+        sync = self._db.execute("PRAGMA main.synchronous").fetchone()
+        if (mode not in (("delete",), ("truncate",), ("persist",), ("wal",))
+                or sync not in ((2,), (3,))):
+            raise ValueError("SESSION_FENCE_UNSAFE_DURABILITY")
+        if self._db.execute(
+            "SELECT 1 FROM temp.sqlite_master "
+            "WHERE lower(name)='session_writer_events' "
+            "OR lower(tbl_name)='session_writer_events'"
+        ).fetchone() is not None:
+            raise ValueError("SESSION_FENCE_UNEXPECTED_SCHEMA")
+
+    def _verify_schema(self):
+        rows = self._db.execute(
+            "SELECT type,name,tbl_name,sql FROM main.sqlite_master "
+            "WHERE lower(name)='session_writer_events' "
+            "OR lower(tbl_name)='session_writer_events'"
+        ).fetchall()
+        if not rows:
+            raise ValueError("SESSION_FENCE_UNAVAILABLE")
+        if (len(rows) != 1 or rows[0][:3] != (
+                "table", "session_writer_events", "session_writer_events")
+                or type(rows[0][3]) is not str
+                or " ".join(rows[0][3].split()) != " ".join(self._SCHEMA.split())):
+            raise ValueError("SESSION_FENCE_UNEXPECTED_SCHEMA")
+
+    def _rows(self):
+        self._verify_schema()
+        return self._db.execute(
+            "SELECT sequence,session_id,action,work_id,receipt "
+            "FROM main.session_writer_events ORDER BY sequence"
+        ).fetchall()
+
     @contextmanager
     def _transaction(self):
         # Python 3.12+ autocommit=True makes Connection.commit() and
@@ -70,6 +117,7 @@ class SessionWriterFence:
             raise ValueError("SESSION_FENCE_OUTER_TRANSACTION")
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            self._verify_storage()
             yield
             self._db.execute("COMMIT")
             if self._db.in_transaction:
@@ -89,26 +137,20 @@ class SessionWriterFence:
                 "SELECT 1 FROM sqlite_master WHERE name='session_writer_events'"
             ).fetchone() is not None:
                 raise ValueError("SESSION_FENCE_ALREADY_EXISTS")
-            self._db.execute("""CREATE TABLE session_writer_events (
-                sequence INTEGER PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                work_id TEXT,
-                receipt TEXT NOT NULL
-            )""")
-            self._db.execute(
+            self._db.execute(self._SCHEMA)
+            inserted = self._db.execute(
                 "INSERT INTO session_writer_events VALUES(1, ?, 'GENESIS', NULL, ?)",
                 (self._session, self._genesis),
             )
+            if (inserted.rowcount != 1 or self._rows() != [
+                    (1, self._session, "GENESIS", None, self._genesis)]):
+                raise ValueError("SESSION_FENCE_APPEND_MISMATCH")
             state, _, _ = self._read()
             return state
 
     def _read(self):
         try:
-            rows = self._db.execute(
-                "SELECT sequence,session_id,action,work_id,receipt "
-                "FROM session_writer_events ORDER BY sequence"
-            ).fetchall()
+            rows = self._rows()
         except sqlite3.OperationalError as exc:
             raise ValueError("SESSION_FENCE_UNAVAILABLE") from exc
         if not rows or rows[0] != (1, self._session, "GENESIS", None, self._genesis):
@@ -143,11 +185,33 @@ class SessionWriterFence:
         return state, claims, completed
 
     def _append(self, state, action, ident, receipt):
-        self._db.execute(
-            "INSERT INTO session_writer_events VALUES(?, ?, ?, ?, ?)",
-            (state.revision + 1, self._session, action, ident, receipt),
+        before = self._rows()
+        event = (state.revision + 1, self._session, action, ident, receipt)
+        inserted = self._db.execute(
+            "INSERT INTO session_writer_events VALUES(?, ?, ?, ?, ?)", event,
         )
-        return self._read()[0]
+        # A successful SQL statement or COMMIT alone is not evidence of
+        # admission. Require the exact intended append and intact prefix.
+        if (inserted.rowcount != 1 or len(before) != state.revision
+                or self._rows() != before + [event]):
+            raise ValueError("SESSION_FENCE_APPEND_MISMATCH")
+        pending = set(state.pending)
+        frozen = state.freeze_receipt
+        if action == "CLAIM":
+            pending.add(ident)
+        elif action == "COMPLETE":
+            pending.remove(ident)
+        elif action == "FREEZE":
+            frozen = receipt
+        else:
+            raise ValueError("SESSION_FENCE_APPEND_MISMATCH")
+        expected = SessionFenceState(
+            self._session, state.revision + 1, tuple(sorted(pending)), frozen,
+        )
+        actual = self._read()[0]
+        if actual != expected:
+            raise ValueError("SESSION_FENCE_APPEND_MISMATCH")
+        return actual
 
     @staticmethod
     def _revision(expected, actual):
