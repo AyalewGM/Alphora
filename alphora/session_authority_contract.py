@@ -52,6 +52,28 @@ class AuthorityStateCandidate:
                            self.account_digest, self.generation, self.sequence,
                            _anchor_list(self.genesis), claim, self.draining])
 
+    def validate_history(self):
+        """Reconstruct the only supported history (GENESIS, optional CLAIM).
+
+        Shape-valid digests alone are not proof of the exact successor. An
+        authority must reject a proposal with an invented history before CAS.
+        This is a deterministic check, not authentication or freshness.
+        """
+        self.canonical_bytes()
+        genesis_row = [1, self.genesis.session_id, "GENESIS", None,
+                       self.genesis.genesis_receipt]
+        rows = [genesis_row]
+        def history_digest():
+            return hashlib.sha256(_canonical(
+                ["alphora.session-writer-events.v1", rows])).hexdigest()
+        if self.genesis.history_digest != history_digest():
+            raise ValueError("AUTHORITY_CONTRACT_GENESIS_HISTORY_MISMATCH")
+        if self.pending is not None:
+            rows.append([2, self.genesis.session_id, self.pending.action,
+                         self.pending.work_id, self.pending.receipt])
+            if self.pending.successor.history_digest != history_digest():
+                raise ValueError("AUTHORITY_CONTRACT_CLAIM_HISTORY_MISMATCH")
+
     def comparison_digest(self):
         return hashlib.sha256(self.canonical_bytes()).hexdigest()
 
@@ -74,6 +96,8 @@ class AuthorityCASProposal:
             raise ValueError("AUTHORITY_CONTRACT_STATE_INVALID")
         before = self.expected.canonical_bytes()
         after = self.successor.canonical_bytes()
+        self.expected.validate_history()
+        self.successor.validate_history()
         _digest(self.operation_id)
         if self.action == "CLAIM":
             claim = self.successor.pending
@@ -124,6 +148,9 @@ def compare_current_read(expected, challenge, response_bytes):
     repeat exact-state comparison. Unknown higher sequence requires separate
     operation-history reconciliation, not replacement of retained state.
     """
+    if type(expected) is not AuthorityStateCandidate:
+        raise ValueError("AUTHORITY_CONTRACT_STATE_INVALID")
+    expected.validate_history()
     if (type(response_bytes) is not bytes or
             response_bytes != current_read_challenge_bytes(expected, challenge)):
         raise ValueError("AUTHORITY_CONTRACT_CURRENT_READ_MISMATCH")
