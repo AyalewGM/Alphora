@@ -5,6 +5,8 @@ from decimal import (Decimal as D, Inexact, Rounded, ROUND_UP,
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from threading import Barrier
 import unittest
@@ -180,3 +182,85 @@ class BoundedLocalReplayTests(unittest.TestCase):
                     snap = v.account_snapshot()
                     self.assertEqual((snap.cash, snap.reserved_cash, snap.equity),
                                      (D("94999"), D("0"), D("99999")))
+
+    def test_process_death_at_store_commit(self):
+        # Terminate a fresh interpreter at the actual SQLite COMMIT boundary,
+        # not at a mocked store return. The child changes Decimal context too.
+        child = r"""
+import os
+import sqlite3
+import sys
+from decimal import getcontext, Inexact, Rounded, ROUND_UP
+from alphora.broker.bounded_local_replay import BoundedLocalReplay
+
+path, phase, command = sys.argv[1:]
+ctx = getcontext()
+ctx.prec = 3
+ctx.rounding = ROUND_UP
+ctx.Emin, ctx.Emax = -3, 3
+ctx.traps[Inexact] = ctx.traps[Rounded] = True
+connect = sqlite3.connect
+
+class CrashConnection(sqlite3.Connection):
+    def execute(self, sql, *args, **kwargs):
+        if sql == "COMMIT" and phase == "before":
+            os._exit(73)
+        result = super().execute(sql, *args, **kwargs)
+        if sql == "COMMIT" and phase == "after":
+            os._exit(73)
+        return result
+
+def crash_connect(*args, **kwargs):
+    return connect(*args, factory=CrashConnection, **kwargs)
+
+sqlite3.connect = crash_connect
+s = BoundedLocalReplay(path, account="fixture-account",
+                       generation="generation-1", max_events=4, fee="1.00")
+s.execute_fixture("fill", command)
+raise AssertionError("commit termination did not occur")
+"""
+        for journal in ("DELETE", "WAL"):
+            for phase in ("before", "after"):
+                with self.subTest(journal=journal, phase=phase), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "venue.db"
+                    s = store(path)
+                    s.enroll_new()
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone()[0],
+                                         journal.lower())
+                    ack = s.execute_fixture("buy", buy("client"))
+                    fill = cmd("advance", {"SPY": "99.995"}, "2026-11-30T15:00:00+00:00")
+                    result = subprocess.run([sys.executable, "-c", child, str(path), phase, fill],
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 73, result.stderr)
+                    s = store(path)
+                    v = s.inspect_fixture()
+                    snap = v.account_snapshot()
+                    if phase == "before":
+                        self.assertEqual((snap.cash, snap.reserved_cash),
+                                         (D("100000"), D("5001")))
+                        self.assertEqual(v.positions(), ())
+                        self.assertEqual(v.fills(ack["broker_order_id"]), ())
+                    else:
+                        self.assertEqual((snap.cash, snap.reserved_cash),
+                                         (D("94999"), D("0")))
+                        self.assertEqual(v.positions()[0].qty, 50)
+                        self.assertEqual(len(v.fills(ack["broker_order_id"])), 1)
+                    with sqlite3.connect(path) as db:
+                        expected = 1 if phase == "before" else 2
+                        self.assertEqual(db.execute("SELECT n FROM enrollment").fetchone()[0], expected)
+                        self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], expected)
+                    receipt = s.execute_fixture("fill", fill)
+                    self.assertEqual(len(receipt), 1)
+                    reopened = store(path)
+                    self.assertEqual(reopened.execute_fixture("fill", fill), receipt)
+                    v = reopened.inspect_fixture()
+                    snap = v.account_snapshot()
+                    self.assertEqual((snap.cash, snap.reserved_cash, snap.equity),
+                                     (D("94999"), D("0"), D("99999")))
+                    self.assertEqual(v.positions()[0].qty, 50)
+                    self.assertEqual(len(v.fills(ack["broker_order_id"])), 1)
+                    self.assertEqual(v.fills(ack["broker_order_id"])[0].price, D("100.00"))
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("SELECT n FROM enrollment").fetchone()[0], 2)
+                        self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
