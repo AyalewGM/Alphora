@@ -10,6 +10,8 @@ does not change existing session, policy or halt state.
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
+import hashlib
+import json
 import re
 import sqlite3
 
@@ -39,6 +41,15 @@ class SessionFenceState:
     revision: int
     pending: tuple[str, ...]
     freeze_receipt: str | None
+
+
+@dataclass(frozen=True)
+class JournalAnchor:
+    """Versioned comparison value; not a signature or an authority."""
+    session_id: str
+    genesis_receipt: str
+    revision: int
+    history_digest: str
 
 
 class SessionWriterFence:
@@ -221,6 +232,51 @@ class SessionWriterFence:
     def snapshot(self):
         with self._transaction():
             return self._read()[0]
+
+    def _candidate_anchor(self, state):
+        # Bind the entire ordered history, including completed work and
+        # receipt identities, rather than only the derived pending set.
+        # The domain string versions the deterministic serialization.
+        rows = self._rows()
+        encoded = json.dumps(
+            ["alphora.session-writer-events.v1", rows],
+            ensure_ascii=True, separators=(",", ":"), allow_nan=False,
+        ).encode("ascii")
+        return JournalAnchor(
+            self._session, self._genesis, state.revision,
+            hashlib.sha256(encoded).hexdigest(),
+        )
+
+    def candidate_anchor(self):
+        """Read a comparison value; never use this to establish trust in itself.
+
+        A future authority must enroll genesis independently and maintain a
+        monotonic, durable external anchor. Reading this DB cannot establish
+        that its current history is the latest authorized one.
+        """
+        with self._transaction():
+            return self._candidate_anchor(self._read()[0])
+
+    def verify_anchored_snapshot(self, expected):
+        """Compare with an independently obtained latest authoritative anchor.
+
+        Only read-only consistency is established at the locked instant.
+        This method does not authenticate the supplied anchor or authorize
+        subsequent mutation, admission, completion or rollover. Missing or
+        mismatched anchors fail closed; there is no repair or re-enrollment.
+        """
+        if (type(expected) is not JournalAnchor
+                or type(expected.revision) is not int
+                or expected.revision < 1):
+            raise ValueError("SESSION_FENCE_INVALID_ANCHOR")
+        _session(expected.session_id)
+        _digest(expected.genesis_receipt)
+        _digest(expected.history_digest)
+        with self._transaction():
+            state = self._read()[0]
+            if self._candidate_anchor(state) != expected:
+                raise ValueError("SESSION_FENCE_ANCHOR_MISMATCH")
+            return state
 
     def claim(self, work_id, command_receipt, *, expected_revision):
         """Admit new work once; duplicate claims must enter recovery instead."""
