@@ -1,0 +1,210 @@
+"""Bounded local replay research store, deliberately NOT a BrokerAdapter.
+
+Reuses the offline simulator; never use these local receipts as an independent
+authority or to release OMS reservations. No runtime wiring, remote I/O,
+market-data source, risk authorization, partial fills or rollover. A coordinated
+restore of the store and its metadata is not detectable here.
+"""
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
+from decimal import Decimal as D
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+from .base import DispatchRequest
+from .paper import PaperBrokerAdapter
+
+_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+_MONEY = re.compile(r"[0-9]{1,16}(?:\.[0-9]{1,8})?\Z")
+MAX_EVENTS = 256
+MAX_COMMAND = 4096
+MAX_RECEIPT = 65536
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False, default=str)
+
+
+def _ident(value):
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise ValueError("INVALID_REPLAY_ID")
+    return value
+
+
+def _decimal(value):
+    if not isinstance(value, str) or not _MONEY.fullmatch(value):
+        raise ValueError("INVALID_REPLAY_DECIMAL")
+    return D(value)
+
+
+def _utc(value):
+    if not isinstance(value, str) or len(value) > 32:
+        raise ValueError("INVALID_REPLAY_TIME")
+    at = datetime.fromisoformat(value)
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError("INVALID_REPLAY_TIME")
+    at = at.astimezone(timezone.utc)
+    if at.isoformat() != value:
+        raise ValueError("NONCANONICAL_REPLAY_TIME")
+    return at
+
+
+def _apply(venue, command):
+    if type(command) is not list or not command:
+        raise ValueError("INVALID_REPLAY_COMMAND")
+    if command[0] == "dispatch" and len(command) == 6:
+        _, client, symbol, side, qty, price = command
+        return asdict(venue.dispatch(
+            DispatchRequest(symbol, side, qty, _decimal(price)),
+            client_order_id=_ident(client)))
+    if command[0] == "cancel" and len(command) == 2:
+        return asdict(venue.cancel(_ident(command[1])))
+    if command[0] == "advance" and len(command) == 3:
+        marks = command[1]
+        if type(marks) is not dict or len(marks) > 32:
+            raise ValueError("INVALID_REPLAY_MARKS")
+        return [asdict(event) for event in venue.advance(
+            {symbol: _decimal(price) for symbol, price in marks.items()},
+            at=_utc(command[2]))]
+    raise ValueError("INVALID_REPLAY_COMMAND")
+
+
+class BoundedLocalReplay:
+    """One explicitly enrolled local account/generation, bounded replay only.
+
+    Every working simulated order reserves one future event slot for cancel.
+    At capacity, exact operation retries still return their original receipt.
+    The cap bounds retained logical rows and their encoded payload, not disk
+    allocation, SQLite WAL size, or elapsed time. Never evict a receipt.
+    """
+
+    def __init__(self, path, *, account, generation, max_events=MAX_EVENTS,
+                 starting_cash="100000.00", fee="0.00", slippage_bps="0"):
+        self.path = Path(path).resolve()
+        if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
+            raise ValueError("INVALID_REPLAY_CAP")
+        self._cap = max_events
+        self._cash = _decimal(starting_cash)
+        self._fee = _decimal(fee)
+        self._slippage = _decimal(slippage_bps)
+        self._enrollment = _encode(["alphora-local-replay-v1", _ident(account),
+                                    _ident(generation), max_events,
+                                    starting_cash, fee, slippage_bps])
+        self._new_venue()  # validate config even for empty history
+
+    def _new_venue(self):
+        return PaperBrokerAdapter(starting_cash=self._cash,
+                                  fee_per_order=self._fee,
+                                  slippage_bps=self._slippage)
+
+    @contextmanager
+    def _transaction(self):
+        # mode=rw prevents accidental fresh databases on restart.
+        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
+                             isolation_level=None, timeout=10)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
+
+    def enroll_new(self):
+        """Explicit exclusive creation; never overwrite or repair a store.
+
+        Failed initialization leaves a file that must be investigated, not
+        silently re-enrolled. Callers must retain enrollment independently.
+        """
+        with self.path.open("xb"):
+            pass
+        with self._transaction() as db:
+            db.execute("CREATE TABLE enrollment (id INTEGER PRIMARY KEY "
+                       "CHECK(id=1), config TEXT NOT NULL, n INTEGER NOT NULL)")
+            db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, "
+                       "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
+                       "receipt TEXT NOT NULL)")
+            db.execute("INSERT INTO enrollment VALUES (1, ?, 0)",
+                       (self._enrollment,))
+
+    def _rebuild(self, db):
+        meta = db.execute("SELECT config, n FROM enrollment WHERE id=1").fetchone()
+        if (meta is None or meta[0] != self._enrollment
+                or type(meta[1]) is not int or not 0 <= meta[1] <= self._cap):
+            raise ValueError("REPLAY_ENROLLMENT_MISMATCH")
+        n = meta[1]
+        # Inspect bounded lengths before materializing stored payloads.
+        rows = db.execute(
+            "SELECT seq, length(CAST(operation AS BLOB)), "
+            "length(CAST(command AS BLOB)), length(CAST(receipt AS BLOB)) "
+            "FROM events ORDER BY seq LIMIT ?", (self._cap + 1,)).fetchall()
+        if len(rows) != n:
+            raise ValueError("REPLAY_HISTORY_COUNT")
+        venue = self._new_venue()
+        for expected, row in enumerate(rows, 1):
+            seq, key_len, command_len, receipt_len = row
+            if (seq != expected or not 1 <= key_len <= 128
+                    or not 1 <= command_len <= MAX_COMMAND
+                    or not 1 <= receipt_len <= MAX_RECEIPT):
+                raise ValueError("REPLAY_HISTORY_BOUNDS")
+            key, raw, receipt = db.execute(
+                "SELECT operation, command, receipt FROM events WHERE seq=?",
+                (seq,)).fetchone()
+            _ident(key)
+            command = json.loads(raw)
+            if _encode(command) != raw or _encode(_apply(venue, command)) != receipt:
+                raise ValueError("REPLAY_HISTORY_MISMATCH")
+            if seq + len(venue.open_orders()) > self._cap:
+                raise ValueError("REPLAY_HISTORY_CAPACITY")
+        return venue, n
+
+    def execute_fixture(self, operation, command_json):
+        """Apply one bounded synthetic command or replay its exact receipt.
+
+        Caller supplies canonical JSON text, not arbitrary Python objects.
+        This API is not exposed to a runner, OMS, web handler or broker.
+        """
+        _ident(operation)
+        if (not isinstance(command_json, str) or not command_json.isascii()
+                or not 1 <= len(command_json) <= MAX_COMMAND):
+            raise ValueError("REPLAY_COMMAND_BOUNDS")
+        command = json.loads(command_json)
+        if _encode(command) != command_json:
+            raise ValueError("NONCANONICAL_REPLAY_COMMAND")
+        with self._transaction() as db:
+            venue, n = self._rebuild(db)
+            previous = db.execute("SELECT command, receipt FROM events "
+                                  "WHERE operation=?", (operation,)).fetchone()
+            if previous is not None:
+                if previous[0] != command_json:
+                    raise ValueError("REPLAY_OPERATION_CONFLICT")
+                return json.loads(previous[1])
+            if n >= self._cap:
+                raise ValueError("REPLAY_CAPACITY")
+            result = _encode(_apply(venue, command))
+            if len(result) > MAX_RECEIPT:
+                raise ValueError("REPLAY_RECEIPT_BOUNDS")
+            if n + 1 + len(venue.open_orders()) > self._cap:
+                raise ValueError("REPLAY_CAPACITY")
+            db.execute("INSERT INTO events VALUES (?, ?, ?, ?)",
+                       (n + 1, operation, command_json, result))
+            db.execute("UPDATE enrollment SET n=? WHERE id=1", (n + 1,))
+            return json.loads(result)
+
+    def inspect_fixture(self):
+        """Rebuild only; return a detached simulator for local inspection.
+
+        Mutations to the returned instance cannot alter persisted state.
+        This is not authenticated settlement or permission to release funds.
+        """
+        with self._transaction() as db:
+            venue, _ = self._rebuild(db)
+            return venue
