@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import (Context, Decimal as D, DivisionByZero, InvalidOperation,
                      Overflow, ROUND_HALF_EVEN, localcontext)
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -28,6 +29,12 @@ MAX_RECEIPT = 65536
 def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=True, allow_nan=False, default=str)
+
+
+def _history_digest(*parts):
+    # Local corruption detection only. The database owner can rewrite the
+    # entire chain and anchor; this is not an authenticated authority.
+    return sha256(_encode(list(parts)).encode("ascii")).hexdigest()
 
 
 def _ident(value):
@@ -106,9 +113,10 @@ class BoundedLocalReplay:
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
-        self._enrollment = _encode(["alphora-local-replay-v1", _ident(account),
+        self._enrollment = _encode(["alphora-local-replay-v2", _ident(account),
                                     _ident(generation), max_events,
                                     starting_cash, fee, slippage_bps])
+        self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
 
     def _new_venue(self):
@@ -144,12 +152,13 @@ class BoundedLocalReplay:
             pass
         with self._transaction() as db:
             db.execute("CREATE TABLE enrollment (id INTEGER PRIMARY KEY "
-                       "CHECK(id=1), config TEXT NOT NULL, n INTEGER NOT NULL)")
+                       "CHECK(id=1), config TEXT NOT NULL, n INTEGER NOT NULL, "
+                       "anchor TEXT NOT NULL)")
             db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, "
                        "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
-                       "receipt TEXT NOT NULL)")
-            db.execute("INSERT INTO enrollment VALUES (1, ?, 0)",
-                       (self._enrollment,))
+                       "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
+            db.execute("INSERT INTO enrollment VALUES (1, ?, 0, ?)",
+                       (self._enrollment, self._genesis))
 
     def _rebuild(self, db):
         meta = db.execute("SELECT config, n FROM enrollment WHERE id=1").fetchone()
@@ -157,30 +166,46 @@ class BoundedLocalReplay:
                 or type(meta[1]) is not int or not 0 <= meta[1] <= self._cap):
             raise ValueError("REPLAY_ENROLLMENT_MISMATCH")
         n = meta[1]
+        # v1 stores have incompatible enrollment and must not be migrated
+        # automatically or silently enrolled as new accounts.
+        anchor = db.execute("SELECT anchor FROM enrollment WHERE id=1 "
+                            "AND length(CAST(anchor AS BLOB))=64").fetchone()
+        if anchor is None:
+            raise ValueError("REPLAY_HISTORY_ANCHOR")
+        predecessor = self._genesis
         # Inspect bounded lengths before materializing stored payloads.
         rows = db.execute(
             "SELECT seq, length(CAST(operation AS BLOB)), "
-            "length(CAST(command AS BLOB)), length(CAST(receipt AS BLOB)) "
+             "length(CAST(command AS BLOB)), length(CAST(receipt AS BLOB)), "
+            "length(CAST(digest AS BLOB)) "
             "FROM events ORDER BY seq LIMIT ?", (self._cap + 1,)).fetchall()
         if len(rows) != n:
             raise ValueError("REPLAY_HISTORY_COUNT")
         venue = self._new_venue()
         for expected, row in enumerate(rows, 1):
-            seq, key_len, command_len, receipt_len = row
+            seq, key_len, command_len, receipt_len, digest_len = row
             if (seq != expected or not 1 <= key_len <= 128
                     or not 1 <= command_len <= MAX_COMMAND
-                    or not 1 <= receipt_len <= MAX_RECEIPT):
+                    or not 1 <= receipt_len <= MAX_RECEIPT or digest_len != 64):
                 raise ValueError("REPLAY_HISTORY_BOUNDS")
-            key, raw, receipt = db.execute(
-                "SELECT operation, command, receipt FROM events WHERE seq=?",
+            key, raw, receipt, digest = db.execute(
+                "SELECT operation, command, receipt, digest FROM events WHERE seq=?",
                 (seq,)).fetchone()
             _ident(key)
+            expected_digest = _history_digest("alphora-replay-event-v2",
+                                              self._enrollment, predecessor,
+                                              seq, key, raw, receipt)
+            if digest != expected_digest:
+                raise ValueError("REPLAY_HISTORY_DIGEST")
+            predecessor = expected_digest
             command = json.loads(raw)
             if _encode(command) != raw or _encode(_apply(venue, command)) != receipt:
                 raise ValueError("REPLAY_HISTORY_MISMATCH")
             if seq + len(venue.open_orders()) > self._cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
-        return venue, n
+        if anchor[0] != predecessor:
+            raise ValueError("REPLAY_HISTORY_ANCHOR")
+        return venue, n, predecessor
 
     def execute_fixture(self, operation, command_json):
         """Apply one bounded synthetic command or replay its exact receipt.
@@ -196,7 +221,7 @@ class BoundedLocalReplay:
         if _encode(command) != command_json:
             raise ValueError("NONCANONICAL_REPLAY_COMMAND")
         with self._transaction() as db:
-            venue, n = self._rebuild(db)
+            venue, n, predecessor = self._rebuild(db)
             previous = db.execute("SELECT command, receipt FROM events "
                                   "WHERE operation=?", (operation,)).fetchone()
             if previous is not None:
@@ -210,9 +235,12 @@ class BoundedLocalReplay:
                 raise ValueError("REPLAY_RECEIPT_BOUNDS")
             if n + 1 + len(venue.open_orders()) > self._cap:
                 raise ValueError("REPLAY_CAPACITY")
-            db.execute("INSERT INTO events VALUES (?, ?, ?, ?)",
-                       (n + 1, operation, command_json, result))
-            db.execute("UPDATE enrollment SET n=? WHERE id=1", (n + 1,))
+            digest = _history_digest("alphora-replay-event-v2", self._enrollment,
+                                     predecessor, n + 1, operation, command_json, result)
+            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                       (n + 1, operation, command_json, result, digest))
+            db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
+                       (n + 1, digest))
             return json.loads(result)
 
     def inspect_fixture(self):
@@ -222,5 +250,5 @@ class BoundedLocalReplay:
         This is not authenticated settlement or permission to release funds.
         """
         with self._transaction() as db:
-            venue, _ = self._rebuild(db)
+            venue, _, _ = self._rebuild(db)
             return venue

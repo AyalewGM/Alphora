@@ -264,3 +264,52 @@ raise AssertionError("commit termination did not occur")
                     with sqlite3.connect(path) as db:
                         self.assertEqual(db.execute("SELECT n FROM enrollment").fetchone()[0], 2)
                         self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
+
+    def test_operation_identity_and_history_anchor_corruption_fail_closed(self):
+        fill = cmd("advance", {"SPY": "100.00"}, "2026-11-30T15:00:00+00:00")
+        for damage in ("operation", "digest", "anchor", "truncate_and_count"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "venue.db"
+                s = store(path)
+                s.enroll_new()
+                s.execute_fixture("buy", buy("client"))
+                receipt = s.execute_fixture("fill", fill)
+                self.assertEqual(store(path).execute_fixture("fill", fill), receipt)
+                with sqlite3.connect(path) as db:
+                    if damage == "operation":
+                        db.execute("UPDATE events SET operation='renamed' WHERE seq=2")
+                    elif damage == "digest":
+                        db.execute("UPDATE events SET digest=? WHERE seq=2", ("0" * 64,))
+                    elif damage == "anchor":
+                        db.execute("UPDATE enrollment SET anchor=? WHERE id=1", ("0" * 64,))
+                    else:
+                        db.execute("DELETE FROM events WHERE seq=2")
+                        db.execute("UPDATE enrollment SET n=1 WHERE id=1")
+                with sqlite3.connect(path) as db:
+                    before = db.execute("SELECT * FROM events ORDER BY seq").fetchall()
+                    meta = db.execute("SELECT * FROM enrollment").fetchall()
+                for action in (lambda: store(path).inspect_fixture(),
+                               lambda: store(path).execute_fixture("fill", fill),
+                               lambda: store(path).execute_fixture("new", buy("new"))):
+                    with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_"):
+                        action()
+                with sqlite3.connect(path) as db:
+                    self.assertEqual(db.execute("SELECT * FROM events ORDER BY seq").fetchall(), before)
+                    self.assertEqual(db.execute("SELECT * FROM enrollment").fetchall(), meta)
+
+    def test_v1_enrollment_rejected_without_implicit_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "venue.db"
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE enrollment (id INTEGER PRIMARY KEY, config TEXT, n INTEGER)")
+                old_config = json.dumps(["alphora-local-replay-v1", "fixture-account",
+                                         "generation-1", 4, "100000.00", "1.00", "0"],
+                                        separators=(",", ":"))
+                db.execute("INSERT INTO enrollment VALUES (1, ?, 0)", (old_config,))
+            with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+                store(path).inspect_fixture()
+            with self.assertRaises(FileExistsError):
+                store(path).enroll_new()
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT * FROM enrollment").fetchall(),
+                                 [(1, old_config, 0)])
