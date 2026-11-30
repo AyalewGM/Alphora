@@ -305,6 +305,28 @@ class ManagerTests(unittest.TestCase):
             mgr.execute_entry(plan, self.account(), recon=self.recon(at(1)),
                               now=at(1), reconciled=True)
 
+    def test_dispatch_refusal_witness_precedes_release_and_survives_interruption(self):
+        from unittest.mock import patch
+        refusal = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=refusal), \
+                patch.object(self.book, "cancel_remaining",
+                             side_effect=RuntimeError("interrupted release")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted release"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        rejected = self.ledger.get(KEY)
+        self.assertEqual(rejected.status, "REJECTED")
+        self.assertEqual(self.ledger.dispatch_refusal_receipt(KEY), rejected)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertEqual(self.ledger.dispatch_refusal_receipt(KEY), rejected)
+        # Asserted local refusal is not yet authoritative recovery evidence.
+        self.mgr.sync(now=at(1))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.venue.open_orders(), ())
+
     def _created_for_local_rejection(self):
         plan = self.entry()
         self.book.reserve_buy(KEY, self.account(), plan.proposal,
