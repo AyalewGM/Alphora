@@ -1,0 +1,108 @@
+"""Completion candidate format tests; no financial receipt validation."""
+from dataclasses import replace
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from alphora.session_authority import OfflineIntentAuthority
+from alphora.session_completion_record import CompletionRecordCandidate
+from alphora.session_writer_fence import SessionWriterFence
+
+
+class CompletionRecordCandidateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.journal = sqlite3.connect(root / "journal.db")
+        self.authority = sqlite3.connect(root / "authority.db")
+        for db in (self.journal, self.authority):
+            self.addCleanup(db.close)
+            db.execute("PRAGMA synchronous=FULL")
+        self.fence = SessionWriterFence(
+            self.journal, session_id="2026-11-30", genesis_receipt="a"*64)
+        self.fence.bootstrap()
+        genesis = self.fence.candidate_anchor()
+        self.store = OfflineIntentAuthority(self.authority)
+        initial = self.store.enroll(genesis, self.journal)
+        witness, claim = self.store.reserve_claim(
+            initial, genesis, self.journal, work_id="b"*64,
+            command_receipt="c"*64)
+        self.store.reconcile_local(witness, self.journal)
+        draining = self.store.propose_draining(witness)
+        self.store.begin_draining(witness, draining)
+        evidence = "d"*64  # fixture, deliberately not trusted evidence
+        after = self.fence.propose_anchored_append(
+            claim.successor, action="COMPLETE", work_id=claim.work_id,
+            receipt=evidence)
+        self.record = CompletionRecordCandidate(
+            "e"*64, 1, 3, draining, claim, after, evidence)
+
+    def test_exact_roundtrip_and_no_authority_or_journal_mutation(self):
+        before = self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone()
+        anchor = self.fence.candidate_anchor()
+        encoded = self.record.canonical_bytes()
+        replay = CompletionRecordCandidate.from_canonical_bytes(encoded)
+        self.assertEqual(replay, self.record)
+        self.assertEqual(replay.comparison_digest(),
+                         self.record.comparison_digest())
+        self.assertEqual(self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone(), before)
+        self.assertEqual(self.fence.candidate_anchor(), anchor)
+        self.assertEqual(self.fence.snapshot().pending, ("b"*64,))
+        with self.assertRaisesRegex(ValueError, "AUTHORITY_DRAINING"):
+            self.store.reserve_claim(
+                replay.previous_witness, anchor, self.journal,
+                work_id="f"*64, command_receipt="c"*64)
+
+    def test_comparison_binds_every_identity_and_evidence_field(self):
+        record = self.record
+        candidates = [
+            replace(record, account_digest="f"*64),
+            replace(record, generation=2),
+            replace(record, authority_sequence=4),
+            replace(record, previous_witness="f"*64),
+            replace(record, claim=replace(record.claim, work_id="f"*64)),
+            replace(record, claim=replace(record.claim, receipt="f"*64)),
+            replace(record, claim=replace(record.claim, predecessor=replace(
+                record.claim.predecessor, history_digest="f"*64))),
+            replace(record, claim=replace(record.claim, successor=replace(
+                record.claim.successor, history_digest="f"*64))),
+            replace(record, completed_anchor=replace(
+                record.completed_anchor, history_digest="f"*64)),
+            replace(record, settlement_evidence_digest="f"*64),
+        ]
+        digests = {item.comparison_digest() for item in [record, *candidates]}
+        self.assertEqual(len(digests), 11)
+        # A well-formed changed digest is NOT proof that the change is valid.
+
+    def test_malformed_and_noncanonical_candidates_rejected(self):
+        record = self.record
+        for bad in (
+            replace(record, generation=True),
+            replace(record, authority_sequence=0),
+            replace(record, account_digest="not a digest"),
+            replace(record, previous_witness=None),
+            replace(record, settlement_evidence_digest="D"*64),
+            replace(record, claim=replace(record.claim, action="COMPLETE")),
+            replace(record, completed_anchor=record.claim.successor),
+            replace(record, completed_anchor=replace(
+                record.completed_anchor, session_id="2026-12-01")),
+            replace(record, completed_anchor=replace(
+                record.completed_anchor, genesis_receipt="f"*64)),
+            replace(record, completed_anchor=replace(
+                record.completed_anchor,
+                history_digest=record.claim.predecessor.history_digest)),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bad.canonical_bytes()
+        raw = record.canonical_bytes()
+        wrong_domain = json.loads(raw)
+        wrong_domain[0] = "wrong-domain"
+        for invalid in (raw + b" ", raw.decode("ascii"), b"[]",
+                        b"null", b"\\xff", json.dumps(wrong_domain).encode("ascii")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                CompletionRecordCandidate.from_canonical_bytes(invalid)
