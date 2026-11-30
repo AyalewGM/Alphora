@@ -11,8 +11,9 @@ Paper-only: construction rejects any adapter whose mode is not "paper".
 Crash recovery is `sync()`: it is idempotent and resolves positive lost
 acknowledgment evidence. A missing SENT order is ambiguous: dispatch may
 still be in flight or the local venue may have lost its history. Ledger and book fills are recorded in two
-separate databases; a crash between them leaves the ledger ahead, which the
-next idempotent sync heals — divergence beyond that is reconciliation's job.
+separate databases; a crash between them can leave the ledger ahead. Sync
+recovers certain BUY holds and quarantines unsettled SELL receipts; durable
+cross-store settlement recovery is not yet implemented.
 """
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
 from ..risk import PaperAccount, validate_buy
-from .base import BrokerAdapter, DispatchRequest
+from .base import BrokerAdapter, BrokerOrderView, DispatchAck, DispatchRequest
 
 MAX_RECON_AGE_SECONDS = 120
 
@@ -97,6 +98,9 @@ class PaperOrderManager:
         if (recon.status == "FATAL" or
                 any(d.kind == "LOST_ACK" for d in recon.diffs)):
             raise ValueError("STALE_OR_UNCLEAN_RECONCILIATION")
+        # A cached CLEAN receipt cannot authorize new orders after a
+        # SELL fill was journaled but not fully booked.
+        self._require_sell_receipts()
         # Certificates are snapshots. A persisted SENT is unresolved even
         # when the supplied certificate predates it. Block before reserving
         # or journaling, including on same-intent retry after restart.
@@ -276,9 +280,37 @@ class PaperOrderManager:
             DispatchRequest(view.symbol, view.side, view.qty,
                             view.limit_price),
             client_order_id=view.client_order_id)
+        # A foreign or malformed synchronous receipt is not evidence of
+        # either acceptance or rejection. Keep the durable SENT claim/hold.
+        if (not isinstance(ack, DispatchAck)
+                or ack.client_order_id != view.client_order_id
+                or type(ack.accepted) is not bool
+                or (ack.accepted and (not isinstance(ack.broker_order_id, str)
+                                      or not ack.broker_order_id))
+                or (not ack.accepted and ack.broker_order_id is not None)):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("VENUE_ACK_IDENTITY_DIVERGENCE")
+        if ack.accepted:
+            self._require_venue_order_identity(
+                view, self._adapter.order_by_client(view.client_order_id),
+                expected_broker_id=ack.broker_order_id,
+                reason="VENUE_ACK_IDENTITY_DIVERGENCE")
         if not ack.accepted:
-            self._ledger.mark_rejected(view.client_order_id,
-                                       ack.reason or "VENUE_REJECTED", now=now)
+            # Only the current local venue's explicit pre-admission refusal
+            # is eligible for release. A missing lookup alone is never proof
+            # of rejection; conflicts or unknown reasons are ambiguous.
+            expected_reason = ("INSUFFICIENT_CASH" if view.side == "BUY"
+                               else "INSUFFICIENT_SHARES")
+            try:
+                existing = self._adapter.order_by_client(view.client_order_id)
+            except Exception as exc:
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE") from exc
+            if ack.reason != expected_reason or existing is not None:
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE")
+            self._ledger.mark_dispatch_refused(view.client_order_id,
+                                               ack.reason, now=now)
             self._release_reservation(view)
             return self._ledger.get(view.client_order_id)
         return self._ledger.mark_acked(view.client_order_id,
@@ -387,6 +419,7 @@ class PaperOrderManager:
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         actions = []
+        self._require_sell_receipts()
         self._recover_terminal_buy_fills()
         self._recover_local_rejection_holds()
         self._recover_local_cancellation_holds()
@@ -407,7 +440,23 @@ class PaperOrderManager:
                 else:
                     raise RuntimeError("VENUE_ORDER_MISSING")
                 continue
+            # Validate immutable identity before binding a lost ACK or
+            # accepting a zero-fill working response. Terminal BUYs retain
+            # their existing explicit error contract.
+            if not isinstance(venue, BrokerOrderView):
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_ORDER_IDENTITY_DIVERGENCE")
+            reason = ("VENUE_TERMINAL_HOLD_DIVERGENCE"
+                      if view.side == "BUY" and venue.status in
+                      ("CANCELLED", "REJECTED", "EXPIRED") and venue.filled == 0
+                      else "VENUE_ORDER_IDENTITY_DIVERGENCE")
+            self._require_venue_order_identity(
+                view, venue, expected_broker_id=view.broker_order_id,
+                reason=reason)
             if view.status == "SENT":
+                self._require_venue_order_identity(
+                    view, self._adapter.order_status(venue.broker_order_id),
+                    expected_broker_id=venue.broker_order_id, reason=reason)
                 view = self._ledger.mark_acked(view.client_order_id,
                                                venue.broker_order_id, now=now)
                 actions.append(f"ACKED:{view.client_order_id}")
@@ -420,7 +469,25 @@ class PaperOrderManager:
                 # The terminal release guard revalidates zero fills after commit.
                 fills = ()
             else:
-                fills = self._adapter.fills(venue.broker_order_id)
+                fills = tuple(self._adapter.fills(venue.broker_order_id))
+                self._require_fill_batch_identity(view, fills)
+                try:
+                    self._ledger.preflight_fill_batch(view.client_order_id, fills)
+                except ValueError as exc:
+                    self._book.finish_reconciliation(None, fatal=True)
+                    raise RuntimeError("VENUE_FILL_LEDGER_DIVERGENCE") from exc
+                try:
+                    if view.side == "BUY":
+                        self._book.preflight_buy_fill_batch(
+                            view.client_order_id, fills,
+                            expected_order=(view.symbol, view.qty,
+                                            view.limit_price, view.stop_price))
+                    else:
+                        self._book.preflight_sell_fill_batch(
+                            fills, allow_halted=True)
+                except ValueError as exc:
+                    self._book.finish_reconciliation(None, fatal=True)
+                    raise RuntimeError("VENUE_FILL_BOOK_DIVERGENCE") from exc
             for fill in fills:
                 self._record_fill(view, fill, now)
                 view = self._ledger.get(view.client_order_id)
@@ -560,6 +627,30 @@ class PaperOrderManager:
             self._book.finish_reconciliation(None, fatal=True)
             raise
 
+    def _require_sell_receipts(self):
+        """Quarantine SELL ledger/book divergence, including working orders.
+
+        This is containment, not automatic SELL recovery. Without a durable
+        settlement sequence, replay may change basis retirement chronology.
+        Partial fills also affect available shares: a cached CLEAN certificate
+        cannot establish that those shares have been retired from the book.
+        This scan is not a shared transaction or dispatch fence.
+        """
+        try:
+            for view in self._ledger.orders():
+                if view.side != "SELL":
+                    continue
+                receipts = self._ledger.fills(view.client_order_id)
+                if (sum(fill.qty for fill in receipts) != view.filled
+                        or (receipts and not self._book.has_exact_sell_receipts(
+                            view.symbol, receipts))):
+                    if view.status in ("FILLED", "CANCELLED", "REJECTED", "EXPIRED"):
+                        raise RuntimeError("TERMINAL_SELL_BOOK_DIVERGENCE")
+                    raise RuntimeError("OPEN_SELL_BOOK_DIVERGENCE")
+        except (ValueError, RuntimeError):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
+
     def _recover_terminal_buy_fills(self):
         """Replay only ledger-terminal BUYs with outstanding book holds.
 
@@ -619,6 +710,44 @@ class PaperOrderManager:
                         # reconciliation guard so subsequent dispatch is denied.
                         self._book.finish_reconciliation(None, fatal=True)
                     raise
+
+    def _require_venue_order_identity(self, view, venue, *,
+                                      expected_broker_id, reason):
+        """Check immutable asserted venue terms before ACK/settlement writes.
+
+        The local adapter is not an authenticated or durable venue. Matching
+        observations do not establish a cross-store lock or fill completeness.
+        """
+        if (not isinstance(venue, BrokerOrderView)
+                or not isinstance(venue.broker_order_id, str)
+                or not venue.broker_order_id
+                or (expected_broker_id is not None
+                    and venue.broker_order_id != expected_broker_id)
+                or venue.client_order_id != view.client_order_id
+                or venue.symbol != view.symbol or venue.side != view.side
+                or type(venue.qty) is not int or venue.qty != view.qty
+                or not _money(venue.limit_price)
+                or venue.limit_price != view.limit_price):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError(reason)
+
+    def _require_fill_batch_identity(self, view, fills):
+        """Reject foreign or repeated receipts before applying any batch fill.
+
+        This is an identity preflight, not proof of venue authenticity,
+        cross-store atomicity, or completeness of a fill history.
+        """
+        seen = set()
+        for fill in fills:
+            if (not isinstance(fill.fill_id, str) or not fill.fill_id
+                    or fill.fill_id in seen
+                    or view.broker_order_id is None
+                    or fill.broker_order_id != view.broker_order_id
+                    or fill.client_order_id != view.client_order_id
+                    or fill.symbol != view.symbol or fill.side != view.side):
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_FILL_IDENTITY_DIVERGENCE")
+            seen.add(fill.fill_id)
 
     def _record_fill(self, view, fill, now):
         """Record a venue fill in ledger then book; both dedupe by fill id."""

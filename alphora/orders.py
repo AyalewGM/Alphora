@@ -520,6 +520,52 @@ class OrderLedger:
                 detail={"broker_order_id": broker_order_id},
                 broker_order_id=broker_order_id, set_broker=True)
 
+    def preflight_fill_batch(self, client_order_id, fills):
+        """Read-only ledger validation of a batch before any individual write.
+
+        Uses one consistent ledger snapshot, including global persisted fill
+        IDs. Does not lock later writes or validate the separate cash book or
+        authenticity/completeness of venue history.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            remaining = view.qty - view.filled
+            seen = set()
+            for fill in fills:
+                if (not isinstance(fill.fill_id, str)
+                        or not _ID.fullmatch(fill.fill_id)
+                        or fill.fill_id in seen
+                        or fill.client_order_id != client_order_id
+                        or not _shares(fill.qty) or not _money(fill.price)
+                        or not _money(fill.fee, positive=False)
+                        or not _aware(fill.occurred_at)):
+                    raise ValueError("INVALID_FILL")
+                seen.add(fill.fill_id)
+                existing = self._db.execute(
+                    "SELECT client_order_id,qty,price,fee,occurred_at "
+                    "FROM order_fills WHERE fill_id=?", (fill.fill_id,)).fetchone()
+                if existing is not None:
+                    if (existing[0] != client_order_id or existing[1] != fill.qty
+                            or _decimal(existing[2]) != fill.price
+                            or _decimal(existing[3]) != fill.fee
+                            or _parse_dt(existing[4])
+                                != fill.occurred_at.astimezone(timezone.utc)):
+                        raise ValueError("CONFLICTING_FILL_ID")
+                    continue  # exact durable replay is not new exposure
+                if view.status not in _FILLABLE:
+                    raise ValueError("INVALID_TRANSITION")
+                if (fill.qty > remaining
+                        or (view.side == "BUY" and fill.price > view.limit_price)
+                        or (view.side == "SELL" and fill.price < view.limit_price)):
+                    raise ValueError("FILL_EXCEEDS_LIMITS")
+                remaining -= fill.qty
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
     def record_fill(self, client_order_id, fill_id, qty, price, *,
                     fee=D(0), occurred_at, now):
         """Record a caller-asserted fill; price must respect the side's limit."""
@@ -637,6 +683,29 @@ class OrderLedger:
                                     detail=detail,
                                     terminal_reason=reason, set_reason=True)
 
+    def mark_dispatch_refused(self, client_order_id, reason, *, now):
+        """Persist a caller-asserted local pre-admission refusal with its terminal state.
+
+        This is not authenticated venue history or a release authorization.
+        Recovery must separately establish the shared writer/settlement fence.
+        """
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        with self._write():
+            self._verify()
+            view = self._order_row(client_order_id)
+            expected = ("INSUFFICIENT_CASH" if view.side == "BUY"
+                        else "INSUFFICIENT_SHARES")
+            if type(reason) is not str or reason != expected:
+                raise ValueError("INVALID_DISPATCH_REFUSAL")
+            if (view.status != "SENT" or view.broker_order_id is not None
+                    or view.filled != 0 or now < view.updated_at):
+                raise ValueError("DISPATCH_REFUSAL_STATE_CHANGED")
+            return self._transition(
+                view, "REJECTED", now, kind="REJECTED",
+                detail={"reason": reason, "local_dispatch_refusal": True},
+                terminal_reason=reason, set_reason=True)
+
     def mark_expired(self, client_order_id, *, now):
         """Terminal session expiry for orders that reached the venue."""
         if not _aware(now):
@@ -686,6 +755,50 @@ class OrderLedger:
                         or events[0]["occurred_at"] != _iso(view.created_at)
                         or events[1]["occurred_at"] != _iso(view.updated_at)):
                     raise LedgerIntegrityError("LOCAL_REJECTION_DIVERGENCE")
+                receipt = view
+            self._db.execute("COMMIT")
+            return receipt
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def dispatch_refusal_receipt(self, client_order_id):
+        """Read a distinct asserted refusal; never infer it from absence.
+
+        Legacy/unmarked SENT rejections and local CREATED vetoes do not
+        qualify. This receipt alone must not authorize recovery or release.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            events = [json.loads(row[0]) for row in self._db.execute(
+                "SELECT canonical FROM order_events WHERE client_order_id=? "
+                "ORDER BY sequence", (client_order_id,))]
+            receipt = None
+            if (view.status == "REJECTED" and view.filled == 0
+                    and view.broker_order_id is None and len(events) == 3
+                    and [event["kind"] for event in events]
+                        == ["CREATED", "SENT", "REJECTED"]
+                    and events[2]["detail"].get("local_dispatch_refusal") is True):
+                expected = ("INSUFFICIENT_CASH" if view.side == "BUY"
+                            else "INSUFFICIENT_SHARES")
+                created = {
+                    "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                    "limit_price": str(view.limit_price),
+                    "stop_price": str(view.stop_price) if view.stop_price is not None else None,
+                    "time_in_force": view.time_in_force,
+                }
+                if (events[0]["detail"] != created
+                        or events[1]["detail"] != {}
+                        or events[2]["detail"] != {
+                            "reason": expected, "local_dispatch_refusal": True}
+                        or view.terminal_reason != expected
+                        or events[0]["occurred_at"] != _iso(view.created_at)
+                        or events[2]["occurred_at"] != _iso(view.updated_at)
+                        or not view.created_at <= _parse_dt(events[1]["occurred_at"])
+                            <= view.updated_at):
+                    raise LedgerIntegrityError("DISPATCH_REFUSAL_DIVERGENCE")
                 receipt = view
             self._db.execute("COMMIT")
             return receipt
