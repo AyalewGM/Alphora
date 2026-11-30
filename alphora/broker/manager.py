@@ -309,8 +309,8 @@ class PaperOrderManager:
             if ack.reason != expected_reason or existing is not None:
                 self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE")
-            self._ledger.mark_rejected(view.client_order_id,
-                                       ack.reason or "VENUE_REJECTED", now=now)
+            self._ledger.mark_dispatch_refused(view.client_order_id,
+                                               ack.reason, now=now)
             self._release_reservation(view)
             return self._ledger.get(view.client_order_id)
         return self._ledger.mark_acked(view.client_order_id,

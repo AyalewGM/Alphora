@@ -41,6 +41,41 @@ class OrderLedgerTests(unittest.TestCase):
         args.update(kw)
         return self.ledger.create(oid or self.oid, **args)
 
+    def test_distinct_dispatch_refusal_receipt_survives_reopen(self):
+        self.create()
+        self.ledger.mark_sent(self.oid, now=at(1))
+        self.assertIsNone(self.ledger.dispatch_refusal_receipt(self.oid))
+        rejected = self.ledger.mark_dispatch_refused(
+            self.oid, "INSUFFICIENT_CASH", now=at(2))
+        self.reopen()
+        self.assertEqual(self.ledger.dispatch_refusal_receipt(self.oid), rejected)
+        self.assertIsNone(self.ledger.local_rejection_receipt(self.oid))
+        self.assertEqual(self.ledger.fills(self.oid), ())
+
+    def test_unmarked_rejection_is_not_a_dispatch_refusal(self):
+        self.create()
+        self.ledger.mark_sent(self.oid, now=at(1))
+        self.ledger.mark_rejected(self.oid, "INSUFFICIENT_CASH", now=at(2))
+        self.reopen()
+        self.assertIsNone(self.ledger.dispatch_refusal_receipt(self.oid))
+        with self.assertRaisesRegex(ValueError, "STATE_CHANGED"):
+            self.ledger.mark_dispatch_refused(
+                self.oid, "INSUFFICIENT_CASH", now=at(3))
+
+    def test_dispatch_refusal_requires_sent_and_side_specific_reason(self):
+        self.create()
+        with self.assertRaisesRegex(ValueError, "STATE_CHANGED"):
+            self.ledger.mark_dispatch_refused(
+                self.oid, "INSUFFICIENT_CASH", now=at(1))
+        self.ledger.mark_sent(self.oid, now=at(2))
+        for reason in ("INSUFFICIENT_SHARES", "CLIENT_ORDER_ID_CONFLICT"):
+            with self.assertRaisesRegex(ValueError, "INVALID_DISPATCH_REFUSAL"):
+                self.ledger.mark_dispatch_refused(self.oid, reason, now=at(3))
+        with self.assertRaisesRegex(ValueError, "STATE_CHANGED"):
+            self.ledger.mark_dispatch_refused(
+                self.oid, "INSUFFICIENT_CASH", now=at(1))
+        self.assertEqual(self.ledger.get(self.oid).status, "SENT")
+
     def test_requires_durable_path_and_valid_session(self):
         for bad in ("", "  ", ":memory:", "file::memory:?cache=shared"):
             with self.subTest(path=bad):
