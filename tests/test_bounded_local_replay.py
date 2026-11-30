@@ -1,6 +1,7 @@
 """Synthetic-only verification of bounded local replay, not OMS authorization."""
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal as D
+from decimal import (Decimal as D, Inexact, Rounded, ROUND_UP,
+                     getcontext, localcontext)
 import json
 from pathlib import Path
 import sqlite3
@@ -143,3 +144,39 @@ class BoundedLocalReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "INVALID_REPLAY_DECIMAL"):
                 s.execute_fixture("bad", cmd("dispatch", "x", "SPY", "BUY", 1, "1e999"))
             self.assertTrue(s.execute_fixture("good", buy("good"))["accepted"])
+
+    def test_decimal_context_is_pinned_on_write_and_reopen(self):
+        # The subcent mark must round half-even independently of the
+        # caller's precision, exponent limits, rounding mode and traps.
+        for hostile_first in (False, True):
+            with self.subTest(hostile_first=hostile_first), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "venue.db"
+                fill = cmd("advance", {"SPY": "99.995"}, "2026-11-30T15:00:00+00:00")
+                for first in (True, False):
+                    with localcontext() as ctx:
+                        hostile = hostile_first if first else not hostile_first
+                        if hostile:
+                            ctx.prec = 3
+                            ctx.rounding = ROUND_UP
+                            ctx.Emin, ctx.Emax = -3, 3
+                            ctx.traps[Inexact] = ctx.traps[Rounded] = True
+                        before = str(getcontext())
+                        s = store(path)
+                        if first:
+                            s.enroll_new()
+                            ack = s.execute_fixture("buy", buy("client"))
+                            receipt = s.execute_fixture("fill", fill)
+                        else:
+                            self.assertEqual(s.execute_fixture("buy", buy("client")), ack)
+                            self.assertEqual(s.execute_fixture("fill", fill), receipt)
+                        v = s.inspect_fixture()
+                        self.assertEqual(str(getcontext()), before)
+                    # Detached read models are inspected outside the hostile
+                    # context; this test covers persistent replay, not all
+                    # public methods of the detached simulator.
+                    self.assertEqual(len(receipt), 1)
+                    self.assertEqual(v.positions()[0].qty, 50)
+                    self.assertEqual(v.fills(ack["broker_order_id"])[0].price, D("100.00"))
+                    snap = v.account_snapshot()
+                    self.assertEqual((snap.cash, snap.reserved_cash, snap.equity),
+                                     (D("94999"), D("0"), D("99999")))
