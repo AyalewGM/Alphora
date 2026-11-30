@@ -348,3 +348,83 @@ raise AssertionError("commit cut not reached")
         self.assertEqual(recovered_intent, intent)
         self.assertNotEqual(recovered, proposed)
         self.assertEqual(self.fence.candidate_anchor(), self.genesis)
+
+
+    def test_coordinated_restore_requires_independently_retained_witness(self):
+        # Restore actual consistent SQLite backup pairs, not merely a changed
+        # payload. The retained current witness stays outside both files.
+        # This is a limitation demonstration, not an authenticated authority.
+        for mode in ("delete", "wal"):
+            with self.subTest(mode=mode):
+                journal = self.connect(mode + "-live-journal.db")
+                authority = self.connect(mode + "-live-authority.db")
+                restored_journal = self.connect(mode + "-old-journal.db")
+                restored_authority = self.connect(mode + "-old-authority.db")
+                for db in (journal, authority, restored_journal,
+                           restored_authority):
+                    self.assertEqual(db.execute(
+                        f"PRAGMA journal_mode={mode}").fetchone()[0], mode)
+                fence = SessionWriterFence(
+                    journal, session_id="2026-11-30", genesis_receipt="a"*64)
+                fence.bootstrap()
+                genesis = fence.candidate_anchor()
+                store = OfflineIntentAuthority(authority)
+                initial = store.enroll(genesis, journal)
+                # Quiescent, internally consistent pre-admission backups.
+                journal.backup(restored_journal)
+                authority.backup(restored_authority)
+                pending, intent = store.reserve_claim(
+                    initial, genesis, journal, work_id="b"*64,
+                    command_receipt="c"*64)
+                store.reconcile_local(pending, journal)
+                retained = store.propose_draining(pending)
+                store.begin_draining(pending, retained)
+                live_payload = authority.execute(
+                    "SELECT payload FROM session_authority").fetchone()
+                old_payload = restored_authority.execute(
+                    "SELECT payload FROM session_authority").fetchone()
+                self.assertNotEqual(live_payload, old_payload)
+
+                # Reopen both restored files; each is internally valid.
+                restored_journal = self.connect(mode + "-old-journal.db")
+                restored_authority = self.connect(mode + "-old-authority.db")
+                old_fence = SessionWriterFence(
+                    restored_journal, session_id="2026-11-30",
+                    genesis_receipt="a"*64)
+                old_store = OfflineIntentAuthority(restored_authority)
+                self.assertEqual(old_fence.candidate_anchor(), genesis)
+                for witness in (None, retained):
+                    with self.assertRaisesRegex(ValueError, "WITNESS_MISMATCH"):
+                        old_store.reserve_claim(
+                            witness, genesis, restored_journal,
+                            work_id="d"*64, command_receipt="e"*64)
+                    with self.assertRaisesRegex(ValueError, "WITNESS_MISMATCH"):
+                        old_store.reconcile_local(witness, restored_journal)
+                    with self.assertRaisesRegex(ValueError, "WITNESS_MISMATCH"):
+                        old_store.begin_draining(witness, retained)
+                with self.assertRaisesRegex(ValueError, "OPERATION_NOT_FOUND"):
+                    old_store.recover_published_claim(genesis, intent)
+                self.assertEqual(restored_authority.execute(
+                    "SELECT payload FROM session_authority").fetchone(),
+                    old_payload)
+                self.assertEqual(old_fence.candidate_anchor(), genesis)
+
+                # Negative control on the discarded offline copy only:
+                # an obsolete witness and consistent old pair are sufficient
+                # for local CAS. Therefore local lookup/validation cannot
+                # supply a trusted current witness or authorize any effect.
+                stale_witness, competing = old_store.reserve_claim(
+                    initial, genesis, restored_journal, work_id="d"*64,
+                    command_receipt="e"*64)
+                self.assertNotEqual(stale_witness, retained)
+                self.assertNotEqual(competing, intent)
+                self.assertEqual(old_fence.candidate_anchor(), genesis)
+                self.assertEqual(authority.execute(
+                    "SELECT payload FROM session_authority").fetchone(),
+                    live_payload)
+                self.assertEqual(fence.candidate_anchor(), intent.successor)
+                self.assertEqual(fence.snapshot().pending, ("b"*64,))
+                with self.assertRaisesRegex(ValueError, "DRAINING"):
+                    store.reserve_claim(
+                        retained, genesis, journal, work_id="d"*64,
+                        command_receipt="e"*64)
