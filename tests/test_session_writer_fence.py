@@ -182,3 +182,73 @@ class SessionWriterFenceTests(unittest.TestCase):
                     admitted = fence.claim(WORK, COMMAND, expected_revision=1)
                 with closing(sqlite3.connect(path, isolation_level=None)) as reader:
                     self.assertEqual(self.fence(reader).snapshot(), admitted)
+
+    def test_drifted_trigger_cannot_silently_admit_or_mutate_work(self):
+        for action, trigger_sql in (
+            ("ignore", "BEFORE INSERT ON session_writer_events "
+             "WHEN NEW.action='CLAIM' BEGIN SELECT RAISE(IGNORE); END"),
+            ("mutate", "AFTER INSERT ON session_writer_events "
+             "WHEN NEW.action='CLAIM' BEGIN UPDATE session_writer_events "
+             "SET receipt='" + OTHER + "' WHERE sequence=NEW.sequence; END"),
+        ):
+            with self.subTest(action=action):
+                path = self.path.with_name(action + ".db")
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    fence = self.fence(db)
+                    initial = fence.bootstrap()
+                    db.execute("CREATE TRIGGER drift " + trigger_sql)
+                    with self.assertRaisesRegex(ValueError, "SESSION_FENCE_"):
+                        fence.claim(WORK, COMMAND, expected_revision=1)
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(db.execute(
+                        "SELECT COUNT(*) FROM session_writer_events"
+                    ).fetchone(), (1,))
+                    db.execute("DROP TRIGGER drift")
+                    self.assertEqual(fence.snapshot(), initial)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    self.assertEqual(self.fence(db).snapshot(), initial)
+
+    def test_unsafe_durability_or_temp_shadow_rejected(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            initial = fence.bootstrap()
+            db.execute("PRAGMA synchronous=OFF")
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_"):
+                fence.claim(WORK, COMMAND, expected_revision=1)
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA journal_mode=MEMORY")
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_"):
+                fence.claim(WORK, COMMAND, expected_revision=1)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TEMP TABLE session_writer_events AS "
+                       "SELECT * FROM main.session_writer_events")
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_"):
+                fence.claim(WORK, COMMAND, expected_revision=1)
+            db.execute("DROP TABLE temp.session_writer_events")
+            self.assertEqual(fence.snapshot(), initial)
+            self.assertFalse(db.in_transaction)
+        with closing(self.connection()) as db:
+            self.assertEqual(self.fence(db).snapshot(), initial)
+
+    def test_append_postcondition_even_without_schema_drift(self):
+        class SuppressInsert(sqlite3.Connection):
+            suppress = False
+
+            def execute(self, sql, parameters=()):
+                if self.suppress and sql.startswith(
+                    "INSERT INTO session_writer_events VALUES(?,"
+                ):
+                    # Simulate a successful SQL statement with no journal effect.
+                    return super().execute("SELECT 1 WHERE 0")
+                return super().execute(sql, parameters)
+
+        with closing(sqlite3.connect(self.path, isolation_level=None,
+                                     factory=SuppressInsert)) as db:
+            fence = self.fence(db)
+            initial = fence.bootstrap()
+            db.suppress = True
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_"):
+                fence.claim(WORK, COMMAND, expected_revision=1)
+            db.suppress = False
+            self.assertEqual(fence.snapshot(), initial)
+            self.assertFalse(db.in_transaction)
