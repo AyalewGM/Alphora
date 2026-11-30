@@ -1,11 +1,12 @@
 """Synthetic isolated P0 #42 journal tests; no runtime dispatch."""
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 
-from alphora.session_writer_fence import SessionWriterFence
+from alphora.session_writer_fence import JournalAnchor, SessionWriterFence
 
 SESSION = "2026-11-27"
 GENESIS = "a" * 64
@@ -251,4 +252,60 @@ class SessionWriterFenceTests(unittest.TestCase):
                 fence.claim(WORK, COMMAND, expected_revision=1)
             db.suppress = False
             self.assertEqual(fence.snapshot(), initial)
+            self.assertFalse(db.in_transaction)
+
+
+    def test_external_anchor_detects_valid_history_truncation_and_rewrite(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            fence.bootstrap()
+            fence.claim(WORK, COMMAND, expected_revision=1)
+            completed = fence.complete(WORK, SETTLEMENT)
+            frozen = fence.freeze(TRANSITION, expected_revision=completed.revision)
+            expected = fence.candidate_anchor()
+            self.assertEqual(fence.verify_anchored_snapshot(expected), frozen)
+            self.assertEqual(expected.revision, 4)
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            self.assertEqual(fence.candidate_anchor(), expected)
+            self.assertEqual(fence.verify_anchored_snapshot(expected), frozen)
+            # A changed completion receipt preserves derived state and revision.
+            db.execute("UPDATE session_writer_events SET receipt=? WHERE sequence=3",
+                       (OTHER,))
+            self.assertEqual(fence.snapshot(), frozen)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ANCHOR_MISMATCH"):
+                fence.verify_anchored_snapshot(expected)
+            self.assertFalse(db.in_transaction)
+            db.execute("UPDATE session_writer_events SET receipt=? WHERE sequence=3",
+                       (SETTLEMENT,))
+            self.assertEqual(fence.verify_anchored_snapshot(expected), frozen)
+            # A valid earlier prefix removes a durable freeze. It must not
+            # compare equal to the independently retained latest anchor.
+            db.execute("DELETE FROM session_writer_events WHERE sequence=4")
+            self.assertEqual(fence.snapshot(), completed)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ANCHOR_MISMATCH"):
+                fence.verify_anchored_snapshot(expected)
+            self.assertEqual(fence.snapshot(), completed)
+
+    def test_external_anchor_validation_and_stale_revision(self):
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            initial = fence.bootstrap()
+            old = fence.candidate_anchor()
+            self.assertIsInstance(old, JournalAnchor)
+            self.assertEqual(fence.verify_anchored_snapshot(old), initial)
+            for bad in (None, old.history_digest, replace(old, revision=True),
+                        replace(old, revision=0), replace(old, history_digest="bad"),
+                        replace(old, session_id="2026-11-30"),
+                        replace(old, genesis_receipt=OTHER)):
+                with self.subTest(bad=bad):
+                    with self.assertRaisesRegex(ValueError, "SESSION_FENCE_"):
+                        fence.verify_anchored_snapshot(bad)
+                    self.assertEqual(fence.snapshot(), initial)
+            admitted = fence.claim(WORK, COMMAND, expected_revision=1)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ANCHOR_MISMATCH"):
+                fence.verify_anchored_snapshot(old)
+            current = fence.candidate_anchor()
+            self.assertEqual(fence.verify_anchored_snapshot(current), admitted)
+            self.assertNotEqual(current.history_digest, old.history_digest)
             self.assertFalse(db.in_transaction)
