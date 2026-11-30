@@ -949,6 +949,55 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), book)
         self.assertFalse(self.book.reconciliation_guarded())
 
+    def test_exit_fee_shortfall_veto_precedes_durable_intent(self):
+        from unittest.mock import patch
+
+        self.venue = PaperBrokerAdapter(fee_per_order=D("100"))
+        self.mgr = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                     adapter=self.venue)
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True,
+                               fee_budget=D("100"))
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.assertEqual(self.recon(at(2)).status, "CLEAN")
+        self.book.halt()
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("1"),
+                        "b" * 64, "SPY")
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.account_snapshot(), self.venue.positions(),
+                  self.venue.open_orders())
+        with patch.object(self.venue, "dispatch", wraps=self.venue.dispatch) as dispatch:
+            # A zero caller fee budget cannot override the actual $100 fee.
+            with self.assertRaisesRegex(ValueError, "SELL_FEE_HOLD_UNSUPPORTED_BY_BOOK"):
+                self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("99.99"),
+                                      recon=self.recon(at(2)), now=at(2),
+                                      fee_budget=D(0))
+            dispatch.assert_not_called()
+        self.assertIsNone(self.ledger.get(plan.intent_key))
+        self.assertEqual(before, (self.book.snapshot(), self.ledger.orders(),
+                                  self.venue.account_snapshot(), self.venue.positions(),
+                                  self.venue.open_orders()))
+        self.reopen()
+        # Unknown fee capability is not permission to dispatch.
+        with patch.object(self.venue, "require_sell_proceeds_fund_fee", None):
+            with self.assertRaisesRegex(ValueError, "UNVERIFIED_SELL_FEE_FUNDING"):
+                self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("100"),
+                                      recon=self.recon(at(2)), now=at(2))
+        self.assertIsNone(self.ledger.get(plan.intent_key))
+        # Exact zero net proceeds need no cash hold and remain a valid
+        # reduce-only exit while the persistent daily-loss halt is set.
+        view = self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("100"),
+                                     recon=self.recon(at(2)), now=at(2))
+        self.assertEqual(view.status, "ACKED")
+        self.assertEqual(self.recon(at(2)).status, "CLEAN")
+        self.mgr.advance({"SPY": D("100")}, at=at(3))
+        self.assertEqual(self.ledger.get(plan.intent_key).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, before[0].cash)
+        self.assertEqual(self.venue.account_snapshot().cash, before[0].cash)
+        self.assertEqual(self.book.snapshot().positions[0][1], 99)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.recon(at(3)).status, "CLEAN")
+
     def test_sync_preflights_sell_fee_before_any_batch_write(self):
         from unittest.mock import patch
 

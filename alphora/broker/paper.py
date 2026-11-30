@@ -228,6 +228,20 @@ class PaperBrokerAdapter:
         except DecimalException as exc:
             raise ValueError("INEXACT_PAPER_RESERVATION") from exc
 
+    def require_sell_proceeds_fund_fee(self, qty: int, limit_price: D):
+        """Read-only local OMS compatibility gate, not a venue admission.
+
+        The durable book cannot settle negative-net-proceeds SELLs or hold
+        cash for them yet. Use actual simulator fee configuration rather than
+        a caller's optional fee budget. The standalone venue still supports
+        funded shortfalls for isolated accounting research.
+        """
+        if (type(qty) is not int or not 0 < qty <= 1_000_000_000
+                or not _money(limit_price) or limit_price != _cents(limit_price)):
+            raise ValueError("INVALID_DISPATCH")
+        if self._cash_hold("SELL", qty, limit_price) != 0:
+            raise ValueError("SELL_FEE_HOLD_UNSUPPORTED_BY_BOOK")
+
     def dispatch(self, req: DispatchRequest, *,
                  client_order_id: str) -> DispatchAck:
         """Accept an intent to work at the paper venue or reject it.
