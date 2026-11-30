@@ -385,3 +385,84 @@ class SessionWriterFenceTests(unittest.TestCase):
                     expected, action="COMPLETE", work_id=WORK, receipt=SETTLEMENT)
             self.assertEqual(fence.candidate_anchor(), tampered)
             self.assertFalse(db.in_transaction)
+
+
+    def test_pinned_append_and_exact_recovery_across_restart(self):
+        events = (("CLAIM", WORK, COMMAND),
+                  ("COMPLETE", WORK, SETTLEMENT),
+                  ("FREEZE", None, TRANSITION))
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            fence.bootstrap()
+            predecessor = fence.candidate_anchor()
+        for action, work, receipt in events:
+            with self.subTest(action=action):
+                with closing(self.connection()) as db:
+                    fence = self.fence(db)
+                    successor = fence.propose_anchored_append(
+                        predecessor, action=action, work_id=work, receipt=receipt)
+                    self.assertEqual(fence.candidate_anchor(), predecessor)
+                    self.assertEqual(fence.reconcile_anchored_append(
+                        predecessor, successor, action=action, work_id=work,
+                        receipt=receipt), successor)
+                    self.assertFalse(db.in_transaction)
+                with closing(self.connection()) as db:
+                    fence = self.fence(db)
+                    state = fence.verify_anchored_snapshot(successor)
+                    self.assertEqual(fence.reconcile_anchored_append(
+                        predecessor, successor, action=action, work_id=work,
+                        receipt=receipt), successor)
+                    self.assertEqual(fence.snapshot(), state)
+                    for bad_predecessor, bad_receipt in (
+                        (replace(predecessor, history_digest=OTHER), receipt),
+                        (predecessor, OTHER),
+                    ):
+                        with self.assertRaisesRegex(
+                                ValueError, "SESSION_FENCE_TRANSITION_MISMATCH"):
+                            fence.reconcile_anchored_append(
+                                bad_predecessor, successor, action=action,
+                                work_id=work, receipt=bad_receipt)
+                    self.assertEqual(fence.candidate_anchor(), successor)
+                predecessor = successor
+        with closing(self.connection()) as db:
+            fence = self.fence(db)
+            self.assertEqual(fence.snapshot().freeze_receipt, TRANSITION)
+            self.assertEqual(fence.snapshot().revision, 4)
+            self.assertEqual(fence.snapshot().pending, ())
+            self.assertEqual(fence.candidate_anchor(), predecessor)
+
+    def test_pinned_append_rejects_competing_intents_and_wrong_successor(self):
+        with closing(self.connection()) as first, closing(self.connection()) as second:
+            a, b = self.fence(first), self.fence(second)
+            a.bootstrap()
+            predecessor = a.candidate_anchor()
+            winner = a.propose_anchored_append(
+                predecessor, action="CLAIM", work_id=WORK, receipt=COMMAND)
+            loser = b.propose_anchored_append(
+                predecessor, action="CLAIM", work_id=OTHER, receipt=COMMAND)
+            for invalid in (replace(winner, history_digest=OTHER),
+                            replace(winner, revision=True),
+                            replace(winner, session_id="2026-11-30")):
+                with self.assertRaisesRegex(ValueError, "SESSION_FENCE_"):
+                    a.reconcile_anchored_append(
+                        predecessor, invalid, action="CLAIM", work_id=WORK,
+                        receipt=COMMAND)
+                self.assertEqual(a.candidate_anchor(), predecessor)
+            first.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    b.reconcile_anchored_append(
+                        predecessor, loser, action="CLAIM", work_id=OTHER,
+                        receipt=COMMAND)
+            finally:
+                first.execute("ROLLBACK")
+            self.assertEqual(a.reconcile_anchored_append(
+                predecessor, winner, action="CLAIM", work_id=WORK,
+                receipt=COMMAND), winner)
+            with self.assertRaisesRegex(ValueError, "SESSION_FENCE_ANCHOR_MISMATCH"):
+                b.reconcile_anchored_append(
+                    predecessor, loser, action="CLAIM", work_id=OTHER,
+                    receipt=COMMAND)
+            self.assertEqual(b.snapshot().pending, (WORK,))
+            self.assertEqual(b.candidate_anchor(), winner)
+            self.assertFalse(second.in_transaction)
