@@ -1,6 +1,8 @@
 """Offline transcript vectors; not service, authentication or admission tests."""
 from dataclasses import replace
 import sqlite3
+import tempfile
+from pathlib import Path
 import unittest
 
 from alphora.session_authority import PendingIntent
@@ -16,7 +18,9 @@ from alphora.session_writer_fence import SessionWriterFence
 
 class AuthorityExchangeTest(unittest.TestCase):
     def setUp(self):
-        db = sqlite3.connect(":memory:")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = sqlite3.connect(Path(tmp.name) / "journal.db")
         self.addCleanup(db.close)
         fence = SessionWriterFence(db, session_id="2026-11-30",
                                    genesis_receipt="a"*64)
