@@ -8,7 +8,8 @@ restore of the store and its metadata is not detectable here.
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
-from decimal import Decimal as D
+from decimal import (Context, Decimal as D, DivisionByZero, InvalidOperation,
+                     Overflow, ROUND_HALF_EVEN, localcontext)
 import json
 from pathlib import Path
 import re
@@ -53,7 +54,21 @@ def _utc(value):
     return at
 
 
+def _replay_context():
+    # Do not inherit either the caller context or mutable DefaultContext.
+    # Intentional price rounding remains permitted; the venue retains its
+    # stricter exact accounting checks inside this deterministic boundary.
+    return Context(prec=50, rounding=ROUND_HALF_EVEN, Emin=-999999,
+                   Emax=999999, capitals=1, clamp=0, flags=[],
+                   traps=[InvalidOperation, DivisionByZero, Overflow])
+
+
 def _apply(venue, command):
+    with localcontext(_replay_context()):
+        return _apply_pinned(venue, command)
+
+
+def _apply_pinned(venue, command):
     if type(command) is not list or not command:
         raise ValueError("INVALID_REPLAY_COMMAND")
     if command[0] == "dispatch" and len(command) == 6:
@@ -97,9 +112,10 @@ class BoundedLocalReplay:
         self._new_venue()  # validate config even for empty history
 
     def _new_venue(self):
-        return PaperBrokerAdapter(starting_cash=self._cash,
-                                  fee_per_order=self._fee,
-                                  slippage_bps=self._slippage)
+        with localcontext(_replay_context()):
+            return PaperBrokerAdapter(starting_cash=self._cash,
+                                      fee_per_order=self._fee,
+                                      slippage_bps=self._slippage)
 
     @contextmanager
     def _transaction(self):
