@@ -254,6 +254,16 @@ class _FixtureTransaction:
     def now(self):
         return self.store.clock
 
+    def clock_floor(self, scope):
+        row = self.db.execute("SELECT observed FROM clock_floor WHERE scope=?",
+                              (scope,)).fetchone()
+        return None if row is None else row[0]
+
+    def advance_clock_floor(self, scope, expected, observed):
+        return self._effect("clock",
+            "UPDATE clock_floor SET observed=? WHERE scope=? AND observed=?",
+            (observed, scope, expected))
+
     def _effect(self, name, sql, args):
         n = self.db.execute(sql, args).rowcount
         if self.store.fault == "crash_" + name:
@@ -305,6 +315,11 @@ class ProviderPersistenceTest(unittest.TestCase):
                     principal TEXT NOT NULL, account TEXT NOT NULL,
                     generation INTEGER NOT NULL, state BLOB NOT NULL,
                     quarantine INTEGER NOT NULL CHECK(quarantine IN (0,1)));
+                CREATE TABLE clock_floor (
+                    scope TEXT PRIMARY KEY NOT NULL, observed INTEGER NOT NULL);
+                CREATE TRIGGER seed_clock AFTER INSERT ON enrollment BEGIN
+                    INSERT INTO clock_floor VALUES (NEW.scope, 0);
+                END;
                 CREATE TABLE challenge (
                     challenge TEXT NOT NULL, scope TEXT NOT NULL,
                     principal TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -539,9 +554,6 @@ raise AssertionError("fault hook did not terminate child")
         self.assertEqual(self.snapshot(), after)
         request = replace(self.f.request, challenge=c.challenge)
         with self.assertRaises(ValueError):
-            self.commit(request, now=159)
-        self.assertEqual(self.snapshot(), after)
-        with self.assertRaises(ValueError):
             self.commit(replace(request, proposal=replace(
                 request.proposal, operation_id="5" * 64)), now=158)
         self.assertEqual(self.snapshot(), after)
@@ -552,6 +564,49 @@ raise AssertionError("fault hook did not terminate child")
         with self.assertRaises(ValueError):
             self.issue()
         self.assertEqual(self.snapshot(), committed)
+
+    def test_expiry_observation_survives_reopen_and_clock_rollback(self):
+        c = self.issue()
+        request = replace(self.f.request, challenge=c.challenge)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "CHALLENGE_UNAVAILABLE"):
+            self.commit(request, now=159)
+        self.assertEqual(self.snapshot(), before)
+        # Fresh transaction/connection: observed expiry may not be undone.
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT observed FROM clock_floor WHERE scope=?", (self.scope,)
+            ).fetchone(), (159,))
+        for now in (158, 99):
+            with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
+                self.commit(request, now=now)
+            with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
+                self.issue(now=now)
+        with self.assertRaisesRegex(ValueError, "CHALLENGE_UNAVAILABLE"):
+            self.commit(request, now=159)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_clock_floor_missing_conflicting_or_unauthorized_fails_closed(self):
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.commit(now=200, principal="0" * 64)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT observed FROM clock_floor WHERE scope=?", (self.scope,)
+            ).fetchone(), (0,))
+        with self.assertRaises(ValueError):
+            self.commit(fault="zero_clock")
+        self.assertEqual(self.snapshot(), before)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT observed FROM clock_floor WHERE scope=?", (self.scope,)
+            ).fetchone(), (0,))
+            db.execute("DELETE FROM clock_floor WHERE scope=?", (self.scope,))
+        with self.assertRaisesRegex(ValueError, "TIME_INVALID"):
+            self.commit()
+        with self.assertRaisesRegex(ValueError, "TIME_INVALID"):
+            self.issue()
+        self.assertEqual(self.snapshot(), before)
 
     def test_issuance_rejects_scope_quarantine_clock_and_failed_commit(self):
         before = self.snapshot()

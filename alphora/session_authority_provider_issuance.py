@@ -11,7 +11,9 @@ from typing import Protocol
 
 from .session_authority_contract import AuthorityCASProposal, valid_authority_generation
 from .session_authority_provider_plan import ProviderChallenge, ProviderEnrollment, _provider_time
-from .session_authority_provider_store import LockedAuthorityTransaction, _one_row
+from .session_authority_provider_store import (
+    LockedAuthorityTransaction, _observe_provider_time, _one_row,
+)
 from .session_writer_fence import _digest
 
 # Provider policy, in seconds; caller cannot supply an expiry or nonce.
@@ -62,8 +64,7 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
             raise ValueError("AUTHORITY_ISSUANCE_SCOPE_OR_STATE_MISMATCH")
         if tx.operation(enrollment_digest, proposal.operation_id) is not None:
             raise ValueError("AUTHORITY_ISSUANCE_OPERATION_EXISTS")
-        now = tx.now()
-        _provider_time(now)
+        now = _observe_provider_time(tx, enrollment_digest)
         expires = now + _CHALLENGE_TTL
         _provider_time(expires)
         nonce = secrets.token_hex(32)

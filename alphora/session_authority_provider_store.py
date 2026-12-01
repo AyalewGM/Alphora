@@ -13,7 +13,7 @@ from .session_authority_contract import AuthorityStateCandidate
 from .session_authority_exchange import AuthorityExchangeRequest
 from .session_authority_provider_plan import (
     HistoricalOnly, HistoricalOperation, NewTransitionPlan, ProviderChallenge,
-    ProviderEnrollment, plan_cas,
+    ProviderEnrollment, _provider_time, plan_cas,
 )
 
 
@@ -30,6 +30,8 @@ class LockedAuthorityTransaction(Protocol):
     def challenge(self, scope: str, key: str) -> ProviderChallenge | None: ...
     def operation(self, scope: str, key: str) -> HistoricalOperation | None: ...
     def now(self) -> int: ...
+    def clock_floor(self, scope: str) -> int | None: ...
+    def advance_clock_floor(self, scope: str, expected: int, observed: int) -> int: ...
     def replace_state(self, scope: str, expected: AuthorityStateCandidate,
                       successor: AuthorityStateCandidate) -> int: ...
     def consume_challenge(self, scope: str, key: str) -> int: ...
@@ -52,6 +54,23 @@ def _one_row(count):
         raise ValueError("AUTHORITY_PROVIDER_WRITE_CONFLICT")
 
 
+def _observe_provider_time(tx, scope):
+    """Advance the durable scoped high-water mark under the enrollment lock.
+
+    Enrollment provisioning must seed a trusted floor; missing or corrupt
+    records fail closed. A co-restored floor is not rollback protection.
+    """
+    now = tx.now()
+    floor = tx.clock_floor(scope)
+    _provider_time(now)
+    _provider_time(floor)
+    if now < floor:
+        raise ValueError("AUTHORITY_PROVIDER_CLOCK_ROLLBACK")
+    if now > floor:
+        _one_row(tx.advance_clock_floor(scope, floor, now))
+    return now
+
+
 def commit_provider_cas(store: AuthorityTransactionStore, request,
                         *, authenticated_principal_digest):
     """Orchestrate one CAS; return only after the provider confirms commit.
@@ -66,15 +85,37 @@ def commit_provider_cas(store: AuthorityTransactionStore, request,
     request.canonical_bytes()
     scope = request.enrollment_digest
     result = None
+    rejection = None
     with store.transaction() as tx:
         enrollment = tx.enrollment(scope)
         challenge = tx.challenge(scope, request.challenge)
         prior = tx.operation(scope, request.proposal.operation_id)
-        plan = plan_cas(request, enrollment=enrollment,
-                        authenticated_principal_digest=authenticated_principal_digest,
-                        challenge=challenge, prior_operation=prior,
-                        provider_now=tx.now())
-        if type(plan) is HistoricalOnly:
+        # Do not let an unauthenticated or cross-scope request move the clock.
+        if (type(enrollment) is not ProviderEnrollment
+                or enrollment.restore_quarantined is not False
+                or enrollment.authority_id != request.authority_id
+                or enrollment.enrollment_digest != scope
+                or enrollment.principal_digest != request.principal_digest
+                or enrollment.principal_digest != authenticated_principal_digest
+                or enrollment.account_digest != request.proposal.expected.account_digest
+                or enrollment.generation != request.proposal.expected.generation):
+            raise ValueError("AUTHORITY_PROVIDER_SCOPE_MISMATCH")
+        now = _observe_provider_time(tx, scope)
+        # A semantic rejection (including expiry) must not roll back the
+        # observed time. Commit only the floor, then report the rejection.
+        # Storage failures and uncertain commits still propagate and require
+        # provider quarantine/reconciliation; never return an authorization.
+        try:
+            plan = plan_cas(request, enrollment=enrollment,
+                            authenticated_principal_digest=authenticated_principal_digest,
+                            challenge=challenge, prior_operation=prior,
+                            provider_now=now)
+        except ValueError as exc:
+            rejection = exc
+            plan = None
+        if rejection is not None:
+            pass
+        elif type(plan) is HistoricalOnly:
             result = plan
         elif type(plan) is NewTransitionPlan:
             _one_row(tx.replace_state(scope, request.proposal.expected,
@@ -85,6 +126,8 @@ def commit_provider_cas(store: AuthorityTransactionStore, request,
             result = CommittedOnly(plan.record)
         else:
             raise ValueError("AUTHORITY_PROVIDER_UNKNOWN_PLAN")
+    if rejection is not None:
+        raise rejection
     if result is None:
         raise ValueError("AUTHORITY_PROVIDER_TRANSACTION_INCOMPLETE")
     return result
