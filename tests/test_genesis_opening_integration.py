@@ -112,3 +112,44 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().session_id, SESSION)
         with sqlite3.connect(path) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+    def test_clean_finish_revalidates_metadata_and_persists_fatal(self):
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        with sqlite3.connect(self.path) as db:
+            original = db.execute("SELECT value FROM book_meta WHERE key='risk_policy'").fetchone()[0]
+            db.execute("UPDATE book_meta SET value='unapproved-policy' WHERE key='risk_policy'")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            self.book.finish_reconciliation(token, fatal=False)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT state,token FROM reconciliation_guard").fetchone(),
+                             ("FATAL", None))
+            db.execute("UPDATE book_meta SET value=? WHERE key='risk_policy'", (original,))
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+            self.book.finish_reconciliation(token, fatal=False)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertIsNone(reopened.begin_reconciliation())
+        finally:
+            reopened.close()
+
+    def test_observed_corruption_invalidates_inflight_clean_even_after_repair(self):
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE book_meta SET value='2026-11-03' WHERE key='session_id'")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            self.book.snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE book_meta SET value=? WHERE key='session_id'", (SESSION,))
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+            self.book.finish_reconciliation(token, fatal=False)
+        self.assertTrue(self.book.snapshot().halted)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+        finally:
+            reopened.close()

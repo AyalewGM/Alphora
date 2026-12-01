@@ -209,12 +209,15 @@ class OfflineReservations:
         """
         token = uuid4().hex
         with self._write():
-            self._snapshot()
-            if self._guard_state()[0] != "CLEAR":
-                return None
-            self._db.execute(
-                "UPDATE reconciliation_guard SET state='CHECKING',token=? "
-                "WHERE id=1", (token,))
+            _, fault = self._snapshot_or_quarantine()
+            if fault is None:
+                if self._guard_state()[0] != "CLEAR":
+                    return None
+                self._db.execute(
+                    "UPDATE reconciliation_guard SET state='CHECKING',token=? "
+                    "WHERE id=1", (token,))
+        if fault is not None:
+            raise fault
         return token
 
     def finish_reconciliation(self, token, *, fatal):
@@ -238,10 +241,33 @@ class OfflineReservations:
                 return state != "CLEAR"
             if state != "CHECKING" or existing != token:
                 raise ValueError("RECONCILIATION_GUARD_CONFLICT")
+            # A CLEAN receipt cannot release a guard over newly corrupt
+            # book state. Persist FATAL before propagating the validation
+            # error, so repairing metadata later cannot revive the token.
+            _, fault = self._snapshot_or_quarantine()
+            if fault is None:
+                self._db.execute(
+                    "UPDATE reconciliation_guard SET state='CLEAR',token=NULL "
+                    "WHERE id=1")
+        if fault is not None:
+            raise fault
+        return False
+
+    def _snapshot_or_quarantine(self):
+        """Validate under the caller's write lock; commit observed FATAL first.
+
+        The caller must raise the returned fault only after committing.
+        This is local integrity containment, not authenticated storage.
+        """
+        try:
+            return self._snapshot(), None
+        except ValueError as fault:
+            if self._guard_state()[0] != "CHECKING":
+                raise
             self._db.execute(
-                "UPDATE reconciliation_guard SET state='CLEAR',token=NULL "
+                "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
                 "WHERE id=1")
-            return False
+            return None, fault
 
     def _snapshot(self):
         # The runtime is still single-session. A live handle must enforce
@@ -378,14 +404,14 @@ class OfflineReservations:
                                  realized, opening)
 
     def snapshot(self):
-        self._db.execute("BEGIN")
-        try:
-            result = self._snapshot()
-            self._db.execute("COMMIT")
-            return result
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
+        # Serialize validation with CLEAN guard release. If an in-flight
+        # check encounters corrupt state, its FATAL evidence must survive
+        # even when the bad metadata is subsequently restored.
+        with self._write():
+            result, fault = self._snapshot_or_quarantine()
+        if fault is not None:
+            raise fault
+        return result
 
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
