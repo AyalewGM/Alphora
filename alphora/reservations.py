@@ -43,6 +43,9 @@ class PaperBookSnapshot:
     halted: bool
     session_id: str
     realized_pnl: D = D("0")
+    # The only supported runtime session is the genesis session. Populated
+    # from the durable opening cash, never a caller-supplied account mark.
+    session_open_equity: D = INITIAL_EQUITY
 
 
 class OfflineReservations:
@@ -240,6 +243,11 @@ class OfflineReservations:
             return False
 
     def _snapshot(self):
+        opening = _decimal(self._meta("starting_cash"))
+        # The current schema has no authorized rollover. Do not interpret a
+        # modified genesis baseline as a new session, even on a live handle.
+        if not _money(opening, positive=True) or opening != INITIAL_EQUITY:
+            raise ValueError("BOOK_STATE_CORRUPT")
         cash = _decimal(self._meta("cash"))
         halted = self._meta("halted")
         if not _money(cash) or halted not in ("0", "1"):
@@ -350,7 +358,7 @@ class OfflineReservations:
                 available_cash = cash - reserved
         except DecimalException as exc:
             raise ValueError("BOOK_STATE_CORRUPT") from exc
-        if (reserved > cash or reconstructed_cash != INITIAL_EQUITY
+        if (reserved > cash or reconstructed_cash != opening
                 or any(fill_totals.get(ident, (0, D(0))) != (row[5], row[6])
                        for ident, row in intents.items())):
             raise ValueError("BOOK_STATE_CORRUPT")
@@ -358,7 +366,7 @@ class OfflineReservations:
                                  tuple((sym, *holdings[sym]) for sym in sorted(holdings)),
                                  tuple(active), (halted == "1" or self._guard_state()[0] != "CLEAR"),
                                  self._meta("session_id"),
-                                 realized)
+                                 realized, opening)
 
     def snapshot(self):
         self._db.execute("BEGIN")
@@ -394,7 +402,7 @@ class OfflineReservations:
             if self._meta("halted") == "1":
                 return snapshot
             if (account.session_id != snapshot.session_id
-                    or account.session_open_equity != INITIAL_EQUITY
+                    or account.session_open_equity != snapshot.session_open_equity
                     or account.cash != snapshot.cash):
                 raise ValueError("UNRECONCILED_CASH_OR_SESSION")
             if (type(account.equity) is not D or not _money(account.equity, positive=True)
@@ -410,8 +418,8 @@ class OfflineReservations:
                 with localcontext() as context:
                     context.prec = 80
                     context.traps[Inexact] = True
-                    loss_floor = -(INITIAL_EQUITY * self._policy.daily_loss_fraction)
-                    equity_floor = INITIAL_EQUITY + loss_floor
+                    loss_floor = -(snapshot.session_open_equity * self._policy.daily_loss_fraction)
+                    equity_floor = snapshot.session_open_equity + loss_floor
             except DecimalException as exc:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
             # Compare absolute equity as well as caller-asserted day P&L;
@@ -426,7 +434,7 @@ class OfflineReservations:
             try:
                 with localcontext() as context:
                     context.traps[Inexact] = True
-                    day_change = account.equity - INITIAL_EQUITY
+                    day_change = account.equity - snapshot.session_open_equity
                     pnl_gap = abs(day_change - account.day_pnl)
             except DecimalException as exc:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
@@ -463,7 +471,7 @@ class OfflineReservations:
             if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
                 raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
             if (account.session_id != snapshot.session_id or
-                    account.session_open_equity != INITIAL_EQUITY or
+                    account.session_open_equity != snapshot.session_open_equity or
                     account.cash != snapshot.cash or account.halted):
                 raise ValueError("UNRECONCILED_CASH_OR_SESSION")
             if not isinstance(proposal.symbol, str) or not _SYMBOL.fullmatch(proposal.symbol):

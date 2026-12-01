@@ -160,10 +160,10 @@ class PaperSessionRunner:
                 marked = sum((qty * marks[sym]
                               for sym, qty, _cost in snap.positions), D(0))
                 equity = snap.cash + marked
-                day_pnl = equity - INITIAL_EQUITY
+                day_pnl = equity - snap.session_open_equity
         except DecimalException as exc:
             raise ValueError("INEXACT_PAPER_ACCOUNT") from exc
-        return PaperAccount(equity, INITIAL_EQUITY, snap.cash,
+        return PaperAccount(equity, snap.session_open_equity, snap.cash,
                             day_pnl, snap.session_id)
 
     def _reconcile_observed(self, *, at):

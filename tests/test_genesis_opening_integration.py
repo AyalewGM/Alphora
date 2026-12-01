@@ -1,0 +1,80 @@
+"""Application-path genesis baseline consistency; no runtime rollover."""
+from dataclasses import replace
+from datetime import date, datetime, timezone
+from decimal import Decimal as D
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from alphora.broker.paper import PaperBrokerAdapter
+from alphora.orders import OrderLedger
+from alphora.reconcile import reconcile
+from alphora.research.backtest import Bar
+from alphora.reservations import OfflineReservations
+from alphora.runner import PaperSessionRunner, SessionDay, SessionSignal
+
+SESSION = "2026-11-02"
+NOW = datetime(2026, 11, 2, 21, tzinfo=timezone.utc)
+
+
+class WrongOpeningVenue(PaperBrokerAdapter):
+    def account_snapshot(self):
+        return replace(super().account_snapshot(),
+                       session_open_equity=D("105000"))
+
+
+class GenesisOpeningIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "book.sqlite"
+        self.book = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(self.book.close)
+        self.ledger = OrderLedger(Path(self.tmp.name) / "orders.sqlite",
+                                  session_id=SESSION)
+        self.addCleanup(self.ledger.close)
+
+    def test_opening_mismatch_fatal_and_restart_veto(self):
+        venue = WrongOpeningVenue()
+        snap = self.book.snapshot()
+        self.assertEqual(snap.session_open_equity, D("100000"))
+        self.assertEqual(snap.cash, venue.account_snapshot().cash)
+        certificate = reconcile(self.book, self.ledger, venue, at=NOW)
+        self.assertEqual(certificate.status, "FATAL")
+        self.assertIn("SESSION_OPEN_EQUITY_MISMATCH",
+                      {diff.kind for diff in certificate.diffs})
+        day = SessionDay(SESSION, NOW,
+                         {"SPY": Bar(date(2026, 11, 2), *([D("50")] * 4), 1000)},
+                         {"SPY": SessionSignal("WATCHLIST", "VERIFIED")})
+        report = PaperSessionRunner(book=self.book, ledger=self.ledger,
+                                    adapter=venue).run((day,))
+        self.assertTrue(report.halted)
+        self.assertEqual(report.days[0].recon_status, "FATAL")
+        self.assertEqual(self.ledger.orders(), ())
+        self.assertEqual(venue.open_orders(), ())
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            clean_venue = PaperBrokerAdapter()
+            # A later matching venue does not clear the one-way guard.
+            retry = PaperSessionRunner(book=reopened, ledger=self.ledger,
+                                       adapter=clean_venue).run((day,))
+            self.assertTrue(retry.halted)
+            self.assertEqual(self.ledger.orders(), ())
+        finally:
+            reopened.close()
+
+    def test_corrupted_persisted_opening_is_not_new_session(self):
+        for value in ("105000", "95000", "NaN"):
+            with self.subTest(value=value):
+                with sqlite3.connect(self.path) as db:
+                    db.execute("UPDATE book_meta SET value=? WHERE key='starting_cash'",
+                               (value,))
+                with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                    self.book.snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("DELETE FROM book_meta WHERE key='starting_cash'")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            self.book.snapshot()
