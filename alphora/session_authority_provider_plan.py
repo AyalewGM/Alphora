@@ -7,7 +7,7 @@ is implemented here. An adapter must lock enrollment/challenge/operation
 rows, call this planner, and atomically persist all new effects before
 returning any receipt; a historical receipt is never a dispatch permit.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .session_authority_contract import (
     AuthorityStateCandidate, valid_authority_generation,
@@ -123,16 +123,15 @@ def plan_cas(request, *, enrollment, authenticated_principal_digest,
                 or prior_operation.receipt_bytes != receipt
                 or not challenge.consumed):
             raise ValueError("AUTHORITY_PROVIDER_OPERATION_CONFLICT")
-        # A historical operation cannot be ahead of the retained provider
-        # state. The supported one-claim history also retains the same claim.
+        # Only exact state or the single legal CLAIM -> DRAIN extension
+        # can retain this receipt. DRAIN is terminal in this contract.
         successor = request.proposal.successor
         current = enrollment.current
-        if (current.sequence < successor.sequence
-                or (successor.pending is not None
-                    and current.pending != successor.pending)
-                or (successor.draining and not current.draining)
-                or (current.sequence == successor.sequence
-                    and current != successor)):
+        if current != successor and not (
+                request.proposal.action == "CLAIM"
+                and current == replace(successor,
+                                       sequence=successor.sequence + 1,
+                                       draining=True)):
             raise ValueError("AUTHORITY_PROVIDER_HISTORY_MISMATCH")
         return HistoricalOnly(prior_operation)
     if challenge.consumed or provider_now >= challenge.expires_at:
