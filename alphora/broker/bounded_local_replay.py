@@ -100,22 +100,33 @@ class BoundedLocalReplay:
 
     Every working simulated order reserves one future event slot for cancel.
     At capacity, exact operation retries still return their original receipt.
+    Optional explicitly enrolled segment seals are committed atomically with
+    the boundary event. Full replay and the global event cap remain unchanged;
+    no segment compaction, independently authenticated seal or extra capacity.
     The cap bounds retained logical rows and their encoded payload, not disk
     allocation, SQLite WAL size, or elapsed time. Never evict a receipt.
     """
 
     def __init__(self, path, *, account, generation, max_events=MAX_EVENTS,
-                 starting_cash="100000.00", fee="0.00", slippage_bps="0"):
+                 starting_cash="100000.00", fee="0.00", slippage_bps="0",
+                 segment_events=None):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
         self._cap = max_events
+        if segment_events is not None and (type(segment_events) is not int
+                or not 1 <= segment_events <= max_events):
+            raise ValueError("INVALID_REPLAY_SEGMENT_SIZE")
+        self._segment_events = segment_events
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
         self._enrollment = _encode(["alphora-local-replay-v2", _ident(account),
                                     _ident(generation), max_events,
                                     starting_cash, fee, slippage_bps])
+        if segment_events is not None:
+            self._enrollment = _encode(["alphora-sealed-fixture-v1",
+                                        self._enrollment, segment_events])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
 
@@ -157,8 +168,21 @@ class BoundedLocalReplay:
             db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, "
                        "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
                        "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
+            if self._segment_events is not None:
+                db.execute("CREATE TABLE segment_seals (segment INTEGER PRIMARY KEY, "
+                           "end_seq INTEGER UNIQUE NOT NULL, anchor TEXT NOT NULL, "
+                           "state_digest TEXT NOT NULL)")
             db.execute("INSERT INTO enrollment VALUES (1, ?, 0, ?)",
                        (self._enrollment, self._genesis))
+
+    def _segment_seal(self, venue, seq, anchor):
+        # Import lazily: the witness itself uses this module\'s encoder.
+        from .replay_state_witness import replay_state_witness
+        with localcontext(_replay_context()):
+            state_digest = _history_digest("alphora-segment-state-v1",
+                                           self._enrollment, seq, anchor,
+                                           replay_state_witness(venue))
+        return (seq // self._segment_events, seq, anchor, state_digest)
 
     def _rebuild(self, db):
         meta = db.execute("SELECT config, n FROM enrollment WHERE id=1").fetchone()
@@ -181,6 +205,20 @@ class BoundedLocalReplay:
             "FROM events ORDER BY seq LIMIT ?", (self._cap + 1,)).fetchall()
         if len(rows) != n:
             raise ValueError("REPLAY_HISTORY_COUNT")
+        seals = []
+        if self._segment_events is not None:
+            # Keep all historical operation IDs and receipts. Seals validate
+            # boundaries, not compacted restoration or extra total capacity.
+            seal_count = n // self._segment_events
+            sizes = db.execute("SELECT length(CAST(anchor AS BLOB)), "
+                               "length(CAST(state_digest AS BLOB)) "
+                               "FROM segment_seals ORDER BY segment LIMIT ?",
+                               (seal_count + 1,)).fetchall()
+            if len(sizes) != seal_count or any(row != (64, 64) for row in sizes):
+                raise ValueError("REPLAY_SEGMENT_SEAL_BOUNDS")
+            seals = db.execute("SELECT segment, end_seq, anchor, state_digest "
+                               "FROM segment_seals ORDER BY segment LIMIT ?",
+                               (seal_count + 1,)).fetchall()
         venue = self._new_venue()
         for expected, row in enumerate(rows, 1):
             seq, key_len, command_len, receipt_len, digest_len = row
@@ -203,6 +241,10 @@ class BoundedLocalReplay:
                 raise ValueError("REPLAY_HISTORY_MISMATCH")
             if seq + len(venue.open_orders()) > self._cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
+            if self._segment_events is not None and seq % self._segment_events == 0:
+                seal = self._segment_seal(venue, seq, predecessor)
+                if seals[seal[0] - 1] != seal:
+                    raise ValueError("REPLAY_SEGMENT_SEAL_MISMATCH")
         if anchor[0] != predecessor:
             raise ValueError("REPLAY_HISTORY_ANCHOR")
         return venue, n, predecessor
@@ -239,6 +281,9 @@ class BoundedLocalReplay:
                                      predecessor, n + 1, operation, command_json, result)
             db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
                        (n + 1, operation, command_json, result, digest))
+            if self._segment_events is not None and (n + 1) % self._segment_events == 0:
+                db.execute("INSERT INTO segment_seals VALUES (?, ?, ?, ?)",
+                           self._segment_seal(venue, n + 1, digest))
             db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
                        (n + 1, digest))
             return json.loads(result)
