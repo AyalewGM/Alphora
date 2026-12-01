@@ -3,7 +3,7 @@
 The independently authenticated principal and provider-owned store are trusted
 adapter inputs. No keys, network, service, signing or enrollment mutation.
 A challenge is not authority; only the existing atomic CAS can consume it.
-Deployment requires authentication, rate limits and independent restore policy.
+Deployment requires authentication, operational abuse limits and independent restore policy.
 """
 from contextlib import AbstractContextManager
 import secrets
@@ -18,9 +18,25 @@ from .session_writer_fence import _digest
 
 # Provider policy, in seconds; caller cannot supply an expiry or nonce.
 _CHALLENGE_TTL = 60
+# Inert reference policy only: bound outstanding and retained rows. Never
+# delete challenge history here: historical CAS requires the consumed row.
+# Capacity exhaustion stops issuance until an independently reviewed recovery
+# or archival policy exists; it must not silently reset the quota.
+_MAX_ACTIVE_PER_ENROLLMENT = 16
+_MAX_RETAINED_PER_ENROLLMENT = 4096
+_MAX_RETAINED_PROVIDER = 65536
 
 
 class ChallengeIssuanceTransaction(LockedAuthorityTransaction, Protocol):
+    def challenge_counts(self, scope: str, observed: int) -> tuple[int, int, int]:
+        """Return active scoped, all scoped, all provider rows respectively.
+
+        Read under the already-locked singleton clock row, including rows
+        from other enrollments in the provider total. All issuance writers
+        must honor that lock. Active means unconsumed and expiry > observed;
+        retained counts include expired and consumed rows. Never truncate.
+        """
+        ...
     def insert_challenge(self, challenge: ProviderChallenge) -> int: ...
 
 
@@ -45,6 +61,7 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
         raise ValueError("AUTHORITY_ISSUANCE_PROPOSAL_INVALID")
     digest = proposal.comparison_digest()
     result = None
+    capacity_rejected = False
     with store.transaction() as tx:
         e = tx.enrollment(enrollment_digest)
         if (type(e) is not ProviderEnrollment
@@ -67,14 +84,28 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
         now = _observe_provider_time(tx)
         expires = now + _CHALLENGE_TTL
         _provider_time(expires)
-        nonce = secrets.token_hex(32)
-        _digest(nonce)
-        if tx.challenge(enrollment_digest, nonce) is not None:
-            raise ValueError("AUTHORITY_ISSUANCE_NONCE_COLLISION")
-        result = ProviderChallenge(nonce, enrollment_digest,
-                                   authenticated_principal_digest,
-                                   e.generation, digest, expires, False)
-        _one_row(tx.insert_challenge(result))
+        counts = tx.challenge_counts(enrollment_digest, now)
+        if (type(counts) is not tuple or len(counts) != 3
+                or any(type(n) is not int or n < 0 for n in counts)
+                or not counts[0] <= counts[1] <= counts[2]):
+            raise ValueError("AUTHORITY_ISSUANCE_COUNTS_INVALID")
+        active, retained, total = counts
+        if (active >= _MAX_ACTIVE_PER_ENROLLMENT
+                or retained >= _MAX_RETAINED_PER_ENROLLMENT
+                or total >= _MAX_RETAINED_PROVIDER):
+            # Commit the observed clock floor even on capacity denial.
+            capacity_rejected = True
+        else:
+            nonce = secrets.token_hex(32)
+            _digest(nonce)
+            if tx.challenge(enrollment_digest, nonce) is not None:
+                raise ValueError("AUTHORITY_ISSUANCE_NONCE_COLLISION")
+            result = ProviderChallenge(nonce, enrollment_digest,
+                                       authenticated_principal_digest,
+                                       e.generation, digest, expires, False)
+            _one_row(tx.insert_challenge(result))
+    if capacity_rejected:
+        raise ValueError("AUTHORITY_ISSUANCE_CAPACITY")
     if result is None:
         raise ValueError("AUTHORITY_ISSUANCE_TRANSACTION_INCOMPLETE")
     return result

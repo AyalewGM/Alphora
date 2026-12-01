@@ -274,6 +274,14 @@ class _FixtureTransaction:
             return 0
         return n
 
+    def challenge_counts(self, scope, observed):
+        if self.store.fault == "invalid_counts":
+            return (2, 1, 1)
+        return self.db.execute(
+            "SELECT COUNT(CASE WHEN scope=? AND consumed=0 AND expiry>? "
+            "THEN 1 END), COUNT(CASE WHEN scope=? THEN 1 END), COUNT(*) "
+            "FROM challenge", (scope, observed, scope)).fetchone()
+
     def insert_challenge(self, c):
         return self._effect("issue",
             "INSERT INTO challenge VALUES (?,?,?,?,?,?,0)",
@@ -675,3 +683,63 @@ raise AssertionError("fault hook did not terminate child")
         with self.assertRaises(ValueError):
             self.issue()
         self.assertEqual(self.snapshot(), quarantined)
+
+
+    def test_issuance_capacity_is_serialized_and_expiry_releases_active_only(self):
+        from unittest.mock import patch
+        module = "alphora.session_authority_provider_issuance"
+        barrier = Barrier(2, timeout=5)
+        def worker():
+            barrier.wait()
+            try:
+                return self.issue()
+            except ValueError as exc:
+                return str(exc)
+        with patch(module + "._MAX_ACTIVE_PER_ENROLLMENT", 2):
+            # One seeded active challenge, exactly one of two concurrent
+            # issuance attempts may add another.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(worker) for _ in range(2)]
+                results = [f.result(timeout=10) for f in futures]
+            self.assertEqual(sum(type(x) is ProviderChallenge for x in results), 1)
+            self.assertIn("AUTHORITY_ISSUANCE_CAPACITY", results)
+            before = self.snapshot()
+            with self.assertRaisesRegex(ValueError, "CAPACITY"):
+                self.issue()
+            self.assertEqual(self.snapshot(), before)
+            # Exact seeded expiry frees active capacity, not retention.
+            self.issue(now=100)
+            self.assertEqual(len(self.snapshot()[1]), 3)
+            with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
+                self.issue(now=99)
+
+    def test_issuance_retention_capacity_preserves_history_and_clock(self):
+        from unittest.mock import patch
+        module = "alphora.session_authority_provider_issuance"
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "COUNTS_INVALID"):
+            self.issue(fault="invalid_counts")
+        self.assertEqual(self.snapshot(), before)
+        with patch(module + "._MAX_RETAINED_PER_ENROLLMENT", 1):
+            # Even expired rows count toward retained capacity.
+            with self.assertRaisesRegex(ValueError, "CAPACITY"):
+                self.issue(now=100)
+            self.assertEqual(self.snapshot(), before)
+            with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
+                self.commit(now=99)
+        # The provider-wide bound includes other enrollments, and is
+        # checked even if the requested enrollment is below its own limit.
+        other_scope = "8" * 64
+        self.add_challenge(replace(self.f.challenge, enrollment_digest=other_scope))
+        with patch(module + "._MAX_RETAINED_PROVIDER", 2):
+            with self.assertRaisesRegex(ValueError, "CAPACITY"):
+                self.issue(now=100)
+        # No challenge/receipt deletion, including at a later time.
+        c = self.issue(now=100)
+        request = replace(self.f.request, challenge=c.challenge)
+        committed = self.commit(request, now=101)
+        retained = self.snapshot()
+        with patch(module + "._MAX_RETAINED_PROVIDER", 1):
+            self.assertEqual(self.commit(request, now=200),
+                             HistoricalOnly(committed.record))
+        self.assertEqual(self.snapshot(), retained)
