@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -97,3 +98,60 @@ class SyntheticProcessReplayTests(unittest.TestCase):
         self.assertEqual(result["controls"], [
             ["2", "61/2", "25/2"], ["4", "113/2", "25/2"],
         ])
+
+    def test_pinned_receipt_replays_in_separate_clean_local_checkouts(self):
+        """Independent local Git object stores, not independent vendor provenance."""
+        root = Path(__file__).resolve().parents[1]
+        git = shutil.which("git")
+        if git is None or not (root / ".git").exists():
+            self.skipTest("Git checkout required for clean local clones")
+        # Clone only committed content over the local file transport, without
+        # sharing objects, inheriting user Git configuration or network access.
+        env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_TERMINAL_PROMPT": "0"}
+        if os.name == "nt" and "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
+        def git_run(*args, cwd=root):
+            return subprocess.check_output(
+                [git, "-c", "protocol.allow=never", "-c",
+                 "protocol.file.allow=always", *args],
+                cwd=cwd, env=env, text=True, timeout=60,
+                stderr=subprocess.PIPE,
+            )
+
+        expected = git_run("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+
+        def worker(checkout, mode, seed, retained=""):
+            worker_env = dict(env, PYTHONHASHSEED=str(seed))
+            return subprocess.check_output(
+                [sys.executable, "-B", "-S", "-c", _WORKER, git, mode],
+                cwd=checkout, env=worker_env, input=retained,
+                text=True, timeout=30,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clones = [Path(tmp) / name for name in ("pin", "replay-a", "replay-b")]
+            for checkout in clones:
+                git_run("clone", "--no-local", "--no-hardlinks", "--no-tags",
+                        "--depth=1", "--no-checkout", root.as_uri(), str(checkout))
+                git_run("checkout", "--detach", expected[0], cwd=checkout)
+                self.assertEqual(git_run("rev-parse", "HEAD", "HEAD^{tree}",
+                                         cwd=checkout).splitlines(), expected)
+                self.assertFalse((checkout / ".git/objects/info/alternates").exists())
+                self.assertEqual(git_run("status", "--porcelain", "--untracked-files=all",
+                                         cwd=checkout), "")
+            retained = worker(clones[0], "pin", 17)
+            first = worker(clones[1], "replay", 29, retained)
+            second = worker(clones[2], "replay", 43, retained)
+            self.assertEqual(first, second)
+            result = json.loads(first)
+            self.assertEqual(result["plan"], json.loads(retained)["pin"])
+            self.assertEqual(result["scope"], "SYNTHETIC_RUN_CALLER_ATTESTED")
+            self.assertEqual(result["controls"], [
+                ["2", "61/2", "25/2"],
+                ["4", "113/2", "25/2"],
+            ])
+            for checkout in clones:
+                self.assertEqual(git_run("status", "--porcelain", "--untracked-files=all",
+                                         cwd=checkout), "")
