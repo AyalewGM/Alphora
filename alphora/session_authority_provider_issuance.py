@@ -64,7 +64,7 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
             raise ValueError("AUTHORITY_ISSUANCE_SCOPE_OR_STATE_MISMATCH")
         if tx.operation(enrollment_digest, proposal.operation_id) is not None:
             raise ValueError("AUTHORITY_ISSUANCE_OPERATION_EXISTS")
-        now = _observe_provider_time(tx, enrollment_digest)
+        now = _observe_provider_time(tx)
         expires = now + _CHALLENGE_TTL
         _provider_time(expires)
         nonce = secrets.token_hex(32)

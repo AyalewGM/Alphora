@@ -20,7 +20,10 @@ from .session_authority_provider_plan import (
 class LockedAuthorityTransaction(Protocol):
     """All reads and writes are in one serialized provider-owned transaction.
 
-    Lock enrollment first, then challenge and operation scope; even absent
+    Lock enrollment first, then challenge and operation scope, then the
+    singleton provider-wide clock row (no subsequent cross-enrollment locks).
+    The clock row must serialize all admissions in this provider, not just
+    one enrollment. Read trusted time only after locking that row. Even absent
     operation rows must be protected by the enrollment lock and uniqueness.
     The adapter must not suppress exceptions, must roll back on errors, and
     must raise on failed/ambiguous commit. No effect may escape the transaction.
@@ -30,8 +33,8 @@ class LockedAuthorityTransaction(Protocol):
     def challenge(self, scope: str, key: str) -> ProviderChallenge | None: ...
     def operation(self, scope: str, key: str) -> HistoricalOperation | None: ...
     def now(self) -> int: ...
-    def clock_floor(self, scope: str) -> int | None: ...
-    def advance_clock_floor(self, scope: str, expected: int, observed: int) -> int: ...
+    def clock_floor(self) -> int | None: ...
+    def advance_clock_floor(self, expected: int, observed: int) -> int: ...
     def replace_state(self, scope: str, expected: AuthorityStateCandidate,
                       successor: AuthorityStateCandidate) -> int: ...
     def consume_challenge(self, scope: str, key: str) -> int: ...
@@ -54,20 +57,21 @@ def _one_row(count):
         raise ValueError("AUTHORITY_PROVIDER_WRITE_CONFLICT")
 
 
-def _observe_provider_time(tx, scope):
-    """Advance the durable scoped high-water mark under the enrollment lock.
+def _observe_provider_time(tx):
+    """Advance the singleton provider-wide high-water mark under its lock.
 
-    Enrollment provisioning must seed a trusted floor; missing or corrupt
-    records fail closed. A co-restored floor is not rollback protection.
+    Provider provisioning must seed a trusted floor before any enrollment.
+    Missing or corrupt records fail closed. A co-restored floor is not
+    rollback protection; failed/ambiguous commits require external quarantine.
     """
+    floor = tx.clock_floor()
     now = tx.now()
-    floor = tx.clock_floor(scope)
     _provider_time(now)
     _provider_time(floor)
     if now < floor:
         raise ValueError("AUTHORITY_PROVIDER_CLOCK_ROLLBACK")
     if now > floor:
-        _one_row(tx.advance_clock_floor(scope, floor, now))
+        _one_row(tx.advance_clock_floor(floor, now))
     return now
 
 
@@ -100,7 +104,7 @@ def commit_provider_cas(store: AuthorityTransactionStore, request,
                 or enrollment.account_digest != request.proposal.expected.account_digest
                 or enrollment.generation != request.proposal.expected.generation):
             raise ValueError("AUTHORITY_PROVIDER_SCOPE_MISMATCH")
-        now = _observe_provider_time(tx, scope)
+        now = _observe_provider_time(tx)
         # A semantic rejection (including expiry) must not roll back the
         # observed time. Commit only the floor, then report the rejection.
         # Storage failures and uncertain commits still propagate and require

@@ -254,15 +254,15 @@ class _FixtureTransaction:
     def now(self):
         return self.store.clock
 
-    def clock_floor(self, scope):
-        row = self.db.execute("SELECT observed FROM clock_floor WHERE scope=?",
-                              (scope,)).fetchone()
+    def clock_floor(self):
+        row = self.db.execute(
+            "SELECT observed FROM clock_floor WHERE singleton=1").fetchone()
         return None if row is None else row[0]
 
-    def advance_clock_floor(self, scope, expected, observed):
+    def advance_clock_floor(self, expected, observed):
         return self._effect("clock",
-            "UPDATE clock_floor SET observed=? WHERE scope=? AND observed=?",
-            (observed, scope, expected))
+            "UPDATE clock_floor SET observed=? WHERE singleton=1 AND observed=?",
+            (observed, expected))
 
     def _effect(self, name, sql, args):
         n = self.db.execute(sql, args).rowcount
@@ -316,10 +316,9 @@ class ProviderPersistenceTest(unittest.TestCase):
                     generation INTEGER NOT NULL, state BLOB NOT NULL,
                     quarantine INTEGER NOT NULL CHECK(quarantine IN (0,1)));
                 CREATE TABLE clock_floor (
-                    scope TEXT PRIMARY KEY NOT NULL, observed INTEGER NOT NULL);
-                CREATE TRIGGER seed_clock AFTER INSERT ON enrollment BEGIN
-                    INSERT INTO clock_floor VALUES (NEW.scope, 0);
-                END;
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    observed INTEGER NOT NULL);
+                INSERT INTO clock_floor VALUES (1, 0);
                 CREATE TABLE challenge (
                     challenge TEXT NOT NULL, scope TEXT NOT NULL,
                     principal TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -575,7 +574,7 @@ raise AssertionError("fault hook did not terminate child")
         # Fresh transaction/connection: observed expiry may not be undone.
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute(
-                "SELECT observed FROM clock_floor WHERE scope=?", (self.scope,)
+                "SELECT observed FROM clock_floor WHERE singleton=1"
             ).fetchone(), (159,))
         for now in (158, 99):
             with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
@@ -586,22 +585,63 @@ raise AssertionError("fault hook did not terminate child")
             self.commit(request, now=159)
         self.assertEqual(self.snapshot(), before)
 
+    def test_provider_clock_floor_spans_enrollments_after_reopen(self):
+        # Observe expiry in A; B must not accept a lower time even if B has
+        # never been accessed. Enrollment insertion cannot reset the floor.
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "CHALLENGE_UNAVAILABLE"):
+            self.commit(now=100)
+        self.assertEqual(self.snapshot(), before)
+        e = self.f.enrollment
+        other = replace(e, enrollment_digest="8" * 64,
+                        principal_digest="9" * 64, account_digest="0" * 64,
+                        current=replace(e.current, account_digest="0" * 64))
+        proposal = replace(self.f.request.proposal, expected=other.current,
+                           successor=replace(other.current, sequence=2,
+                                             draining=True))
+        request = replace(self.f.request, enrollment_digest=other.enrollment_digest,
+                          principal_digest=other.principal_digest,
+                          proposal=proposal)
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO enrollment VALUES (?,?,?,?,?,?,0)",
+                       (other.authority_id, other.enrollment_digest,
+                        other.principal_digest, other.account_digest,
+                        other.generation, other.current.canonical_bytes()))
+        self.add_challenge(replace(self.f.challenge,
+            enrollment_digest=other.enrollment_digest,
+            principal_digest=other.principal_digest,
+            proposal_digest=proposal.comparison_digest()))
+        after = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
+            self.commit(request, now=99, principal=other.principal_digest)
+        with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
+            self.issue(now=99, enrollment_digest=other.enrollment_digest,
+                       authenticated_principal_digest=other.principal_digest,
+                       proposal=proposal)
+        with self.assertRaisesRegex(ValueError, "CHALLENGE_UNAVAILABLE"):
+            self.commit(request, now=100, principal=other.principal_digest)
+        self.assertEqual(self.snapshot(), after)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT observed FROM clock_floor WHERE singleton=1"
+            ).fetchone(), (100,))
+
     def test_clock_floor_missing_conflicting_or_unauthorized_fails_closed(self):
         before = self.snapshot()
         with self.assertRaises(ValueError):
             self.commit(now=200, principal="0" * 64)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute(
-                "SELECT observed FROM clock_floor WHERE scope=?", (self.scope,)
+                "SELECT observed FROM clock_floor WHERE singleton=1"
             ).fetchone(), (0,))
         with self.assertRaises(ValueError):
             self.commit(fault="zero_clock")
         self.assertEqual(self.snapshot(), before)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute(
-                "SELECT observed FROM clock_floor WHERE scope=?", (self.scope,)
+                "SELECT observed FROM clock_floor WHERE singleton=1"
             ).fetchone(), (0,))
-            db.execute("DELETE FROM clock_floor WHERE scope=?", (self.scope,))
+            db.execute("DELETE FROM clock_floor WHERE singleton=1")
         with self.assertRaisesRegex(ValueError, "TIME_INVALID"):
             self.commit()
         with self.assertRaisesRegex(ValueError, "TIME_INVALID"):
