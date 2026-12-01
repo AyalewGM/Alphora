@@ -264,6 +264,12 @@ class _FixtureTransaction:
             return 0
         return n
 
+    def insert_challenge(self, c):
+        return self._effect("issue",
+            "INSERT INTO challenge VALUES (?,?,?,?,?,?,0)",
+            (c.challenge, c.enrollment_digest, c.principal_digest,
+             c.generation, c.proposal_digest, c.expires_at))
+
     def replace_state(self, scope, expected, successor):
         return self._effect("state",
             "UPDATE enrollment SET state=? WHERE scope=? AND state=? "
@@ -501,3 +507,76 @@ raise AssertionError("fault hook did not terminate child")
         self.assertEqual(self.commit(request, now=200,
             principal=other.principal_digest), HistoricalOnly(second.record))
         self.assertEqual(self.snapshot(), after)
+
+
+    def issue(self, *, fault=None, now=99, **changes):
+        from alphora.session_authority_provider_issuance import issue_provider_challenge
+        args = dict(authority_id=self.f.enrollment.authority_id,
+                    enrollment_digest=self.scope,
+                    authenticated_principal_digest=self.f.enrollment.principal_digest,
+                    proposal=self.f.request.proposal)
+        args.update(changes)
+        return issue_provider_challenge(
+            _FixtureStore(self.path, fault=fault, now=now), **args)
+
+    def test_provider_issued_challenge_is_durable_and_exactly_consumable(self):
+        from unittest.mock import patch
+        before = self.snapshot()
+        with patch("alphora.session_authority_provider_issuance.secrets.token_hex",
+                   return_value="4" * 64) as nonce:
+            c = self.issue()
+            nonce.assert_called_once_with(32)
+        self.assertEqual(c, replace(self.f.challenge, challenge="4" * 64,
+                                    expires_at=159))
+        after = self.snapshot()
+        self.assertEqual(after[0], before[0])
+        self.assertEqual(after[2], before[2])
+        self.assertEqual(len(after[1]), len(before[1]) + 1)
+        with patch("alphora.session_authority_provider_issuance.secrets.token_hex",
+                   return_value=c.challenge):
+            with self.assertRaisesRegex(ValueError, "NONCE_COLLISION"):
+                self.issue()
+        self.assertEqual(self.snapshot(), after)
+        request = replace(self.f.request, challenge=c.challenge)
+        with self.assertRaises(ValueError):
+            self.commit(request, now=159)
+        self.assertEqual(self.snapshot(), after)
+        with self.assertRaises(ValueError):
+            self.commit(replace(request, proposal=replace(
+                request.proposal, operation_id="5" * 64)), now=158)
+        self.assertEqual(self.snapshot(), after)
+        result = self.commit(request, now=158)
+        self.assertIs(type(result), CommittedOnly)
+        committed = self.snapshot()
+        self.assertEqual(self.commit(request, now=200), HistoricalOnly(result.record))
+        with self.assertRaises(ValueError):
+            self.issue()
+        self.assertEqual(self.snapshot(), committed)
+
+    def test_issuance_rejects_scope_quarantine_clock_and_failed_commit(self):
+        before = self.snapshot()
+        for changes in (
+            dict(authority_id="0" * 64),
+            dict(enrollment_digest="0" * 64),
+            dict(authenticated_principal_digest="0" * 64),
+            dict(now=True), dict(now=-1), dict(now=2**63 - 1),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.issue(**changes)
+            self.assertEqual(self.snapshot(), before)
+        for fault in ("issue", "zero_issue"):
+            with self.subTest(fault=fault), self.assertRaises((ValueError, RuntimeError)):
+                self.issue(fault=fault)
+            self.assertEqual(self.snapshot(), before)
+        with self.assertRaisesRegex(RuntimeError, "lost reply"):
+            self.issue(fault="lost_reply")
+        after = self.snapshot()
+        self.assertEqual(after[0], before[0])
+        self.assertEqual(after[2], before[2])
+        self.assertEqual(len(after[1]), len(before[1]) + 1)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE enrollment SET quarantine=1 WHERE scope=?", (self.scope,))
+        quarantined = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.issue()
+        self.assertEqual(self.snapshot(), quarantined)
