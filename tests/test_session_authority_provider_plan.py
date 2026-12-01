@@ -9,7 +9,7 @@ from alphora.session_authority_contract import (
 from alphora.session_authority_exchange import AuthorityExchangeRequest
 from alphora.session_authority_provider_plan import (
     HistoricalOnly, NewTransitionPlan, ProviderChallenge, ProviderEnrollment,
-    plan_cas,
+    RestoreCheckpoint, plan_cas, require_restore_checkpoint_match,
 )
 from alphora.session_authority import PendingIntent
 from alphora.session_writer_fence import JournalAnchor
@@ -140,6 +140,40 @@ class ProviderPlanTest(unittest.TestCase):
             challenge=replace(drain_challenge, consumed=True),
             enrollment=replace(self.enrollment, current=claim_drained),
             prior_operation=drain.record), HistoricalOnly(drain.record))
+
+
+    def test_restore_checkpoint_is_exact_and_non_authorizing(self):
+        e = replace(self.enrollment, current=self.drained,
+                    restore_quarantined=True)
+        checkpoint = RestoreCheckpoint(
+            e.authority_id, e.enrollment_digest, e.principal_digest,
+            e.account_digest, e.generation, e.current)
+        self.assertIsNone(require_restore_checkpoint_match(e, checkpoint))
+        self.assertTrue(e.restore_quarantined)
+        with self.assertRaises(ValueError):
+            self.plan(enrollment=e)
+        genesis = self.initial.genesis
+        receipt = "7" * 64
+        history = hashlib.sha256(_canonical([
+            "alphora.session-writer-events.v1",
+            [[1, genesis.session_id, "GENESIS", None, receipt]],
+        ])).hexdigest()
+        divergent = replace(self.drained, genesis=replace(
+            genesis, genesis_receipt=receipt, history_digest=history))
+        divergent.validate_history()
+        for retained in (None, replace(checkpoint, current=self.initial),
+                         replace(checkpoint, current=divergent),
+                         replace(checkpoint, authority_id="0" * 64),
+                         replace(checkpoint, enrollment_digest="0" * 64),
+                         replace(checkpoint, principal_digest="0" * 64),
+                         replace(checkpoint, account_digest="0" * 64),
+                         replace(checkpoint, generation=True),
+                         replace(checkpoint, generation=8,
+                                 current=replace(self.drained, generation=8))):
+            with self.subTest(retained=retained), self.assertRaises(ValueError):
+                require_restore_checkpoint_match(e, retained)
+        with self.assertRaises(ValueError):
+            require_restore_checkpoint_match(self.enrollment, checkpoint)
 
 
 # Concrete SQLite fixture ONLY. Separate connection per transaction, including
@@ -424,3 +458,46 @@ raise AssertionError("fault hook did not terminate child")
 
     def test_abrupt_process_recovery_wal_journal(self):
         self._abrupt_process_recovery("WAL")
+
+    def test_cross_enrollment_same_keys_are_isolated(self):
+        # Distinct enrolled scopes deliberately reuse challenge/operation IDs.
+        e = self.f.enrollment
+        other = replace(e, enrollment_digest="8" * 64,
+                        principal_digest="9" * 64, account_digest="0" * 64,
+                        current=replace(e.current, account_digest="0" * 64))
+        proposal = replace(self.f.request.proposal, expected=other.current,
+                           successor=replace(other.current, sequence=2,
+                                             draining=True))
+        request = replace(self.f.request, enrollment_digest=other.enrollment_digest,
+                          principal_digest=other.principal_digest,
+                          proposal=proposal)
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO enrollment VALUES (?,?,?,?,?,?,0)",
+                       (other.authority_id, other.enrollment_digest,
+                        other.principal_digest, other.account_digest,
+                        other.generation, other.current.canonical_bytes()))
+        self.add_challenge(replace(self.f.challenge,
+            enrollment_digest=other.enrollment_digest,
+            principal_digest=other.principal_digest,
+            proposal_digest=proposal.comparison_digest()))
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.commit(request)
+        self.assertEqual(self.snapshot(), before)
+        first = self.commit()
+        after_first = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.commit(self.f.request, principal=other.principal_digest)
+        self.assertEqual(self.snapshot(), after_first)
+        second = self.commit(request, principal=other.principal_digest)
+        self.assertIs(type(first), CommittedOnly)
+        self.assertIs(type(second), CommittedOnly)
+        self.assertNotEqual(first.record, second.record)
+        after = self.snapshot()
+        self.assertEqual(len(after[2]), 2)
+        self.assertEqual({row[0] for row in after[2]},
+                         {self.scope, other.enrollment_digest})
+        self.assertEqual(self.commit(now=200), HistoricalOnly(first.record))
+        self.assertEqual(self.commit(request, now=200,
+            principal=other.principal_digest), HistoricalOnly(second.record))
+        self.assertEqual(self.snapshot(), after)

@@ -30,6 +30,57 @@ class ProviderEnrollment:
 
 
 @dataclass(frozen=True)
+class RestoreCheckpoint:
+    """Comparison input from a separately retained, verified recovery record.
+
+    Construction is not authentication. A trusted recovery administrator must
+    establish provenance, freshness and separation from the provider restore
+    domain. This record cannot authorize admission or release quarantine.
+    """
+    authority_id: str
+    enrollment_digest: str
+    principal_digest: str
+    account_digest: str
+    generation: int
+    current: AuthorityStateCandidate
+
+
+def require_restore_checkpoint_match(enrollment, checkpoint):
+    """Offline recovery preflight: require exact independently retained state.
+
+    A lower or higher generation/sequence is not safe to adopt. Equal
+    counters with different canonical history also reject. This check neither
+    writes state nor clears quarantine. Even a match requires separate
+    challenge/operation history reconciliation and authenticated recovery.
+    Never use a checkpoint obtained solely from the restored provider or app.
+    """
+    if (type(enrollment) is not ProviderEnrollment
+            or type(checkpoint) is not RestoreCheckpoint
+            or type(enrollment.restore_quarantined) is not bool):
+        raise ValueError("AUTHORITY_RESTORE_CHECKPOINT_REQUIRED")
+    for record in (enrollment, checkpoint):
+        for value in (record.authority_id, record.enrollment_digest,
+                      record.principal_digest, record.account_digest):
+            _digest(value)
+        if (not valid_authority_generation(record.generation)
+                or type(record.current) is not AuthorityStateCandidate):
+            raise ValueError("AUTHORITY_RESTORE_CHECKPOINT_INVALID")
+        record.current.validate_history()
+        if (record.current.account_digest != record.account_digest
+                or record.current.generation != record.generation):
+            raise ValueError("AUTHORITY_RESTORE_CHECKPOINT_SCOPE_MISMATCH")
+    if ((enrollment.authority_id, enrollment.enrollment_digest,
+         enrollment.principal_digest, enrollment.account_digest,
+         enrollment.generation) !=
+            (checkpoint.authority_id, checkpoint.enrollment_digest,
+             checkpoint.principal_digest, checkpoint.account_digest,
+             checkpoint.generation)
+            or enrollment.current.canonical_bytes() !=
+            checkpoint.current.canonical_bytes()):
+        raise ValueError("AUTHORITY_RESTORE_CHECKPOINT_MISMATCH")
+
+
+@dataclass(frozen=True)
 class ProviderChallenge:
     challenge: str
     enrollment_digest: str
