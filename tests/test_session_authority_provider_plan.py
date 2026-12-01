@@ -140,3 +140,222 @@ class ProviderPlanTest(unittest.TestCase):
             challenge=replace(drain_challenge, consumed=True),
             enrollment=replace(self.enrollment, current=claim_drained),
             prior_operation=drain.record), HistoricalOnly(drain.record))
+
+
+# Concrete SQLite fixture ONLY. Separate connection per transaction, including
+# concurrent writers; no authentication or independent restore domain.
+import json
+import sqlite3
+import tempfile
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+from alphora.session_authority_contract import _wire_state
+from alphora.session_authority_provider_plan import HistoricalOperation
+from alphora.session_authority_provider_store import (
+    CommittedOnly, commit_provider_cas,
+)
+
+
+class _FixtureStore:
+    def __init__(self, path, *, fault=None, now=99):
+        self.path, self.fault, self.clock = path, fault, now
+
+    @contextmanager
+    def transaction(self):
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            yield _FixtureTransaction(db, self)
+            db.commit()
+            if self.fault == "lost_reply":
+                raise RuntimeError("lost reply after commit")
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+
+class _FixtureTransaction:
+    def __init__(self, db, store):
+        self.db, self.store = db, store
+
+    def enrollment(self, scope):
+        row = self.db.execute(
+            "SELECT authority, scope, principal, account, generation, state, "
+            "quarantine FROM enrollment WHERE scope=?", (scope,)).fetchone()
+        if row is None:
+            return None
+        state = _wire_state(json.loads(row[5]))
+        if state.canonical_bytes() != row[5] or row[6] not in (0, 1):
+            raise ValueError("corrupt fixture state")
+        return ProviderEnrollment(*row[:5], state, bool(row[6]))
+
+    def challenge(self, scope, key):
+        row = self.db.execute(
+            "SELECT challenge, scope, principal, generation, proposal, expiry, "
+            "consumed FROM challenge WHERE scope=? AND challenge=?",
+            (scope, key)).fetchone()
+        if row is None:
+            return None
+        if row[6] not in (0, 1):
+            raise ValueError("corrupt fixture challenge")
+        return ProviderChallenge(*row[:6], bool(row[6]))
+
+    def operation(self, scope, key):
+        row = self.db.execute(
+            "SELECT request, receipt FROM operation WHERE scope=? AND op=?",
+            (scope, key)).fetchone()
+        return None if row is None else HistoricalOperation(*row)
+
+    def now(self):
+        return self.store.clock
+
+    def _effect(self, name, sql, args):
+        n = self.db.execute(sql, args).rowcount
+        if self.store.fault == name:
+            raise RuntimeError(name)
+        if self.store.fault == "zero_" + name:
+            return 0
+        return n
+
+    def replace_state(self, scope, expected, successor):
+        return self._effect("state",
+            "UPDATE enrollment SET state=? WHERE scope=? AND state=? "
+            "AND quarantine=0", (successor.canonical_bytes(), scope,
+                                 expected.canonical_bytes()))
+
+    def consume_challenge(self, scope, key):
+        return self._effect("challenge",
+            "UPDATE challenge SET consumed=1 WHERE scope=? AND challenge=? "
+            "AND consumed=0", (scope, key))
+
+    def insert_operation(self, scope, operation, challenge, record):
+        return self._effect("operation",
+            "INSERT INTO operation VALUES (?,?,?,?,?)",
+            (scope, operation, challenge, record.request_bytes,
+             record.receipt_bytes))
+
+
+class ProviderPersistenceTest(unittest.TestCase):
+    def setUp(self):
+        fixture = ProviderPlanTest()
+        fixture.setUp()
+        self.f = fixture
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = str(Path(temp.name) / "authority-fixture.sqlite")
+        self.scope = fixture.enrollment.enrollment_digest
+        e = fixture.enrollment
+        with sqlite3.connect(self.path) as db:
+            db.executescript("""
+                CREATE TABLE enrollment (
+                    authority TEXT NOT NULL, scope TEXT PRIMARY KEY NOT NULL,
+                    principal TEXT NOT NULL, account TEXT NOT NULL,
+                    generation INTEGER NOT NULL, state BLOB NOT NULL,
+                    quarantine INTEGER NOT NULL CHECK(quarantine IN (0,1)));
+                CREATE TABLE challenge (
+                    challenge TEXT NOT NULL, scope TEXT NOT NULL,
+                    principal TEXT NOT NULL, generation INTEGER NOT NULL,
+                    proposal TEXT NOT NULL, expiry INTEGER NOT NULL,
+                    consumed INTEGER NOT NULL CHECK(consumed IN (0,1)),
+                    PRIMARY KEY(scope,challenge));
+                CREATE TABLE operation (
+                    scope TEXT NOT NULL, op TEXT NOT NULL,
+                    challenge TEXT NOT NULL, request BLOB NOT NULL,
+                    receipt BLOB NOT NULL, PRIMARY KEY(scope,op),
+                    UNIQUE(scope,challenge));
+            """)
+            db.execute("INSERT INTO enrollment VALUES (?,?,?,?,?,?,0)",
+                       (e.authority_id, self.scope, e.principal_digest,
+                        e.account_digest, e.generation, e.current.canonical_bytes()))
+        self.add_challenge(fixture.challenge)
+
+    def add_challenge(self, c):
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO challenge VALUES (?,?,?,?,?,?,0)",
+                       (c.challenge, c.enrollment_digest, c.principal_digest,
+                        c.generation, c.proposal_digest, c.expires_at))
+
+    def commit(self, request=None, *, fault=None, now=99, principal=None):
+        return commit_provider_cas(_FixtureStore(self.path, fault=fault, now=now),
+            self.f.request if request is None else request,
+            authenticated_principal_digest=(self.f.enrollment.principal_digest
+                                             if principal is None else principal))
+
+    def snapshot(self):
+        with sqlite3.connect(self.path) as db:
+            return tuple(tuple(db.execute(sql)) for sql in (
+                "SELECT * FROM enrollment ORDER BY scope",
+                "SELECT * FROM challenge ORDER BY scope,challenge",
+                "SELECT * FROM operation ORDER BY scope,op"))
+
+    def test_every_write_rolls_back_and_exact_retry_after_lost_reply(self):
+        before = self.snapshot()
+        for fault in ("state", "challenge", "operation", "zero_state",
+                      "zero_challenge", "zero_operation"):
+            with self.subTest(fault=fault):
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.commit(fault=fault)
+                self.assertEqual(self.snapshot(), before)
+        with self.assertRaisesRegex(RuntimeError, "lost reply"):
+            self.commit(fault="lost_reply")
+        after = self.snapshot()
+        self.assertEqual(after[0][0][5], self.f.drained.canonical_bytes())
+        self.assertEqual(after[1][0][-1], 1)
+        self.assertEqual(len(after[2]), 1)
+        expected = self.f.plan().record
+        self.assertEqual(self.commit(now=200), HistoricalOnly(expected))
+        self.assertEqual(self.snapshot(), after)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE enrollment SET quarantine=1 WHERE scope=?",
+                       (self.scope,))
+        quarantined = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.commit(now=200)
+        self.assertEqual(self.snapshot(), quarantined)
+
+    def test_expiry_and_principal_reject_without_mutation(self):
+        before = self.snapshot()
+        for kwargs in (dict(now=100), dict(principal="0" * 64)):
+            with self.assertRaises(ValueError):
+                self.commit(**kwargs)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_two_exact_concurrent_requests_one_commit_one_history(self):
+        barrier = Barrier(2, timeout=5)
+        def worker():
+            barrier.wait()
+            return self.commit()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(worker) for _ in range(2)]
+            results = [f.result(timeout=10) for f in futures]
+        self.assertCountEqual([type(x) for x in results],
+                              [CommittedOnly, HistoricalOnly])
+        self.assertEqual(results[0].record, results[1].record)
+        self.assertEqual(len(self.snapshot()[2]), 1)
+
+    def test_competing_predecessor_only_one_commits(self):
+        other = replace(self.f.request, challenge="4" * 64,
+                        proposal=replace(self.f.request.proposal,
+                                         operation_id="5" * 64))
+        self.add_challenge(replace(self.f.challenge, challenge=other.challenge,
+                           proposal_digest=other.proposal.comparison_digest()))
+        barrier = Barrier(2, timeout=5)
+        def worker(request):
+            barrier.wait()
+            try:
+                return self.commit(request)
+            except ValueError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(worker, req) for req in (self.f.request, other)]
+            results = [f.result(timeout=10) for f in futures]
+        self.assertEqual(sum(type(x) is CommittedOnly for x in results), 1)
+        self.assertIn("AUTHORITY_PROVIDER_PREDECESSOR_MISMATCH", results)
+        snap = self.snapshot()
+        self.assertEqual(sum(row[-1] for row in snap[1]), 1)
+        self.assertEqual(len(snap[2]), 1)
