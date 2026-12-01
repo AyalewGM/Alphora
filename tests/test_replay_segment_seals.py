@@ -1,5 +1,7 @@
 """Offline bounded segment seals; no settlement authorization or compaction."""
-from decimal import Decimal as D
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal as D, ROUND_UP, localcontext
+from threading import Barrier
 import json
 from pathlib import Path
 import sqlite3
@@ -96,3 +98,50 @@ class ReplaySegmentSealTests(unittest.TestCase):
                     s.inspect_fixture()
                 with self.assertRaisesRegex(ValueError, "REPLAY_SEGMENT_SEAL_"):
                     s.execute_fixture("fill", FILL)
+
+    def test_concurrent_exact_boundary_retry_and_pinned_decimal_context(self):
+        # Two independent handles contend for the same boundary operation.
+        # Both callers must see the exact receipt; only one event and seal
+        # may exist, regardless of the ambient thread Decimal context.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "venue.db"
+            s = store(path)
+            s.enroll_new()
+            s.execute_fixture("buy", BUY)
+            start = Barrier(2)
+
+            def fill_at_boundary(precision):
+                handle = store(path)
+                with localcontext() as ctx:
+                    ctx.prec = precision
+                    ctx.rounding = ROUND_UP
+                    start.wait(timeout=10)
+                    return handle.execute_fixture("fill", FILL)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(fill_at_boundary, p) for p in (3, 7)]
+                receipts = [future.result(timeout=20) for future in futures]
+            self.assertEqual(receipts[0], receipts[1])
+            self.assertEqual(len(receipts[0]), 1)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT n FROM enrollment").fetchone(), (2,))
+                self.assertEqual(db.execute("SELECT seq,operation FROM events ORDER BY seq").fetchall(),
+                                 [(1, "buy"), (2, "fill")])
+                self.assertEqual(db.execute("SELECT segment,end_seq FROM segment_seals").fetchall(),
+                                 [(1, 2)])
+            with localcontext() as ctx:
+                ctx.prec = 3
+                ctx.rounding = ROUND_UP
+                s = store(path)
+                self.assertEqual(s.execute_fixture("fill", FILL), receipts[0])
+                self.assertTrue(s.execute_fixture("sell", SELL)["accepted"])
+                exit_receipt = s.execute_fixture("exit", EXIT)
+            s = store(path)
+            v = s.inspect_fixture()
+            self.assertEqual(v._positions["SPY"], [2, D("66.67")])
+            self.assertEqual(v.account_snapshot().cash, D("99933.30"))
+            self.assertEqual(v.account_snapshot().reserved_cash, D("0"))
+            self.assertEqual(s.execute_fixture("exit", EXIT), exit_receipt)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT segment,end_seq FROM segment_seals "
+                                            "ORDER BY segment").fetchall(), [(1, 2), (2, 4)])
