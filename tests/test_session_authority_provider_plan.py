@@ -145,7 +145,10 @@ class ProviderPlanTest(unittest.TestCase):
 # Concrete SQLite fixture ONLY. Separate connection per transaction, including
 # concurrent writers; no authentication or independent restore domain.
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -167,9 +170,12 @@ class _FixtureStore:
     def transaction(self):
         db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         try:
+            db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             yield _FixtureTransaction(db, self)
             db.commit()
+            if self.fault == "crash_after_commit":
+                os._exit(73)
             if self.fault == "lost_reply":
                 raise RuntimeError("lost reply after commit")
         except BaseException:
@@ -216,6 +222,8 @@ class _FixtureTransaction:
 
     def _effect(self, name, sql, args):
         n = self.db.execute(sql, args).rowcount
+        if self.store.fault == "crash_" + name:
+            os._exit(73)
         if self.store.fault == name:
             raise RuntimeError(name)
         if self.store.fault == "zero_" + name:
@@ -359,3 +367,60 @@ class ProviderPersistenceTest(unittest.TestCase):
         snap = self.snapshot()
         self.assertEqual(sum(row[-1] for row in snap[1]), 1)
         self.assertEqual(len(snap[2]), 1)
+
+
+    def _abrupt_process_recovery(self, journal_mode):
+        # Child executes the same application orchestration and fixture adapter,
+        # not a transcription. Exit bypasses rollback/finally/connection close.
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "PRAGMA journal_mode=" + journal_mode).fetchone()[0],
+                journal_mode.lower())
+        before = self.snapshot()
+        expected = self.f.plan().record
+        child = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from test_session_authority_provider_plan import ProviderPlanTest, _FixtureStore
+from alphora.session_authority_provider_store import commit_provider_cas
+fixture = ProviderPlanTest()
+fixture.setUp()
+commit_provider_cas(_FixtureStore(sys.argv[2], fault=sys.argv[3]),
+                    fixture.request,
+                    authenticated_principal_digest=fixture.enrollment.principal_digest)
+raise AssertionError("fault hook did not terminate child")
+"""
+        for fault in ("crash_state", "crash_challenge", "crash_operation",
+                      "crash_after_commit"):
+            with self.subTest(journal_mode=journal_mode, fault=fault):
+                result = subprocess.run(
+                    [sys.executable, "-c", child,
+                     str(Path(__file__).resolve().parent), self.path, fault],
+                    capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 73,
+                                 result.stdout + result.stderr)
+                # Each snapshot opens a fresh database connection.
+                if fault != "crash_after_commit":
+                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(self.snapshot(), before)
+                else:
+                    after = self.snapshot()
+                    self.assertEqual(after[0][0][5],
+                                     self.f.drained.canonical_bytes())
+                    self.assertEqual(after[1][0][-1], 1)
+                    self.assertEqual(after[2], ((self.scope,
+                        self.f.request.proposal.operation_id,
+                        self.f.challenge.challenge, expected.request_bytes,
+                        expected.receipt_bytes),))
+                    self.assertEqual(self.commit(now=200),
+                                     HistoricalOnly(expected))
+                    self.assertEqual(self.snapshot(), after)
+                    self.assertEqual(self.commit(now=200),
+                                     HistoricalOnly(expected))
+                    self.assertEqual(self.snapshot(), after)
+
+    def test_abrupt_process_recovery_delete_journal(self):
+        self._abrupt_process_recovery("DELETE")
+
+    def test_abrupt_process_recovery_wal_journal(self):
+        self._abrupt_process_recovery("WAL")
