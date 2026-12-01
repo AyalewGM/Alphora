@@ -11,6 +11,7 @@ import tempfile
 from time import perf_counter_ns
 import unittest
 
+from alphora.broker.base import DispatchRequest
 from alphora.broker.bounded_local_replay import BoundedLocalReplay, MAX_EVENTS
 
 
@@ -124,6 +125,21 @@ if (a.cash, a.equity, a.reserved_cash, a.available_cash,
             self.assertEqual(v.positions()[0].qty, 50)
             self.assertEqual(len(v.fills(ack["broker_order_id"])), 1)
             self.assertEqual(v.open_orders(), ())
-            self.assertEqual(persisted_rows(path), after)
+            # Known limitation of this inert reference store: a valid
+            # protective exit is refused at the cap, even after reopen.
+            # The detached venue is a counterfactual, not settlement evidence.
+            exit_command = '["dispatch","exit-client","SPY","SELL",50,"100.00"]'
+            before_exit = financial_snapshot(v)
+            detached_ack = v.dispatch(
+                DispatchRequest("SPY", "SELL", 50, D("100.00")),
+                client_order_id="exit-client")
+            self.assertTrue(detached_ack.accepted)
+            for instance in (reopened, store(path)):
+                with self.assertRaisesRegex(ValueError, "REPLAY_CAPACITY"):
+                    instance.execute_fixture("protective-exit", exit_command)
+                self.assertEqual(instance.execute_fixture("fill", raw), fill)
+                self.assertEqual(financial_snapshot(instance.inspect_fixture()),
+                                 before_exit)
+                self.assertEqual(persisted_rows(path), after)
             print(f"REPLAY_BENCH last_reserved_slot_fill_once_ms={elapsed:.3f}",
                   flush=True)
