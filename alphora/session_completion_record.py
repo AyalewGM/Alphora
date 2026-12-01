@@ -11,8 +11,27 @@ import json
 
 from .session_authority import OfflineIntentAuthority, PendingIntent, _anchor_list
 from .session_writer_fence import JournalAnchor, _digest
+from .session_authority_contract import valid_authority_generation
 
 _DOMAIN = "alphora.session-completion-candidate.v1"
+# Fixed schema: three date/hash/revision anchors, five other digests and
+# two integer identities. Leave bounded headroom, not arbitrary JSON size.
+MAX_COMPLETION_RECORD_BYTES = 2048
+# Sequence identifies the retained PRE-completion authority state, not the
+# journal revision or a CLAIM/DRAIN-only state-shape counter. The future
+# COMPLETE CAS must separately reject successor overflow before any effect.
+MAX_COMPLETION_AUTHORITY_SEQUENCE = (1 << 63) - 1
+_MAX_COMPLETION_JOURNAL_REVISION = (1 << 63) - 1
+
+
+def _valid_sequence(value):
+    return type(value) is int and 1 <= value <= MAX_COMPLETION_AUTHORITY_SEQUENCE
+
+
+def _record_list(value, length):
+    if type(value) is not list or len(value) != length:
+        raise ValueError("COMPLETION_INVALID_RECORD")
+    return value
 
 
 @dataclass(frozen=True)
@@ -38,16 +57,17 @@ class CompletionRecordCandidate:
         for value in (self.account_digest, self.previous_witness,
                       self.settlement_evidence_digest):
             _digest(value)
-        if (type(self.generation) is not int or self.generation < 1
-                or type(self.authority_sequence) is not int
-                or self.authority_sequence < 1):
+        if (not valid_authority_generation(self.generation)
+                or not _valid_sequence(self.authority_sequence)):
             raise ValueError("COMPLETION_INVALID_IDENTITY")
         OfflineIntentAuthority._validate_claim_intent(self.claim)
         before = self.claim.predecessor
         admitted = self.claim.successor
         after = self.completed_anchor
         _anchor_list(after)
-        if (after.session_id != admitted.session_id
+        if (any(anchor.revision > _MAX_COMPLETION_JOURNAL_REVISION
+                for anchor in (before, admitted, after))
+                or after.session_id != admitted.session_id
                 or after.genesis_receipt != admitted.genesis_receipt
                 or after.revision != admitted.revision + 1
                 or len({before.history_digest, admitted.history_digest,
@@ -69,17 +89,19 @@ class CompletionRecordCandidate:
     @classmethod
     def from_canonical_bytes(cls, payload):
         """Parse exact versioned bytes; neither authenticate nor admit."""
-        if type(payload) is not bytes:
+        if (type(payload) is not bytes or not payload
+                or len(payload) > MAX_COMPLETION_RECORD_BYTES):
             raise ValueError("COMPLETION_INVALID_RECORD")
         try:
             domain, account, generation, sequence, witness, raw, after, evidence = (
-                json.loads(payload.decode("ascii")))
-            before, admitted, action, work_id, command = raw
+                _record_list(json.loads(payload.decode("ascii")), 8))
+            before, admitted, action, work_id, command = _record_list(raw, 5)
             result = cls(
                 account, generation, sequence, witness,
-                PendingIntent(JournalAnchor(*before), JournalAnchor(*admitted),
+                PendingIntent(JournalAnchor(*_record_list(before, 4)),
+                              JournalAnchor(*_record_list(admitted, 4)),
                               action, work_id, command),
-                JournalAnchor(*after), evidence)
+                JournalAnchor(*_record_list(after, 4)), evidence)
             if domain != _DOMAIN or result.canonical_bytes() != payload:
                 raise ValueError("COMPLETION_NONCANONICAL_RECORD")
         except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
@@ -126,8 +148,8 @@ def _check_context(candidate, authority, expected_account_digest,
     if type(candidate) is not CompletionRecordCandidate:
         raise ValueError("COMPLETION_INVALID_RECORD")
     candidate.canonical_bytes()
-    if (type(expected_generation) is not int
-            or type(expected_authority_sequence) is not int
+    if (not valid_authority_generation(expected_generation)
+            or not _valid_sequence(expected_authority_sequence)
             or candidate.account_digest != expected_account_digest
             or candidate.generation != expected_generation
             or candidate.authority_sequence != expected_authority_sequence

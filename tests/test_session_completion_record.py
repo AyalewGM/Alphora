@@ -5,10 +5,14 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from alphora.session_authority_contract import MAX_AUTHORITY_GENERATION
 
 from alphora.session_authority import OfflineIntentAuthority
 from alphora.session_completion_record import (
-    CompletionRecordCandidate, check_offline_completion_candidate,
+    CompletionRecordCandidate, MAX_COMPLETION_RECORD_BYTES,
+    MAX_COMPLETION_AUTHORITY_SEQUENCE, check_offline_completion_candidate,
     check_offline_completion_gap)
 from alphora.session_writer_fence import SessionWriterFence
 
@@ -109,6 +113,70 @@ class CompletionRecordCandidateTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 CompletionRecordCandidate.from_canonical_bytes(invalid)
 
+
+    def test_completion_storage_identity_and_wire_bounds(self):
+        record = self.record
+        for generation in (1, MAX_AUTHORITY_GENERATION):
+            for sequence in (1, 4, MAX_COMPLETION_AUTHORITY_SEQUENCE):
+                candidate = replace(record, generation=generation,
+                                    authority_sequence=sequence)
+                raw = candidate.canonical_bytes()
+                self.assertLess(len(raw), MAX_COMPLETION_RECORD_BYTES)
+                self.assertEqual(
+                    CompletionRecordCandidate.from_canonical_bytes(raw), candidate)
+        invalid = (0, -1, 1 << 63, 10**100, True, 1.0, "1", None)
+        before = self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone()
+        anchor = self.fence.candidate_anchor()
+        for field, index, context in (
+                ("generation", 2, "expected_generation"),
+                ("authority_sequence", 3, "expected_authority_sequence")):
+            for value in invalid:
+                with self.subTest(field=field, value=value):
+                    candidate = replace(record, **{field: value})
+                    with self.assertRaises(ValueError):
+                        candidate.canonical_bytes()
+                    raw = json.loads(record.canonical_bytes())
+                    raw[index] = value
+                    with self.assertRaises(ValueError):
+                        CompletionRecordCandidate.from_canonical_bytes(
+                            json.dumps(raw, separators=(",", ":")).encode("ascii"))
+                    with self.assertRaises(ValueError):
+                        self._check(candidate, **{context: value})
+                    with self.assertRaisesRegex(ValueError, "CONTEXT_MISMATCH"):
+                        self._check(record, **{context: value})
+        # Journal revision is a distinct SQLite integer, not an authority
+        # sequence. Preserve valid large revisions while rejecting overflow.
+        max_rev = (1 << 63) - 1
+        for revision in (max_rev, max_rev + 1):
+            candidate = replace(
+                record, claim=replace(
+                    record.claim,
+                    predecessor=replace(record.claim.predecessor,
+                                        revision=revision-2),
+                    successor=replace(record.claim.successor,
+                                      revision=revision-1)),
+                completed_anchor=replace(record.completed_anchor,
+                                         revision=revision))
+            if revision == max_rev:
+                self.assertEqual(CompletionRecordCandidate.from_canonical_bytes(
+                    candidate.canonical_bytes()), candidate)
+            else:
+                with self.assertRaises(ValueError):
+                    candidate.canonical_bytes()
+        # The size/type guard must run before JSON parsing.
+        with patch("alphora.session_completion_record.json.loads") as parse:
+            for raw in (b"", b" " * (MAX_COMPLETION_RECORD_BYTES + 1),
+                        bytearray(record.canonical_bytes())):
+                with self.assertRaises(ValueError):
+                    CompletionRecordCandidate.from_canonical_bytes(raw)
+            parse.assert_not_called()
+        with self.assertRaises(ValueError):
+            CompletionRecordCandidate.from_canonical_bytes(
+                record.canonical_bytes().ljust(MAX_COMPLETION_RECORD_BYTES))
+        self.assertEqual(self.authority.execute(
+            "SELECT payload FROM session_authority").fetchone(), before)
+        self.assertEqual(self.fence.candidate_anchor(), anchor)
 
     def _check(self, candidate, **overrides):
         expected = dict(expected_account_digest="e"*64, expected_generation=1,
