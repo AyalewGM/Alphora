@@ -1,5 +1,6 @@
 """Offline transcript vectors; not service, authentication or admission tests."""
 from dataclasses import replace
+import json
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -14,6 +15,7 @@ from alphora.session_authority_exchange import (
     AuthorityExchangeRequest, committed_receipt_bytes,
     compare_committed_receipt, AuthorityCurrentReadRequest,
     current_state_receipt_bytes, compare_current_state_receipt,
+    decode_exchange_request, decode_current_read_request,
 )
 from alphora.session_writer_fence import SessionWriterFence
 
@@ -129,3 +131,58 @@ class AuthorityExchangeTest(unittest.TestCase):
             compare_current_state_receipt(request, before, newer_receipt)
         self.assertIsNone(compare_current_state_receipt(request, after,
                                                         newer_receipt))
+
+
+    def test_provider_wire_decoding_is_canonical_and_domain_separated(self):
+        read = AuthorityCurrentReadRequest(
+            "1"*64, "2"*64, "3"*64, "4"*64,
+            self.claim.expected.account_digest, self.claim.expected.generation)
+        for request in (self.request, replace(self.request, proposal=self.drain)):
+            payload = request.canonical_bytes()
+            self.assertEqual(decode_exchange_request(payload), request)
+            self.assertEqual(decode_exchange_request(payload).request_digest(),
+                             request.request_digest())
+        self.assertEqual(decode_current_read_request(read.canonical_bytes()), read)
+        for decoder, payload, other, limit in (
+            (decode_exchange_request, self.request.canonical_bytes(),
+             read.canonical_bytes(), 8192),
+            (decode_current_read_request, read.canonical_bytes(),
+             self.request.canonical_bytes(), 1024),
+        ):
+            alternate = json.dumps(json.loads(payload)).encode("ascii")
+            for invalid in (None, b"", payload.decode("ascii"), bytearray(payload),
+                            payload + b" ", alternate, other,
+                            committed_receipt_bytes(self.request),
+                            current_state_receipt_bytes(read, self.claim.expected),
+                            b"[" * 1000 + b"]" * 1000, b"x" * (limit + 1),
+                            b"{}", b"\xff", b"[]"):
+                with self.subTest(decoder=decoder.__name__, invalid=repr(invalid)[:80]):
+                    with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
+                        decoder(invalid)
+
+    def test_provider_wire_decoding_revalidates_nested_history_and_identity(self):
+        def wire(value):
+            return json.dumps(value, separators=(",", ":")).encode("ascii")
+
+        payload = self.request.canonical_bytes()
+        for i in range(1, 5):
+            value = json.loads(payload)
+            value[i] = ""
+            with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
+                decode_exchange_request(wire(value))
+        value = json.loads(payload)
+        value[5][3][4][3] = "f"*64
+        with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
+            decode_exchange_request(wire(value))
+        value = json.loads(payload)
+        value[5][2] = "COMPLETE"
+        with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
+            decode_exchange_request(wire(value))
+        read = AuthorityCurrentReadRequest(
+            "1"*64, "2"*64, "3"*64, "4"*64,
+            self.claim.expected.account_digest, self.claim.expected.generation)
+        for generation in (True, 0, -1, "7"):
+            value = json.loads(read.canonical_bytes())
+            value[-1] = generation
+            with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
+                decode_current_read_request(wire(value))

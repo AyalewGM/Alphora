@@ -27,6 +27,7 @@ import json
 
 from .session_authority_contract import (
     AuthorityCASProposal, AuthorityStateCandidate, _canonical,
+    decode_cas_proposal, _wire_list,
 )
 from .session_writer_fence import _digest
 
@@ -142,3 +143,50 @@ def compare_current_state_receipt(request, expected, receipt):
     if (type(receipt) is not bytes or
             receipt != current_state_receipt_bytes(request, expected)):
         raise ValueError("AUTHORITY_CURRENT_READ_RECEIPT_MISMATCH")
+
+
+# Fixed single-generation domains: bound untrusted input before parsing.
+_MAX_EXCHANGE_WIRE_BYTES = 8192
+_MAX_READ_WIRE_BYTES = 1024
+
+
+def _decode_exchange(payload, maximum, length, domain):
+    if type(payload) is not bytes or not payload or len(payload) > maximum:
+        raise ValueError("AUTHORITY_EXCHANGE_WIRE_SIZE_OR_TYPE")
+    value = _wire_list(json.loads(payload.decode("ascii")), length)
+    if value[0] != domain:
+        raise ValueError("AUTHORITY_EXCHANGE_WIRE_DOMAIN")
+    return value[1:]
+
+
+def decode_exchange_request(payload):
+    """Parse exact canonical CAS input before external authentication.
+
+    Inert provider-side boundary, not enrollment, signature verification,
+    challenge consumption, or authorization. Reconstruct exact CAS history.
+    """
+    try:
+        authority, enrollment, principal, challenge, proposal = _decode_exchange(
+            payload, _MAX_EXCHANGE_WIRE_BYTES, 6,
+            "alphora.authority-exchange-request.v1")
+        request = AuthorityExchangeRequest(
+            authority, enrollment, principal, challenge,
+            decode_cas_proposal(_canonical(proposal)))
+        if request.canonical_bytes() != payload:
+            raise ValueError("AUTHORITY_EXCHANGE_WIRE_NONCANONICAL")
+        return request
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise ValueError("AUTHORITY_EXCHANGE_WIRE_INVALID") from exc
+
+
+def decode_current_read_request(payload):
+    """Parse a distinct reader request; never accept a CAS or receipt."""
+    try:
+        request = AuthorityCurrentReadRequest(*_decode_exchange(
+            payload, _MAX_READ_WIRE_BYTES, 7,
+            "alphora.authority-exchange-current-request.v1"))
+        if request.canonical_bytes() != payload:
+            raise ValueError("AUTHORITY_EXCHANGE_WIRE_NONCANONICAL")
+        return request
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise ValueError("AUTHORITY_EXCHANGE_WIRE_INVALID") from exc
