@@ -66,6 +66,7 @@ class OfflineReservations:
                 or not isinstance(policy, RiskPolicy)):
             raise ValueError("INVALID_PAPER_BOOK")
         self._policy = policy
+        self._session = session_id
         # Policy identity is pinned to a session; it cannot be loosened during
         # a running/reopened book without creating a new reviewed session.
         if not policy.fingerprint():
@@ -243,7 +244,15 @@ class OfflineReservations:
             return False
 
     def _snapshot(self):
-        opening = _decimal(self._meta("starting_cash"))
+        # The runtime is still single-session. A live handle must enforce
+        # the same immutable session/policy identity as a reopened handle.
+        # An edited metadata row cannot act as a rollover or policy apply.
+        meta = dict(self._db.execute("SELECT key,value FROM book_meta"))
+        if (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+                or meta["session_id"] != self._session
+                or meta["risk_policy"] != self._policy.fingerprint()):
+            raise ValueError("BOOK_STATE_CORRUPT")
+        opening = _decimal(meta["starting_cash"])
         # The current schema has no authorized rollover. Do not interpret a
         # modified genesis baseline as a new session, even on a live handle.
         if not _money(opening, positive=True) or opening != INITIAL_EQUITY:
@@ -365,7 +374,7 @@ class OfflineReservations:
         return PaperBookSnapshot(cash, reserved, available_cash,
                                  tuple((sym, *holdings[sym]) for sym in sorted(holdings)),
                                  tuple(active), (halted == "1" or self._guard_state()[0] != "CLEAR"),
-                                 self._meta("session_id"),
+                                 self._session,
                                  realized, opening)
 
     def snapshot(self):

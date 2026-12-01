@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from alphora.broker.paper import PaperBrokerAdapter
-from alphora.orders import OrderLedger
+from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reconcile import reconcile
 from alphora.research.backtest import Bar
 from alphora.reservations import OfflineReservations
@@ -78,3 +78,37 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
             db.execute("DELETE FROM book_meta WHERE key='starting_cash'")
         with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
             self.book.snapshot()
+
+    def test_live_book_rejects_session_or_policy_metadata_changes(self):
+        for key, bad in (("session_id", "2026-11-03"),
+                         ("risk_policy", "unapproved-policy")):
+            with self.subTest(key=key):
+                with sqlite3.connect(self.path) as db:
+                    original = db.execute("SELECT value FROM book_meta WHERE key=?",
+                                          (key,)).fetchone()[0]
+                    db.execute("UPDATE book_meta SET value=? WHERE key=?", (bad, key))
+                try:
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        self.book.snapshot()
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        self.book.begin_reconciliation()
+                finally:
+                    with sqlite3.connect(self.path) as db:
+                        db.execute("UPDATE book_meta SET value=? WHERE key=?",
+                                   (original, key))
+                self.assertEqual(self.book.snapshot().session_id, SESSION)
+                self.assertFalse(self.book.reconciliation_guarded())
+
+    def test_live_empty_ledger_cannot_adopt_edited_session(self):
+        path = Path(self.tmp.name) / "orders.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE ledger_meta SET value=? WHERE key='session_id'",
+                       ("2026-11-03",))
+        with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+            self.ledger.orders()
+        # The original identity is retained in the open handle; there was
+        # no ledger or book mutation through the failed query.
+        self.assertEqual(self.ledger.session_id, SESSION)
+        self.assertEqual(self.book.snapshot().session_id, SESSION)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
