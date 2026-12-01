@@ -12,6 +12,7 @@ from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reconcile import reconcile
 from alphora.research.backtest import Bar
 from alphora.reservations import OfflineReservations
+from alphora.risk import BuyProposal, PaperAccount
 from alphora.runner import PaperSessionRunner, SessionDay, SessionSignal
 
 SESSION = "2026-11-02"
@@ -153,3 +154,70 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
             self.assertTrue(reopened.reconciliation_guarded())
         finally:
             reopened.close()
+
+
+    def test_daily_loss_observer_persists_corruption_across_handles(self):
+        observer = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            token = self.book.begin_reconciliation()
+            self.assertIsNotNone(token)
+            with sqlite3.connect(self.path) as db:
+                original = db.execute(
+                    "SELECT value FROM book_meta WHERE key='risk_policy'").fetchone()[0]
+                db.execute("UPDATE book_meta SET value='unapproved' WHERE key='risk_policy'")
+            account = PaperAccount(D("100000"), D("100000"), D("100000"), D("0"), SESSION)
+            with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                observer.observe_daily_loss(account, reconciled=True)
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(db.execute(
+                    "SELECT state,token FROM reconciliation_guard").fetchone(), ("FATAL", None))
+                db.execute("UPDATE book_meta SET value=? WHERE key='risk_policy'", (original,))
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+                self.book.finish_reconciliation(token, fatal=False)
+        finally:
+            observer.close()
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertIsNone(reopened.begin_reconciliation())
+        finally:
+            reopened.close()
+
+    def test_accounting_preflight_quarantines_without_partial_mutation(self):
+        account = PaperAccount(D("100000"), D("100000"), D("100000"), D("0"), SESSION)
+        proposal = BuyProposal("SPY", D("2"), D("50"), D("45"))
+        for operation in ("fill", "sell", "cancel"):
+            with self.subTest(operation=operation):
+                path = Path(self.tmp.name) / (operation + ".sqlite")
+                book = OfflineReservations(path, session_id=SESSION)
+                try:
+                    book.reserve_buy("intent", account, proposal, reconciled=True)
+                    if operation == "sell":
+                        book.record_hypothetical_fill("intent", "initial", 2, D("50"))
+                    before = book.snapshot()
+                    token = book.begin_reconciliation()
+                    self.assertIsNotNone(token)
+                    with sqlite3.connect(path) as db:
+                        db.execute("UPDATE book_meta SET value='wrong-session' WHERE key='session_id'")
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        if operation == "fill":
+                            book.record_hypothetical_fill("intent", "new", 1, D("50"))
+                        elif operation == "sell":
+                            book.record_hypothetical_sell("new", "SPY", 1, D("50"), allow_halted=True)
+                        else:
+                            book.cancel_remaining("intent")
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute(
+                            "SELECT state,token FROM reconciliation_guard").fetchone(), ("FATAL", None))
+                        db.execute("UPDATE book_meta SET value=? WHERE key='session_id'", (SESSION,))
+                    with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+                        book.finish_reconciliation(token, fatal=False)
+                    self.assertEqual(book.snapshot(), replace(before, halted=True))
+                finally:
+                    book.close()
+                reopened = OfflineReservations(path, session_id=SESSION)
+                try:
+                    self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+                finally:
+                    reopened.close()

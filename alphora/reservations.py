@@ -269,6 +269,21 @@ class OfflineReservations:
                 "WHERE id=1")
             return None, fault
 
+    @contextmanager
+    def _validated_write(self):
+        """Preflight existing state under the accounting transaction lock.
+
+        If CHECKING observes existing corruption, commit ONLY the FATAL
+        guard before raising; no accounting operation has started. Errors
+        after yielding still roll back the entire accounting transaction.
+        """
+        with self._write():
+            snapshot, fault = self._snapshot_or_quarantine()
+            if fault is None:
+                yield snapshot
+        if fault is not None:
+            raise fault
+
     def _snapshot(self):
         # The runtime is still single-session. A live handle must enforce
         # the same immutable session/policy identity as a reopened handle.
@@ -428,8 +443,7 @@ class OfflineReservations:
         """
         if not isinstance(account, PaperAccount) or reconciled is not True:
             raise ValueError("INVALID_OR_UNRECONCILED_ACCOUNT")
-        with self._write():
-            snapshot = self._snapshot()
+        with self._validated_write() as snapshot:
             # The public snapshot is also halted while reconciliation is
             # CHECKING/FATAL. Only an already-persisted terminal halt may
             # skip the loss observer: the guard must not swallow a real
@@ -499,8 +513,7 @@ class OfflineReservations:
         observed = self.observe_daily_loss(account, reconciled=reconciled)
         if observed.halted:
             raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
-        with self._write():
-            snapshot = self._snapshot()
+        with self._validated_write() as snapshot:
             if snapshot.halted:
                 raise ValueError("PAPER_BOOK_HALTED")
             if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
@@ -657,7 +670,7 @@ class OfflineReservations:
                 or not _integer_shares(qty) or not _money(price, positive=True)
                 or not _money(fee)):
             raise ValueError("INVALID_SYNTHETIC_FILL")
-        with self._write():
+        with self._validated_write():
             if expected_order is not None:
                 identity = self._db.execute(
                     "SELECT symbol,qty,limit_price,stop_price FROM buy_intents WHERE id=?",
@@ -745,8 +758,7 @@ class OfflineReservations:
                 or type(fee) is not D or not _money(fee)
                 or type(allow_halted) is not bool):
             raise ValueError("INVALID_SYNTHETIC_SELL")
-        with self._write():
-            state = self._snapshot()
+        with self._validated_write() as state:
             existing = self._db.execute(
                 "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
                 (fill_id,)).fetchone()
@@ -799,7 +811,7 @@ class OfflineReservations:
     def cancel_remaining(self, intent_id: str):
         if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
             raise ValueError("INVALID_INTENT_ID")
-        with self._write():
+        with self._validated_write():
             row = self._db.execute("SELECT status FROM buy_intents WHERE id=?",
                                    (intent_id,)).fetchone()
             if row is None:
