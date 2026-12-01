@@ -9,7 +9,8 @@ import unittest
 from alphora.session_authority import PendingIntent
 from alphora.session_authority_contract import (
     AuthorityCASProposal, AuthorityStateCandidate, compare_current_read,
-    current_read_challenge_bytes,
+    current_read_challenge_bytes, decode_cas_proposal,
+    MAX_AUTHORITY_GENERATION, valid_authority_generation,
 )
 from alphora.session_authority_exchange import (
     AuthorityExchangeRequest, committed_receipt_bytes,
@@ -186,3 +187,60 @@ class AuthorityExchangeTest(unittest.TestCase):
             value[-1] = generation
             with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
                 decode_current_read_request(wire(value))
+
+    def test_generation_storage_bounds_agree_for_state_cas_and_reader(self):
+        # Pin the contract to signed BIGINT rather than a Python-only bound.
+        self.assertEqual(MAX_AUTHORITY_GENERATION, 9223372036854775807)
+        read = AuthorityCurrentReadRequest(
+            "1"*64, "2"*64, "3"*64, "4"*64,
+            self.claim.expected.account_digest, self.claim.expected.generation)
+
+        def with_generation(proposal, generation):
+            return replace(proposal,
+                           expected=replace(proposal.expected, generation=generation),
+                           successor=replace(proposal.successor, generation=generation))
+
+        for generation in (1, MAX_AUTHORITY_GENERATION):
+            self.assertTrue(valid_authority_generation(generation))
+            for proposal in (self.claim, self.drain):
+                exact = with_generation(proposal, generation)
+                request = replace(self.request, proposal=exact)
+                self.assertEqual(decode_cas_proposal(exact.canonical_bytes()), exact)
+                self.assertEqual(decode_exchange_request(request.canonical_bytes()),
+                                 request)
+            exact_read = replace(read, generation=generation)
+            self.assertEqual(decode_current_read_request(exact_read.canonical_bytes()),
+                             exact_read)
+            state = replace(self.claim.expected, generation=generation)
+            receipt = current_state_receipt_bytes(exact_read, state)
+            self.assertIsNone(compare_current_state_receipt(exact_read, state, receipt))
+
+        def wire(value):
+            return json.dumps(value, separators=(",", ":")).encode("ascii")
+
+        for generation in (0, -1, 1 << 63, 1 << 100, True, 1.0, "1", None):
+            with self.subTest(generation=generation):
+                self.assertFalse(valid_authority_generation(generation))
+                state = replace(self.claim.expected, generation=generation)
+                with self.assertRaisesRegex(ValueError, "STATE_INVALID"):
+                    state.canonical_bytes()
+                with self.assertRaisesRegex(ValueError, "CURRENT_READ_GENERATION"):
+                    replace(read, generation=generation).canonical_bytes()
+                for proposal in (self.claim, self.drain):
+                    with self.assertRaisesRegex(ValueError, "STATE_INVALID"):
+                        with_generation(proposal, generation).canonical_bytes()
+                    # Change both generations, not just one: a relationally
+                    # unrepresentable but internally consistent CAS is invalid.
+                    raw = json.loads(proposal.canonical_bytes())
+                    raw[3][2] = raw[4][2] = generation
+                    with self.assertRaisesRegex(ValueError, "CONTRACT_WIRE_INVALID"):
+                        decode_cas_proposal(wire(raw))
+                    envelope = json.loads(replace(self.request, proposal=proposal)
+                                          .canonical_bytes())
+                    envelope[5] = raw
+                    with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
+                        decode_exchange_request(wire(envelope))
+                raw_read = json.loads(read.canonical_bytes())
+                raw_read[-1] = generation
+                with self.assertRaisesRegex(ValueError, "EXCHANGE_WIRE_INVALID"):
+                    decode_current_read_request(wire(raw_read))

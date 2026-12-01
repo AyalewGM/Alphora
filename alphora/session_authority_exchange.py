@@ -27,7 +27,7 @@ import json
 
 from .session_authority_contract import (
     AuthorityCASProposal, AuthorityStateCandidate, _canonical,
-    decode_cas_proposal, _wire_list,
+    decode_cas_proposal, _wire_list, valid_authority_generation,
 )
 from .session_writer_fence import _digest
 
@@ -105,7 +105,7 @@ class AuthorityCurrentReadRequest:
                       self.principal_digest, self.challenge,
                       self.account_digest):
             _digest(value)
-        if type(self.generation) is not int or self.generation < 1:
+        if not valid_authority_generation(self.generation):
             raise ValueError("AUTHORITY_CURRENT_READ_GENERATION")
         return _canonical(["alphora.authority-exchange-current-request.v1",
                            self.authority_id, self.enrollment_digest,

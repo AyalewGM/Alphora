@@ -16,6 +16,15 @@ from .session_authority import (
 from .session_writer_fence import JournalAnchor, _digest
 
 
+# Shared provider storage contract: positive signed 64-bit SQL BIGINT.
+# No coercion, wraparound or implicit generation reset is permitted.
+MAX_AUTHORITY_GENERATION = (1 << 63) - 1
+
+
+def valid_authority_generation(value):
+    return type(value) is int and 1 <= value <= MAX_AUTHORITY_GENERATION
+
+
 def _canonical(value):
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"),
                       allow_nan=False).encode("ascii")
@@ -33,7 +42,7 @@ class AuthorityStateCandidate:
     def canonical_bytes(self):
         _digest(self.account_digest)
         _anchor_list(self.genesis)
-        if (type(self.generation) is not int or self.generation < 1
+        if (not valid_authority_generation(self.generation)
                 or type(self.sequence) is not int
                 or type(self.draining) is not bool
                 or self.genesis.revision != 1
