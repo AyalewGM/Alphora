@@ -221,3 +221,35 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
                     self.assertEqual(reopened.snapshot(), replace(before, halted=True))
                 finally:
                     reopened.close()
+
+    def test_guard_status_validates_book_and_invalidates_clean_on_corruption(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE book_meta SET value='wrong-session' WHERE key='session_id'")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            self.book.reconciliation_guarded()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE book_meta SET value=? WHERE key='session_id'", (SESSION,))
+        self.assertFalse(self.book.reconciliation_guarded())
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        observer = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            with sqlite3.connect(self.path) as db:
+                db.execute("UPDATE book_meta SET value='wrong-session' WHERE key='session_id'")
+            with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                observer.reconciliation_guarded()
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(db.execute(
+                    "SELECT state,token FROM reconciliation_guard").fetchone(),
+                    ("FATAL", None))
+                db.execute("UPDATE book_meta SET value=? WHERE key='session_id'", (SESSION,))
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+                self.book.finish_reconciliation(token, fatal=False)
+        finally:
+            observer.close()
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertTrue(reopened.snapshot().halted)
+        finally:
+            reopened.close()

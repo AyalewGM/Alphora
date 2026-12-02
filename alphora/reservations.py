@@ -190,15 +190,15 @@ class OfflineReservations:
         return state, token
 
     def reconciliation_guarded(self):
-        """True for an unfinished reconciliation or a durably observed FATAL."""
-        self._db.execute("BEGIN")
-        try:
+        """Report reconciliation guard only after validating persisted state.
+
+        This status query is used during runner admission. Corruption observed
+        during CHECKING must invalidate the outstanding CLEAN token, just as
+        snapshot() does. A corrupt book must not report a trusted CLEAR.
+        """
+        with self._validated_write():
             guarded = self._guard_state()[0] != "CLEAR"
-            self._db.execute("COMMIT")
-            return guarded
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
+        return guarded
 
     def begin_reconciliation(self):
         """Durably guard BUY dispatch BEFORE reading potentially divergent truth.
