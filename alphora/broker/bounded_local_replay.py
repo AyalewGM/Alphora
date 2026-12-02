@@ -22,6 +22,8 @@ from .paper import PaperBrokerAdapter
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _MONEY = re.compile(r"[0-9]{1,16}(?:\.[0-9]{1,8})?\Z")
 MAX_EVENTS = 256
+# Separate bounded local archive; no indefinite-operation guarantee.
+MAX_ARCHIVED_HISTORY = 1024
 MAX_COMMAND = 4096
 MAX_RECEIPT = 65536
 
@@ -110,12 +112,15 @@ class BoundedLocalReplay:
     Optional enrolled BUY admission budgets one liquidation attempt per
     potential holding; it does not reserve disk space or prevent exhaustion
     by unrelated events, failed exits, or repeated partial liquidation.
+    The opt-in local sealed archive separates active capacity from a bounded
+    full history; it still replays all rows and does not authenticate storage.
     """
 
     def __init__(self, path, *, account, generation, max_events=MAX_EVENTS,
                  starting_cash="100000.00", fee="0.00", slippage_bps="0",
                  segment_events=None, reserve_exit_capacity=False,
-                 capacity_transitions=False, guarded_authority=None):
+                 capacity_transitions=False, guarded_authority=None,
+                 archive_sealed_fixture=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -134,6 +139,11 @@ class BoundedLocalReplay:
                 or not re.fullmatch(r"[0-9a-f]{64}", guarded_authority)):
             raise ValueError("INVALID_REPLAY_GUARDED_AUTHORITY")
         self._guarded_authority = guarded_authority
+        if (type(archive_sealed_fixture) is not bool or
+                (archive_sealed_fixture and (guarded_authority is None or
+                 segment_events is None or capacity_transitions))):
+            raise ValueError("INVALID_REPLAY_ARCHIVE_POLICY")
+        self._archive_sealed = archive_sealed_fixture
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
@@ -152,6 +162,9 @@ class BoundedLocalReplay:
         if guarded_authority is not None:
             self._enrollment = _encode(["alphora-guarded-replay-fixture-v1",
                                         self._enrollment, guarded_authority])
+        if self._archive_sealed:
+            self._enrollment = _encode(["alphora-local-sealed-archive-v1",
+                                        self._enrollment, MAX_ARCHIVED_HISTORY])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
 
@@ -193,6 +206,10 @@ class BoundedLocalReplay:
             db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, "
                        "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
                        "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
+            if self._archive_sealed:
+                db.execute("CREATE TABLE archive_events (seq INTEGER PRIMARY KEY, "
+                           "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
+                           "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
             if self._segment_events is not None:
                 db.execute("CREATE TABLE segment_seals (segment INTEGER PRIMARY KEY, "
                            "end_seq INTEGER UNIQUE NOT NULL, anchor TEXT NOT NULL, "
@@ -244,9 +261,22 @@ class BoundedLocalReplay:
         venue, n, anchor, _ = self._rebuild_with_capacity(db)
         return venue, n, anchor
 
+    def _history_table(self):
+        # Fixed SQL literals. Local archive is not independently authenticated.
+        if self._archive_sealed:
+            return ("(SELECT *, 0 AS archived FROM events UNION ALL "
+                    "SELECT *, 1 AS archived FROM archive_events)")
+        return "(SELECT *, 0 AS archived FROM events)"
+
+    def _active_count_at_event(self, seq):
+        # Check capacity BEFORE the completed segment is moved.
+        return ((seq - 1) % self._segment_events + 1
+                if self._archive_sealed else seq)
+
     def _rebuild_with_capacity(self, db):
         cap = self._cap
-        bound = MAX_EVENTS if self._capacity_transitions else cap
+        bound = (MAX_ARCHIVED_HISTORY if self._archive_sealed else
+                 MAX_EVENTS if self._capacity_transitions else cap)
         meta = db.execute("SELECT config, n FROM enrollment WHERE id=1").fetchone()
         if (meta is None or meta[0] != self._enrollment
                 or type(meta[1]) is not int or not 0 <= meta[1] <= bound):
@@ -263,8 +293,9 @@ class BoundedLocalReplay:
         rows = db.execute(
             "SELECT seq, length(CAST(operation AS BLOB)), "
              "length(CAST(command AS BLOB)), length(CAST(receipt AS BLOB)), "
-            "length(CAST(digest AS BLOB)) "
-            "FROM events ORDER BY seq LIMIT ?", (bound + 1,)).fetchall()
+            "length(CAST(digest AS BLOB)), archived "
+            "FROM " + self._history_table() + " ORDER BY seq LIMIT ?",
+            (bound + 1,)).fetchall()
         if len(rows) != n:
             raise ValueError("REPLAY_HISTORY_COUNT")
         seals = []
@@ -282,16 +313,25 @@ class BoundedLocalReplay:
                                "FROM segment_seals ORDER BY segment LIMIT ?",
                                (seal_count + 1,)).fetchall()
         venue = self._new_venue()
+        seen = set()
+        archived_through = (n - n % self._segment_events
+                            if self._archive_sealed else 0)
         for expected, row in enumerate(rows, 1):
-            seq, key_len, command_len, receipt_len, digest_len = row
+            seq, key_len, command_len, receipt_len, digest_len, archived = row
+            if archived != int(seq <= archived_through):
+                raise ValueError("REPLAY_ARCHIVE_PLACEMENT")
             if (seq != expected or not 1 <= key_len <= 128
                     or not 1 <= command_len <= MAX_COMMAND
                     or not 1 <= receipt_len <= MAX_RECEIPT or digest_len != 64):
                 raise ValueError("REPLAY_HISTORY_BOUNDS")
+            table = "archive_events" if archived else "events"
             key, raw, receipt, digest = db.execute(
-                "SELECT operation, command, receipt, digest FROM events WHERE seq=?",
+                "SELECT operation, command, receipt, digest FROM " + table + " WHERE seq=?",
                 (seq,)).fetchone()
             _ident(key)
+            if key in seen:
+                raise ValueError("REPLAY_DUPLICATE_OPERATION")
+            seen.add(key)
             expected_digest = _history_digest("alphora-replay-event-v2",
                                               self._enrollment, predecessor,
                                               seq, key, raw, receipt)
@@ -307,9 +347,10 @@ class BoundedLocalReplay:
             if _encode(result) != receipt:
                 raise ValueError("REPLAY_HISTORY_MISMATCH")
             predecessor = expected_digest
-            if seq + len(venue.open_orders()) > cap:
+            active = self._active_count_at_event(seq)
+            if active + len(venue.open_orders()) > cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
-            self._check_buy_capacity(venue, command, seq, cap)
+            self._check_buy_capacity(venue, command, active, cap)
             if self._segment_events is not None and seq % self._segment_events == 0:
                 seal = self._segment_seal(venue, seq, predecessor)
                 if seals[seal[0] - 1] != seal:
@@ -432,8 +473,8 @@ class BoundedLocalReplay:
                 and not transition):
             raise ValueError("REPLAY_TRANSITION_REQUIRES_EXPLICIT_API")
         venue, n, predecessor, cap = self._rebuild_with_capacity(db)
-        previous = db.execute("SELECT command, receipt FROM events "
-                              "WHERE operation=?", (operation,)).fetchone()
+        previous = db.execute("SELECT command, receipt FROM " + self._history_table() +
+                              " WHERE operation=?", (operation,)).fetchone()
         if previous is not None:
             if previous[0] != command_json:
                 raise ValueError("REPLAY_OPERATION_CONFLICT")
@@ -441,15 +482,18 @@ class BoundedLocalReplay:
         if transition:
             cap, value = self._transition(command, cap, predecessor, n + 1)
         else:
-            if n >= cap:
+            if self._archive_sealed and n >= MAX_ARCHIVED_HISTORY:
+                raise ValueError("REPLAY_ARCHIVE_CAPACITY")
+            if (n % self._segment_events if self._archive_sealed else n) >= cap:
                 raise ValueError("REPLAY_CAPACITY")
             value = _apply(venue, command)
         result = _encode(value)
         if len(result) > MAX_RECEIPT:
             raise ValueError("REPLAY_RECEIPT_BOUNDS")
-        if n + 1 + len(venue.open_orders()) > cap:
+        active = self._active_count_at_event(n + 1)
+        if active + len(venue.open_orders()) > cap:
             raise ValueError("REPLAY_CAPACITY")
-        self._check_buy_capacity(venue, command, n + 1, cap)
+        self._check_buy_capacity(venue, command, active, cap)
         digest = _history_digest("alphora-replay-event-v2", self._enrollment,
                                  predecessor, n + 1, operation, command_json, result)
         db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
@@ -457,6 +501,13 @@ class BoundedLocalReplay:
         if self._segment_events is not None and (n + 1) % self._segment_events == 0:
             db.execute("INSERT INTO segment_seals VALUES (?, ?, ?, ?)",
                        self._segment_seal(venue, n + 1, digest))
+            if self._archive_sealed:
+                # Atomic event, seal, archive move and enrollment update.
+                moved = db.execute("INSERT INTO archive_events SELECT * FROM events").rowcount
+                if moved != self._segment_events:
+                    raise ValueError("REPLAY_ARCHIVE_SEGMENT_COUNT")
+                if db.execute("DELETE FROM events").rowcount != moved:
+                    raise ValueError("REPLAY_ARCHIVE_SEGMENT_COUNT")
         db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
                    (n + 1, digest))
         return json.loads(result)
