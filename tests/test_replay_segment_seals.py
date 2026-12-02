@@ -424,3 +424,75 @@ class ReplaySegmentSealTests(unittest.TestCase):
                 db.execute("UPDATE events SET receipt='{}' WHERE seq=1")
             with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_DIGEST"):
                 s.checkpoint_digest_fixture()
+
+    def test_checkpoint_transaction_binds_commands_and_capacity_before_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guard-contract.db"
+            config = dict(max_events=4, reserve_exit_capacity=True,
+                          capacity_transitions=True)
+            s = store(path, **config)
+            s.enroll_new()
+            initial = s.checkpoint_digest_fixture()
+            ack = s.execute_fixture("buy", BUY)
+            fill = s.execute_fixture("fill", FILL)
+            s.execute_fixture("mark", EXIT)
+            before = s.checkpoint_digest_fixture()
+            _, pin, _ = s.capacity_checkpoint_fixture()
+            sell = cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33")
+            exit_cmd = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+            self.assertNotEqual(initial, before)
+            with s.transaction() as tx:
+                self.assertEqual(tx.checkpoint_digest(), before)
+                transition = tx.expand_capacity_fixture(
+                    "expand", old_capacity=4, new_capacity=6, expected_anchor=pin)
+                self.assertTrue(tx.execute_fixture("sell", sell)["accepted"])
+                exit_receipt = tx.execute_fixture("exit", exit_cmd)
+                successor = tx.checkpoint_digest()
+                self.assertNotEqual(successor, before)
+                self.assertEqual(len(exit_receipt), 1)
+                # A separate read sees only the previously committed prefix.
+                with sqlite3.connect(path) as reader:
+                    self.assertEqual(reader.execute("SELECT n FROM enrollment").fetchone(), (3,))
+            with self.assertRaisesRegex(ValueError, "REPLAY_TRANSACTION_CLOSED"):
+                tx.checkpoint_digest()
+            cold = store(path, **config)
+            self.assertEqual(cold.checkpoint_digest_fixture(), successor)
+            self.assertEqual(cold.inspect_fixture().positions(), ())
+            self.assertEqual(cold.inspect_fixture().account_snapshot().cash, D("99999.96"))
+            with cold.transaction() as retry:
+                self.assertEqual(retry.execute_fixture("buy", BUY), ack)
+                self.assertEqual(retry.execute_fixture("fill", FILL), fill)
+                self.assertEqual(retry.expand_capacity_fixture(
+                    "expand", old_capacity=4, new_capacity=6, expected_anchor=pin), transition)
+                self.assertEqual(retry.execute_fixture("exit", exit_cmd), exit_receipt)
+                self.assertEqual(retry.checkpoint_digest(), successor)
+
+    def test_checkpoint_transaction_poison_rolls_back_swallowed_seal_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "poison.db"
+            s = store(path)
+            s.enroll_new()
+            before = s.checkpoint_digest_fixture()
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TRIGGER reject_seal BEFORE INSERT ON segment_seals "
+                           "BEGIN SELECT RAISE(ABORT, 'injected seal failure'); END")
+            with self.assertRaisesRegex(ValueError, "REPLAY_TRANSACTION_FAILED"):
+                with s.transaction() as tx:
+                    tx.execute_fixture("buy", BUY)
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "injected seal failure"):
+                        tx.execute_fixture("fill", FILL)
+                    with self.assertRaisesRegex(ValueError, "REPLAY_TRANSACTION_FAILED"):
+                        tx.checkpoint_digest()
+            cold = store(path)
+            self.assertEqual(cold.checkpoint_digest_fixture(), before)
+            self.assertEqual(cold.inspect_fixture().open_orders(), ())
+            self.assertEqual(cold.inspect_fixture().account_snapshot().cash, D("100000.00"))
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT count(*) FROM segment_seals").fetchone(), (0,))
+                db.execute("DROP TRIGGER reject_seal")
+            with cold.transaction() as tx:
+                self.assertTrue(tx.execute_fixture("buy", BUY)["accepted"])
+                self.assertEqual(len(tx.execute_fixture("fill", FILL)), 1)
+                successor = tx.checkpoint_digest()
+            self.assertEqual(cold.checkpoint_digest_fixture(), successor)
