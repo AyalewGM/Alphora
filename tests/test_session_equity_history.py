@@ -1,0 +1,88 @@
+"""Synthetic checkpoint fingerprint tests; no runtime authority."""
+import sqlite3
+import unittest
+from decimal import Decimal as D
+
+from alphora.session_equity import SessionEquityCheckpoint
+from alphora.session_equity_history import equity_history_digest
+
+
+class EquityHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(self.db.close)
+        self.store = SessionEquityCheckpoint(self.db)
+        self.store.bootstrap("2026-11-02", D("100000"), "a"*64,
+                             proven_new_book=True)
+
+    def digest(self, db=None, **overrides):
+        context = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+        context.update(overrides)
+        return equity_history_digest(self.db if db is None else db, **context)
+
+    def mark(self, amount, receipt):
+        old = self.store.snapshot()
+        return self.store.observe(session_id=old.session_id, equity=D(amount),
+                                  receipt=receipt*64, expected_revision=old.revision,
+                                  reconciled=True, marks_verified=True)
+
+    def test_loss_halt_and_recovered_mark_bind_history(self):
+        self.mark("105000", "d")
+        self.store.rollover(previous_session="2026-11-02", next_session="2026-11-03",
+                            opening_equity=D("105000"), opening_receipt="e"*64,
+                            expected_revision=1, reconciled=True, zero_pending=True,
+                            verified_calendar=True)
+        self.assertFalse(self.mark("102900.01", "1").halted)
+        before = self.digest()
+        copy = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(copy.close)
+        self.db.backup(copy)
+        self.assertEqual(before, self.digest(copy))
+        self.assertTrue(self.mark("102900.00", "2").halted)
+        self.assertTrue(self.mark("105000", "3").halted)
+        retained = self.digest()
+        self.assertNotEqual(before, retained)
+        self.assertNotEqual(self.digest(copy), retained)
+        self.assertFalse(SessionEquityCheckpoint(copy).snapshot().halted)
+        # Exact historical replay does not alter retained evidence.
+        self.mark("102900.00", "2")
+        self.assertEqual(retained, self.digest())
+
+    def test_manual_halt_and_identity_binding(self):
+        before = self.digest()
+        self.store.halt()
+        halted = self.digest()
+        self.assertNotEqual(before, halted)
+        self.store.halt()
+        self.assertEqual(halted, self.digest())
+        for context in (dict(generation=2), dict(account_digest="d"*64),
+                        dict(authority_id="e"*64)):
+            self.assertNotEqual(halted, self.digest(**context))
+        with self.assertRaises(ValueError):
+            self.digest(generation=True)
+
+    def test_corruption_and_schema_shadow_fail_closed(self):
+        self.store.halt()
+        self.db.execute("CREATE TEMP TABLE session_equity_checkpoint(id INTEGER)")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA"):
+            self.digest()
+        self.db.execute("DROP TABLE temp.session_equity_checkpoint")
+        self.db.execute("DROP TRIGGER session_equity_halts_no_delete")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA"):
+            self.digest()
+        self.db.execute("DELETE FROM session_equity_halt_events")
+        self.db.execute("""CREATE TRIGGER session_equity_halts_no_delete
+                BEFORE DELETE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+            self.digest()
+
+    def test_outer_transaction_digest_is_tentative(self):
+        before = self.digest()
+        self.db.execute("BEGIN IMMEDIATE")
+        self.store.halt()
+        self.assertNotEqual(before, self.digest())
+        self.assertTrue(self.db.in_transaction)
+        self.db.execute("ROLLBACK")
+        self.assertEqual(before, self.digest())
+        self.assertFalse(self.store.snapshot().halted)
