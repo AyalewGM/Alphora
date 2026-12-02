@@ -145,3 +145,37 @@ class ReplaySegmentSealTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute("SELECT segment,end_seq FROM segment_seals "
                                             "ORDER BY segment").fetchall(), [(1, 2), (2, 4)])
+
+    def test_enrolled_buy_capacity_rejects_without_mutation_and_allows_exact_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "small.db"
+            s = store(path, max_events=3, reserve_exit_capacity=True)
+            s.enroll_new()
+            before = s.inspect_fixture().account_snapshot()
+            with self.assertRaisesRegex(ValueError, "REPLAY_BUY_EXIT_CAPACITY"):
+                s.execute_fixture("buy", BUY)
+            self.assertEqual(s.inspect_fixture().account_snapshot(), before)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT n FROM enrollment").fetchone(), (0,))
+            path = Path(tmp) / "exact.db"
+            s = store(path, max_events=4, reserve_exit_capacity=True)
+            s.enroll_new()
+            ack = s.execute_fixture("buy", BUY)
+            self.assertTrue(ack["accepted"])
+            self.assertEqual(len(s.execute_fixture("fill", FILL)), 1)
+            s = store(path, max_events=4, reserve_exit_capacity=True)
+            with self.assertRaisesRegex(ValueError, "REPLAY_BUY_EXIT_CAPACITY"):
+                s.execute_fixture("extra", cmd("dispatch", "extra", "SPY", "BUY", 1, "33.33"))
+            self.assertTrue(s.execute_fixture("sell", cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33"))["accepted"])
+            receipt = s.execute_fixture("exit", EXIT)
+            self.assertEqual(len(receipt), 1)
+            s = store(path, max_events=4, reserve_exit_capacity=True)
+            v = s.inspect_fixture()
+            self.assertEqual(v.positions(), ())
+            self.assertEqual(v.account_snapshot().cash, D("99999.96"))
+            self.assertEqual(v.account_snapshot().reserved_cash, D("0"))
+            self.assertEqual(s.execute_fixture("buy", BUY), ack)
+            self.assertEqual(s.execute_fixture("exit", EXIT), receipt)
+            with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+                store(path, max_events=4).inspect_fixture()

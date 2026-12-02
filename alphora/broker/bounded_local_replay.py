@@ -105,11 +105,14 @@ class BoundedLocalReplay:
     no segment compaction, independently authenticated seal or extra capacity.
     The cap bounds retained logical rows and their encoded payload, not disk
     allocation, SQLite WAL size, or elapsed time. Never evict a receipt.
+    Optional enrolled BUY admission budgets one liquidation attempt per
+    potential holding; it does not reserve disk space or prevent exhaustion
+    by unrelated events, failed exits, or repeated partial liquidation.
     """
 
     def __init__(self, path, *, account, generation, max_events=MAX_EVENTS,
                  starting_cash="100000.00", fee="0.00", slippage_bps="0",
-                 segment_events=None):
+                 segment_events=None, reserve_exit_capacity=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -118,6 +121,9 @@ class BoundedLocalReplay:
                 or not 1 <= segment_events <= max_events):
             raise ValueError("INVALID_REPLAY_SEGMENT_SIZE")
         self._segment_events = segment_events
+        if type(reserve_exit_capacity) is not bool:
+            raise ValueError("INVALID_REPLAY_EXIT_CAPACITY_POLICY")
+        self._reserve_exit_capacity = reserve_exit_capacity
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
@@ -127,6 +133,9 @@ class BoundedLocalReplay:
         if segment_events is not None:
             self._enrollment = _encode(["alphora-sealed-fixture-v1",
                                         self._enrollment, segment_events])
+        if reserve_exit_capacity:
+            self._enrollment = _encode(["alphora-buy-capacity-fixture-v1",
+                                        self._enrollment])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
 
@@ -183,6 +192,21 @@ class BoundedLocalReplay:
                                            self._enrollment, seq, anchor,
                                            replay_state_witness(venue))
         return (seq // self._segment_events, seq, anchor, state_digest)
+
+    def _check_buy_capacity(self, venue, command, retained_events):
+        # This opt-in fixture gate protects BUY admission only. Never use
+        # the conservative plan to veto SELL or cancellation. Other events
+        # can still exhaust storage; it is not an operational exit guarantee.
+        if not self._reserve_exit_capacity or command[:1] != ["dispatch"] or command[3] != "BUY":
+            return
+        from .replay_capacity import plan_segment_capacity
+        with localcontext(_replay_context()):
+            plan = plan_segment_capacity(
+                retained_events=retained_events, event_capacity=self._cap,
+                held_symbols=tuple(p.symbol for p in venue.positions()),
+                working_orders=tuple((o.side, o.symbol) for o in venue.open_orders()))
+        if not plan.projected_discretionary_state_fits:
+            raise ValueError("REPLAY_BUY_EXIT_CAPACITY")
 
     def _rebuild(self, db):
         meta = db.execute("SELECT config, n FROM enrollment WHERE id=1").fetchone()
@@ -241,6 +265,7 @@ class BoundedLocalReplay:
                 raise ValueError("REPLAY_HISTORY_MISMATCH")
             if seq + len(venue.open_orders()) > self._cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
+            self._check_buy_capacity(venue, command, seq)
             if self._segment_events is not None and seq % self._segment_events == 0:
                 seal = self._segment_seal(venue, seq, predecessor)
                 if seals[seal[0] - 1] != seal:
@@ -277,6 +302,7 @@ class BoundedLocalReplay:
                 raise ValueError("REPLAY_RECEIPT_BOUNDS")
             if n + 1 + len(venue.open_orders()) > self._cap:
                 raise ValueError("REPLAY_CAPACITY")
+            self._check_buy_capacity(venue, command, n + 1)
             digest = _history_digest("alphora-replay-event-v2", self._enrollment,
                                      predecessor, n + 1, operation, command_json, result)
             db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
