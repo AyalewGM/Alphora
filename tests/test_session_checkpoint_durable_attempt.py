@@ -273,3 +273,77 @@ class DurableCorrelationTests(unittest.TestCase):
         self.assertTrue(gate.confirm_attempt(self.identity, next_attempt, next_claim, self.initial))
         with self.assertRaisesRegex(ValueError, "NOT_CURRENT_CONFIRMED_ATTEMPT"):
             self.adapter().inspect_confirmed_attempt(self.identity, attempt, **args)
+
+
+    def test_fenced_inspection_reads_current_provider_not_cached_digest(self):
+        self.provision()
+        with self.assertRaisesRegex(RuntimeError, "CONFIRM reply lost"):
+            with self.wrapper(lost="CONFIRM").transaction() as tx:
+                tx.halt()
+        before = self.journal().state()
+        _, attempt, ticket, rev, prior, successor = before
+        gate = self.adapter()
+        args = dict(original_claim=CheckpointTicket(ticket, rev, prior),
+                    intended_successor=successor)
+        self.assertIs(gate.inspect_confirmed_attempt_fenced(
+            self.identity, attempt, provider_store=Store(self.provider), **args),
+            RecoveryFinding.CONFIRMED_MATCH)
+        with closing(sqlite3.connect(self.provider)) as db, db:
+            db.execute("UPDATE state SET clock=0,halted=0")
+        # Old diagnostic API can only check supplied evidence, not its freshness.
+        self.assertIs(gate.inspect_confirmed_attempt(
+            self.identity, attempt, provider_digest=successor, **args),
+            RecoveryFinding.CONFIRMED_MATCH)
+        with self.assertRaisesRegex(ValueError, "RECOVERY_MISMATCH"):
+            gate.inspect_confirmed_attempt_fenced(
+                self.identity, attempt, provider_store=Store(self.provider), **args)
+        self.assertEqual(self.journal().state(), before)
+
+    def test_fenced_inspection_excludes_provider_writer_through_verification(self):
+        self.provision()
+        with self.assertRaisesRegex(RuntimeError, "CONFIRM reply lost"):
+            with self.wrapper(lost="CONFIRM").transaction() as tx:
+                tx.halt()
+        before = self.journal().state()
+        _, attempt, ticket, rev, prior, successor = before
+        verified = []
+        def verify(key, message, proof):
+            with closing(sqlite3.connect(self.provider, timeout=0)) as db:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    db.execute("BEGIN IMMEDIATE")
+            verified.append(True)
+            return self.oracle.verify(key, message, proof)
+        gate = CorrelatedCheckpointGate(self.transport(),
+            pinned_identity=self.identity, verify_proof=verify)
+        self.assertIs(gate.inspect_confirmed_attempt_fenced(
+            self.identity, attempt, original_claim=CheckpointTicket(ticket, rev, prior),
+            intended_successor=successor, provider_store=Store(self.provider)),
+            RecoveryFinding.CONFIRMED_MATCH)
+        self.assertEqual(verified, [True])
+        self.assertEqual(self.digest(), successor)
+        self.assertEqual(self.journal().state(), before)
+        with self.assertRaisesRegex(ValueError, "INTENT_NOT_CONFIRMED"):
+            with self.wrapper().transaction():
+                self.fail("inspection released quarantine")
+
+    def test_fenced_inspection_rejects_authority_advance_before_proof(self):
+        self.provision()
+        gate = self.adapter()
+        attempt = "1"*64
+        claim = gate.begin_attempt(self.identity, attempt)
+        self.assertTrue(gate.confirm_attempt(self.identity, attempt, claim, self.initial))
+        transport = self.transport()
+        original = transport.inspect_confirmed_attempt
+        def advance_then_inspect(*args):
+            other = self.adapter()
+            newer = other.begin_attempt(self.identity, "2"*64)
+            self.assertTrue(other.confirm_attempt(self.identity, "2"*64, newer, self.initial))
+            return original(*args)
+        transport.inspect_confirmed_attempt = advance_then_inspect
+        reader = CorrelatedCheckpointGate(transport,
+            pinned_identity=self.identity, verify_proof=self.oracle.verify)
+        with self.assertRaisesRegex(ValueError, "NOT_CURRENT_CONFIRMED_ATTEMPT"):
+            reader.inspect_confirmed_attempt_fenced(
+                self.identity, attempt, original_claim=claim,
+                intended_successor=self.initial, provider_store=Store(self.provider))
+        self.assertEqual(self.transport().snapshot()[0], (2, self.initial, None))

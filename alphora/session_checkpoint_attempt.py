@@ -135,6 +135,31 @@ class CorrelatedCheckpointGate:
             return RecoveryFinding.CONFIRMED_MATCH
 
 
+    def inspect_confirmed_attempt_fenced(self, identity, retained_attempt, *,
+                                         original_claim, intended_successor,
+                                         provider_store):
+        """Observe a joint point-in-time snapshot, never recovery permission.
+
+        Trusted composition must supply a provider transaction that excludes
+        every provider writer until exit, and a transport that signs only its
+        current committed authority state under its own serialization fence.
+        No caller-supplied digest; the provider stays fenced through proof
+        verification. Locks need not remain held after this observation;
+        the returned finding is NOT valid for subsequent admission or release.
+        No mutation, journal completion or operational wiring occurs here.
+        """
+        self._check(identity, retained_attempt)
+        finding = None
+        with provider_store.transaction() as tx:
+            finding = self.inspect_confirmed_attempt(
+                identity, retained_attempt, original_claim=original_claim,
+                intended_successor=intended_successor,
+                provider_digest=tx.checkpoint_digest())
+        if finding is not RecoveryFinding.CONFIRMED_MATCH:
+            raise ValueError("CHECKPOINT_ATTEMPT_RECOVERY_INCOMPLETE")
+        return finding
+
+
 class CorrelatedIntentGuardedStore(IntentGuardedCheckpointStore):
     """Require the correlated adapter; no fallback to legacy BEGIN."""
     def __init__(self, store, gate, journal, *, pinned_identity):
