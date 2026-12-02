@@ -55,12 +55,18 @@ class IntentGuardedCheckpointStore:
         if result is not True:
             raise ValueError("CHECKPOINT_INTENT_NOT_CONFIRMED")
 
+    def _begin(self, identity, attempt):
+        return self._gate.begin_checkpoint(identity.authority_id)
+
+    def _confirm(self, identity, attempt, claim, successor):
+        return self._gate.confirm_checkpoint(identity.authority_id, claim, successor)
+
     @contextmanager
     def transaction(self):
         identity = self._identity
         attempt = token_hex(32)
         self._require(self._journal.start(identity, attempt))
-        claim = self._gate.begin_checkpoint(identity.authority_id)
+        claim = self._begin(identity, attempt)
         if type(claim) is not CheckpointTicket:
             raise ValueError("CHECKPOINT_INTENT_CLAIM")
         claim.validate()
@@ -76,7 +82,6 @@ class IntentGuardedCheckpointStore:
             successor = candidate
         if successor is None:
             raise ValueError("CHECKPOINT_INTENT_TRANSACTION_INCOMPLETE")
-        self._require(self._gate.confirm_checkpoint(identity.authority_id,
-                                                    claim, successor))
+        self._require(self._confirm(identity, attempt, claim, successor))
         self._require(self._journal.complete(identity, attempt, claim,
                                              successor))
