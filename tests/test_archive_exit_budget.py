@@ -283,3 +283,70 @@ class ArchiveExitBudgetTests(unittest.TestCase):
             self.assertEqual(cold.inspect_fixture().account_snapshot().cash,
                              D("99999.96"))
             self.assertEqual(cold.inspect_fixture().account_snapshot().reserved_cash, D(0))
+
+    def test_failed_replacement_dispatch_preserves_original_sell(self):
+        # Inject a venue refusal only after the actual detached cancellation.
+        # The guarded provider must roll back and retain its pending fence.
+        import sqlite3
+        from types import SimpleNamespace
+        from alphora.broker.paper import PaperBrokerAdapter
+
+        with tempfile.TemporaryDirectory() as root, patch(
+                "alphora.broker.bounded_local_replay.MAX_ARCHIVED_HISTORY", 8):
+            path = Path(root) / "venue.db"
+            authority = "a" * 64
+            config = dict(max_events=8, guarded_authority=authority,
+                          archive_sealed_fixture=True,
+                          reserve_archive_exit_fixture=True,
+                          reserve_one_replacement_fixture=True)
+            replay = store(path, **config)
+            replay.enroll_new()
+            gate = Gate(Path(root) / "gate.db", authority,
+                        initial=replay.checkpoint_digest_fixture())
+            with replay.guarded_transaction_fixture(gate) as tx:
+                tx.execute_fixture("buy", BUY)
+                tx.execute_fixture("fill", FILL)
+                for i in range(3):
+                    tx.execute_fixture("mark-%d" % i, EXIT)
+                sell = tx.execute_fixture("sell", cmd(
+                    "dispatch", "sell", "SPY", "SELL", 3, "40.00"))
+                predecessor = tx.checkpoint_digest()
+            old_id = sell["broker_order_id"]
+            prior_capacity = replay.capacity_checkpoint_fixture()
+            prior = replay.inspect_fixture()
+            original_dispatch = PaperBrokerAdapter.dispatch
+            observed = []
+
+            def refuse_replacement(venue, request, *, client_order_id):
+                if client_order_id == "replacement":
+                    observed.append(venue.order_status(old_id).status)
+                    return SimpleNamespace(accepted=False, reason="INJECTED_REFUSAL")
+                return original_dispatch(venue, request,
+                                         client_order_id=client_order_id)
+
+            with patch.object(PaperBrokerAdapter, "dispatch", refuse_replacement):
+                with self.assertRaisesRegex(
+                        ValueError, "REPLAY_REPLACEMENT_DISPATCH_FAILED"):
+                    with replay.guarded_transaction_fixture(gate) as tx:
+                        tx.execute_fixture("replace", cmd(
+                            "replace_sell_v1", old_id, "replacement", "33.33"))
+            self.assertEqual(observed, ["CANCELLED"])
+            cold = store(path, **config)
+            self.assertEqual(cold.capacity_checkpoint_fixture(), prior_capacity)
+            self.assertEqual(cold.checkpoint_digest_fixture(), predecessor)
+            after = cold.inspect_fixture()
+            self.assertEqual(after.account_snapshot(), prior.account_snapshot())
+            self.assertEqual(after.positions(), prior.positions())
+            self.assertEqual(after.open_orders(), prior.open_orders())
+            self.assertEqual(after.order_status(old_id).status, "ACCEPTED")
+            self.assertIsNone(after.order_by_client("replacement"))
+            self.assertEqual(gate.state()[:2], (1, predecessor))
+            self.assertIsNotNone(gate.state()[2])
+            with sqlite3.connect(path) as db:
+                for table in ("events", "archive_events"):
+                    self.assertIsNone(db.execute(
+                        "SELECT operation FROM " + table + " WHERE operation=?",
+                        ("replace",)).fetchone())
+            with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+                with cold.guarded_transaction_fixture(gate):
+                    self.fail("unresolved replacement admitted after restart")
