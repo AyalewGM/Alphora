@@ -10,6 +10,7 @@ from threading import Lock
 from .session_authority_checkpoint_admission import CheckpointTicket
 from .session_authority_contract import _canonical
 from .session_checkpoint_intent import IntentGuardedCheckpointStore
+from .session_checkpoint_recovery import RecoveryFinding
 from .session_combined_checkpoint import CombinedCheckpointIdentity
 from .session_writer_fence import _digest
 
@@ -23,7 +24,7 @@ def attempt_reply_bytes(identity, attempt, challenge, claim, *, action,
     claim.validate()
     fields = [identity.fields(), _digest(attempt), _digest(challenge),
               claim.ticket, claim.revision, claim.expected_digest]
-    if action == "CONFIRM":
+    if action in ("CONFIRM", "INSPECT_CONFIRMED"):
         fields.extend([claim.revision + 1, _digest(successor)])
     elif action not in ("BEGIN", "INSPECT_PENDING") or successor is not None:
         raise ValueError("CHECKPOINT_ATTEMPT_ACTION")
@@ -101,6 +102,37 @@ class CorrelatedCheckpointGate:
                                                    claim, action="INSPECT_PENDING"),
                                proof)
             return claim
+
+
+    def inspect_confirmed_attempt(self, identity, retained_attempt, *,
+                                  original_claim, intended_successor,
+                                  provider_digest):
+        """Read-only evidence for an exact independently retained PREPARED intent.
+
+        The transport must attest to the current authority revision and digest,
+        with no pending claim, as well as the historical attempt receipt.
+        Provider digest must be obtained under a trusted durable read fence.
+        Never binds an attempt, clears quarantine or grants execution rights.
+        """
+        attempt = self._check(identity, retained_attempt)
+        if type(original_claim) is not CheckpointTicket:
+            raise ValueError("CHECKPOINT_ATTEMPT_CLAIM")
+        original_claim.validate()
+        successor = _digest(intended_successor)
+        if _digest(provider_digest) != successor:
+            raise ValueError("CHECKPOINT_ATTEMPT_RECOVERY_MISMATCH")
+        with self._lock:
+            challenge = token_hex(32)
+            claim, retained_successor, proof = (
+                self._transport.inspect_confirmed_attempt(
+                    identity, attempt, challenge))
+            message = attempt_reply_bytes(
+                identity, attempt, challenge, claim,
+                action="INSPECT_CONFIRMED", successor=retained_successor)
+            self._authenticate(message, proof)
+            if claim != original_claim or retained_successor != successor:
+                raise ValueError("CHECKPOINT_ATTEMPT_RECOVERY_MISMATCH")
+            return RecoveryFinding.CONFIRMED_MATCH
 
 
 class CorrelatedIntentGuardedStore(IntentGuardedCheckpointStore):

@@ -16,6 +16,7 @@ from alphora.session_checkpoint_attempt import (
     CorrelatedCheckpointGate, CorrelatedIntentGuardedStore, attempt_reply_bytes,
 )
 from alphora.session_writer_fence import _digest
+from alphora.session_checkpoint_recovery import RecoveryFinding
 from test_session_authority_checkpoint_admission import Store
 from test_session_checkpoint_proof_gate import FixtureProofs
 import test_session_checkpoint_intent as intent_fixture
@@ -105,6 +106,22 @@ class DurableTransport:
         if self.lost == "CONFIRM":
             raise RuntimeError("CONFIRM reply lost")
         return self.proof(attempt, challenge, claim, "CONFIRM", successor)
+
+
+    def inspect_confirmed_attempt(self, identity, attempt, challenge):
+        with self.transaction(identity) as (db, (rev, digest, pending)):
+            record = db.execute(
+                "SELECT ticket,revision,prior,successor FROM attempts "
+                "WHERE attempt=?", (attempt,)).fetchone()
+            if record is None or record[3] is None:
+                raise ValueError("UNKNOWN_CONFIRMED_ATTEMPT")
+            claim = CheckpointTicket(*record[:3])
+            claim.validate()
+            successor = _digest(record[3])
+            if pending is not None or rev != claim.revision + 1 or digest != successor:
+                raise ValueError("NOT_CURRENT_CONFIRMED_ATTEMPT")
+            return claim, successor, self.proof(
+                attempt, challenge, claim, "INSPECT_CONFIRMED", successor)
 
     def snapshot(self):
         with self.transaction(self.identity) as (db, row):
@@ -205,3 +222,54 @@ class DurableCorrelationTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.adapter().begin_attempt(self.identity, "7"*64)
         self.assertFalse(self.authority.exists())
+
+    def test_confirmed_inspection_is_read_only_and_rejects_restore(self):
+        self.provision()
+        with self.assertRaisesRegex(RuntimeError, "CONFIRM reply lost"):
+            with self.wrapper(lost="CONFIRM").transaction() as tx:
+                tx.halt()
+        journal_before = self.journal().state()
+        phase, attempt, ticket, rev, prior, successor = journal_before
+        self.assertEqual(phase, "PREPARED")
+        claim = CheckpointTicket(ticket, rev, prior)
+        snapshot = self.transport().snapshot()
+        gate = self.adapter()
+        args = dict(original_claim=claim, intended_successor=successor,
+                    provider_digest=self.digest())
+        self.assertIs(gate.inspect_confirmed_attempt(self.identity, attempt, **args),
+                      RecoveryFinding.CONFIRMED_MATCH)
+        with self.assertRaisesRegex(ValueError, "RECOVERY_MISMATCH"):
+            gate.inspect_confirmed_attempt(self.identity, attempt,
+                                          **dict(args, provider_digest=prior))
+        with self.assertRaisesRegex(ValueError, "RECOVERY_MISMATCH"):
+            gate.inspect_confirmed_attempt(self.identity, attempt,
+                                          **dict(args, original_claim=replace(claim, ticket="f"*64)))
+        with self.assertRaisesRegex(ValueError, "UNKNOWN_CONFIRMED_ATTEMPT"):
+            gate.inspect_confirmed_attempt(self.identity, "e"*64, **args)
+        self.assertEqual(self.journal().state(), journal_before)
+        self.assertEqual(self.transport().snapshot(), snapshot)
+        with self.assertRaisesRegex(ValueError, "INTENT_NOT_CONFIRMED"):
+            with self.wrapper().transaction():
+                self.fail("inspection released quarantine")
+
+    def test_confirmed_inspection_rejects_replay_and_historical_receipt(self):
+        self.provision()
+        gate = self.adapter()
+        attempt = "1"*64
+        claim = gate.begin_attempt(self.identity, attempt)
+        self.assertTrue(gate.confirm_attempt(self.identity, attempt, claim, self.initial))
+        transport = self.transport()
+        reply = transport.inspect_confirmed_attempt(self.identity, attempt, "2"*64)
+        args = dict(original_claim=claim, intended_successor=self.initial,
+                    provider_digest=self.initial)
+        replay = self.adapter()
+        replay._transport.inspect_confirmed_attempt = lambda *unused: reply
+        with self.assertRaisesRegex(ValueError, "UNAUTHENTICATED"):
+            replay.inspect_confirmed_attempt(self.identity, attempt, **args)
+        next_attempt = "3"*64
+        next_claim = gate.begin_attempt(self.identity, next_attempt)
+        with self.assertRaisesRegex(ValueError, "NOT_CURRENT_CONFIRMED_ATTEMPT"):
+            self.adapter().inspect_confirmed_attempt(self.identity, attempt, **args)
+        self.assertTrue(gate.confirm_attempt(self.identity, next_attempt, next_claim, self.initial))
+        with self.assertRaisesRegex(ValueError, "NOT_CURRENT_CONFIRMED_ATTEMPT"):
+            self.adapter().inspect_confirmed_attempt(self.identity, attempt, **args)
