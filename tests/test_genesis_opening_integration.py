@@ -368,3 +368,43 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
             self.assertEqual(reopened.snapshot(), replace(before, halted=True))
         finally:
             reopened.close()
+
+    def test_tokenless_clean_completion_validates_before_reporting_guard(self):
+        for checking in (False, True):
+            with self.subTest(checking=checking):
+                path = Path(self.tmp.name) / f"tokenless-{checking}.sqlite"
+                book = OfflineReservations(path, session_id=SESSION)
+                try:
+                    before = book.snapshot()
+                    token = book.begin_reconciliation() if checking else None
+                    self.assertEqual(
+                        book.finish_reconciliation(None, fatal=False), checking)
+                    with sqlite3.connect(path) as db:
+                        expected = ("CHECKING", token) if checking else ("CLEAR", None)
+                        self.assertEqual(db.execute(
+                            "SELECT state,token FROM reconciliation_guard").fetchone(),
+                            expected)
+                        db.execute("UPDATE book_meta SET value='99999.99' WHERE key='cash'")
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        book.finish_reconciliation(None, fatal=False)
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute(
+                            "SELECT state,token FROM reconciliation_guard").fetchone(),
+                            ("FATAL", None))
+                        self.assertEqual(db.execute(
+                            "SELECT value FROM book_meta WHERE key='cash'").fetchone(),
+                            ("99999.99",))
+                        db.execute("UPDATE book_meta SET value=? WHERE key='cash'",
+                                   (str(before.cash),))
+                    if token is not None:
+                        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+                            book.finish_reconciliation(token, fatal=False)
+                    self.assertEqual(book.snapshot(), replace(before, halted=True))
+                finally:
+                    book.close()
+                reopened = OfflineReservations(path, session_id=SESSION)
+                try:
+                    self.assertTrue(reopened.finish_reconciliation(None, fatal=False))
+                    self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+                finally:
+                    reopened.close()

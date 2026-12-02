@@ -243,15 +243,15 @@ class OfflineReservations:
                     "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
                     "WHERE id=1")
                 return True
-            if token is None:
-                return state != "CLEAR"
-            if state != "CHECKING" or existing != token:
+            if token is not None and (state != "CHECKING" or existing != token):
                 raise ValueError("RECONCILIATION_GUARD_CONFLICT")
-            # A CLEAN receipt cannot release a guard over newly corrupt
-            # book state. Persist FATAL before propagating the validation
-            # error, so repairing metadata later cannot revive the token.
+            # Even a caller without a token must not receive a safe guard
+            # status over corrupt accounting. Validate under the same lock
+            # and commit quarantine before propagating the fault.
             _, fault = self._snapshot_or_quarantine()
             if fault is None:
+                if token is None:
+                    return state != "CLEAR"
                 self._db.execute(
                     "UPDATE reconciliation_guard SET state='CLEAR',token=NULL "
                     "WHERE id=1")
