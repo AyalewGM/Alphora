@@ -131,3 +131,56 @@ class GuardedReplayTests(unittest.TestCase):
                 self.fail("untracked prefix admitted")
         self.assertEqual(self.replay.checkpoint_digest_fixture(), mutated)
         self.assertIsNotNone(self.gate.state()[2])
+
+
+    def test_guarded_enrollment_rejects_public_writer_bypasses(self):
+        # A new explicitly guarded generation, never an in-place migration.
+        path = self.path.with_name("guarded.db")
+        gate_path = self.path.with_name("guarded-gate.db")
+        config = dict(self.config, guarded_authority=self.authority)
+        guarded = store(path, **config)
+        guarded.enroll_new()
+        initial = guarded.checkpoint_digest_fixture()
+        gate = Gate(gate_path, self.authority, initial=initial)
+        _, pin, _ = guarded.capacity_checkpoint_fixture()
+        with self.assertRaisesRegex(ValueError, "REPLAY_GUARDED_WRITER_REQUIRED"):
+            guarded.execute_fixture("buy", BUY)
+        with self.assertRaisesRegex(ValueError, "REPLAY_GUARDED_WRITER_REQUIRED"):
+            guarded.expand_capacity_fixture(
+                "expand", old_capacity=4, new_capacity=6, expected_anchor=pin)
+        with self.assertRaisesRegex(ValueError, "REPLAY_GUARDED_WRITER_REQUIRED"):
+            with guarded.transaction():
+                self.fail("raw transaction admitted")
+        legacy = store(path, **self.config)
+        with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+            legacy.execute_fixture("buy", BUY)
+        with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+            with legacy.transaction() as tx:
+                tx.execute_fixture("buy", BUY)
+        foreign = store(path, **dict(self.config, guarded_authority="b" * 64))
+        with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+            foreign.checkpoint_digest_fixture()
+        self.assertEqual(guarded.checkpoint_digest_fixture(), initial)
+        self.assertEqual(gate.state(), (0, initial, None))
+        with guarded.guarded_transaction_fixture(gate) as tx:
+            tx.execute_fixture("buy", BUY)
+            tx.execute_fixture("fill", FILL)
+            tx.execute_fixture("mark", EXIT)
+            held = tx.checkpoint_digest()
+        self.assertEqual(gate.state(), (1, held, None))
+        cold = store(path, **config)
+        _, pin, _ = cold.capacity_checkpoint_fixture()
+        with cold.guarded_transaction_fixture(gate) as tx:
+            tx.expand_capacity_fixture(
+                "expand", old_capacity=4, new_capacity=6, expected_anchor=pin)
+            tx.execute_fixture("sell", cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33"))
+            tx.execute_fixture("exit", cmd("advance", {"SPY": "33.33"},
+                                          "2026-11-30T15:02:00+00:00"))
+            successor = tx.checkpoint_digest()
+        self.assertEqual(gate.state(), (2, successor, None))
+        self.assertEqual(cold.inspect_fixture().positions(), ())
+        self.assertEqual(cold.inspect_fixture().account_snapshot().cash, D("99999.96"))
+        self.assertEqual(cold.inspect_fixture().account_snapshot().reserved_cash, D("0"))
+        with self.assertRaisesRegex(ValueError, "REPLAY_GUARDED_WRITER_REQUIRED"):
+            cold.execute_fixture("buy", BUY)
+        self.assertEqual(cold.checkpoint_digest_fixture(), successor)
