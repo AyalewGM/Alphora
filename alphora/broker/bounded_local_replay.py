@@ -325,6 +325,21 @@ class BoundedLocalReplay:
             _, n, anchor, cap = self._rebuild_with_capacity(db)
             return n, anchor, cap
 
+    def checkpoint_digest_fixture(self):
+        """Bind validated local history and exact financial state under one lock.
+
+        Research evidence only: a separately retained expected digest could
+        detect a restored prefix, but this method neither authenticates that
+        digest nor provides an admission fence, recovery or compaction.
+        """
+        from .replay_state_witness import replay_state_witness
+        with self._transaction() as db:
+            venue, n, anchor, cap = self._rebuild_with_capacity(db)
+            with localcontext(_replay_context()):
+                return _history_digest(
+                    "alphora-replay-checkpoint-fixture-v1", self._enrollment,
+                    n, anchor, cap, replay_state_witness(venue))
+
     def expand_capacity_fixture(self, operation, *, old_capacity, new_capacity,
                                 expected_anchor):
         """Explicitly append a bounded local transition; no implicit migration.

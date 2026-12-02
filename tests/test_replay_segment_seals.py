@@ -384,3 +384,43 @@ class ReplaySegmentSealTests(unittest.TestCase):
                     expected_anchor=pin), receipt)
                 self.assertEqual(s.execute_fixture("exit", final_mark), exit_receipt)
                 self.assertEqual(s.capacity_checkpoint_fixture()[::2], (6, limit))
+
+    def test_checkpoint_digest_binds_prefix_capacity_and_cold_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checkpoint.db"
+            backup = Path(tmp) / "old.db"
+            config = dict(max_events=4, capacity_transitions=True,
+                          reserve_exit_capacity=True)
+            s = store(path, **config)
+            s.enroll_new()
+            empty = s.checkpoint_digest_fixture()
+            ack = s.execute_fixture("buy", BUY)
+            fill = s.execute_fixture("fill", FILL)
+            held = s.checkpoint_digest_fixture()
+            self.assertNotEqual(empty, held)
+            with sqlite3.connect(path) as original, sqlite3.connect(backup) as copy:
+                original.backup(copy)
+            before = s.inspect_fixture().account_snapshot()
+            _, pin, _ = s.capacity_checkpoint_fixture()
+            s.expand_capacity_fixture("expand", old_capacity=4,
+                                      new_capacity=6, expected_anchor=pin)
+            expanded = s.checkpoint_digest_fixture()
+            self.assertNotEqual(held, expanded)
+            self.assertEqual(s.inspect_fixture().account_snapshot(), before)
+            s = store(path, **config)
+            with localcontext() as ctx:
+                ctx.prec = 3
+                ctx.rounding = ROUND_UP
+                self.assertEqual(s.checkpoint_digest_fixture(), expanded)
+            self.assertEqual(s.execute_fixture("buy", BUY), ack)
+            self.assertEqual(s.execute_fixture("fill", FILL), fill)
+            self.assertEqual(s.checkpoint_digest_fixture(), expanded)
+            # A valid older prefix still opens locally; comparison with
+            # separately retained evidence detects the difference.
+            self.assertEqual(store(backup, **config).checkpoint_digest_fixture(), held)
+            self.assertNotEqual(store(backup, **config).checkpoint_digest_fixture(),
+                                expanded)
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE events SET receipt='{}' WHERE seq=1")
+            with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_DIGEST"):
+                s.checkpoint_digest_fixture()
