@@ -810,6 +810,132 @@ raise AssertionError("fault hook did not terminate child")
         self.assertEqual(gate.pending(), ticket)
 
 
+    def _guarded_process_death(self, fault):
+        # Both databases are reopened by the parent after actual process death.
+        # Separate files are synthetic storage, NOT independent administration.
+        from alphora.session_authority_admission import GuardedProviderStore
+        authority = self.f.enrollment.authority_id
+        principal = self.f.enrollment.principal_digest
+        gate_path = self.path + ".gate"
+        gate = _AdmissionGateFixture(gate_path, authority, provision=True)
+        before = self.snapshot()
+        child = """
+import os
+import sys
+from contextlib import contextmanager
+sys.path.insert(0, sys.argv[1])
+from test_session_authority_provider_plan import (
+    ProviderPlanTest, _FixtureStore, _AdmissionGateFixture)
+from alphora.session_authority_admission import GuardedProviderStore
+from alphora.session_authority_provider_store import commit_provider_cas
+fixture = ProviderPlanTest()
+fixture.setUp()
+fault = sys.argv[4]
+class EntryCrashStore(_FixtureStore):
+    @contextmanager
+    def transaction(self):
+        os._exit(73)
+        yield  # pragma: no cover
+store_type = EntryCrashStore if fault == "after_begin" else _FixtureStore
+store = store_type(sys.argv[2], fault=fault)
+authority = fixture.enrollment.authority_id
+gate = _AdmissionGateFixture(sys.argv[3], authority)
+wrapped = GuardedProviderStore(store, gate, authority_id=authority)
+commit_provider_cas(wrapped, fixture.request,
+                    authenticated_principal_digest=fixture.enrollment.principal_digest)
+raise AssertionError("fault hook did not terminate child")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", child, str(Path(__file__).resolve().parent),
+             self.path, gate_path, fault], capture_output=True, text=True,
+            timeout=20)
+        self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+        ticket = gate.pending()
+        self.assertIsNotNone(ticket)
+        after = self.snapshot()
+        if fault == "crash_after_commit":
+            expected = self.f.plan().record
+            self.assertEqual(after[0][0][5], self.f.drained.canonical_bytes())
+            self.assertEqual(after[1][0][-1], 1)
+            self.assertEqual(after[2], ((self.scope,
+                self.f.request.proposal.operation_id, self.f.challenge.challenge,
+                expected.request_bytes, expected.receipt_bytes),))
+        else:
+            self.assertEqual(after, before)
+        # Fresh wrappers cannot enter the provider, including exact retries.
+        class ForbiddenStore:
+            def transaction(self):
+                raise AssertionError("pending gate admitted a provider transaction")
+        for _ in range(2):
+            wrapped = GuardedProviderStore(ForbiddenStore(),
+                _AdmissionGateFixture(gate_path, authority), authority_id=authority)
+            with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+                commit_provider_cas(wrapped, self.f.request,
+                                    authenticated_principal_digest=principal)
+            self.assertEqual(gate.pending(), ticket)
+            self.assertEqual(self.snapshot(), after)
+
+    def test_guarded_process_death_after_ticket_before_provider_entry(self):
+        self._guarded_process_death("after_begin")
+
+    def test_guarded_process_death_during_provider_write(self):
+        self._guarded_process_death("crash_operation")
+
+    def test_guarded_process_death_after_provider_commit(self):
+        self._guarded_process_death("crash_after_commit")
+
+    def test_guarded_concurrent_admission_excluded_before_provider_entry(self):
+        from threading import Event
+        from alphora.session_authority_admission import GuardedProviderStore
+        authority = self.f.enrollment.authority_id
+        principal = self.f.enrollment.principal_digest
+        gate_path = self.path + ".gate"
+        gate = _AdmissionGateFixture(gate_path, authority, provision=True)
+        entered, release = Event(), Event()
+
+        class HeldStore(_FixtureStore):
+            @contextmanager
+            def transaction(inner):
+                entered.set()
+                if not release.wait(10):
+                    raise AssertionError("test did not release provider entry")
+                with super().transaction() as tx:
+                    yield tx
+
+        class ForbiddenStore:
+            def transaction(self):
+                raise AssertionError("competing admission entered provider")
+
+        def invoke(store):
+            wrapped = GuardedProviderStore(store,
+                _AdmissionGateFixture(gate_path, authority), authority_id=authority)
+            return commit_provider_cas(wrapped, self.f.request,
+                                       authenticated_principal_digest=principal)
+
+        before = self.snapshot()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(invoke, HeldStore(self.path))
+            try:
+                self.assertTrue(entered.wait(5))
+                ticket = gate.pending()
+                self.assertIsNotNone(ticket)
+                with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+                    invoke(ForbiddenStore())
+                self.assertEqual(gate.pending(), ticket)
+                self.assertEqual(self.snapshot(), before)
+            finally:
+                release.set()
+            committed = future.result(timeout=15)
+        self.assertIs(type(committed), CommittedOnly)
+        self.assertIsNone(gate.pending())
+        after = self.snapshot()
+        self.assertEqual(len(after[2]), 1)
+        self.assertEqual(invoke(_FixtureStore(self.path)),
+                         HistoricalOnly(committed.record))
+        self.assertEqual(self.snapshot(), after)
+        self.assertIsNone(gate.pending())
+
+
 class _AdmissionGateFixture:
     """Separate SQLite file for synthetic tests only, not independent trust."""
     def __init__(self, path, authority, *, provision=False):
