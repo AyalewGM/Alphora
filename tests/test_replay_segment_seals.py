@@ -315,3 +315,72 @@ class ReplaySegmentSealTests(unittest.TestCase):
                 db.execute("UPDATE events SET receipt='{}' WHERE seq=1")
             with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_DIGEST"):
                 s.inspect_fixture()
+
+    def test_concurrent_capacity_expansion_exact_retry_and_competing_pin(self):
+        for identical in (True, False):
+            with self.subTest(identical=identical), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "expand-race.db"
+                config = dict(max_events=4, reserve_exit_capacity=True,
+                              capacity_transitions=True)
+                s = store(path, **config)
+                s.enroll_new()
+                ack = s.execute_fixture("buy", BUY)
+                fill = s.execute_fixture("fill", FILL)
+                mark = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:01:00+00:00")
+                s.execute_fixture("mark", mark)
+                before = s.inspect_fixture().account_snapshot()
+                n, pin, cap = s.capacity_checkpoint_fixture()
+                self.assertEqual((n, cap), (3, 4))
+                start = Barrier(2)
+
+                def expand(operation, limit):
+                    handle = store(path, **config)
+                    start.wait(timeout=10)
+                    try:
+                        return handle.expand_capacity_fixture(
+                            operation, old_capacity=4, new_capacity=limit,
+                            expected_anchor=pin)
+                    except ValueError as error:
+                        return str(error)
+
+                requests = [("expand-a", 6), ("expand-a", 6) if identical else
+                            ("expand-b", 7)]
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [executor.submit(expand, *request) for request in requests]
+                    results = [future.result(timeout=20) for future in futures]
+                if identical:
+                    self.assertEqual(results[0], results[1])
+                    winner = 0
+                else:
+                    self.assertEqual(results.count("REPLAY_TRANSITION_PREDECESSOR"), 1)
+                    winner = next(i for i, value in enumerate(results)
+                                  if isinstance(value, dict))
+                operation, limit = requests[winner]
+                receipt = dict(old_capacity=4, new_capacity=limit,
+                               predecessor=pin, sequence=4)
+                self.assertEqual(results[winner], receipt)
+                s = store(path, **config)
+                self.assertEqual(s.capacity_checkpoint_fixture()[::2], (4, limit))
+                self.assertEqual(s.inspect_fixture().account_snapshot(), before)
+                self.assertEqual(s.execute_fixture("buy", BUY), ack)
+                self.assertEqual(s.execute_fixture("fill", FILL), fill)
+                with sqlite3.connect(path) as db:
+                    self.assertEqual(db.execute("SELECT seq,operation FROM events "
+                                                "ORDER BY seq").fetchall(),
+                                     [(1, "buy"), (2, "fill"), (3, "mark"), (4, operation)])
+                    self.assertEqual(db.execute("SELECT end_seq FROM segment_seals "
+                                                "ORDER BY end_seq").fetchall(), [(2,), (4,)])
+                self.assertTrue(s.execute_fixture("sell", cmd(
+                    "dispatch", "sell", "SPY", "SELL", 3, "33.33"))["accepted"])
+                final_mark = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+                exit_receipt = s.execute_fixture("exit", final_mark)
+                self.assertEqual(len(exit_receipt), 1)
+                s = store(path, **config)
+                self.assertEqual(s.inspect_fixture().positions(), ())
+                self.assertEqual(s.inspect_fixture().account_snapshot().cash, D("99999.96"))
+                self.assertEqual(s.inspect_fixture().account_snapshot().reserved_cash, D("0"))
+                self.assertEqual(s.expand_capacity_fixture(
+                    operation, old_capacity=4, new_capacity=limit,
+                    expected_anchor=pin), receipt)
+                self.assertEqual(s.execute_fixture("exit", final_mark), exit_receipt)
+                self.assertEqual(s.capacity_checkpoint_fixture()[::2], (6, limit))
