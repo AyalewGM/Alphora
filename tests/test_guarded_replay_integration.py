@@ -265,3 +265,70 @@ class GuardedReplayTests(unittest.TestCase):
         self.assertEqual(replay.inspect_fixture().account_snapshot().cash, D("99899.99"))
         self.assertEqual(old.inspect_fixture().account_snapshot().cash, D("100000.00"))
         self.assertEqual(old.inspect_fixture().positions(), ())
+
+    def test_local_sealed_archive_exit_across_old_ceiling(self):
+        path = self.path.with_name("archive.db")
+        config = dict(self.config, max_events=256, capacity_transitions=False,
+                      guarded_authority=self.authority, archive_sealed_fixture=True)
+        replay = store(path, **config)
+        replay.enroll_new()
+        gate = Gate(self.path.with_name("archive-gate.db"), self.authority,
+                    initial=replay.checkpoint_digest_fixture())
+        with replay.guarded_transaction_fixture(gate) as tx:
+            ack = tx.execute_fixture("buy", BUY)
+            fill = tx.execute_fixture("fill", FILL)
+            for index in range(253):
+                tx.execute_fixture("mark-%d" % index, EXIT)
+        self.assertEqual(replay.capacity_checkpoint_fixture()[0], 255)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_events").fetchone(), (254,))
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (1,))
+        cold = store(path, **config)
+        sell = cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33")
+        close = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+        with cold.guarded_transaction_fixture(gate) as tx:
+            self.assertTrue(tx.execute_fixture("sell", sell)["accepted"])
+            self.assertEqual(len(tx.execute_fixture("exit", close)), 1)
+            self.assertEqual(tx.execute_fixture("buy", BUY), ack)
+            self.assertEqual(tx.execute_fixture("fill", FILL), fill)
+            successor = tx.checkpoint_digest()
+        cold = store(path, **config)
+        self.assertEqual(cold.checkpoint_digest_fixture(), successor)
+        self.assertEqual(cold.capacity_checkpoint_fixture()[0], 257)
+        self.assertEqual(cold.inspect_fixture().positions(), ())
+        self.assertEqual(cold.inspect_fixture().account_snapshot().cash, D("99999.96"))
+        self.assertEqual(cold.inspect_fixture().account_snapshot().reserved_cash, D("0"))
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_events").fetchone(), (256,))
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT count(*) FROM segment_seals").fetchone(), (128,))
+            db.execute("UPDATE archive_events SET receipt='[]' WHERE seq=1")
+        with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_DIGEST"):
+            cold.checkpoint_digest_fixture()
+
+    def test_local_sealed_archive_move_failure_rolls_back(self):
+        path = self.path.with_name("archive-failure.db")
+        config = dict(self.config, capacity_transitions=False,
+                      guarded_authority=self.authority, archive_sealed_fixture=True)
+        replay = store(path, **config)
+        replay.enroll_new()
+        gate = Gate(self.path.with_name("archive-failure-gate.db"), self.authority,
+                    initial=replay.checkpoint_digest_fixture())
+        with replay.guarded_transaction_fixture(gate) as tx:
+            tx.execute_fixture("buy", BUY)
+            predecessor = tx.checkpoint_digest()
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TRIGGER reject_archive BEFORE INSERT ON archive_events "
+                       "BEGIN SELECT RAISE(ABORT, 'archive failure'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "archive failure"):
+            with replay.guarded_transaction_fixture(gate) as tx:
+                tx.execute_fixture("fill", FILL)
+        cold = store(path, **config)
+        self.assertEqual(cold.checkpoint_digest_fixture(), predecessor)
+        self.assertEqual(gate.state()[:2], (1, predecessor))
+        self.assertIsNotNone(gate.state()[2])
+        self.assertEqual(cold.capacity_checkpoint_fixture()[0], 1)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_events").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT count(*) FROM segment_seals").fetchone(), (0,))
