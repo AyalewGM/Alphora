@@ -87,3 +87,69 @@ class ArchiveExitBudgetTests(unittest.TestCase):
                 self.assertTrue(tx.try_execute_archive_fixture("fill", FILL)[0])
             self.assertEqual(replay.capacity_checkpoint_fixture()[0], 2)
             self.assertEqual(replay.inspect_fixture().positions()[0].qty, 3)
+
+    def test_actual_history_ceiling_cancel_refusal_then_full_fill(self):
+        # No patched ceiling or injected rows. This deliberately documents
+        # cancellation/reprice as a remaining defect, not a safety guarantee.
+        from alphora.broker.bounded_local_replay import MAX_ARCHIVED_HISTORY
+        self.assertEqual(MAX_ARCHIVED_HISTORY, 1024)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "venue.db"
+            authority = "a" * 64
+            config = dict(max_events=256, segment_events=128,
+                          guarded_authority=authority, archive_sealed_fixture=True,
+                          reserve_archive_exit_fixture=True)
+            replay = store(path, **config)
+            replay.enroll_new()
+            gate = Gate(Path(root) / "gate.db", authority,
+                        initial=replay.checkpoint_digest_fixture())
+            with replay.guarded_transaction_fixture(gate) as tx:
+                ack = tx.execute_fixture("buy", BUY)
+                tx.execute_fixture("fill", FILL)
+                for i in range(1020):
+                    tx.execute_fixture("history-%d" % i, EXIT)
+                predecessor = tx.checkpoint_digest()
+            self.assertEqual(replay.capacity_checkpoint_fixture()[0], 1022)
+            self.assertEqual(replay.inspect_fixture().positions()[0].qty, 3)
+            sell = cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33")
+            with replay.guarded_transaction_fixture(gate) as tx:
+                self.assertEqual(tx.try_execute_archive_fixture("extra", EXIT),
+                                 (False, None))
+                self.assertEqual(tx.checkpoint_digest(), predecessor)
+                admitted, receipt = tx.try_execute_archive_fixture("sell", sell)
+                self.assertTrue(admitted and receipt["accepted"])
+                pending = tx.checkpoint_digest()
+            cold = store(path, **config)
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 1023)
+            self.assertEqual(cold.checkpoint_digest_fixture(), pending)
+            with cold.guarded_transaction_fixture(gate) as tx:
+                cancel = cmd("cancel", receipt["broker_order_id"])
+                self.assertEqual(tx.try_execute_archive_fixture("cancel", cancel),
+                                 (False, None))
+                self.assertEqual(tx.try_execute_archive_fixture(
+                    "no-fill", cmd("advance", {"SPY": "30.00"},
+                                   "2026-11-30T15:02:00+00:00")), (False, None))
+                self.assertEqual(tx.checkpoint_digest(), pending)
+            self.assertEqual(len(cold.inspect_fixture().open_orders()), 1)
+            self.assertEqual(cold.inspect_fixture().positions()[0].qty, 3)
+            with cold.guarded_transaction_fixture(gate) as tx:
+                admitted, fills = tx.try_execute_archive_fixture(
+                    "exit", cmd("advance", {"SPY": "33.33"},
+                                "2026-11-30T15:03:00+00:00"))
+                self.assertTrue(admitted)
+                self.assertEqual(len(fills), 1)
+                successor = tx.checkpoint_digest()
+            reopened = store(path, **config)
+            self.assertEqual(reopened.capacity_checkpoint_fixture()[0], 1024)
+            self.assertEqual(reopened.checkpoint_digest_fixture(), successor)
+            self.assertEqual(reopened.inspect_fixture().positions(), ())
+            self.assertEqual(reopened.inspect_fixture().open_orders(), ())
+            account = reopened.inspect_fixture().account_snapshot()
+            self.assertEqual(account.cash, D("99999.96"))
+            self.assertEqual(account.reserved_cash, D("0"))
+            with reopened.guarded_transaction_fixture(gate) as tx:
+                self.assertEqual(tx.try_execute_archive_fixture("buy", BUY),
+                                 (True, ack))
+                self.assertEqual(tx.try_execute_archive_fixture("extra", EXIT),
+                                 (False, None))
+                self.assertEqual(tx.checkpoint_digest(), successor)
