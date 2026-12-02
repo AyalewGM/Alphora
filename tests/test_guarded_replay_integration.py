@@ -184,3 +184,84 @@ class GuardedReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "REPLAY_GUARDED_WRITER_REQUIRED"):
             cold.execute_fixture("buy", BUY)
         self.assertEqual(cold.checkpoint_digest_fixture(), successor)
+
+    def test_absolute_capacity_blocks_protective_exit_even_with_guard(self):
+        # Negative control: the hard ceiling is still an operational blocker.
+        # Do not treat a passing defect reproducer as a safe exit guarantee.
+        path = self.path.with_name("ceiling.db")
+        config = dict(self.config, max_events=256,
+                      guarded_authority=self.authority)
+        replay = store(path, **config)
+        replay.enroll_new()
+        gate = Gate(self.path.with_name("ceiling-gate.db"), self.authority,
+                    initial=replay.checkpoint_digest_fixture())
+        with replay.guarded_transaction_fixture(gate) as tx:
+            ack = tx.execute_fixture("buy", BUY)
+            fill = tx.execute_fixture("fill", FILL)
+            # Valid marks consume logical events even without working orders.
+            # Keep the timestamp constant (nondecreasing) to isolate capacity.
+            for index in range(253):
+                self.assertEqual(tx.execute_fixture("mark-%d" % index, EXIT), [])
+            self.assertEqual(tx.execute_fixture("buy", BUY), ack)
+            self.assertEqual(tx.execute_fixture("fill", FILL), fill)
+            before_digest = tx.checkpoint_digest()
+        n, anchor, capacity = replay.capacity_checkpoint_fixture()
+        self.assertEqual((n, capacity), (255, 256))
+        self.assertEqual(gate.state(), (1, before_digest, None))
+        before = replay.inspect_fixture()
+        self.assertEqual(before.account_snapshot().cash, D("99899.99"))
+        self.assertEqual(before._positions["SPY"], [3, D("100.01")])
+        sell = cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33")
+        with self.assertRaisesRegex(ValueError, "^REPLAY_CAPACITY$"):
+            with replay.guarded_transaction_fixture(gate) as tx:
+                tx.execute_fixture("sell", sell)
+        cold = store(path, **config)
+        self.assertEqual(cold.capacity_checkpoint_fixture(), (n, anchor, capacity))
+        self.assertEqual(cold.checkpoint_digest_fixture(), before_digest)
+        self.assertEqual(cold.inspect_fixture().account_snapshot(),
+                         before.account_snapshot())
+        self.assertEqual(cold.inspect_fixture().positions(), before.positions())
+        self.assertEqual(cold.inspect_fixture().open_orders(), ())
+        self.assertEqual(gate.state()[:2], (1, before_digest))
+        self.assertIsNotNone(gate.state()[2])
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            with cold.guarded_transaction_fixture(gate):
+                self.fail("pending gate admitted after capacity failure")
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (255,))
+            self.assertEqual(db.execute("SELECT count(*) FROM segment_seals").fetchone(),
+                             (127,))
+            self.assertIsNone(db.execute("SELECT receipt FROM events WHERE operation='sell'")
+                              .fetchone())
+
+    def test_replacement_gate_can_admit_restored_guarded_prefix_negative_control(self):
+        # Same-authority caller-supplied gates are not independently pinned.
+        # This is deliberately a defect reproducer, not a recovery procedure.
+        path = self.path.with_name("pinned-provider.db")
+        backup = self.path.with_name("pinned-provider-old.db")
+        config = dict(self.config, guarded_authority=self.authority)
+        replay = store(path, **config)
+        replay.enroll_new()
+        initial = replay.checkpoint_digest_fixture()
+        gate = Gate(self.path.with_name("original-gate.db"), self.authority,
+                    initial=initial)
+        with sqlite3.connect(path) as source, sqlite3.connect(backup) as dest:
+            source.backup(dest)
+        with replay.guarded_transaction_fixture(gate) as tx:
+            tx.execute_fixture("buy", BUY)
+            tx.execute_fixture("fill", FILL)
+            confirmed = tx.checkpoint_digest()
+        self.assertEqual(gate.state(), (1, confirmed, None))
+        old = store(backup, **config)
+        self.assertEqual(old.checkpoint_digest_fixture(), initial)
+        replacement = Gate(self.path.with_name("replacement-gate.db"),
+                           self.authority, initial=initial)
+        with old.guarded_transaction_fixture(replacement) as tx:
+            self.assertEqual(tx.execute_fixture("replacement-mark", EXIT), [])
+            divergent = tx.checkpoint_digest()
+        self.assertNotEqual(divergent, confirmed)
+        self.assertEqual(replacement.state(), (1, divergent, None))
+        self.assertEqual(gate.state(), (1, confirmed, None))
+        self.assertEqual(replay.inspect_fixture().account_snapshot().cash, D("99899.99"))
+        self.assertEqual(old.inspect_fixture().account_snapshot().cash, D("100000.00"))
+        self.assertEqual(old.inspect_fixture().positions(), ())
