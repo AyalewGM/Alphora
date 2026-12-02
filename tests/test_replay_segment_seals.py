@@ -179,3 +179,49 @@ class ReplaySegmentSealTests(unittest.TestCase):
             self.assertEqual(s.execute_fixture("exit", EXIT), receipt)
             with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
                 store(path, max_events=4).inspect_fixture()
+
+    def test_mark_only_event_can_consume_enrolled_exit_budget(self):
+        # Document a known operational limitation, not a safety guarantee.
+        # A mark with no working orders can consume the reserved exit slot.
+        mark = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:01:00+00:00")
+        sell = cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33")
+        final_mark = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+        for cap in (4, 5):
+            with self.subTest(cap=cap), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "venue.db"
+                s = store(path, max_events=cap, reserve_exit_capacity=True)
+                s.enroll_new()
+                ack = s.execute_fixture("buy", BUY)
+                fill = s.execute_fixture("fill", FILL)
+                self.assertTrue(ack["accepted"])
+                self.assertEqual(len(fill), 1)
+                self.assertEqual(s.execute_fixture("mark", mark), [])
+                s = store(path, max_events=cap, reserve_exit_capacity=True)
+                before = s.inspect_fixture()
+                self.assertEqual(before._positions["SPY"], [3, D("100.01")])
+                self.assertEqual(before.account_snapshot().cash, D("99899.99"))
+                self.assertEqual(before.open_orders(), ())
+                if cap == 4:
+                    with self.assertRaisesRegex(ValueError, "^REPLAY_CAPACITY$"):
+                        s.execute_fixture("sell", sell)
+                    s = store(path, max_events=cap, reserve_exit_capacity=True)
+                    after = s.inspect_fixture()
+                    self.assertEqual(after.account_snapshot(), before.account_snapshot())
+                    self.assertEqual(after._positions, before._positions)
+                    self.assertEqual(after.open_orders(), ())
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("SELECT n FROM enrollment").fetchone(), (3,))
+                        self.assertEqual(db.execute("SELECT operation FROM events ORDER BY seq").fetchall(),
+                                         [("buy",), ("fill",), ("mark",)])
+                        self.assertEqual(db.execute("SELECT end_seq FROM segment_seals").fetchall(), [(2,)])
+                else:
+                    self.assertTrue(s.execute_fixture("sell", sell)["accepted"])
+                    receipt = s.execute_fixture("exit", final_mark)
+                    self.assertEqual(len(receipt), 1)
+                    s = store(path, max_events=cap, reserve_exit_capacity=True)
+                    self.assertEqual(s.inspect_fixture().positions(), ())
+                    self.assertEqual(s.inspect_fixture().account_snapshot().cash, D("99999.96"))
+                    self.assertEqual(s.execute_fixture("exit", final_mark), receipt)
+                self.assertEqual(s.execute_fixture("buy", BUY), ack)
+                self.assertEqual(s.execute_fixture("fill", FILL), fill)
+                self.assertEqual(s.execute_fixture("mark", mark), [])
