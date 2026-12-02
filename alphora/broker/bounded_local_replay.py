@@ -102,7 +102,9 @@ class BoundedLocalReplay:
     At capacity, exact operation retries still return their original receipt.
     Optional explicitly enrolled segment seals are committed atomically with
     the boundary event. Full replay and the global event cap remain unchanged;
-    no segment compaction, independently authenticated seal or extra capacity.
+    no segment compaction or independently authenticated seal. An opt-in
+    fixture can record an explicit capacity increase within MAX_EVENTS;
+    the original enrollment and historical event digests are never rewritten.
     The cap bounds retained logical rows and their encoded payload, not disk
     allocation, SQLite WAL size, or elapsed time. Never evict a receipt.
     Optional enrolled BUY admission budgets one liquidation attempt per
@@ -112,7 +114,8 @@ class BoundedLocalReplay:
 
     def __init__(self, path, *, account, generation, max_events=MAX_EVENTS,
                  starting_cash="100000.00", fee="0.00", slippage_bps="0",
-                 segment_events=None, reserve_exit_capacity=False):
+                 segment_events=None, reserve_exit_capacity=False,
+                 capacity_transitions=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -124,6 +127,9 @@ class BoundedLocalReplay:
         if type(reserve_exit_capacity) is not bool:
             raise ValueError("INVALID_REPLAY_EXIT_CAPACITY_POLICY")
         self._reserve_exit_capacity = reserve_exit_capacity
+        if type(capacity_transitions) is not bool:
+            raise ValueError("INVALID_REPLAY_TRANSITION_POLICY")
+        self._capacity_transitions = capacity_transitions
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
@@ -135,6 +141,9 @@ class BoundedLocalReplay:
                                         self._enrollment, segment_events])
         if reserve_exit_capacity:
             self._enrollment = _encode(["alphora-buy-capacity-fixture-v1",
+                                        self._enrollment])
+        if capacity_transitions:
+            self._enrollment = _encode(["alphora-capacity-transition-fixture-v1",
                                         self._enrollment])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
@@ -193,7 +202,7 @@ class BoundedLocalReplay:
                                            replay_state_witness(venue))
         return (seq // self._segment_events, seq, anchor, state_digest)
 
-    def _check_buy_capacity(self, venue, command, retained_events):
+    def _check_buy_capacity(self, venue, command, retained_events, cap):
         # This opt-in fixture gate protects BUY admission only. Never use
         # the conservative plan to veto SELL or cancellation. Other events
         # can still exhaust storage; it is not an operational exit guarantee.
@@ -202,16 +211,38 @@ class BoundedLocalReplay:
         from .replay_capacity import plan_segment_capacity
         with localcontext(_replay_context()):
             plan = plan_segment_capacity(
-                retained_events=retained_events, event_capacity=self._cap,
+                retained_events=retained_events, event_capacity=cap,
                 held_symbols=tuple(p.symbol for p in venue.positions()),
                 working_orders=tuple((o.side, o.symbol) for o in venue.open_orders()))
         if not plan.projected_discretionary_state_fits:
             raise ValueError("REPLAY_BUY_EXIT_CAPACITY")
 
+    def _transition(self, command, cap, predecessor, seq):
+        # Caller pin and hash chain are only local fixture evidence. They do
+        # not establish independent authority, freshness or recovery rights.
+        if not self._capacity_transitions:
+            raise ValueError("REPLAY_TRANSITIONS_DISABLED")
+        if type(command) is not list or len(command) != 4:
+            raise ValueError("INVALID_REPLAY_TRANSITION")
+        _, old, new, anchor = command
+        if (type(old) is not int or type(new) is not int
+                or not 1 <= old < new <= MAX_EVENTS):
+            raise ValueError("INVALID_REPLAY_TRANSITION")
+        if old != cap or anchor != predecessor:
+            raise ValueError("REPLAY_TRANSITION_PREDECESSOR")
+        return new, {"old_capacity": old, "new_capacity": new,
+                     "predecessor": anchor, "sequence": seq}
+
     def _rebuild(self, db):
+        venue, n, anchor, _ = self._rebuild_with_capacity(db)
+        return venue, n, anchor
+
+    def _rebuild_with_capacity(self, db):
+        cap = self._cap
+        bound = MAX_EVENTS if self._capacity_transitions else cap
         meta = db.execute("SELECT config, n FROM enrollment WHERE id=1").fetchone()
         if (meta is None or meta[0] != self._enrollment
-                or type(meta[1]) is not int or not 0 <= meta[1] <= self._cap):
+                or type(meta[1]) is not int or not 0 <= meta[1] <= bound):
             raise ValueError("REPLAY_ENROLLMENT_MISMATCH")
         n = meta[1]
         # v1 stores have incompatible enrollment and must not be migrated
@@ -226,7 +257,7 @@ class BoundedLocalReplay:
             "SELECT seq, length(CAST(operation AS BLOB)), "
              "length(CAST(command AS BLOB)), length(CAST(receipt AS BLOB)), "
             "length(CAST(digest AS BLOB)) "
-            "FROM events ORDER BY seq LIMIT ?", (self._cap + 1,)).fetchall()
+            "FROM events ORDER BY seq LIMIT ?", (bound + 1,)).fetchall()
         if len(rows) != n:
             raise ValueError("REPLAY_HISTORY_COUNT")
         seals = []
@@ -259,20 +290,26 @@ class BoundedLocalReplay:
                                               seq, key, raw, receipt)
             if digest != expected_digest:
                 raise ValueError("REPLAY_HISTORY_DIGEST")
-            predecessor = expected_digest
             command = json.loads(raw)
-            if _encode(command) != raw or _encode(_apply(venue, command)) != receipt:
+            if _encode(command) != raw:
                 raise ValueError("REPLAY_HISTORY_MISMATCH")
-            if seq + len(venue.open_orders()) > self._cap:
+            if type(command) is list and command[:1] == ["expand_capacity_v1"]:
+                cap, result = self._transition(command, cap, predecessor, seq)
+            else:
+                result = _apply(venue, command)
+            if _encode(result) != receipt:
+                raise ValueError("REPLAY_HISTORY_MISMATCH")
+            predecessor = expected_digest
+            if seq + len(venue.open_orders()) > cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
-            self._check_buy_capacity(venue, command, seq)
+            self._check_buy_capacity(venue, command, seq, cap)
             if self._segment_events is not None and seq % self._segment_events == 0:
                 seal = self._segment_seal(venue, seq, predecessor)
                 if seals[seal[0] - 1] != seal:
                     raise ValueError("REPLAY_SEGMENT_SEAL_MISMATCH")
         if anchor[0] != predecessor:
             raise ValueError("REPLAY_HISTORY_ANCHOR")
-        return venue, n, predecessor
+        return venue, n, predecessor, cap
 
     def execute_fixture(self, operation, command_json):
         """Apply one bounded synthetic command or replay its exact receipt.
@@ -280,6 +317,76 @@ class BoundedLocalReplay:
         Caller supplies canonical JSON text, not arbitrary Python objects.
         This API is not exposed to a runner, OMS, web handler or broker.
         """
+        return self._execute_fixture(operation, command_json, transition=False)
+
+    def capacity_checkpoint_fixture(self):
+        """Return current local (sequence, anchor, capacity); not an authority."""
+        with self._transaction() as db:
+            _, n, anchor, cap = self._rebuild_with_capacity(db)
+            return n, anchor, cap
+
+    def checkpoint_digest_fixture(self):
+        """Bind validated local history and exact financial state under one lock.
+
+        Research evidence only: a separately retained expected digest could
+        detect a restored prefix, but this method neither authenticates that
+        digest nor provides an admission fence, recovery or compaction.
+        """
+        with self._transaction() as db:
+            return self._checkpoint_digest_in_transaction(db)
+
+    def _checkpoint_digest_in_transaction(self, db):
+        from .replay_state_witness import replay_state_witness
+        venue, n, anchor, cap = self._rebuild_with_capacity(db)
+        with localcontext(_replay_context()):
+            return _history_digest(
+                "alphora-replay-checkpoint-fixture-v1", self._enrollment,
+                n, anchor, cap, replay_state_witness(venue))
+
+    @contextmanager
+    def transaction(self):
+        """Offline adapter for checkpoint admission's serialized store contract.
+
+        Digests and commands share one SQLite transaction. Receipts are
+        provisional until context exit succeeds. This supplies no gate,
+        authentication or recovery; legacy fixture writers remain unfenced.
+        """
+        with self._transaction() as db:
+            tx = _ReplayCheckpointTransaction(self, db)
+            try:
+                yield tx
+                tx._require_active()
+            finally:
+                tx._active = False
+
+    def expand_capacity_fixture(self, operation, *, old_capacity, new_capacity,
+                                expected_anchor):
+        """Explicitly append a bounded local transition; no implicit migration.
+
+        Only for opt-in synthetic enrollment. A caller-supplied predecessor
+        pin must match the current prefix for a new operation; exact retries
+        retain their original receipt. No independently authenticated fence.
+        """
+        command = self._capacity_command(old_capacity, new_capacity, expected_anchor)
+        return self._execute_fixture(operation, command, transition=True)
+
+    def _capacity_command(self, old_capacity, new_capacity, expected_anchor):
+        if not self._capacity_transitions:
+            raise ValueError("REPLAY_TRANSITIONS_DISABLED")
+        if (type(old_capacity) is not int or type(new_capacity) is not int
+                or not 1 <= old_capacity < new_capacity <= MAX_EVENTS
+                or type(expected_anchor) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_anchor)):
+            raise ValueError("INVALID_REPLAY_TRANSITION")
+        return _encode(["expand_capacity_v1", old_capacity, new_capacity,
+                        expected_anchor])
+
+    def _execute_fixture(self, operation, command_json, *, transition):
+        with self._transaction() as db:
+            return self._execute_in_transaction(db, operation, command_json,
+                                                transition=transition)
+
+    def _execute_in_transaction(self, db, operation, command_json, *, transition):
         _ident(operation)
         if (not isinstance(command_json, str) or not command_json.isascii()
                 or not 1 <= len(command_json) <= MAX_COMMAND):
@@ -287,32 +394,38 @@ class BoundedLocalReplay:
         command = json.loads(command_json)
         if _encode(command) != command_json:
             raise ValueError("NONCANONICAL_REPLAY_COMMAND")
-        with self._transaction() as db:
-            venue, n, predecessor = self._rebuild(db)
-            previous = db.execute("SELECT command, receipt FROM events "
-                                  "WHERE operation=?", (operation,)).fetchone()
-            if previous is not None:
-                if previous[0] != command_json:
-                    raise ValueError("REPLAY_OPERATION_CONFLICT")
-                return json.loads(previous[1])
-            if n >= self._cap:
+        if (type(command) is list and command[:1] == ["expand_capacity_v1"]
+                and not transition):
+            raise ValueError("REPLAY_TRANSITION_REQUIRES_EXPLICIT_API")
+        venue, n, predecessor, cap = self._rebuild_with_capacity(db)
+        previous = db.execute("SELECT command, receipt FROM events "
+                              "WHERE operation=?", (operation,)).fetchone()
+        if previous is not None:
+            if previous[0] != command_json:
+                raise ValueError("REPLAY_OPERATION_CONFLICT")
+            return json.loads(previous[1])
+        if transition:
+            cap, value = self._transition(command, cap, predecessor, n + 1)
+        else:
+            if n >= cap:
                 raise ValueError("REPLAY_CAPACITY")
-            result = _encode(_apply(venue, command))
-            if len(result) > MAX_RECEIPT:
-                raise ValueError("REPLAY_RECEIPT_BOUNDS")
-            if n + 1 + len(venue.open_orders()) > self._cap:
-                raise ValueError("REPLAY_CAPACITY")
-            self._check_buy_capacity(venue, command, n + 1)
-            digest = _history_digest("alphora-replay-event-v2", self._enrollment,
-                                     predecessor, n + 1, operation, command_json, result)
-            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
-                       (n + 1, operation, command_json, result, digest))
-            if self._segment_events is not None and (n + 1) % self._segment_events == 0:
-                db.execute("INSERT INTO segment_seals VALUES (?, ?, ?, ?)",
-                           self._segment_seal(venue, n + 1, digest))
-            db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
-                       (n + 1, digest))
-            return json.loads(result)
+            value = _apply(venue, command)
+        result = _encode(value)
+        if len(result) > MAX_RECEIPT:
+            raise ValueError("REPLAY_RECEIPT_BOUNDS")
+        if n + 1 + len(venue.open_orders()) > cap:
+            raise ValueError("REPLAY_CAPACITY")
+        self._check_buy_capacity(venue, command, n + 1, cap)
+        digest = _history_digest("alphora-replay-event-v2", self._enrollment,
+                                 predecessor, n + 1, operation, command_json, result)
+        db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                   (n + 1, operation, command_json, result, digest))
+        if self._segment_events is not None and (n + 1) % self._segment_events == 0:
+            db.execute("INSERT INTO segment_seals VALUES (?, ?, ?, ?)",
+                       self._segment_seal(venue, n + 1, digest))
+        db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
+                   (n + 1, digest))
+        return json.loads(result)
 
     def inspect_fixture(self):
         """Rebuild only; return a detached simulator for local inspection.
@@ -323,3 +436,42 @@ class BoundedLocalReplay:
         with self._transaction() as db:
             venue, _, _ = self._rebuild(db)
             return venue
+
+class _ReplayCheckpointTransaction:
+    """Restricted, transaction-scoped fixture surface; never a runtime writer."""
+
+    def __init__(self, store, db):
+        self._store = store
+        self._db = db
+        self._active = True
+        self._failed = False
+
+    def _require_active(self):
+        if not self._active:
+            raise ValueError("REPLAY_TRANSACTION_CLOSED")
+        if self._failed:
+            raise ValueError("REPLAY_TRANSACTION_FAILED")
+
+    def _run(self, fn, *args, **kwargs):
+        self._require_active()
+        try:
+            return fn(*args, **kwargs)
+        except BaseException:
+            # Even a swallowed SQLite statement error may leave earlier
+            # writes pending. Poison the entire scope rather than commit.
+            self._failed = True
+            raise
+
+    def checkpoint_digest(self):
+        return self._run(self._store._checkpoint_digest_in_transaction, self._db)
+
+    def execute_fixture(self, operation, command_json):
+        return self._run(self._store._execute_in_transaction, self._db,
+                         operation, command_json, transition=False)
+
+    def expand_capacity_fixture(self, operation, *, old_capacity, new_capacity,
+                                expected_anchor):
+        command = self._run(self._store._capacity_command, old_capacity,
+                            new_capacity, expected_anchor)
+        return self._run(self._store._execute_in_transaction, self._db,
+                         operation, command, transition=True)
