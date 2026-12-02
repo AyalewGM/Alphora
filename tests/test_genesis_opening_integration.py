@@ -253,3 +253,45 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
             self.assertTrue(reopened.snapshot().halted)
         finally:
             reopened.close()
+
+
+    def test_matching_reopen_quarantines_corrupt_accounting_during_check(self):
+        before = self.book.snapshot()
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        # Valid-looking but financially inconsistent cash, not a mismatch
+        # between the requested and persisted session or policy identity.
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE book_meta SET value='99999.99' WHERE key='cash'")
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(self.path, session_id=SESSION)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("FATAL", None))
+            self.assertEqual(db.execute(
+                "SELECT value FROM book_meta WHERE key='cash'").fetchone()[0],
+                "99999.99")
+            db.execute("UPDATE book_meta SET value=? WHERE key='cash'",
+                       (str(before.cash),))
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+            self.book.finish_reconciliation(token, fatal=False)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            self.assertTrue(reopened.reconciliation_guarded())
+        finally:
+            reopened.close()
+
+    def test_mismatched_reopen_cannot_invalidate_valid_check(self):
+        before = self.book.snapshot()
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        with self.assertRaisesRegex(ValueError, "BOOK_REOPEN_MISMATCH"):
+            OfflineReservations(self.path, session_id="2026-11-03")
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", token))
+        self.assertFalse(self.book.finish_reconciliation(token, fatal=False))
+        self.assertEqual(self.book.snapshot(), before)

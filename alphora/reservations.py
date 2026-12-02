@@ -150,7 +150,13 @@ class OfflineReservations:
                 # Reopening a corrupted persisted book must fail before any
                 # new reservations or hypothetical fills can be recorded.
                 self._guard_state()
-                self._snapshot()
+                # The requested identity has matched the persisted metadata.
+                # If reconstruction observes corruption during an existing
+                # CHECKING guard, persist FATAL before rejecting the reopen.
+                # A mismatched caller above must not invalidate a valid token.
+                _, fault = self._snapshot_or_quarantine()
+            if fault is not None:
+                raise fault
         except BaseException:
             self._db.close()
             raise
