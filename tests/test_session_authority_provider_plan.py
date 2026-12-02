@@ -743,3 +743,100 @@ raise AssertionError("fault hook did not terminate child")
             self.assertEqual(self.commit(request, now=200),
                              HistoricalOnly(committed.record))
         self.assertEqual(self.snapshot(), retained)
+
+
+    def test_independent_admission_fence_blocks_after_ambiguous_commit(self):
+        from alphora.session_authority_admission import GuardedProviderStore
+        from alphora.session_authority_provider_issuance import issue_provider_challenge
+        gate_path = self.path + ".gate"
+        authority = self.f.enrollment.authority_id
+        gate = _AdmissionGateFixture(gate_path, authority, provision=True)
+
+        def guarded(*, fault=None, now=99):
+            return GuardedProviderStore(_FixtureStore(self.path, fault=fault, now=now),
+                _AdmissionGateFixture(gate_path, authority), authority_id=authority)
+
+        principal = self.f.enrollment.principal_digest
+        # Expiry is reported only after successful clock-floor commit.
+        with self.assertRaises(ValueError):
+            commit_provider_cas(guarded(now=100), self.f.request,
+                                authenticated_principal_digest=principal)
+        self.assertIsNone(gate.pending())
+        issued = issue_provider_challenge(guarded(now=100), authority_id=authority,
+            enrollment_digest=self.scope, authenticated_principal_digest=principal,
+            proposal=self.f.request.proposal)
+        self.assertIsNone(gate.pending())
+        request = replace(self.f.request, challenge=issued.challenge)
+        with self.assertRaisesRegex(RuntimeError, "lost reply"):
+            commit_provider_cas(guarded(fault="lost_reply", now=101), request,
+                                authenticated_principal_digest=principal)
+        ticket = gate.pending()
+        self.assertIsNotNone(ticket)
+        self.assertEqual(len(self.snapshot()[2]), 1)
+        # Even historical retry is fenced pending independent recovery.
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            commit_provider_cas(guarded(now=101), request,
+                                authenticated_principal_digest=principal)
+        self.assertEqual(gate.pending(), ticket)
+        self.assertFalse(gate.confirm_committed(authority, "0" * 64))
+        self.assertEqual(gate.pending(), ticket)
+
+    def test_independent_admission_fence_survives_inner_clock_restore(self):
+        from alphora.session_authority_admission import GuardedProviderStore
+        from alphora.session_authority_provider_issuance import issue_provider_challenge
+        gate_path = self.path + ".gate"
+        authority = self.f.enrollment.authority_id
+        gate = _AdmissionGateFixture(gate_path, authority, provision=True)
+        principal = self.f.enrollment.principal_digest
+
+        def issue(now):
+            wrapped = GuardedProviderStore(_FixtureStore(self.path, now=now),
+                _AdmissionGateFixture(gate_path, authority), authority_id=authority)
+            return issue_provider_challenge(wrapped, authority_id=authority,
+                enrollment_digest=self.scope, authenticated_principal_digest=principal,
+                proposal=self.f.request.proposal)
+
+        issue(99)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "CLOCK_ROLLBACK"):
+            issue(98)
+        ticket = gate.pending()
+        self.assertIsNotNone(ticket)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE clock_floor SET observed=0")
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            issue(98)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(gate.pending(), ticket)
+
+
+class _AdmissionGateFixture:
+    """Separate SQLite file for synthetic tests only, not independent trust."""
+    def __init__(self, path, authority, *, provision=False):
+        self.path = path
+        self.authority = authority
+        if provision:
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE gate (authority TEXT PRIMARY KEY, ticket TEXT)")
+                db.execute("INSERT INTO gate VALUES (?,NULL)", (authority,))
+
+    def begin(self, authority_id):
+        from secrets import token_hex
+        ticket = token_hex(32)
+        with sqlite3.connect(self.path) as db:
+            n = db.execute("UPDATE gate SET ticket=? WHERE authority=? "
+                           "AND ticket IS NULL", (ticket, authority_id)).rowcount
+            if n != 1:
+                raise ValueError("ADMISSION_BLOCKED")
+        return ticket
+
+    def confirm_committed(self, authority_id, ticket):
+        with sqlite3.connect(self.path) as db:
+            n = db.execute("UPDATE gate SET ticket=NULL WHERE authority=? "
+                           "AND ticket=?", (authority_id, ticket)).rowcount
+        return n == 1
+
+    def pending(self):
+        with sqlite3.connect(self.path) as db:
+            return db.execute("SELECT ticket FROM gate WHERE authority=?",
+                              (self.authority,)).fetchone()[0]
