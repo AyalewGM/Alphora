@@ -225,3 +225,93 @@ class ReplaySegmentSealTests(unittest.TestCase):
                 self.assertEqual(s.execute_fixture("buy", BUY), ack)
                 self.assertEqual(s.execute_fixture("fill", FILL), fill)
                 self.assertEqual(s.execute_fixture("mark", mark), [])
+
+    def test_explicit_capacity_transition_preserves_history_and_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "expand.db"
+            config = dict(max_events=4, reserve_exit_capacity=True,
+                          capacity_transitions=True)
+            s = store(path, **config)
+            s.enroll_new()
+            ack = s.execute_fixture("buy", BUY)
+            fill = s.execute_fixture("fill", FILL)
+            mark = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:01:00+00:00")
+            s.execute_fixture("mark", mark)
+            with sqlite3.connect(path) as db:
+                history = db.execute("SELECT * FROM events ORDER BY seq").fetchall()
+                enrollment = db.execute("SELECT config FROM enrollment").fetchone()
+                db.execute("CREATE TRIGGER reject_seal BEFORE INSERT ON segment_seals "
+                           "BEGIN SELECT RAISE(ABORT, 'transition seal failure'); END")
+            n, pin, cap = s.capacity_checkpoint_fixture()
+            self.assertEqual((n, cap), (3, 4))
+            with self.assertRaisesRegex(ValueError, "REPLAY_TRANSITION_PREDECESSOR"):
+                s.expand_capacity_fixture("stale", old_capacity=4, new_capacity=6,
+                                          expected_anchor="0" * 64)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "transition seal failure"):
+                s.expand_capacity_fixture("expand", old_capacity=4, new_capacity=6,
+                                          expected_anchor=pin)
+            s = store(path, **config)
+            self.assertEqual(s.capacity_checkpoint_fixture(), (n, pin, cap))
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT * FROM events ORDER BY seq").fetchall(),
+                                 history)
+                db.execute("DROP TRIGGER reject_seal")
+            receipt = s.expand_capacity_fixture("expand", old_capacity=4, new_capacity=6,
+                                                expected_anchor=pin)
+            self.assertEqual(receipt, dict(old_capacity=4, new_capacity=6,
+                                           predecessor=pin, sequence=4))
+            s = store(path, **config)
+            self.assertEqual(s.capacity_checkpoint_fixture()[::2], (4, 6))
+            self.assertEqual(s.execute_fixture("buy", BUY), ack)
+            self.assertEqual(s.execute_fixture("fill", FILL), fill)
+            self.assertTrue(s.execute_fixture("sell", cmd(
+                "dispatch", "sell", "SPY", "SELL", 3, "33.33"))["accepted"])
+            exit_cmd = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+            self.assertEqual(len(s.execute_fixture("exit", exit_cmd)), 1)
+            s = store(path, **config)
+            self.assertEqual(s.inspect_fixture().positions(), ())
+            self.assertEqual(s.inspect_fixture().account_snapshot().cash, D("99999.96"))
+            self.assertEqual(s.expand_capacity_fixture("expand", old_capacity=4,
+                             new_capacity=6, expected_anchor=pin), receipt)
+            self.assertEqual(s.capacity_checkpoint_fixture()[::2], (6, 6))
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT * FROM events WHERE seq<=3 "
+                                            "ORDER BY seq").fetchall(), history)
+                self.assertEqual(db.execute("SELECT config FROM enrollment").fetchone(),
+                                 enrollment)
+                self.assertEqual(db.execute("SELECT end_seq FROM segment_seals "
+                                            "ORDER BY end_seq").fetchall(), [(2,), (4,), (6,)])
+            with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+                store(path, max_events=6, reserve_exit_capacity=True,
+                      capacity_transitions=True).inspect_fixture()
+
+    def test_capacity_transition_policy_and_prefix_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.db"
+            s = store(path, max_events=2)
+            s.enroll_new()
+            _, pin, _ = s.capacity_checkpoint_fixture()
+            with self.assertRaisesRegex(ValueError, "REPLAY_TRANSITIONS_DISABLED"):
+                s.expand_capacity_fixture("expand", old_capacity=2, new_capacity=4,
+                                          expected_anchor=pin)
+            with self.assertRaisesRegex(ValueError, "REPLAY_TRANSITION_REQUIRES_EXPLICIT_API"):
+                s.execute_fixture("expand", cmd("expand_capacity_v1", 2, 4, pin))
+            path = Path(tmp) / "enabled.db"
+            s = store(path, max_events=2, capacity_transitions=True)
+            s.enroll_new()
+            _, pin, _ = s.capacity_checkpoint_fixture()
+            s.expand_capacity_fixture("expand", old_capacity=2, new_capacity=4,
+                                      expected_anchor=pin)
+            with self.assertRaisesRegex(ValueError, "REPLAY_TRANSITION_PREDECESSOR"):
+                s.expand_capacity_fixture("second", old_capacity=2, new_capacity=5,
+                                          expected_anchor=pin)
+            with self.assertRaisesRegex(ValueError, "REPLAY_OPERATION_CONFLICT"):
+                s.expand_capacity_fixture("expand", old_capacity=2, new_capacity=5,
+                                          expected_anchor=pin)
+            with self.assertRaisesRegex(ValueError, "INVALID_REPLAY_TRANSITION"):
+                s.expand_capacity_fixture("oversize", old_capacity=4, new_capacity=257,
+                                          expected_anchor=pin)
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE events SET receipt='{}' WHERE seq=1")
+            with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_DIGEST"):
+                s.inspect_fixture()
