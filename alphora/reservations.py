@@ -151,8 +151,8 @@ class OfflineReservations:
                 # new reservations or hypothetical fills can be recorded.
                 self._guard_state()
                 # The requested identity has matched the persisted metadata.
-                # If reconstruction observes corruption during an existing
-                # CHECKING guard, persist FATAL before rejecting the reopen.
+                # If reconstruction observes corruption under a valid guard,
+                # persist FATAL before rejecting the reopen.
                 # A mismatched caller above must not invalidate a valid token.
                 _, fault = self._snapshot_or_quarantine()
             if fault is not None:
@@ -199,8 +199,8 @@ class OfflineReservations:
         """Report reconciliation guard only after validating persisted state.
 
         This status query is used during runner admission. Corruption observed
-        during CHECKING must invalidate the outstanding CLEAN token, just as
-        snapshot() does. A corrupt book must not report a trusted CLEAR.
+        under a valid guard must persist FATAL, just as snapshot() does.
+        A subsequent repair cannot restore trusted CLEAR.
         """
         with self._validated_write():
             guarded = self._guard_state()[0] != "CLEAR"
@@ -268,18 +268,19 @@ class OfflineReservations:
         try:
             return self._snapshot(), None
         except ValueError as fault:
-            if self._guard_state()[0] != "CHECKING":
-                raise
-            self._db.execute(
-                "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
-                "WHERE id=1")
+            # A malformed/missing guard is itself untrusted: do not reseed it.
+            # A valid CLEAR guard is no excuse to forget observed corruption.
+            if self._guard_state()[0] != "FATAL":
+                self._db.execute(
+                    "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
+                    "WHERE id=1")
             return None, fault
 
     @contextmanager
     def _validated_write(self):
         """Preflight existing state under the accounting transaction lock.
 
-        If CHECKING observes existing corruption, commit ONLY the FATAL
+        If a valid guard observes existing corruption, commit ONLY the FATAL
         guard before raising; no accounting operation has started. Errors
         after yielding still roll back the entire accounting transaction.
         """
@@ -425,9 +426,8 @@ class OfflineReservations:
                                  realized, opening)
 
     def snapshot(self):
-        # Serialize validation with CLEAN guard release. If an in-flight
-        # check encounters corrupt state, its FATAL evidence must survive
-        # even when the bad metadata is subsequently restored.
+        # Serialize validation with CLEAN guard release. Observed corruption
+        # must persist FATAL even when the bad metadata is later restored.
         with self._write():
             result, fault = self._snapshot_or_quarantine()
         if fault is not None:
