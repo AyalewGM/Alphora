@@ -46,6 +46,9 @@ class ReceiptStore:
 
                 def halt(self):
                     db.execute("UPDATE state SET clock=1, halted=1")
+
+                def tick(self):
+                    db.execute("UPDATE state SET clock=clock+1")
             try:
                 yield Tx()
             except Exception as exc:
@@ -170,7 +173,7 @@ class PendingRecoveryReferenceTests(unittest.TestCase):
             tx.halt()
         with self.assertRaisesRegex(RuntimeError, "dispatch refusal"):
             with self.guarded().transaction() as tx:
-                tx.halt()
+                tx.tick()
                 raise RuntimeError("dispatch refusal")
         self.assertEqual(self.journal().state()[0], "BOUND")
 
