@@ -12,6 +12,7 @@ import unittest
 from alphora.session_authority_checkpoint_admission import CheckpointGuardedProviderStore
 from alphora.session_authority_contract import _canonical
 from alphora.session_authority_provider_store import CommittedOnly, commit_provider_cas
+from alphora.paper_config import PaperRiskConfig
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_equity_history import equity_history_digest
 from test_session_authority_checkpoint_admission import Gate
@@ -51,7 +52,7 @@ class _CombinedStore(fixtures._FixtureStore):
 
 
 class CombinedEquityAuthorityTests(unittest.TestCase):
-    def setUp(self):
+    def initialize(self, amount="100000"):
         self.fixture = fixtures.ProviderPersistenceTest()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
@@ -61,7 +62,8 @@ class CombinedEquityAuthorityTests(unittest.TestCase):
         self.gate_path = self.path + ".combined"
         with self.store().transaction() as tx:
             SessionEquityCheckpoint(tx.db).bootstrap(
-                "2026-11-02", D("100000"), "a"*64, proven_new_book=True)
+                "2026-11-02", D(amount), "a"*64, proven_new_book=True,
+                policy=PaperRiskConfig(D(amount)))
         self.initial = self.digest()
         self.gate = Gate(self.gate_path, self.authority, initial=self.initial)
 
@@ -104,6 +106,7 @@ class CombinedEquityAuthorityTests(unittest.TestCase):
             src.backup(dst)
 
     def test_financial_only_rollback_rejected_even_with_unchanged_cas(self):
+        self.initialize()
         self.rollover("105000")
         with self.guarded().transaction() as tx:
             self.assertFalse(self.mark(tx, "102900.01", "d").halted)
@@ -129,6 +132,7 @@ class CombinedEquityAuthorityTests(unittest.TestCase):
         self.assertIsNotNone(self.gate.state()[2])
 
     def test_exact_lower_opening_boundary_and_cas_receipt_share_checkpoint(self):
+        self.initialize("96000")
         self.rollover("95000")
         with self.guarded().transaction() as tx:
             self.assertFalse(self.mark(tx, "93100.01", "d").halted)
@@ -147,6 +151,7 @@ class CombinedEquityAuthorityTests(unittest.TestCase):
         self.assertEqual(len(self.fixture.snapshot()[2]), 1)
 
     def test_combined_failure_rolls_back_both_domains_and_retains_ticket(self):
+        self.initialize()
         with self.assertRaisesRegex(RuntimeError, "combined failure"):
             with self.guarded().transaction() as tx:
                 SessionEquityCheckpoint(tx.db).halt()
@@ -161,6 +166,7 @@ class CombinedEquityAuthorityTests(unittest.TestCase):
                 self.fail("uncertain operation admitted")
 
     def test_lost_combined_commit_reply_preserves_halt_and_blocks_admission(self):
+        self.initialize()
         with self.assertRaisesRegex(RuntimeError, "lost reply"):
             with self.guarded(fault="lost_reply").transaction() as tx:
                 SessionEquityCheckpoint(tx.db).halt()
