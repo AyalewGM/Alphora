@@ -120,7 +120,8 @@ class BoundedLocalReplay:
                  starting_cash="100000.00", fee="0.00", slippage_bps="0",
                  segment_events=None, reserve_exit_capacity=False,
                  capacity_transitions=False, guarded_authority=None,
-                 archive_sealed_fixture=False, reserve_archive_exit_fixture=False):
+                 archive_sealed_fixture=False, reserve_archive_exit_fixture=False,
+                 reserve_one_replacement_fixture=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -148,6 +149,10 @@ class BoundedLocalReplay:
                 (reserve_archive_exit_fixture and not archive_sealed_fixture)):
             raise ValueError("INVALID_REPLAY_ARCHIVE_EXIT_POLICY")
         self._reserve_archive_exit = reserve_archive_exit_fixture
+        if (type(reserve_one_replacement_fixture) is not bool or
+                (reserve_one_replacement_fixture and not self._reserve_archive_exit)):
+            raise ValueError("INVALID_REPLAY_REPLACEMENT_POLICY")
+        self._reserve_one_replacement = reserve_one_replacement_fixture
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
@@ -171,6 +176,9 @@ class BoundedLocalReplay:
                                         self._enrollment, MAX_ARCHIVED_HISTORY])
         if self._reserve_archive_exit:
             self._enrollment = _encode(["alphora-archive-exit-budget-v1",
+                                        self._enrollment])
+        if self._reserve_one_replacement:
+            self._enrollment = _encode(["alphora-one-replacement-fixture-v1",
                                         self._enrollment])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
@@ -248,7 +256,7 @@ class BoundedLocalReplay:
         if not plan.projected_discretionary_state_fits:
             raise ValueError("REPLAY_BUY_EXIT_CAPACITY")
 
-    def _archive_exit_fits(self, venue, seq):
+    def _archive_exit_fits(self, venue, seq, replacement_used=False):
         """Reserve a finite full-fill path, not arbitrary retry/cancel capacity.
 
         Each working order gets one terminal event. For every possible long
@@ -268,7 +276,35 @@ class BoundedLocalReplay:
             else:
                 possible[order.symbol] = possible.get(order.symbol, 0) - remaining
         required = len(orders) + 2 * sum(qty > 0 for qty in possible.values())
+        # One replacement for the entire enrolled generation, not per order.
+        if self._reserve_one_replacement and not replacement_used and (orders or required):
+            required += 1
         return seq + required <= MAX_ARCHIVED_HISTORY
+
+    def _apply_enrolled_command(self, venue, command, replacement_used):
+        if type(command) is not list or command[:1] != ["replace_sell_v1"]:
+            return _apply(venue, command), replacement_used
+        if not self._reserve_one_replacement or replacement_used or len(command) != 4:
+            raise ValueError("REPLAY_REPLACEMENT_NOT_AVAILABLE")
+        _, old_id, new_client, price = command
+        with localcontext(_replay_context()):
+            old = venue.order_status(_ident(old_id))
+            new_client = _ident(new_client)
+            limit = _decimal(price)
+            if (old is None or old.side != "SELL" or old.status != "ACCEPTED"
+                    or old.filled != 0 or new_client == old.client_order_id
+                    or venue.order_by_client(new_client) is not None):
+                raise ValueError("INVALID_REPLAY_REPLACEMENT")
+            # Both operations affect only the detached reconstructed venue.
+            # A failed dispatch discards the cancellation; no SQL event is written.
+            cancelled = venue.cancel(old.broker_order_id)
+            if cancelled.status != "CANCELLED":
+                raise ValueError("REPLAY_REPLACEMENT_CANCEL_FAILED")
+            ack = venue.dispatch(DispatchRequest(old.symbol, "SELL", old.qty, limit),
+                                 client_order_id=new_client)
+            if not ack.accepted or ack.reason != "ACCEPTED":
+                raise ValueError("REPLAY_REPLACEMENT_DISPATCH_FAILED")
+            return {"cancel": asdict(cancelled), "dispatch": asdict(ack)}, True
 
     def _transition(self, command, cap, predecessor, seq):
         # Caller pin and hash chain are only local fixture evidence. They do
@@ -302,7 +338,7 @@ class BoundedLocalReplay:
         return ((seq - 1) % self._segment_events + 1
                 if self._archive_sealed else seq)
 
-    def _rebuild_with_capacity(self, db):
+    def _rebuild_with_capacity(self, db, *, include_replacement=False):
         cap = self._cap
         bound = (MAX_ARCHIVED_HISTORY if self._archive_sealed else
                  MAX_EVENTS if self._capacity_transitions else cap)
@@ -343,6 +379,7 @@ class BoundedLocalReplay:
                                (seal_count + 1,)).fetchall()
         venue = self._new_venue()
         seen = set()
+        replacement_used = False
         archived_through = (n - n % self._segment_events
                             if self._archive_sealed else 0)
         for expected, row in enumerate(rows, 1):
@@ -372,7 +409,8 @@ class BoundedLocalReplay:
             if type(command) is list and command[:1] == ["expand_capacity_v1"]:
                 cap, result = self._transition(command, cap, predecessor, seq)
             else:
-                result = _apply(venue, command)
+                result, replacement_used = self._apply_enrolled_command(
+                    venue, command, replacement_used)
             if _encode(result) != receipt:
                 raise ValueError("REPLAY_HISTORY_MISMATCH")
             predecessor = expected_digest
@@ -380,7 +418,7 @@ class BoundedLocalReplay:
             if active + len(venue.open_orders()) > cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
             self._check_buy_capacity(venue, command, active, cap)
-            if not self._archive_exit_fits(venue, seq):
+            if not self._archive_exit_fits(venue, seq, replacement_used):
                 raise ValueError("REPLAY_HISTORY_ARCHIVE_EXIT_CAPACITY")
             if self._segment_events is not None and seq % self._segment_events == 0:
                 seal = self._segment_seal(venue, seq, predecessor)
@@ -388,6 +426,8 @@ class BoundedLocalReplay:
                     raise ValueError("REPLAY_SEGMENT_SEAL_MISMATCH")
         if anchor[0] != predecessor:
             raise ValueError("REPLAY_HISTORY_ANCHOR")
+        if include_replacement:
+            return venue, n, predecessor, cap, replacement_used
         return venue, n, predecessor, cap
 
     def execute_fixture(self, operation, command_json):
@@ -506,7 +546,8 @@ class BoundedLocalReplay:
         if (type(command) is list and command[:1] == ["expand_capacity_v1"]
                 and not transition):
             raise ValueError("REPLAY_TRANSITION_REQUIRES_EXPLICIT_API")
-        venue, n, predecessor, cap = self._rebuild_with_capacity(db)
+        venue, n, predecessor, cap, replacement_used = self._rebuild_with_capacity(
+            db, include_replacement=True)
         previous = db.execute("SELECT command, receipt FROM " + self._history_table() +
                               " WHERE operation=?", (operation,)).fetchone()
         if previous is not None:
@@ -523,7 +564,8 @@ class BoundedLocalReplay:
                 raise ValueError("REPLAY_ARCHIVE_CAPACITY")
             if (n % self._segment_events if self._archive_sealed else n) >= cap:
                 raise ValueError("REPLAY_CAPACITY")
-            value = _apply(venue, command)
+            value, replacement_used = self._apply_enrolled_command(
+                venue, command, replacement_used)
         result = _encode(value)
         if len(result) > MAX_RECEIPT:
             raise ValueError("REPLAY_RECEIPT_BOUNDS")
@@ -531,7 +573,7 @@ class BoundedLocalReplay:
         if active + len(venue.open_orders()) > cap:
             raise ValueError("REPLAY_CAPACITY")
         self._check_buy_capacity(venue, command, active, cap)
-        if not self._archive_exit_fits(venue, n + 1):
+        if not self._archive_exit_fits(venue, n + 1, replacement_used):
             # venue is a detached replay; no SQL mutation has occurred yet.
             if report_capacity_refusal:
                 return False, None

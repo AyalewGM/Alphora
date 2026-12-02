@@ -153,3 +153,67 @@ class ArchiveExitBudgetTests(unittest.TestCase):
                 self.assertEqual(tx.try_execute_archive_fixture("extra", EXIT),
                                  (False, None))
                 self.assertEqual(tx.checkpoint_digest(), successor)
+
+    def test_one_replacement_preserves_terminal_slot_and_replays_receipt(self):
+        # Reduced total cap; legacy actual-cap regression above stays unchanged.
+        with tempfile.TemporaryDirectory() as root, patch(
+                "alphora.broker.bounded_local_replay.MAX_ARCHIVED_HISTORY", 8):
+            path = Path(root) / "venue.db"
+            authority = "a" * 64
+            config = dict(max_events=8, guarded_authority=authority,
+                          archive_sealed_fixture=True,
+                          reserve_archive_exit_fixture=True,
+                          reserve_one_replacement_fixture=True)
+            replay = store(path, **config)
+            replay.enroll_new()
+            gate = Gate(Path(root) / "gate.db", authority,
+                        initial=replay.checkpoint_digest_fixture())
+            with replay.guarded_transaction_fixture(gate) as tx:
+                tx.execute_fixture("buy", BUY)
+                tx.execute_fixture("fill", FILL)
+                for i in range(3):
+                    tx.execute_fixture("mark-%d" % i, EXIT)
+                pin = tx.checkpoint_digest()
+                self.assertEqual(tx.try_execute_archive_fixture("extra", EXIT),
+                                 (False, None))
+                self.assertEqual(tx.checkpoint_digest(), pin)
+                sell = tx.execute_fixture("sell", cmd(
+                    "dispatch", "sell", "SPY", "SELL", 3, "40.00"))
+            self.assertEqual(replay.capacity_checkpoint_fixture()[0], 6)
+            old_id = sell["broker_order_id"]
+            command = cmd("replace_sell_v1", old_id, "replacement", "33.33")
+            cold = store(path, **config)
+            with cold.guarded_transaction_fixture(gate) as tx:
+                receipt = tx.execute_fixture("replace", command)
+                self.assertEqual(receipt["cancel"]["status"], "CANCELLED")
+                self.assertTrue(receipt["dispatch"]["accepted"])
+                self.assertNotEqual(receipt["dispatch"]["broker_order_id"], old_id)
+                pin = tx.checkpoint_digest()
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 7)
+            cold = store(path, **config)
+            self.assertEqual(cold.checkpoint_digest_fixture(), pin)
+            venue = cold.inspect_fixture()
+            self.assertEqual(venue.order_status(old_id).status, "CANCELLED")
+            self.assertEqual(len(venue.open_orders()), 1)
+            self.assertEqual(venue.open_orders()[0].qty, 3)
+            with cold.guarded_transaction_fixture(gate) as tx:
+                self.assertEqual(tx.try_execute_archive_fixture("replace", command),
+                                 (True, receipt))
+                self.assertEqual(tx.checkpoint_digest(), pin)
+                self.assertEqual(tx.try_execute_archive_fixture("extra", cmd(
+                    "advance", {"SPY": "30.00"}, "2026-11-30T15:02:00+00:00")),
+                                 (False, None))
+                fills = tx.execute_fixture("exit", cmd(
+                    "advance", {"SPY": "33.33"}, "2026-11-30T15:03:00+00:00"))
+                self.assertEqual(len(fills), 1)
+                self.assertEqual(fills[0]["broker_order_id"],
+                                 receipt["dispatch"]["broker_order_id"])
+                successor = tx.checkpoint_digest()
+            cold = store(path, **config)
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 8)
+            self.assertEqual(cold.checkpoint_digest_fixture(), successor)
+            self.assertEqual(cold.inspect_fixture().positions(), ())
+            self.assertEqual(cold.inspect_fixture().open_orders(), ())
+            self.assertEqual(cold.inspect_fixture().account_snapshot().cash,
+                             D("99999.96"))
+            self.assertEqual(cold.inspect_fixture().account_snapshot().reserved_cash, D(0))
