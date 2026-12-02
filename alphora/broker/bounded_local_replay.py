@@ -120,7 +120,7 @@ class BoundedLocalReplay:
                  starting_cash="100000.00", fee="0.00", slippage_bps="0",
                  segment_events=None, reserve_exit_capacity=False,
                  capacity_transitions=False, guarded_authority=None,
-                 archive_sealed_fixture=False):
+                 archive_sealed_fixture=False, reserve_archive_exit_fixture=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -144,6 +144,10 @@ class BoundedLocalReplay:
                  segment_events is None or capacity_transitions))):
             raise ValueError("INVALID_REPLAY_ARCHIVE_POLICY")
         self._archive_sealed = archive_sealed_fixture
+        if (type(reserve_archive_exit_fixture) is not bool or
+                (reserve_archive_exit_fixture and not archive_sealed_fixture)):
+            raise ValueError("INVALID_REPLAY_ARCHIVE_EXIT_POLICY")
+        self._reserve_archive_exit = reserve_archive_exit_fixture
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
@@ -165,6 +169,9 @@ class BoundedLocalReplay:
         if self._archive_sealed:
             self._enrollment = _encode(["alphora-local-sealed-archive-v1",
                                         self._enrollment, MAX_ARCHIVED_HISTORY])
+        if self._reserve_archive_exit:
+            self._enrollment = _encode(["alphora-archive-exit-budget-v1",
+                                        self._enrollment])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
 
@@ -240,6 +247,28 @@ class BoundedLocalReplay:
                 working_orders=tuple((o.side, o.symbol) for o in venue.open_orders()))
         if not plan.projected_discretionary_state_fits:
             raise ValueError("REPLAY_BUY_EXIT_CAPACITY")
+
+    def _archive_exit_fits(self, venue, seq):
+        """Reserve a finite full-fill path, not arbitrary retry/cancel capacity.
+
+        Each working order gets one terminal event. For every possible long
+        quantity not covered by working SELLs, allow another dispatch + fill.
+        Pending BUY quantity is included even if it has not settled. Existing
+        whole-fill simulator semantics only; marketability, physical storage,
+        and repeated cancelled/failed exits are not guaranteed.
+        """
+        if not self._reserve_archive_exit:
+            return True
+        possible = {p.symbol: p.qty for p in venue.positions()}
+        orders = venue.open_orders()
+        for order in orders:
+            remaining = order.qty - order.filled
+            if order.side == "BUY":
+                possible[order.symbol] = possible.get(order.symbol, 0) + remaining
+            else:
+                possible[order.symbol] = possible.get(order.symbol, 0) - remaining
+        required = len(orders) + 2 * sum(qty > 0 for qty in possible.values())
+        return seq + required <= MAX_ARCHIVED_HISTORY
 
     def _transition(self, command, cap, predecessor, seq):
         # Caller pin and hash chain are only local fixture evidence. They do
@@ -351,6 +380,8 @@ class BoundedLocalReplay:
             if active + len(venue.open_orders()) > cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
             self._check_buy_capacity(venue, command, active, cap)
+            if not self._archive_exit_fits(venue, seq):
+                raise ValueError("REPLAY_HISTORY_ARCHIVE_EXIT_CAPACITY")
             if self._segment_events is not None and seq % self._segment_events == 0:
                 seal = self._segment_seal(venue, seq, predecessor)
                 if seals[seal[0] - 1] != seal:
@@ -461,7 +492,10 @@ class BoundedLocalReplay:
             return self._execute_in_transaction(db, operation, command_json,
                                                 transition=transition)
 
-    def _execute_in_transaction(self, db, operation, command_json, *, transition):
+    def _execute_in_transaction(self, db, operation, command_json, *, transition,
+                                report_capacity_refusal=False):
+        if report_capacity_refusal and not self._reserve_archive_exit:
+            raise ValueError("REPLAY_ARCHIVE_EXIT_POLICY_REQUIRED")
         _ident(operation)
         if (not isinstance(command_json, str) or not command_json.isascii()
                 or not 1 <= len(command_json) <= MAX_COMMAND):
@@ -478,11 +512,14 @@ class BoundedLocalReplay:
         if previous is not None:
             if previous[0] != command_json:
                 raise ValueError("REPLAY_OPERATION_CONFLICT")
-            return json.loads(previous[1])
+            historical = json.loads(previous[1])
+            return (True, historical) if report_capacity_refusal else historical
         if transition:
             cap, value = self._transition(command, cap, predecessor, n + 1)
         else:
             if self._archive_sealed and n >= MAX_ARCHIVED_HISTORY:
+                if report_capacity_refusal:
+                    return False, None
                 raise ValueError("REPLAY_ARCHIVE_CAPACITY")
             if (n % self._segment_events if self._archive_sealed else n) >= cap:
                 raise ValueError("REPLAY_CAPACITY")
@@ -494,6 +531,11 @@ class BoundedLocalReplay:
         if active + len(venue.open_orders()) > cap:
             raise ValueError("REPLAY_CAPACITY")
         self._check_buy_capacity(venue, command, active, cap)
+        if not self._archive_exit_fits(venue, n + 1):
+            # venue is a detached replay; no SQL mutation has occurred yet.
+            if report_capacity_refusal:
+                return False, None
+            raise ValueError("REPLAY_ARCHIVE_EXIT_CAPACITY")
         digest = _history_digest("alphora-replay-event-v2", self._enrollment,
                                  predecessor, n + 1, operation, command_json, result)
         db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
@@ -510,7 +552,8 @@ class BoundedLocalReplay:
                     raise ValueError("REPLAY_ARCHIVE_SEGMENT_COUNT")
         db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
                    (n + 1, digest))
-        return json.loads(result)
+        decoded = json.loads(result)
+        return (True, decoded) if report_capacity_refusal else decoded
 
     def inspect_fixture(self):
         """Rebuild only; return a detached simulator for local inspection.
@@ -563,6 +606,18 @@ class _ReplayCheckpointTransaction:
     def execute_fixture(self, operation, command_json):
         return self._run(self._store._execute_in_transaction, self._db,
                          operation, command_json, transition=False)
+
+    def try_execute_archive_fixture(self, operation, command_json):
+        """Return (False, None) for global budget refusal without journal writes.
+
+        Only an explicitly enrolled archive exit policy permits this path.
+        A refusal does not reserve an operation ID or claim venue acceptance.
+        Unexpected validation/storage errors still poison the transaction.
+        The gate can confirm an unchanged digest after a capacity refusal.
+        """
+        return self._run(self._store._execute_in_transaction, self._db,
+                         operation, command_json, transition=False,
+                         report_capacity_refusal=True)
 
     def expand_capacity_fixture(self, operation, *, old_capacity, new_capacity,
                                 expected_anchor):
