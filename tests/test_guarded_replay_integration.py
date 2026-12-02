@@ -1,0 +1,133 @@
+"""Combined offline fixture evidence; no authenticated gate or runtime authority."""
+from contextlib import contextmanager
+from decimal import Decimal as D
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from alphora.session_authority_checkpoint_admission import CheckpointGuardedProviderStore
+from test_session_authority_checkpoint_admission import Gate
+from test_replay_segment_seals import store, cmd, BUY, FILL, EXIT
+
+
+class LostCommitReply:
+    def __init__(self, replay):
+        self.replay = replay
+
+    @contextmanager
+    def transaction(self):
+        with self.replay.transaction() as tx:
+            yield tx
+        raise RuntimeError("replay commit reply lost")
+
+
+class GuardedReplayTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.path = root / "venue.db"
+        self.backup = root / "old.db"
+        self.gate_path = root / "gate.db"
+        self.authority = "a" * 64
+        self.config = dict(max_events=4, reserve_exit_capacity=True,
+                           capacity_transitions=True)
+        self.replay = store(self.path, **self.config)
+        self.replay.enroll_new()
+        self.initial = self.replay.checkpoint_digest_fixture()
+        self.gate = Gate(self.gate_path, self.authority, initial=self.initial)
+        with sqlite3.connect(self.path) as source, sqlite3.connect(self.backup) as dest:
+            source.backup(dest)
+
+    def wrapper(self, replay=None, gate=None):
+        return CheckpointGuardedProviderStore(
+            replay if replay is not None else store(self.path, **self.config),
+            gate if gate is not None else Gate(self.gate_path, self.authority),
+            authority_id=self.authority)
+
+    def test_guarded_expansion_exit_and_historical_retry(self):
+        with self.wrapper().transaction() as tx:
+            ack = tx.execute_fixture("buy", BUY)
+            fill = tx.execute_fixture("fill", FILL)
+            tx.execute_fixture("mark", EXIT)
+            held = tx.checkpoint_digest()
+        self.assertEqual(self.gate.state(), (1, held, None))
+        _, pin, _ = self.replay.capacity_checkpoint_fixture()
+        sell = cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33")
+        close = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+        with self.wrapper().transaction() as tx:
+            expansion = tx.expand_capacity_fixture(
+                "expand", old_capacity=4, new_capacity=6, expected_anchor=pin)
+            self.assertTrue(tx.execute_fixture("sell", sell)["accepted"])
+            receipt = tx.execute_fixture("exit", close)
+            successor = tx.checkpoint_digest()
+        self.assertEqual(len(receipt), 1)
+        self.assertEqual(self.gate.state(), (2, successor, None))
+        cold = store(self.path, **self.config)
+        self.assertEqual(cold.checkpoint_digest_fixture(), successor)
+        self.assertEqual(cold.inspect_fixture().positions(), ())
+        self.assertEqual(cold.inspect_fixture().account_snapshot().cash, D("99999.96"))
+        self.assertEqual(cold.inspect_fixture().account_snapshot().reserved_cash, D("0"))
+        with self.wrapper(cold).transaction() as tx:
+            self.assertEqual(tx.execute_fixture("buy", BUY), ack)
+            self.assertEqual(tx.execute_fixture("fill", FILL), fill)
+            self.assertEqual(tx.expand_capacity_fixture(
+                "expand", old_capacity=4, new_capacity=6, expected_anchor=pin), expansion)
+            self.assertEqual(tx.execute_fixture("exit", close), receipt)
+            self.assertEqual(tx.checkpoint_digest(), successor)
+        self.assertEqual(self.gate.state(), (3, successor, None))
+
+    def test_valid_old_backup_rejected_before_body(self):
+        with self.wrapper().transaction() as tx:
+            tx.execute_fixture("buy", BUY)
+            successor = tx.checkpoint_digest()
+        old = store(self.backup, **self.config)
+        self.assertEqual(old.checkpoint_digest_fixture(), self.initial)
+        with self.assertRaisesRegex(ValueError, "RESTORE_MISMATCH"):
+            with self.wrapper(old).transaction():
+                self.fail("restored journal admitted")
+        self.assertEqual(old.checkpoint_digest_fixture(), self.initial)
+        self.assertEqual(self.gate.state()[:2], (1, successor))
+        self.assertIsNotNone(self.gate.state()[2])
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            with self.wrapper().transaction():
+                self.fail("competing admission allowed")
+
+    def test_lost_replay_commit_reply_retains_pending_gate(self):
+        with self.assertRaisesRegex(RuntimeError, "replay commit reply lost"):
+            with self.wrapper(LostCommitReply(self.replay)).transaction() as tx:
+                tx.execute_fixture("buy", BUY)
+                tx.execute_fixture("fill", FILL)
+                successor = tx.checkpoint_digest()
+        cold = store(self.path, **self.config)
+        self.assertEqual(cold.checkpoint_digest_fixture(), successor)
+        self.assertEqual(cold.inspect_fixture().account_snapshot().cash, D("99899.99"))
+        self.assertEqual(self.gate.state()[:2], (0, self.initial))
+        self.assertIsNotNone(self.gate.state()[2])
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            with self.wrapper(cold).transaction():
+                self.fail("ambiguous commit admitted")
+
+    def test_lost_gate_reply_preserves_committed_successor(self):
+        with self.assertRaisesRegex(RuntimeError, "gate commit reply lost"):
+            with self.wrapper(gate=Gate(self.gate_path, self.authority,
+                                        lost_reply=True)).transaction() as tx:
+                tx.execute_fixture("buy", BUY)
+                successor = tx.checkpoint_digest()
+        self.assertEqual(self.gate.state(), (1, successor, None))
+        self.assertEqual(self.replay.checkpoint_digest_fixture(), successor)
+        with self.assertRaisesRegex(ValueError, "RESTORE_MISMATCH"):
+            with self.wrapper(store(self.backup, **self.config)).transaction():
+                self.fail("restored journal admitted after lost confirmation")
+
+    def test_unfenced_legacy_writer_detected_not_prevented(self):
+        # A deliberate negative control: direct fixture writers remain unfenced.
+        self.replay.execute_fixture("buy", BUY)
+        mutated = self.replay.checkpoint_digest_fixture()
+        self.assertNotEqual(mutated, self.initial)
+        with self.assertRaisesRegex(ValueError, "RESTORE_MISMATCH"):
+            with self.wrapper().transaction():
+                self.fail("untracked prefix admitted")
+        self.assertEqual(self.replay.checkpoint_digest_fixture(), mutated)
+        self.assertIsNotNone(self.gate.state()[2])
