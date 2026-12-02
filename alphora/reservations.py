@@ -436,7 +436,10 @@ class OfflineReservations:
 
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
-        with self._write():
+        # A missing or corrupt halt row must not produce a successful pause
+        # acknowledgement. Validate before mutation and retain the FATAL
+        # quarantine on observed corruption, including after metadata repair.
+        with self._validated_write():
             self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False):

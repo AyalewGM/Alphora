@@ -294,7 +294,7 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
 
     def test_clear_corruption_quarantine_survives_repair_and_restart(self):
         # Each entry path begins with an independent, valid CLEAR book.
-        for operation in ("snapshot", "status", "begin", "reopen", "reserve"):
+        for operation in ("snapshot", "status", "begin", "reopen", "reserve", "halt"):
             with self.subTest(operation=operation):
                 path = Path(self.tmp.name) / ("clear-" + operation + ".sqlite")
                 book = OfflineReservations(path, session_id=SESSION)
@@ -312,6 +312,8 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
                             book.begin_reconciliation()
                         elif operation == "reopen":
                             OfflineReservations(path, session_id=SESSION)
+                        elif operation == "halt":
+                            book.halt()
                         else:
                             account = PaperAccount(D("100000"), D("100000"),
                                                    before.cash, D("0"), SESSION)
@@ -340,3 +342,29 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
                     self.assertTrue(reopened.finish_reconciliation(None, fatal=False))
                 finally:
                     reopened.close()
+
+    def test_manual_halt_cannot_acknowledge_missing_flag(self):
+        before = self.book.snapshot()
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        with sqlite3.connect(self.path) as db:
+            db.execute("DELETE FROM book_meta WHERE key='halted'")
+        # Previously halt() updated zero rows and returned success.
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            self.book.halt()
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("FATAL", None))
+            self.assertIsNone(db.execute(
+                "SELECT value FROM book_meta WHERE key='halted'").fetchone())
+            db.execute("INSERT INTO book_meta(key,value) VALUES('halted','0')")
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+            self.book.finish_reconciliation(token, fatal=False)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+        finally:
+            reopened.close()
