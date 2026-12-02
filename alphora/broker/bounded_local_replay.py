@@ -115,7 +115,7 @@ class BoundedLocalReplay:
     def __init__(self, path, *, account, generation, max_events=MAX_EVENTS,
                  starting_cash="100000.00", fee="0.00", slippage_bps="0",
                  segment_events=None, reserve_exit_capacity=False,
-                 capacity_transitions=False):
+                 capacity_transitions=False, guarded_authority=None):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -130,6 +130,10 @@ class BoundedLocalReplay:
         if type(capacity_transitions) is not bool:
             raise ValueError("INVALID_REPLAY_TRANSITION_POLICY")
         self._capacity_transitions = capacity_transitions
+        if guarded_authority is not None and (type(guarded_authority) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", guarded_authority)):
+            raise ValueError("INVALID_REPLAY_GUARDED_AUTHORITY")
+        self._guarded_authority = guarded_authority
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
@@ -145,6 +149,9 @@ class BoundedLocalReplay:
         if capacity_transitions:
             self._enrollment = _encode(["alphora-capacity-transition-fixture-v1",
                                         self._enrollment])
+        if guarded_authority is not None:
+            self._enrollment = _encode(["alphora-guarded-replay-fixture-v1",
+                                        self._enrollment, guarded_authority])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
 
@@ -349,8 +356,33 @@ class BoundedLocalReplay:
 
         Digests and commands share one SQLite transaction. Receipts are
         provisional until context exit succeeds. This supplies no gate,
-        authentication or recovery; legacy fixture writers remain unfenced.
+        authentication or recovery. Guarded enrollments reject this public
+        unguarded transaction entry; legacy enrollments remain unfenced.
         """
+        if self._guarded_authority is not None:
+            raise ValueError("REPLAY_GUARDED_WRITER_REQUIRED")
+        with self._checkpoint_transaction() as tx:
+            yield tx
+
+    @contextmanager
+    def guarded_transaction_fixture(self, gate):
+        """Route a guarded enrollment through the existing checkpoint gate.
+
+        The supplied gate must be trusted and separately retained by the
+        operator. This is a synthetic API boundary, not authentication or
+        protection against direct SQL, private Python methods or malicious
+        gate replacement. No automatic enrollment migration or recovery.
+        """
+        if self._guarded_authority is None:
+            raise ValueError("REPLAY_GUARDED_ENROLLMENT_REQUIRED")
+        from ..session_authority_checkpoint_admission import CheckpointGuardedProviderStore
+        adapter = _GuardedReplayAdapter(self)
+        with CheckpointGuardedProviderStore(
+                adapter, gate, authority_id=self._guarded_authority).transaction() as tx:
+            yield tx
+
+    @contextmanager
+    def _checkpoint_transaction(self):
         with self._transaction() as db:
             tx = _ReplayCheckpointTransaction(self, db)
             try:
@@ -382,6 +414,8 @@ class BoundedLocalReplay:
                         expected_anchor])
 
     def _execute_fixture(self, operation, command_json, *, transition):
+        if self._guarded_authority is not None:
+            raise ValueError("REPLAY_GUARDED_WRITER_REQUIRED")
         with self._transaction() as db:
             return self._execute_in_transaction(db, operation, command_json,
                                                 transition=transition)
@@ -436,6 +470,16 @@ class BoundedLocalReplay:
         with self._transaction() as db:
             venue, _, _ = self._rebuild(db)
             return venue
+
+class _GuardedReplayAdapter:
+    """Private adapter for the existing checkpoint wrapper, fixture only."""
+
+    def __init__(self, replay):
+        self._replay = replay
+
+    def transaction(self):
+        return self._replay._checkpoint_transaction()
+
 
 class _ReplayCheckpointTransaction:
     """Restricted, transaction-scoped fixture surface; never a runtime writer."""
