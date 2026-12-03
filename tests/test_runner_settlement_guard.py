@@ -40,12 +40,12 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         return PaperSessionRunner(book=self.book, ledger=self.ledger,
                                   adapter=self.venue, take_profit_pct=D("100"))
 
-    def assert_guarded_without_terminal_halt(self):
+    def assert_guarded(self, *, terminal=False):
         with sqlite3.connect(self.path) as db:
             guard = db.execute("SELECT state FROM reconciliation_guard").fetchone()
             halt = db.execute("SELECT value FROM book_meta WHERE key='halted'").fetchone()
         self.assertEqual(guard, ("CHECKING",))
-        self.assertEqual(halt, ("0",))
+        self.assertEqual(halt, ("1" if terminal else "0",))
         reopened = OfflineReservations(self.path, session_id=SESSION)
         try:
             self.assertTrue(reopened.reconciliation_guarded())
@@ -70,7 +70,8 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         runner._mgr.advance = refuse
         with self.assertRaisesRegex(RuntimeError, "SYNTHETIC_ARCHIVE_REFUSAL"):
             runner.run((session("40", entry=True),))
-        self.assert_guarded_without_terminal_halt()
+        # CLEAN startup sees the loss before an archive refusal can hide it.
+        self.assert_guarded(terminal=True)
         self.assertEqual(self.book.snapshot(), replace(before, halted=True))
         self.assertEqual(self.ledger.orders(), orders)
         retry = self.runner().run((session("50", entry=True),))
@@ -93,7 +94,7 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         runner._mgr.advance = interrupt
         with self.assertRaises(SystemExit):
             runner.run((session("50", entry=True),))
-        self.assert_guarded_without_terminal_halt()
+        self.assert_guarded()
         order, = self.ledger.orders()
         self.assertEqual(order.status, "ACKED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("10000"))
@@ -108,7 +109,7 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().cash, D("90000"))
         self.assertEqual(self.book.snapshot().positions, (("SPY", 200, D("10000")),))
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
-        self.assert_guarded_without_terminal_halt()
+        self.assert_guarded()
 
 
     def test_clean_settlement_persists_loss_before_releasing_guard(self):
@@ -158,5 +159,101 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         self.book.observe_daily_loss = refuse
         with self.assertRaisesRegex(RuntimeError, "SYNTHETIC_LOSS_OBSERVER_FAILURE"):
             runner.run((session("40", entry=True),))
-        self.assert_guarded_without_terminal_halt()
+        self.assert_guarded()
         self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_clean_startup_persists_loss_before_first_guard_release(self):
+        self.runner().run((session("50", entry=True),))
+        runner = self.runner()
+        original = self.book.finish_reconciliation
+
+        def interrupt(token, *, fatal):
+            self.assertFalse(fatal)
+            self.assertFalse(original(token, fatal=fatal))
+            raise SystemExit("after startup guard release")
+
+        self.book.finish_reconciliation = interrupt
+        with self.assertRaisesRegex(SystemExit, "after startup guard release"):
+            runner.run((session("40", entry=True),))
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertFalse(reopened.reconciliation_guarded())
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertEqual(reopened.snapshot().cash, D("90000"))
+        finally:
+            reopened.close()
+
+    def test_real_startup_warn_halts_before_clear_without_certifying_mark(self):
+        from alphora.reconcile import reconcile
+        # Flat initial book: no held-instrument mark receipt is necessary
+        # for this book-only reservation. Do not bypass the risk gate.
+        account = PaperAccount(D("100000"), D("100000"), D("100000"), D(0), SESSION)
+        proposal = BuyProposal("QQQ", D(1), D("50"), D("45"))
+        # Genuine WARN: a book-only reservation (no ledger or venue order).
+        self.book.reserve_buy("unlinked", account, proposal, reconciled=True)
+        before = self.book.snapshot()
+        certificate = reconcile(self.book, self.ledger, self.venue, at=NOW)
+        self.assertEqual(certificate.status, "WARN")
+        self.assertIn("UNLINKED_RESERVATION", {d.kind for d in certificate.diffs})
+        original = self.book.finish_reconciliation
+
+        def reject_untrusted_mark(*args, **kwargs):
+            self.fail("WARN must not certify the book mark as reconciled")
+
+        def interrupt(token, *, fatal):
+            self.assertFalse(fatal)
+            self.assertFalse(original(token, fatal=fatal))
+            raise SystemExit("after WARN guard release")
+
+        self.book.observe_daily_loss = reject_untrusted_mark
+        self.book.finish_reconciliation = interrupt
+        with self.assertRaisesRegex(SystemExit, "after WARN guard release"):
+            self.runner().run((session("50", entry=True),))
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertFalse(reopened.reconciliation_guarded())
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            # An independent connection using an earlier account, including
+            # the otherwise idempotent same-intent retry, cannot reserve BUYs.
+            for ident in ("unlinked", "new-buy"):
+                with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                    reopened.reserve_buy(ident, account, proposal, reconciled=True)
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+        finally:
+            reopened.close()
+
+    def test_real_settlement_warn_veto_survives_clear(self):
+        from alphora.reconcile import reconcile
+        self.runner().run((session("50", entry=True),))
+        runner = self.runner()
+        account = PaperAccount(D("100000"), D("100000"), D("90000"), D(0), SESSION)
+        proposal = BuyProposal("QQQ", D(1), D("50"), D("45"))
+        # The fixture introduces a genuine transient cash-drift WARN only
+        # within the settled certificate; it does not alter financial cash.
+        original_snapshot = self.venue.account_snapshot
+        original_finish = self.book.finish_reconciliation
+
+        def settle():
+            self.assertTrue(self.book.reconciliation_guarded())
+            self.venue.account_snapshot = lambda: replace(
+                original_snapshot(), cash=D("90000.01"))
+
+        def interrupt(token, *, fatal):
+            self.assertFalse(fatal)
+            self.assertFalse(original_finish(token, fatal=fatal))
+            raise SystemExit("after settlement WARN clear")
+
+        self.book.finish_reconciliation = interrupt
+        before = self.book.snapshot()
+        with self.assertRaisesRegex(SystemExit, "after settlement WARN clear"):
+            runner._reconcile_observed(at=NOW, settle=settle, loss_marks={"SPY": D("50")})
+        self.assertEqual(reconcile(self.book, self.ledger, self.venue, at=NOW).status, "WARN")
+        self.venue.account_snapshot = original_snapshot
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertFalse(reopened.reconciliation_guarded())
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                reopened.reserve_buy("stale-buy", account, proposal, reconciled=True)
+        finally:
+            reopened.close()
