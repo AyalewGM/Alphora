@@ -197,10 +197,18 @@ class OfflineReservations:
 
     def _persist_guard(self, state, token):
         """Require the actual local write postcondition before acknowledging it."""
+        # A guard transition must never clear or rewrite the independent
+        # terminal loss flag. Preserve even corrupt/missing halt evidence
+        # when latching FATAL after a failed snapshot validation.
+        halt_before = self._db.execute(
+            "SELECT value FROM book_meta WHERE key='halted'").fetchall()
         updated = self._db.execute(
             "UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
             (state, token))
-        if updated.rowcount != 1 or self._guard_state() != (state, token):
+        halt_after = self._db.execute(
+            "SELECT value FROM book_meta WHERE key='halted'").fetchall()
+        if (updated.rowcount != 1 or self._guard_state() != (state, token)
+                or halt_after != halt_before):
             raise ValueError("RECONCILIATION_GUARD_WRITE_MISMATCH")
 
     def reconciliation_guarded(self):
@@ -445,9 +453,11 @@ class OfflineReservations:
     def _persist_terminal_halt(self):
         # snapshot().halted also includes CHECKING. It cannot prove that
         # the permanent halt was written before a runner releases its guard.
+        guard_before = self._guard_state()
         updated = self._db.execute(
             "UPDATE book_meta SET value='1' WHERE key='halted'")
-        if updated.rowcount != 1 or self._meta("halted") != "1":
+        if (updated.rowcount != 1 or self._meta("halted") != "1"
+                or self._guard_state() != guard_before):
             raise ValueError("PAPER_BOOK_HALT_WRITE_MISMATCH")
 
     def halt(self):
