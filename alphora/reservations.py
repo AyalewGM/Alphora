@@ -471,6 +471,28 @@ class OfflineReservations:
                 or self._guard_state() != guard_before):
             raise ValueError("PAPER_BOOK_HALT_WRITE_MISMATCH")
 
+    def _halt_if_flat_loss(self, state):
+        """Persist a loss proven by settled cash, without a market mark.
+
+        Called under the accounting transaction, including on a SELL retry.
+        With no holdings, equity is cash; reserved cash is not a loss.
+        This does not authorize rollover or infer marks for open positions.
+        """
+        if state.positions or self._meta("halted") == "1":
+            return state
+        try:
+            with localcontext() as context:
+                context.prec = 80
+                context.traps[Inexact] = True
+                floor = state.session_open_equity * (
+                    D(1) - self._policy.daily_loss_fraction)
+        except DecimalException as exc:
+            raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
+        if state.cash <= floor:
+            self._persist_terminal_halt()
+            return self._snapshot()
+        return state
+
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
         # A missing or corrupt halt row must not produce a successful pause
@@ -806,7 +828,8 @@ class OfflineReservations:
                 or type(fee) is not D or not _money(fee)
                 or type(allow_halted) is not bool):
             raise ValueError("INVALID_SYNTHETIC_SELL")
-        with self._validated_write() as state:
+        with self._validated_write(allow_terminal_halt=True) as state:
+            halt_before = self._meta("halted")
             existing = self._db.execute(
                 "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
                 (fill_id,)).fetchone()
@@ -815,7 +838,8 @@ class OfflineReservations:
                         or _decimal(existing[2]) != price
                         or _decimal(existing[3]) != fee):
                     raise ValueError("CONFLICTING_SELL_FILL_ID")
-                return state
+                # An old, already-settled flat receipt can also prove a loss.
+                return self._halt_if_flat_loss(state)
             if state.halted and not allow_halted:
                 raise ValueError("PAPER_BOOK_HALTED")
             if state.pending:
@@ -854,7 +878,11 @@ class OfflineReservations:
             self._db.execute(
                 "UPDATE book_meta SET value=? WHERE key='cash'",
                 (str(new_cash),))
-            return self._snapshot()
+            # An ordinary accounting UPDATE must not itself alter the halt.
+            # Permit only the explicit, independently checked flat-loss write.
+            if self._meta("halted") != halt_before:
+                raise ValueError("ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH")
+            return self._halt_if_flat_loss(self._snapshot())
 
     def cancel_remaining(self, intent_id: str):
         if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
