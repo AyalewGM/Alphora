@@ -195,6 +195,14 @@ class OfflineReservations:
             raise ValueError("BOOK_STATE_CORRUPT")
         return state, token
 
+    def _persist_guard(self, state, token):
+        """Require the actual local write postcondition before acknowledging it."""
+        updated = self._db.execute(
+            "UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
+            (state, token))
+        if updated.rowcount != 1 or self._guard_state() != (state, token):
+            raise ValueError("RECONCILIATION_GUARD_WRITE_MISMATCH")
+
     def reconciliation_guarded(self):
         """Report reconciliation guard only after validating persisted state.
 
@@ -219,9 +227,7 @@ class OfflineReservations:
             if fault is None:
                 if self._guard_state()[0] != "CLEAR":
                     return None
-                self._db.execute(
-                    "UPDATE reconciliation_guard SET state='CHECKING',token=? "
-                    "WHERE id=1", (token,))
+                self._persist_guard("CHECKING", token)
         if fault is not None:
             raise fault
         return token
@@ -239,9 +245,7 @@ class OfflineReservations:
         with self._write():
             state, existing = self._guard_state()
             if fatal:
-                self._db.execute(
-                    "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
-                    "WHERE id=1")
+                self._persist_guard("FATAL", None)
                 return True
             if token is not None and (state != "CHECKING" or existing != token):
                 raise ValueError("RECONCILIATION_GUARD_CONFLICT")
@@ -252,9 +256,7 @@ class OfflineReservations:
             if fault is None:
                 if token is None:
                     return state != "CLEAR"
-                self._db.execute(
-                    "UPDATE reconciliation_guard SET state='CLEAR',token=NULL "
-                    "WHERE id=1")
+                self._persist_guard("CLEAR", None)
         if fault is not None:
             raise fault
         return False
@@ -271,9 +273,7 @@ class OfflineReservations:
             # A malformed/missing guard is itself untrusted: do not reseed it.
             # A valid CLEAR guard is no excuse to forget observed corruption.
             if self._guard_state()[0] != "FATAL":
-                self._db.execute(
-                    "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
-                    "WHERE id=1")
+                self._persist_guard("FATAL", None)
             return None, fault
 
     @contextmanager
@@ -442,13 +442,21 @@ class OfflineReservations:
         with self._validated_write():
             return self._meta("halted") == "1"
 
+    def _persist_terminal_halt(self):
+        # snapshot().halted also includes CHECKING. It cannot prove that
+        # the permanent halt was written before a runner releases its guard.
+        updated = self._db.execute(
+            "UPDATE book_meta SET value='1' WHERE key='halted'")
+        if updated.rowcount != 1 or self._meta("halted") != "1":
+            raise ValueError("PAPER_BOOK_HALT_WRITE_MISMATCH")
+
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
         # A missing or corrupt halt row must not produce a successful pause
         # acknowledgement. Validate before mutation and retain the FATAL
         # quarantine on observed corruption, including after metadata repair.
         with self._validated_write():
-            self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+            self._persist_terminal_halt()
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False):
         """Persist a one-way offline halt from a caller-asserted account mark.
@@ -492,7 +500,7 @@ class OfflineReservations:
             # the one-way halt is persisted inside this SQLite transaction.
             if (account.halted or account.day_pnl <= loss_floor
                     or account.equity <= equity_floor):
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+                self._persist_terminal_halt()
                 return self._snapshot()
             # A finite Decimal can still overflow the active arithmetic
             # context, or round a near-boundary P&L comparison. Such marks
