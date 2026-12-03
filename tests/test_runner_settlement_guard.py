@@ -603,3 +603,44 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         self.assertEqual(self.book.record_hypothetical_fill(
             "accepted", "fill-receipt", 1, D("50")), settled)
         self.assert_guarded()
+
+    def test_nonowner_clean_reconciliation_vetoes_new_protective_exit(self):
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        self.assertEqual(before.positions, (("SPY", 200, D("10000")),))
+        orders = self.ledger.orders()
+        venue = self.venue.account_snapshot()
+        runner = self.runner()
+        rival = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(rival.close)
+        finish = self.book.finish_reconciliation
+        rival_tokens = []
+
+        def acquire_after_startup(token, *, fatal):
+            result = finish(token, fatal=fatal)
+            if not rival_tokens:
+                self.assertFalse(result)
+                other = rival.begin_reconciliation()
+                self.assertIsNotNone(other)
+                rival_tokens.append(other)
+            return result
+
+        self.book.finish_reconciliation = acquire_after_startup
+
+        def forbidden(*args, **kwargs):
+            self.fail("nonowner runner must not dispatch a new protective SELL")
+
+        runner._mgr.execute_exit = forbidden
+        report = runner.run((session("40"),))
+        self.assertTrue(report.halted)
+        self.assertTrue(runner._fatal_recon_seen)
+        self.assertIn("EXIT_VETO:SPY:FATAL_RECONCILIATION",
+                      report.days[0].actions)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.venue.account_snapshot(), venue)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", rival_tokens[0]))
+        self.assert_guarded(terminal=True)
