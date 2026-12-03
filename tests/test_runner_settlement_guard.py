@@ -411,3 +411,80 @@ class RunnerSettlementGuardTests(unittest.TestCase):
                     order.client_order_id, "unwitnessed-fill", 1, D("50"))
         finally:
             reopened.close()
+
+    def test_ignored_terminal_halt_write_retains_checking_at_loss_boundary(self):
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        self.assertEqual(before.cash, D("90000"))
+        self.assertEqual(before.positions, (("SPY", 200, D("10000")),))
+        orders = self.ledger.orders()
+        venue = self.venue.account_snapshot()
+        # Simulate a database write that reports no exception but does not
+        # change the durable loss flag. CHECKING alone is not a halt receipt.
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER ignore_loss_halt BEFORE UPDATE ON book_meta
+                WHEN NEW.key='halted' AND NEW.value='1'
+                BEGIN SELECT RAISE(IGNORE); END""")
+        runner = self.runner()
+
+        def forbidden(*args, **kwargs):
+            self.fail("failed halt persistence must prevent venue advancement")
+
+        runner._mgr.advance = forbidden
+        with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALT_WRITE_MISMATCH"):
+            runner.run((session("40", entry=True),))
+        self.assert_guarded()
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.venue.account_snapshot(), venue)
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER ignore_loss_halt")
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            account = PaperAccount(D("98000"), D("100000"), D("90000"),
+                                   D("-2000"), SESSION)
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                reopened.reserve_buy("new-buy", account,
+                                     BuyProposal("QQQ", D(1), D("50"), D("45")),
+                                     reconciled=True)
+        finally:
+            reopened.close()
+
+    def test_ignored_guard_acquisition_never_invokes_settlement(self):
+        runner = self.runner()
+        before = self.book.snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER ignore_checking BEFORE UPDATE
+                ON reconciliation_guard WHEN NEW.state='CHECKING'
+                BEGIN SELECT RAISE(IGNORE); END""")
+
+        def forbidden():
+            self.fail("unconfirmed guard must not authorize settlement")
+
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_WRITE_MISMATCH"):
+            runner._reconcile_observed(at=NOW, loss_marks={"SPY": D("50")},
+                                       settle=forbidden)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.ledger.orders(), ())
+        # The failed write has not created a durable guard; do not claim
+        # protection against arbitrary writes or authorize another runner.
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CLEAR", None))
+
+    def test_ignored_fatal_write_preserves_existing_checking(self):
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER ignore_fatal BEFORE UPDATE
+                ON reconciliation_guard WHEN NEW.state='FATAL'
+                BEGIN SELECT RAISE(IGNORE); END""")
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_WRITE_MISMATCH"):
+            self.book.finish_reconciliation(token, fatal=True)
+        self.assert_guarded()
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", token))
