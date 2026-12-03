@@ -189,7 +189,12 @@ class PaperSessionRunner:
             # infer that a fresh CLEAN certificate can lift its safety stop.
             self._fatal_recon_seen = True
         try:
-            if settle is not None:
+            # A runner that did not acquire the guard may inspect state,
+            # but must not advance or expire the venue under another owner's
+            # CHECKING token or under a latched FATAL verdict. Explicit
+            # supervised receipt recovery is a separate manager operation.
+            if (settle is not None and token is not None
+                    and not self._fatal_recon_seen):
                 settle()
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
             if token is not None and not self._fatal_recon_seen:

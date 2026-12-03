@@ -258,6 +258,58 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_nonowner_reconciliation_does_not_run_settlement(self):
+        other = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        before = self.book.snapshot()
+        before_venue = self.venue.account_snapshot()
+        before_orders = self.ledger.orders()
+        runner = self.runner()
+
+        def forbidden():
+            self.fail("nonowner must not perform settlement")
+
+        cert = runner._reconcile_observed(
+            at=NOW, loss_marks={"SPY": D("50")}, settle=forbidden)
+        self.assertEqual(cert.status, "CLEAN")
+        self.assertTrue(runner._fatal_recon_seen)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.venue.account_snapshot(), before_venue)
+        self.assertEqual(self.ledger.orders(), before_orders)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", token))
+        # Only the original owner may release this particular token.
+        self.assertFalse(other.finish_reconciliation(token, fatal=False))
+
+    def test_latched_fatal_does_not_run_runner_settlement(self):
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        self.assertTrue(self.book.finish_reconciliation(token, fatal=True))
+        before = self.book.snapshot()
+        before_venue = self.venue.account_snapshot()
+        runner = self.runner()
+
+        def forbidden():
+            self.fail("FATAL runner must not perform settlement")
+
+        cert = runner._reconcile_observed(
+            at=NOW, loss_marks={"SPY": D("50")}, settle=forbidden)
+        self.assertEqual(cert.status, "CLEAN")
+        self.assertTrue(runner._fatal_recon_seen)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.venue.account_snapshot(), before_venue)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertIsNone(reopened.begin_reconciliation())
+            self.assertEqual(reopened.snapshot(), before)
+        finally:
+            reopened.close()
+
     def test_halted_acked_buy_refuses_advance_before_venue_mutation(self):
         from alphora.reconcile import reconcile
         runner = self.runner()
