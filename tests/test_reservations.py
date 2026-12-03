@@ -557,7 +557,7 @@ class OfflineReservationTests(unittest.TestCase):
                                           reconciled=True)
         self.assertEqual(self.book.snapshot().pending, ())
 
-    def test_reopen_rejects_corrupt_cash_and_keeps_state_unchanged(self):
+    def test_reopen_rejects_corrupt_cash_and_keeps_accounting_unchanged(self):
         self.reserve("a")
         before = self.book.snapshot()
         self.book.close()
@@ -569,7 +569,8 @@ class OfflineReservationTests(unittest.TestCase):
             conn.execute("UPDATE book_meta SET value=? WHERE key='cash'",
                          (str(before.cash),))
         self.book = OfflineReservations(self.path, session_id="2026-11-02")
-        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
 
     def test_failed_sqlite_fill_rolls_back_atomically_across_restart(self):
         self.reserve("a", fee_budget=D("2"))
@@ -800,7 +801,8 @@ os._exit(24)  # No close or normal interpreter shutdown.
                 with sqlite3.connect(self.path) as conn:
                     conn.execute(restore)
                 self.book = OfflineReservations(self.path, session_id="2026-11-02")
-                self.assertEqual(self.book.snapshot(), before)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertTrue(self.book.reconciliation_guarded())
 
     def test_missing_meta_with_existing_history_does_not_reseed_book(self):
         self.reserve("a")

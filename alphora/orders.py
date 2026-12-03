@@ -274,7 +274,8 @@ class OrderLedger:
     def _verify(self):
         """Fail closed on any structurally invalid persisted state."""
         meta = dict(self._db.execute("SELECT key,value FROM ledger_meta"))
-        if set(meta) != {"session_id"} or not _session_date(meta["session_id"]):
+        if (set(meta) != {"session_id"} or not _session_date(meta["session_id"])
+                or meta["session_id"] != self._session):
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         orders = {}
         for row in self._db.execute(
