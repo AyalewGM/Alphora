@@ -197,7 +197,10 @@ class PaperSessionRunner:
                     and not self._fatal_recon_seen):
                 settle()
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
-            if token is not None and not self._fatal_recon_seen:
+            # Even a locally latched runner may reacquire after another
+            # owner clears CHECKING. Never skip the loss observation merely
+            # because automatic settlement is prohibited.
+            if token is not None:
                 if certificate.status == "CLEAN":
                     account = self._account(self._book.snapshot(), loss_marks)
                     self._book.observe_daily_loss(account, reconciled=True)
@@ -212,8 +215,12 @@ class PaperSessionRunner:
             # Leave the persisted CHECKING token unresolved on any exception.
             self._fatal_recon_seen = True
             raise
+        # If a locally quarantined runner regained ownership, retain that
+        # veto durably rather than publishing CLEAR on its behalf. A
+        # nonowner CLEAN observation must never alter another owner's token.
         guarded = self._book.finish_reconciliation(
-            token, fatal=(certificate.status == "FATAL"))
+            token, fatal=(certificate.status == "FATAL"
+                          or (token is not None and self._fatal_recon_seen)))
         if guarded:
             self._fatal_recon_seen = True
         return certificate

@@ -285,6 +285,53 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         # Only the original owner may release this particular token.
         self.assertFalse(other.finish_reconciliation(token, fatal=False))
 
+    def test_latched_nonowner_reacquires_at_loss_boundary(self):
+        # Establish a real settled position before a second connection
+        # obtains the guard; no fabricated mark or book balances.
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        self.assertEqual(before.cash, D("90000"))
+        self.assertEqual(before.positions, (("SPY", 200, D("10000")),))
+        other = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        runner = self.runner()
+        self.assertTrue(runner._fatal_recon_seen)
+        self.assertFalse(other.finish_reconciliation(token, fatal=False))
+        self.assertFalse(self.book.snapshot().halted)
+        orders = self.ledger.orders()
+        venue = self.venue.account_snapshot()
+
+        def forbidden(*args, **kwargs):
+            self.fail("locally quarantined runner must not advance the venue")
+
+        runner._mgr.advance = forbidden
+        report = runner.run((session("40", entry=True),))
+        self.assertTrue(report.halted)
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.venue.account_snapshot(), venue)
+        # A real $98k mark must durably trip the session loss halt, and
+        # the locally latched quarantine must not be published as CLEAR.
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.terminal_halted())
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertIsNone(reopened.begin_reconciliation())
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(db.execute(
+                    "SELECT state,token FROM reconciliation_guard").fetchone(),
+                    ("FATAL", None))
+            account = PaperAccount(D("98000"), D("100000"),
+                                   D("90000"), D("-2000"), SESSION)
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                reopened.reserve_buy("new-buy", account,
+                                     BuyProposal("QQQ", D(1), D("50"), D("45")),
+                                     reconciled=True)
+        finally:
+            reopened.close()
+
     def test_latched_fatal_does_not_run_runner_settlement(self):
         token = self.book.begin_reconciliation()
         self.assertIsNotNone(token)
