@@ -18,6 +18,19 @@ from .session_combined_checkpoint import CombinedCheckpointIdentity
 from .session_authority_contract import _canonical
 
 
+_NAMESPACE_SQL = "CREATE TABLE namespace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), pin BLOB NOT NULL)"
+_RETAINED_SQL = """CREATE TABLE retained(
+                revision INTEGER PRIMARY KEY, ticket TEXT NOT NULL UNIQUE,
+                attempt TEXT NOT NULL UNIQUE, enrollment BLOB NOT NULL,
+                state BLOB NOT NULL)"""
+_EXPECTED_SCHEMA = sorted((
+    ("table", "namespace", "namespace", _NAMESPACE_SQL),
+    ("table", "retained", "retained", _RETAINED_SQL),
+    ("index", "sqlite_autoindex_retained_1", "retained", None),
+    ("index", "sqlite_autoindex_retained_2", "retained", None),
+))
+
+
 class ReferenceRetentionCAS:
     def __init__(self, path, *, pinned_identity):
         if type(pinned_identity) is not CombinedCheckpointIdentity:
@@ -46,12 +59,9 @@ class ReferenceRetentionCAS:
         try:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
-            db.execute("CREATE TABLE namespace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), pin BLOB NOT NULL)")
+            db.execute(_NAMESPACE_SQL)
             db.execute("INSERT INTO namespace VALUES(1, ?)", (pin,))
-            db.execute("""CREATE TABLE retained(
-                revision INTEGER PRIMARY KEY, ticket TEXT NOT NULL UNIQUE,
-                attempt TEXT NOT NULL UNIQUE, enrollment BLOB NOT NULL,
-                state BLOB NOT NULL)""")
+            db.execute(_RETAINED_SQL)
             db.commit()
         finally:
             db.close()
@@ -63,7 +73,11 @@ class ReferenceRetentionCAS:
         try:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
+            self._verify_schema(db)
+            self._verify_namespace(db)
             yield db
+            self._verify_schema(db)
+            self._verify_namespace(db)
             db.commit()
         except BaseException:
             db.rollback()
@@ -79,8 +93,18 @@ class ReferenceRetentionCAS:
         return (enrollment.claim.revision, enrollment.claim.ticket,
                 enrollment.attempt, enrollment.key())
 
+    @staticmethod
+    def _verify_schema(db):
+        # Exact schema of this version, including unique indexes. Reject
+        # unexpected triggers, views and DDL; never auto-migrate a reference.
+        rows = db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name"
+        ).fetchall()
+        if rows != _EXPECTED_SCHEMA:
+            raise ValueError("RETENTION_SCHEMA")
+
     def _verify_namespace(self, db):
-        if db.execute("SELECT pin FROM namespace WHERE singleton=1").fetchone() != (self._pin,):
+        if db.execute("SELECT singleton,pin FROM namespace").fetchall() != [(1, self._pin)]:
             raise ValueError("RETENTION_NAMESPACE")
 
     def reserve_reference(self, enrollment):
@@ -101,6 +125,8 @@ class ReferenceRetentionCAS:
                 # A replay cannot reset PREPARED or TERMINAL to BOUND.
                 return row[0][4]
             db.execute("INSERT INTO retained VALUES(?,?,?,?,?)", (*key, initial))
+            if self._read(db, key) != initial:
+                raise ValueError("RETENTION_POSTCONDITION")
             return initial
 
     def read(self, enrollment):
@@ -134,4 +160,6 @@ class ReferenceRetentionCAS:
             result = db.execute("UPDATE retained SET state=? WHERE revision=? AND state=?", (new, key[0], old))
             if result.rowcount != 1:
                 raise ValueError("RETENTION_CAS_STALE")
+            if self._read(db, key) != new:
+                raise ValueError("RETENTION_POSTCONDITION")
         return new

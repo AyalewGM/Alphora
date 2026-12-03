@@ -4,7 +4,9 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+import sqlite3
 import unittest
+from unittest.mock import patch
 
 from alphora.session_checkpoint_retention_cas_reference import ReferenceRetentionCAS
 from alphora.session_checkpoint_retention_transition import (
@@ -82,10 +84,58 @@ class RetentionCASReferenceTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             ReferenceRetentionCAS.provision_reference(self.path, pinned_identity=IDENTITY)
         missing = self.path.with_name("missing.sqlite")
-        import sqlite3
         with self.assertRaises(sqlite3.OperationalError):
             ReferenceRetentionCAS(missing, pinned_identity=IDENTITY)
         self.assertFalse(missing.exists())
+
+    def execute_ddl(self, sql):
+        with sqlite3.connect(self.path) as db:
+            db.execute(sql)
+
+    def test_schema_drift_rejected_on_existing_handle_and_reopen(self):
+        self.store.reserve_reference(self.enrollment)
+        self.execute_ddl("CREATE TRIGGER undo_update AFTER UPDATE ON retained "
+                         "BEGIN UPDATE retained SET state=OLD.state WHERE revision=NEW.revision; END")
+        for action in (self.reopen, lambda: self.store.read(self.enrollment),
+                       lambda: self.store.reserve_reference(self.enrollment),
+                       lambda: self.store.compare_and_swap(self.bound, self.bound, self.prepared)):
+            with self.assertRaisesRegex(ValueError, "RETENTION_SCHEMA"):
+                action()
+        self.execute_ddl("DROP TRIGGER undo_update")
+        self.assertEqual(self.reopen().read(self.enrollment), self.bound.canonical())
+        self.execute_ddl("ALTER TABLE retained ADD COLUMN unexpected TEXT")
+        with self.assertRaisesRegex(ValueError, "RETENTION_SCHEMA"):
+            self.reopen()
+
+    def test_namespace_tampering_rejected_on_existing_handle(self):
+        self.store.reserve_reference(self.enrollment)
+        self.execute_ddl("UPDATE namespace SET pin=X'00'")
+        with self.assertRaisesRegex(ValueError, "RETENTION_NAMESPACE"):
+            self.store.compare_and_swap(self.bound, self.bound, self.prepared)
+        with self.assertRaisesRegex(ValueError, "RETENTION_NAMESPACE"):
+            self.reopen()
+
+    def test_postconditions_reject_reverted_insert_and_update(self):
+        # Deliberately bypass only schema checking to exercise the second
+        # line of defense; not an accepted operational configuration.
+        self.execute_ddl("CREATE TRIGGER undo_insert AFTER INSERT ON retained "
+                         "BEGIN UPDATE retained SET state=X'00' WHERE revision=NEW.revision; END")
+        with patch.object(ReferenceRetentionCAS, "_verify_schema", return_value=None):
+            with self.assertRaisesRegex(ValueError, "RETENTION_POSTCONDITION"):
+                self.store.reserve_reference(self.enrollment)
+        self.execute_ddl("DROP TRIGGER undo_insert")
+        with self.assertRaisesRegex(ValueError, "ADMISSION_MISSING"):
+            self.store.read(self.enrollment)
+        self.store.reserve_reference(self.enrollment)
+        self.store.compare_and_swap(self.bound, self.bound, self.prepared)
+        aborted = seal_retention(self.prepared, self.prepared, ABORTED)
+        self.execute_ddl("CREATE TRIGGER undo_update AFTER UPDATE ON retained "
+                         "BEGIN UPDATE retained SET state=OLD.state WHERE revision=NEW.revision; END")
+        with patch.object(ReferenceRetentionCAS, "_verify_schema", return_value=None):
+            with self.assertRaisesRegex(ValueError, "RETENTION_POSTCONDITION"):
+                self.store.compare_and_swap(self.prepared, self.prepared, aborted)
+        self.execute_ddl("DROP TRIGGER undo_update")
+        self.assertEqual(self.reopen().read(self.enrollment), self.prepared.canonical())
 
 
 if __name__ == "__main__":
