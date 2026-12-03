@@ -1,0 +1,137 @@
+"""Offline SQLite CAS reference for checkpoint retention (#42).
+
+This is NOT an independent witness, an authentication mechanism, an
+admission gate, or an OMS integration. A separately administered service
+must pin identity, authenticate admission/floor, prevent database rollback,
+and fence every writer. No runtime callers. Explicit reference provisioning
+is separate from opening; absence is never evidence of abort.
+"""
+from contextlib import contextmanager
+from pathlib import Path
+import sqlite3
+
+from .session_checkpoint_retention_transition import (
+    RetentionEnrollment, RetentionState, bound_reservation,
+    validate_retention_transition,
+)
+from .session_combined_checkpoint import CombinedCheckpointIdentity
+from .session_authority_contract import _canonical
+
+
+class ReferenceRetentionCAS:
+    def __init__(self, path, *, pinned_identity):
+        if type(pinned_identity) is not CombinedCheckpointIdentity:
+            raise ValueError("RETENTION_IDENTITY")
+        self._pin = _canonical(pinned_identity.fields())
+        self._identity = pinned_identity
+        self._uri = Path(path).resolve().as_uri() + "?mode=rw"
+        # Missing stores or schema must fail; opening never initializes.
+        with self._transaction() as db:
+            row = db.execute("SELECT pin FROM namespace WHERE singleton=1").fetchone()
+            if row != (self._pin,):
+                raise ValueError("RETENTION_NAMESPACE")
+            db.execute("SELECT revision, ticket, attempt, enrollment, state FROM retained LIMIT 0")
+
+    @classmethod
+    def provision_reference(cls, path, *, pinned_identity):
+        """Explicit synthetic setup only; never call during recovery."""
+        if type(pinned_identity) is not CombinedCheckpointIdentity:
+            raise ValueError("RETENTION_IDENTITY")
+        pin = _canonical(pinned_identity.fields())
+        path = Path(path)
+        # Exclusive creation prevents silent replacement of an existing file.
+        with path.open("xb"):
+            pass
+        db = sqlite3.connect(str(path), isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE namespace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), pin BLOB NOT NULL)")
+            db.execute("INSERT INTO namespace VALUES(1, ?)", (pin,))
+            db.execute("""CREATE TABLE retained(
+                revision INTEGER PRIMARY KEY, ticket TEXT NOT NULL UNIQUE,
+                attempt TEXT NOT NULL UNIQUE, enrollment BLOB NOT NULL,
+                state BLOB NOT NULL)""")
+            db.commit()
+        finally:
+            db.close()
+        return cls(path, pinned_identity=pinned_identity)
+
+    @contextmanager
+    def _transaction(self):
+        db = sqlite3.connect(self._uri, uri=True, isolation_level=None, timeout=5)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _key(self, enrollment):
+        if type(enrollment) is not RetentionEnrollment:
+            raise ValueError("RETENTION_ENROLLMENT")
+        if enrollment.identity != self._identity:
+            raise ValueError("RETENTION_NAMESPACE")
+        return (enrollment.claim.revision, enrollment.claim.ticket,
+                enrollment.attempt, enrollment.key())
+
+    def _verify_namespace(self, db):
+        if db.execute("SELECT pin FROM namespace WHERE singleton=1").fetchone() != (self._pin,):
+            raise ValueError("RETENTION_NAMESPACE")
+
+    def reserve_reference(self, enrollment):
+        """Only for a separately admitted reference attempt, not recovery.
+
+        One slot per revision in the pinned namespace, even with a fresh
+        ticket or attempt ID. No second slot after abort at the same revision:
+        conservative containment until authority reconciliation is specified.
+        """
+        key = self._key(enrollment)
+        initial = bound_reservation(enrollment).canonical()
+        with self._transaction() as db:
+            self._verify_namespace(db)
+            row = db.execute("SELECT revision,ticket,attempt,enrollment,state FROM retained WHERE revision=? OR ticket=? OR attempt=?", key[:3]).fetchall()
+            if row:
+                if len(row) != 1 or row[0][:4] != key:
+                    raise ValueError("RETENTION_ADMISSION_CONFLICT")
+                # A replay cannot reset PREPARED or TERMINAL to BOUND.
+                return row[0][4]
+            db.execute("INSERT INTO retained VALUES(?,?,?,?,?)", (*key, initial))
+            return initial
+
+    def read(self, enrollment):
+        key = self._key(enrollment)
+        with self._transaction() as db:
+            self._verify_namespace(db)
+            return self._read(db, key)
+
+    @staticmethod
+    def _read(db, key):
+        row = db.execute("SELECT revision,ticket,attempt,enrollment,state FROM retained WHERE revision=?", (key[0],)).fetchone()
+        if row is None or row[:4] != key:
+            raise ValueError("RETENTION_ADMISSION_MISSING_OR_CONFLICT")
+        return row[4]
+
+    def compare_and_swap(self, current, retained_floor, requested):
+        """Persist validated transition iff exact enrolled state still matches.
+
+        Supplied floor is only a reference value. No independent
+        authentication or protection against restoring this store is supplied.
+        """
+        if type(current) is not RetentionState:
+            raise ValueError("RETENTION_STATE_REQUIRED")
+        key = self._key(current.enrollment)
+        desired = validate_retention_transition(current, retained_floor, requested)
+        old, new = current.canonical(), desired.canonical()
+        with self._transaction() as db:
+            self._verify_namespace(db)
+            if self._read(db, key) != old:
+                raise ValueError("RETENTION_CAS_STALE")
+            result = db.execute("UPDATE retained SET state=? WHERE revision=? AND state=?", (new, key[0], old))
+            if result.rowcount != 1:
+                raise ValueError("RETENTION_CAS_STALE")
+        return new
