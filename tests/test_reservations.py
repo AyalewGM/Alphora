@@ -889,6 +889,67 @@ os._exit(24)  # No close or normal interpreter shutdown.
         self.assertEqual(state.cash, D("98000"))
         self.assertEqual(state.positions, ())
 
+    def test_legacy_flat_loss_latches_on_cold_open_without_replay(self):
+        for fee, cash, expected in (
+                ("0.99", "98000.01", False),
+                ("1.00", "98000.00", True),
+                ("1.01", "97999.99", True)):
+            with self.subTest(fee=fee):
+                path = Path(self.tmp.name) / ("legacy-flat-" + fee + ".sqlite")
+                book = OfflineReservations(path, session_id="2026-11-02")
+                try:
+                    book.reserve_buy("entry", self.account(), self.proposal(),
+                                     reconciled=True)
+                    book.record_hypothetical_fill("entry", "buy-fill", 100, D("50"))
+                    settled = book.record_hypothetical_sell(
+                        "sell-fill", "SPY", 100, D("30.01"), fee=D(fee))
+                finally:
+                    book.close()
+                # Fixture only: recreate a pre-fix committed SELL with no
+                # subsequent observer, without fabricating cash or receipts.
+                with sqlite3.connect(path) as db:
+                    db.execute("UPDATE book_meta SET value='0' WHERE key='halted'")
+                book = OfflineReservations(path, session_id="2026-11-02")
+                try:
+                    self.assertEqual(book.snapshot(), replace(settled, halted=expected))
+                    self.assertEqual(book.snapshot().cash, D(cash))
+                    self.assertEqual(book.terminal_halted(), expected)
+                    self.assertFalse(book.reconciliation_guarded())
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute(
+                            "SELECT value FROM book_meta WHERE key='halted'").fetchone(),
+                            ("1" if expected else "0",))
+                        self.assertEqual(db.execute(
+                            "SELECT COUNT(*) FROM hypothetical_sells").fetchone(), (1,))
+                finally:
+                    book.close()
+
+    def test_legacy_flat_loss_failed_halt_write_refuses_open(self):
+        self.reserve("entry")
+        self.book.record_hypothetical_fill("entry", "buy-fill", 100, D("50"))
+        settled = self.book.record_hypothetical_sell(
+            "sell-fill", "SPY", 100, D("30.01"), fee=D("1"))
+        self.book.close()
+        try:
+            with sqlite3.connect(self.path) as db:
+                db.execute("UPDATE book_meta SET value='0' WHERE key='halted'")
+                db.execute("""CREATE TRIGGER ignore_reopen_halt BEFORE UPDATE ON book_meta
+                    WHEN NEW.key='halted' AND NEW.value='1'
+                    BEGIN SELECT RAISE(IGNORE); END""")
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALT_WRITE_MISMATCH"):
+                OfflineReservations(self.path, session_id="2026-11-02")
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(D(db.execute(
+                    "SELECT value FROM book_meta WHERE key='cash'").fetchone()[0]),
+                    D("98000.00"))
+                self.assertEqual(db.execute(
+                    "SELECT COUNT(*) FROM hypothetical_sells").fetchone(), (1,))
+                db.execute("DROP TRIGGER ignore_reopen_halt")
+        finally:
+            self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertTrue(self.book.terminal_halted())
+
 
 if __name__ == "__main__":
     unittest.main()

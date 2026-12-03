@@ -154,7 +154,14 @@ class OfflineReservations:
                 # If reconstruction observes corruption under a valid guard,
                 # persist FATAL before rejecting the reopen.
                 # A mismatched caller above must not invalidate a valid token.
-                _, fault = self._snapshot_or_quarantine()
+                snapshot, fault = self._snapshot_or_quarantine()
+                if fault is None:
+                    # Older books may have committed a final SELL before
+                    # the separate loss observer ran. The reconstructed flat
+                    # cash is sufficient evidence; do not wait for replay,
+                    # a runner, or a caller-provided mark to enforce the halt.
+                    # Failure rolls back this open and no handle is returned.
+                    self._halt_if_flat_loss(snapshot)
             if fault is not None:
                 raise fault
         except BaseException:
