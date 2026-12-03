@@ -350,3 +350,54 @@ class ArchiveExitBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
                 with cold.guarded_transaction_fixture(gate):
                     self.fail("unresolved replacement admitted after restart")
+
+
+    def test_second_replacement_with_spare_capacity_retains_pending_fence(self):
+        # Negative control: one replacement per generation is not a
+        # repeatable protective-exit protocol, even with spare history.
+        # Never treat this fixture's pending fence as recovery authority.
+        with tempfile.TemporaryDirectory() as root, patch(
+                "alphora.broker.bounded_local_replay.MAX_ARCHIVED_HISTORY", 8):
+            path = Path(root) / "venue.db"
+            authority = "a" * 64
+            config = dict(max_events=8, guarded_authority=authority,
+                          archive_sealed_fixture=True,
+                          reserve_archive_exit_fixture=True,
+                          reserve_one_replacement_fixture=True)
+            replay = store(path, **config)
+            replay.enroll_new()
+            gate = Gate(Path(root) / "gate.db", authority,
+                        initial=replay.checkpoint_digest_fixture())
+            with replay.guarded_transaction_fixture(gate) as tx:
+                tx.execute_fixture("buy", BUY)
+                tx.execute_fixture("fill", FILL)
+                sell = tx.execute_fixture("sell", cmd(
+                    "dispatch", "sell", "SPY", "SELL", 3, "40.00"))
+                receipt = tx.execute_fixture("replace", cmd(
+                    "replace_sell_v1", sell["broker_order_id"],
+                    "replacement", "35.00"))
+                predecessor = tx.checkpoint_digest()
+            self.assertEqual(replay.capacity_checkpoint_fixture()[0], 4)
+            prior = replay.inspect_fixture()
+            replacement_id = receipt["dispatch"]["broker_order_id"]
+            self.assertEqual(prior.order_status(replacement_id).status,
+                             "ACCEPTED")
+            with self.assertRaisesRegex(ValueError,
+                                        "REPLAY_REPLACEMENT_NOT_AVAILABLE"):
+                with replay.guarded_transaction_fixture(gate) as tx:
+                    tx.try_execute_archive_fixture("second-reprice", cmd(
+                        "replace_sell_v1", replacement_id,
+                        "replacement-two", "33.33"))
+            cold = store(path, **config)
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 4)
+            self.assertEqual(cold.checkpoint_digest_fixture(), predecessor)
+            after = cold.inspect_fixture()
+            self.assertEqual(after.account_snapshot(), prior.account_snapshot())
+            self.assertEqual(after.positions(), prior.positions())
+            self.assertEqual(after.open_orders(), prior.open_orders())
+            self.assertIsNone(after.order_by_client("replacement-two"))
+            self.assertEqual(gate.state()[:2], (1, predecessor))
+            self.assertIsNotNone(gate.state()[2])
+            with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+                with cold.guarded_transaction_fixture(gate):
+                    self.fail("pending second reprice admitted after restart")
