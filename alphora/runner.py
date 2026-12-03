@@ -189,10 +189,18 @@ class PaperSessionRunner:
             # infer that a fresh CLEAN certificate can lift its safety stop.
             self._fatal_recon_seen = True
         try:
-            if settle is not None:
+            # A runner that did not acquire the guard may inspect state,
+            # but must not advance or expire the venue under another owner's
+            # CHECKING token or under a latched FATAL verdict. Explicit
+            # supervised receipt recovery is a separate manager operation.
+            if (settle is not None and token is not None
+                    and not self._fatal_recon_seen):
                 settle()
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
-            if token is not None and not self._fatal_recon_seen:
+            # Even a locally latched runner may reacquire after another
+            # owner clears CHECKING. Never skip the loss observation merely
+            # because automatic settlement is prohibited.
+            if token is not None:
                 if certificate.status == "CLEAN":
                     account = self._account(self._book.snapshot(), loss_marks)
                     self._book.observe_daily_loss(account, reconciled=True)
@@ -207,14 +215,32 @@ class PaperSessionRunner:
             # Leave the persisted CHECKING token unresolved on any exception.
             self._fatal_recon_seen = True
             raise
+        # If a locally quarantined runner regained ownership, retain that
+        # veto durably rather than publishing CLEAR on its behalf. A
+        # nonowner CLEAN observation must never alter another owner's token.
         guarded = self._book.finish_reconciliation(
-            token, fatal=(certificate.status == "FATAL"))
+            token, fatal=(certificate.status == "FATAL"
+                          or (token is not None and self._fatal_recon_seen)))
         if guarded:
             self._fatal_recon_seen = True
         return certificate
 
     def _advance_actions(self, actions, marks, *, at, expire=False):
         """Settle accepted paper orders; called while reconciliation is guarded."""
+        # A permanent halt currently forbids new BUY receipts in the
+        # book. Do not let mark advancement create an unaccountable receipt.
+        # Preserve accepted holds and existing receipts for explicit recovery;
+        # never infer cancellation. Runner containment, not all-writer fencing.
+        if self._book.terminal_halted():
+            pending_ids = {ident for ident, _sym, _qty, _value
+                           in self._book.snapshot().pending}
+            linked_buy = any(order.side == "BUY" and (
+                order.client_order_id in pending_ids or
+                order.status in ("SENT", "ACKED", "PARTIALLY_FILLED", "CANCEL_PENDING"))
+                for order in self._ledger.orders())
+            if linked_buy or any(order.side == "BUY"
+                                 for order in self._adapter.open_orders()):
+                raise RuntimeError("HALTED_BUY_SETTLEMENT_REQUIRES_RECOVERY")
         actions.extend(f"FILL:{e.broker_order_id}"
                        for e in self._mgr.advance(marks, at=at))
         self._mgr.sync(now=at)

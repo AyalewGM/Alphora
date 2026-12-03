@@ -257,3 +257,157 @@ class RunnerSettlementGuardTests(unittest.TestCase):
                 reopened.reserve_buy("stale-buy", account, proposal, reconciled=True)
         finally:
             reopened.close()
+
+    def test_nonowner_reconciliation_does_not_run_settlement(self):
+        other = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        before = self.book.snapshot()
+        before_venue = self.venue.account_snapshot()
+        before_orders = self.ledger.orders()
+        runner = self.runner()
+
+        def forbidden():
+            self.fail("nonowner must not perform settlement")
+
+        cert = runner._reconcile_observed(
+            at=NOW, loss_marks={"SPY": D("50")}, settle=forbidden)
+        self.assertEqual(cert.status, "CLEAN")
+        self.assertTrue(runner._fatal_recon_seen)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.venue.account_snapshot(), before_venue)
+        self.assertEqual(self.ledger.orders(), before_orders)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", token))
+        # Only the original owner may release this particular token.
+        self.assertFalse(other.finish_reconciliation(token, fatal=False))
+
+    def test_latched_nonowner_reacquires_at_loss_boundary(self):
+        # Establish a real settled position before a second connection
+        # obtains the guard; no fabricated mark or book balances.
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        self.assertEqual(before.cash, D("90000"))
+        self.assertEqual(before.positions, (("SPY", 200, D("10000")),))
+        other = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        runner = self.runner()
+        self.assertTrue(runner._fatal_recon_seen)
+        self.assertFalse(other.finish_reconciliation(token, fatal=False))
+        self.assertFalse(self.book.snapshot().halted)
+        orders = self.ledger.orders()
+        venue = self.venue.account_snapshot()
+
+        def forbidden(*args, **kwargs):
+            self.fail("locally quarantined runner must not advance the venue")
+
+        runner._mgr.advance = forbidden
+        report = runner.run((session("40", entry=True),))
+        self.assertTrue(report.halted)
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.venue.account_snapshot(), venue)
+        # A real $98k mark must durably trip the session loss halt, and
+        # the locally latched quarantine must not be published as CLEAR.
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.terminal_halted())
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertIsNone(reopened.begin_reconciliation())
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(db.execute(
+                    "SELECT state,token FROM reconciliation_guard").fetchone(),
+                    ("FATAL", None))
+            account = PaperAccount(D("98000"), D("100000"),
+                                   D("90000"), D("-2000"), SESSION)
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                reopened.reserve_buy("new-buy", account,
+                                     BuyProposal("QQQ", D(1), D("50"), D("45")),
+                                     reconciled=True)
+        finally:
+            reopened.close()
+
+    def test_latched_fatal_does_not_run_runner_settlement(self):
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        self.assertTrue(self.book.finish_reconciliation(token, fatal=True))
+        before = self.book.snapshot()
+        before_venue = self.venue.account_snapshot()
+        runner = self.runner()
+
+        def forbidden():
+            self.fail("FATAL runner must not perform settlement")
+
+        cert = runner._reconcile_observed(
+            at=NOW, loss_marks={"SPY": D("50")}, settle=forbidden)
+        self.assertEqual(cert.status, "CLEAN")
+        self.assertTrue(runner._fatal_recon_seen)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.venue.account_snapshot(), before_venue)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertIsNone(reopened.begin_reconciliation())
+            self.assertEqual(reopened.snapshot(), before)
+        finally:
+            reopened.close()
+
+    def test_halted_acked_buy_refuses_advance_before_venue_mutation(self):
+        from alphora.reconcile import reconcile
+        runner = self.runner()
+        original = runner._reconcile_observed
+        settlements = 0
+
+        def interrupt(*, at, loss_marks, settle=None):
+            nonlocal settlements
+            if settle is not None:
+                settlements += 1
+                if settlements == 3:
+                    raise SystemExit("before final settlement")
+            return original(at=at, loss_marks=loss_marks, settle=settle)
+
+        runner._reconcile_observed = interrupt
+        with self.assertRaisesRegex(SystemExit, "before final settlement"):
+            runner.run((session("50", entry=True),))
+        order, = self.ledger.orders()
+        self.assertEqual(order.status, "ACKED")
+        self.assertFalse(self.book.reconciliation_guarded())
+        before = self.book.snapshot()
+        self.assertFalse(before.halted)
+        self.assertEqual(before.reserved_cash, D("10000"))
+        venue_order = self.venue.order_status(order.broker_order_id)
+        self.assertEqual(venue_order.status, "ACCEPTED")
+        self.assertEqual(tuple(self.venue.fills(order.broker_order_id)), ())
+        self.assertEqual(reconcile(self.book, self.ledger, self.venue,
+                                   at=NOW).status, "CLEAN")
+
+        # Genuine cash-drift WARN with an existing marketable ACKed BUY.
+        venue_snapshot = self.venue.account_snapshot
+        self.venue.account_snapshot = lambda: replace(
+            venue_snapshot(), cash=D("100000.01"))
+        certificate = reconcile(self.book, self.ledger, self.venue, at=NOW)
+        self.assertEqual(certificate.status, "WARN")
+        self.assertIn("CASH_DRIFT", {d.kind for d in certificate.diffs})
+        with self.assertRaisesRegex(RuntimeError,
+                                    "HALTED_BUY_SETTLEMENT_REQUIRES_RECOVERY"):
+            self.runner().run((session("50", entry=True),))
+        self.venue.account_snapshot = venue_snapshot
+        self.assertEqual(self.venue.order_status(order.broker_order_id), venue_order)
+        self.assertEqual(tuple(self.venue.fills(order.broker_order_id)), ())
+        self.assertEqual(tuple(self.ledger.orders()), (order,))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assert_guarded(terminal=True)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.terminal_halted())
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                reopened.record_hypothetical_fill(
+                    order.client_order_id, "unwitnessed-fill", 1, D("50"))
+        finally:
+            reopened.close()
