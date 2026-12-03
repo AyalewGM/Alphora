@@ -491,3 +491,88 @@ class ArchiveExitBudgetTests(unittest.TestCase):
             store(path, **config, reserve_one_replacement_fixture=True).enroll_new()
             with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
                 store(path, **config, allow_repeat_replacement_fixture=True).inspect_fixture()
+
+    def test_repeat_budget_nonmarketable_multi_symbol_exit(self):
+        # Negative control: terminal slots are not a marketability guarantee.
+        # Two independent holdings; one can settle while the other is stranded
+        # at its old limit. No synthetic price improvement or fence clearing.
+        with tempfile.TemporaryDirectory() as root, patch(
+                "alphora.broker.bounded_local_replay.MAX_ARCHIVED_HISTORY", 8):
+            path = Path(root) / "venue.db"
+            authority = "a" * 64
+            config = dict(max_events=8, guarded_authority=authority,
+                          archive_sealed_fixture=True,
+                          reserve_archive_exit_fixture=True,
+                          allow_repeat_replacement_fixture=True)
+            replay = store(path, **config)
+            replay.enroll_new()
+            gate = Gate(Path(root) / "gate.db", authority,
+                        initial=replay.checkpoint_digest_fixture())
+            with replay.guarded_transaction_fixture(gate) as tx:
+                tx.execute_fixture("buy", BUY)
+                tx.execute_fixture("buy-qqq", cmd(
+                    "dispatch", "buy-qqq", "QQQ", "BUY", 2, "20.00"))
+                fills = tx.execute_fixture("buy-both", cmd(
+                    "advance", {"SPY": "33.33", "QQQ": "20.00"},
+                    "2026-11-30T15:00:00+00:00"))
+                self.assertEqual(len(fills), 2)
+                spy = tx.execute_fixture("sell-spy", cmd(
+                    "dispatch", "sell-spy", "SPY", "SELL", 3, "40.00"))
+                qqq = tx.execute_fixture("sell-qqq", cmd(
+                    "dispatch", "sell-qqq", "QQQ", "SELL", 2, "20.00"))
+                accepted, receipt = tx.try_execute_archive_fixture(
+                    "replace-spy", cmd("replace_sell_v1",
+                                       spy["broker_order_id"], "spy-new", "35.00"))
+                self.assertTrue(accepted)
+                spy_id = receipt["dispatch"]["broker_order_id"]
+            cold = store(path, **config)
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 6)
+            first_exit = cmd("advance", {"SPY": "30.00", "QQQ": "20.00"},
+                             "2026-11-30T15:01:00+00:00")
+            with cold.guarded_transaction_fixture(gate) as tx:
+                accepted, fills = tx.try_execute_archive_fixture("qqq-exit", first_exit)
+                self.assertTrue(accepted)
+                self.assertEqual(len(fills), 1)
+                self.assertEqual(fills[0]["broker_order_id"], qqq["broker_order_id"])
+                pin = tx.checkpoint_digest()
+            cold = store(path, **config)
+            prior = cold.inspect_fixture()
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 7)
+            self.assertEqual(prior.account_snapshot().cash, D("99899.95"))
+            self.assertEqual([(p.symbol, p.qty) for p in prior.positions()],
+                             [("SPY", 3)])
+            self.assertEqual(prior.order_status(spy_id).status, "ACCEPTED")
+            with cold.guarded_transaction_fixture(gate) as tx:
+                self.assertEqual(tx.try_execute_archive_fixture(
+                    "lower-limit", cmd("replace_sell_v1", spy_id, "spy-lower",
+                                       "30.00")), (False, None))
+                self.assertEqual(tx.try_execute_archive_fixture(
+                    "still-unmarketable", cmd("advance", {"SPY": "30.00"},
+                                              "2026-11-30T15:02:00+00:00")),
+                                 (False, None))
+                self.assertEqual(tx.try_execute_archive_fixture("qqq-exit", first_exit),
+                                 (True, fills))
+                self.assertEqual(tx.checkpoint_digest(), pin)
+            self.assertIsNone(gate.state()[2])
+            cold = store(path, **config)
+            after = cold.inspect_fixture()
+            self.assertEqual(cold.checkpoint_digest_fixture(), pin)
+            self.assertEqual(after.account_snapshot(), prior.account_snapshot())
+            self.assertEqual(after.positions(), prior.positions())
+            self.assertEqual(after.open_orders(), prior.open_orders())
+            self.assertIsNone(after.order_by_client("spy-lower"))
+            # Only a genuinely executable asserted mark can complete this
+            # fixture's last full-fill slot; no claim that such a mark arrives.
+            with cold.guarded_transaction_fixture(gate) as tx:
+                accepted, final = tx.try_execute_archive_fixture(
+                    "spy-exit", cmd("advance", {"SPY": "35.00"},
+                                    "2026-11-30T15:03:00+00:00"))
+                self.assertTrue(accepted)
+                self.assertEqual(len(final), 1)
+                self.assertEqual(final[0]["broker_order_id"], spy_id)
+            cold = store(path, **config)
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 8)
+            self.assertEqual(cold.inspect_fixture().positions(), ())
+            self.assertEqual(cold.inspect_fixture().open_orders(), ())
+            self.assertEqual(cold.inspect_fixture().account_snapshot().cash,
+                             D("100004.93"))
