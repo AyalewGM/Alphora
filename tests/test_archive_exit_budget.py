@@ -401,3 +401,93 @@ class ArchiveExitBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
                 with cold.guarded_transaction_fixture(gate):
                     self.fail("pending second reprice admitted after restart")
+
+    def test_repeat_replacement_uses_only_spare_history_and_preserves_exit(self):
+        # New enrollment, no migration, no authenticated recovery claim.
+        with tempfile.TemporaryDirectory() as root, patch(
+                "alphora.broker.bounded_local_replay.MAX_ARCHIVED_HISTORY", 7):
+            path = Path(root) / "venue.db"
+            authority = "a" * 64
+            config = dict(max_events=8, guarded_authority=authority,
+                          archive_sealed_fixture=True,
+                          reserve_archive_exit_fixture=True,
+                          allow_repeat_replacement_fixture=True)
+            replay = store(path, **config)
+            replay.enroll_new()
+            gate = Gate(Path(root) / "gate.db", authority,
+                        initial=replay.checkpoint_digest_fixture())
+            with replay.guarded_transaction_fixture(gate) as tx:
+                tx.execute_fixture("buy", BUY)
+                tx.execute_fixture("fill", FILL)
+                sell = tx.execute_fixture("sell", cmd(
+                    "dispatch", "sell", "SPY", "SELL", 3, "40.00"))
+            old_id = sell["broker_order_id"]
+            historical = []
+            for i, price in enumerate(("38.00", "35.00", "33.33")):
+                replay = store(path, **config)
+                command = cmd("replace_sell_v1", old_id, "reprice-%d" % i, price)
+                operation = "replace-%d" % i
+                with replay.guarded_transaction_fixture(gate) as tx:
+                    accepted, receipt = tx.try_execute_archive_fixture(operation, command)
+                    self.assertTrue(accepted)
+                    self.assertEqual(receipt["cancel"]["status"], "CANCELLED")
+                    self.assertTrue(receipt["dispatch"]["accepted"])
+                historical.append((operation, command, receipt))
+                self.assertEqual(replay.inspect_fixture().order_status(old_id).status,
+                                 "CANCELLED")
+                old_id = receipt["dispatch"]["broker_order_id"]
+            cold = store(path, **config)
+            before = cold.inspect_fixture()
+            pin = cold.checkpoint_digest_fixture()
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 6)
+            with cold.guarded_transaction_fixture(gate) as tx:
+                self.assertEqual(tx.try_execute_archive_fixture(
+                    "over-budget", cmd("replace_sell_v1", old_id, "fourth", "33.33")),
+                    (False, None))
+                for operation, command, receipt in historical:
+                    self.assertEqual(tx.try_execute_archive_fixture(operation, command),
+                                     (True, receipt))
+                self.assertEqual(tx.checkpoint_digest(), pin)
+            self.assertIsNone(gate.state()[2])
+            after = cold.inspect_fixture()
+            self.assertEqual(after.account_snapshot(), before.account_snapshot())
+            self.assertEqual(after.positions(), before.positions())
+            self.assertEqual(after.open_orders(), before.open_orders())
+            self.assertIsNone(after.order_by_client("fourth"))
+            close = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+            with cold.guarded_transaction_fixture(gate) as tx:
+                accepted, fills = tx.try_execute_archive_fixture("exit", close)
+                self.assertTrue(accepted)
+                self.assertEqual(len(fills), 1)
+                self.assertEqual(fills[0]["broker_order_id"], old_id)
+                successor = tx.checkpoint_digest()
+            cold = store(path, **config)
+            self.assertEqual(cold.capacity_checkpoint_fixture()[0], 7)
+            self.assertEqual(cold.checkpoint_digest_fixture(), successor)
+            venue = cold.inspect_fixture()
+            self.assertEqual(venue.positions(), ())
+            self.assertEqual(venue.open_orders(), ())
+            self.assertEqual(venue.account_snapshot().cash, D("99999.96"))
+            self.assertEqual(venue.account_snapshot().reserved_cash, D(0))
+            with cold.guarded_transaction_fixture(gate) as tx:
+                self.assertEqual(tx.try_execute_archive_fixture("exit", close),
+                                 (True, fills))
+                self.assertEqual(tx.checkpoint_digest(), successor)
+
+    def test_repeat_replacement_requires_distinct_enrollment(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "venue.db"
+            config = dict(guarded_authority="a" * 64,
+                          archive_sealed_fixture=True,
+                          reserve_archive_exit_fixture=True)
+            for invalid in (1, None, "true"):
+                with self.assertRaisesRegex(ValueError, "INVALID_REPLAY_REPEAT_REPLACEMENT_POLICY"):
+                    store(path, **config, allow_repeat_replacement_fixture=invalid)
+            with self.assertRaisesRegex(ValueError, "INVALID_REPLAY_REPEAT_REPLACEMENT_POLICY"):
+                store(path, **config, reserve_one_replacement_fixture=True,
+                      allow_repeat_replacement_fixture=True)
+            with self.assertRaisesRegex(ValueError, "INVALID_REPLAY_REPEAT_REPLACEMENT_POLICY"):
+                store(path, allow_repeat_replacement_fixture=True)
+            store(path, **config, reserve_one_replacement_fixture=True).enroll_new()
+            with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+                store(path, **config, allow_repeat_replacement_fixture=True).inspect_fixture()

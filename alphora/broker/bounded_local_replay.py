@@ -121,7 +121,8 @@ class BoundedLocalReplay:
                  segment_events=None, reserve_exit_capacity=False,
                  capacity_transitions=False, guarded_authority=None,
                  archive_sealed_fixture=False, reserve_archive_exit_fixture=False,
-                 reserve_one_replacement_fixture=False):
+                 reserve_one_replacement_fixture=False,
+                 allow_repeat_replacement_fixture=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -153,6 +154,13 @@ class BoundedLocalReplay:
                 (reserve_one_replacement_fixture and not self._reserve_archive_exit)):
             raise ValueError("INVALID_REPLAY_REPLACEMENT_POLICY")
         self._reserve_one_replacement = reserve_one_replacement_fixture
+        # A distinct enrollment allows repricing only from spare history;
+        # it never spends the terminal full-fill budget or migrates old rows.
+        if (type(allow_repeat_replacement_fixture) is not bool or
+                (allow_repeat_replacement_fixture and
+                 (not self._reserve_archive_exit or self._reserve_one_replacement))):
+            raise ValueError("INVALID_REPLAY_REPEAT_REPLACEMENT_POLICY")
+        self._allow_repeat_replacement = allow_repeat_replacement_fixture
         self._cash = _decimal(starting_cash)
         self._fee = _decimal(fee)
         self._slippage = _decimal(slippage_bps)
@@ -179,6 +187,9 @@ class BoundedLocalReplay:
                                         self._enrollment])
         if self._reserve_one_replacement:
             self._enrollment = _encode(["alphora-one-replacement-fixture-v1",
+                                        self._enrollment])
+        if self._allow_repeat_replacement:
+            self._enrollment = _encode(["alphora-repeat-replacement-fixture-v1",
                                         self._enrollment])
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
@@ -276,7 +287,8 @@ class BoundedLocalReplay:
             else:
                 possible[order.symbol] = possible.get(order.symbol, 0) - remaining
         required = len(orders) + 2 * sum(qty > 0 for qty in possible.values())
-        # One replacement for the entire enrolled generation, not per order.
+        # Legacy enrollment reserves one replacement for the generation.
+        # Repeat enrollment instead uses only surplus above terminal budget.
         if self._reserve_one_replacement and not replacement_used and (orders or required):
             required += 1
         return seq + required <= MAX_ARCHIVED_HISTORY
@@ -284,7 +296,8 @@ class BoundedLocalReplay:
     def _apply_enrolled_command(self, venue, command, replacement_used):
         if type(command) is not list or command[:1] != ["replace_sell_v1"]:
             return _apply(venue, command), replacement_used
-        if not self._reserve_one_replacement or replacement_used or len(command) != 4:
+        if (len(command) != 4 or not (self._allow_repeat_replacement or
+                (self._reserve_one_replacement and not replacement_used))):
             raise ValueError("REPLAY_REPLACEMENT_NOT_AVAILABLE")
         _, old_id, new_client, price = command
         with localcontext(_replay_context()):
