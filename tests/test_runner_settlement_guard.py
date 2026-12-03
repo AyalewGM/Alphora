@@ -516,3 +516,49 @@ class RunnerSettlementGuardTests(unittest.TestCase):
             self.assertEqual(reopened.snapshot(), before)
         finally:
             reopened.close()
+
+    def test_guard_release_cannot_rewrite_terminal_halt(self):
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        venue = self.venue.account_snapshot()
+        # A successful CLEAR update must not silently erase the loss halt.
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER clear_erases_halt AFTER UPDATE
+                ON reconciliation_guard WHEN NEW.state='CLEAR'
+                BEGIN UPDATE book_meta SET value='0' WHERE key='halted'; END""")
+        runner = self.runner()
+
+        def forbidden(*args, **kwargs):
+            self.fail("failed guard release must prevent venue advancement")
+
+        runner._mgr.advance = forbidden
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_WRITE_MISMATCH"):
+            runner.run((session("40", entry=True),))
+        self.assert_guarded(terminal=True)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.venue.account_snapshot(), venue)
+
+    def test_terminal_halt_write_cannot_release_guard(self):
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        venue = self.venue.account_snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER halt_releases_guard AFTER UPDATE
+                ON book_meta WHEN NEW.key='halted' AND NEW.value='1'
+                BEGIN UPDATE reconciliation_guard SET state='CLEAR',token=NULL
+                WHERE id=1; END""")
+        runner = self.runner()
+
+        def forbidden(*args, **kwargs):
+            self.fail("failed halt persistence must prevent venue advancement")
+
+        runner._mgr.advance = forbidden
+        with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALT_WRITE_MISMATCH"):
+            runner.run((session("40", entry=True),))
+        self.assert_guarded()
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.venue.account_snapshot(), venue)
