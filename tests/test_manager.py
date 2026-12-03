@@ -1212,6 +1212,72 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(snapshot.positions, (("SPY", 60, D("2940")),))
         self.assertEqual(snapshot.cash, D("97020"))
 
+    def test_loss_halt_unfilled_buy_cancel_recovery_allows_protective_sell(self):
+        """Supervised zero-fill cancellation, not a post-halt BUY fill bypass."""
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        pending_key = "b" * 64
+        pending = self.mgr.execute_entry(
+            self.entry(pending_key, symbol="QQQ"), self.account(),
+            recon=self.recon(at(2)), now=at(2), reconciled=True)
+        self.assertEqual(pending.status, "ACKED")
+        self.assertEqual(self.mgr.advance(
+            {"SPY": D("29"), "QQQ": D("51")}, at=at(3)), ())
+        self.assertEqual(self.recon(at(3)).status, "CLEAN")
+        before = self.book.snapshot()
+        self.assertEqual(before.cash, D("95100"))
+        self.assertEqual(before.positions, (("SPY", 100, D("4900")),))
+        self.assertEqual(before.reserved_cash, D("5000"))
+        equity = before.cash + D("29") * 100
+        self.assertEqual(equity, D("98000"))
+        halted = self.book.observe_daily_loss(
+            self.account(equity=equity, day_pnl=equity-D("100000")),
+            reconciled=True)
+        self.assertTrue(halted.halted)
+        # Simulate interruption after the venue and order ledger record an
+        # unfilled cancellation but before the book releases its cash hold.
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("CANCEL_RELEASE_INTERRUPTED")):
+            with self.assertRaisesRegex(OSError, "CANCEL_RELEASE_INTERRUPTED"):
+                self.mgr.cancel(pending_key, now=at(4))
+        self.assertEqual(self.book.snapshot(), halted)
+        cancelled = self.ledger.get(pending_key)
+        self.assertEqual((cancelled.status, cancelled.filled), ("CANCELLED", 0))
+        self.assertEqual(self.venue.fills(pending.broker_order_id), ())
+        # Only book/ledger are reopened: the local venue remains in memory.
+        self.reopen()
+        self.mgr.sync(now=at(5))
+        after = self.book.snapshot()
+        self.assertTrue(after.halted)
+        self.assertEqual(after.reserved_cash, D(0))
+        self.assertEqual(after.cash, before.cash)
+        self.assertEqual(after.positions, before.positions)
+        self.mgr.cancel(pending_key, now=at(5))
+        self.assertEqual(self.book.snapshot(), after)
+        self.assertEqual(self.recon(at(5)).status, "CLEAN")
+        with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+            self.mgr.execute_entry(self.entry("c" * 64), self.account(),
+                                   recon=self.recon(at(5)), now=at(5),
+                                   reconciled=True)
+        self.assertIsNone(self.ledger.get("c" * 64))
+        exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("40"),
+                             "e" * 64, "SPY")
+        self.mgr.execute_exit(exit_plan, symbol="SPY", limit_price=D("29"),
+                              recon=self.recon(at(5)), now=at(5))
+        self.mgr.advance({"SPY": D("29")}, at=at(6))
+        final = self.book.snapshot()
+        self.assertTrue(final.halted)
+        self.assertEqual(final.cash, D("96260"))
+        self.assertEqual(final.positions, (("SPY", 60, D("2940")),))
+        self.assertEqual(final.reserved_cash, D(0))
+        self.assertEqual(self.recon(at(6)).status, "CLEAN")
+        self.reopen()
+        self.mgr.sync(now=at(7))
+        self.assertEqual(self.book.snapshot(), final)
+
     def test_manual_halt_file_blocks_reducing_sell(self):
         from alphora.killswitch import KillSwitch
         self.mgr.execute_entry(self.entry(), self.account(),
