@@ -825,6 +825,53 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), settled)
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
 
+    def test_terminal_buy_batch_recovery_rolls_back_later_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        # The current simulator fills in one event. Split the same economic
+        # fill into two synthetic receipts to exercise the recovery boundary.
+        first = replace(receipt, qty=40)
+        second = replace(receipt, fill_id="second-terminal-buy", qty=60)
+        for fill in (first, second):
+            self.ledger.record_fill(
+                KEY, fill.fill_id, fill.qty, fill.price, fee=fill.fee,
+                occurred_at=fill.occurred_at, now=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        before = self.book.snapshot()
+        prior_receipts = self.ledger.fills(KEY)
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute("""CREATE TRIGGER fail_second_terminal_buy
+                    BEFORE INSERT ON hypothetical_fills
+                    WHEN NEW.id='second-terminal-buy'
+                    BEGIN SELECT RAISE(ABORT, 'INJECTED_SECOND_RECEIPT'); END""")
+        with patch.object(self.venue, "fills", return_value=(first, second)):
+            with self.assertRaisesRegex(sqlite3.IntegrityError,
+                                        "INJECTED_SECOND_RECEIPT"):
+                self.mgr.sync(now=at(2))
+            self.reopen()
+            self.assertEqual(self.book.snapshot(), before)
+            self.assertEqual(self.ledger.fills(KEY), prior_receipts)
+            with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+                self.assertEqual(db.execute(
+                    "SELECT COUNT(*) FROM hypothetical_fills").fetchone(), (0,))
+                with db:
+                    db.execute("DROP TRIGGER fail_second_terminal_buy")
+            self.mgr.sync(now=at(3))
+            settled = self.book.snapshot()
+            self.assertEqual(settled.cash, D("95100"))
+            self.assertEqual(settled.reserved_cash, D(0))
+            self.assertEqual(settled.positions, (("SPY", 100, D("4900")),))
+            self.reopen()
+            self.mgr.sync(now=at(4))
+            self.assertEqual(self.book.snapshot(), settled)
+            self.assertEqual(self.ledger.fills(KEY), prior_receipts)
+
     def test_terminal_buy_recovery_rejects_conflicting_venue_receipt(self):
         from unittest.mock import patch
 

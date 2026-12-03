@@ -703,21 +703,20 @@ class PaperOrderManager:
                         or fill.occurred_at.astimezone(timezone.utc)
                            != receipt.occurred_at.astimezone(timezone.utc)):
                     raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
-            # All receipts were checked before any write. Existing receipts
-            # are harmless replays; an unapplied receipt consumes its hold.
-            for receipt in recorded:
-                try:
-                    self._book.record_hypothetical_fill(
-                        view.client_order_id, receipt.fill_id, receipt.qty,
-                        receipt.price, fee=receipt.fee,
-                        expected_order=(view.symbol, view.qty, view.limit_price,
-                                        view.stop_price))
-                except ValueError as exc:
-                    if str(exc) == "TERMINAL_BUY_RESERVATION_DIVERGENCE":
-                        # The failed book write rolled back. Latch the existing
-                        # reconciliation guard so subsequent dispatch is denied.
-                        self._book.finish_reconciliation(None, fatal=True)
-                    raise
+            # Apply all matched receipts in one book transaction. An
+            # interrupted later receipt must not leave a partially replayed
+            # terminal batch. The permanent halt remains a settlement veto.
+            try:
+                self._book._recover_terminal_buy_fill_batch(
+                    view.client_order_id, recorded,
+                    expected_order=(view.symbol, view.qty, view.limit_price,
+                                    view.stop_price))
+            except ValueError as exc:
+                if str(exc) == "TERMINAL_BUY_RESERVATION_DIVERGENCE":
+                    # The failed book write rolled back. Latch the existing
+                    # reconciliation guard so subsequent dispatch is denied.
+                    self._book.finish_reconciliation(None, fatal=True)
+                raise
 
     def _require_venue_order_identity(self, view, venue, *,
                                       expected_broker_id, reason):

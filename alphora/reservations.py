@@ -718,6 +718,23 @@ class OfflineReservations:
                 intent_id, fill_id, qty, price, fee=fee,
                 expected_order=expected_order)
 
+    def _recover_terminal_buy_fill_batch(self, intent_id, fills, *, expected_order):
+        """Atomically replay a terminal BUY's already matched receipts.
+
+        Internal book operation: the manager checks ledger/venue identity.
+        This does not attest venue truth, authorize dispatch, or bypass the
+        permanent halt. A later receipt failure rolls back earlier receipts
+        in this batch, including cash, reservation and position changes.
+        """
+        if not fills:
+            raise ValueError("EMPTY_TERMINAL_BUY_RECEIPTS")
+        with self._validated_write():
+            for fill in fills:
+                self._record_buy_fill_locked(
+                    intent_id, fill.fill_id, fill.qty, fill.price,
+                    fee=fill.fee, expected_order=expected_order)
+            return self._snapshot()
+
     def preflight_buy_fill_batch(self, intent_id, fills, *, expected_order):
         """Exercise the same BUY settlement checks in a rollback-only savepoint.
 
