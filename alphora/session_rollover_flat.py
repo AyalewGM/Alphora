@@ -96,6 +96,11 @@ def _boundary(view, state, when):
                                    view.venue_positions, view.venue_open_orders,
                                    view.ledger_open_orders)):
         raise ValueError("FLAT_ROLLOVER_EXPOSURE_UNSUPPORTED")
+    # Both the durable book and venue must carry the same prior-session
+    # opening baseline as the checkpoint. Equal cash and cumulative P&L
+    # alone do not establish the daily-loss denominator.
+    if _cents(book.session_open_equity) != _cents(state.opening_equity):
+        raise ValueError("FLAT_ROLLOVER_BOOK_OPENING_EQUITY_MISMATCH")
     cash = _cents(book.cash)
     realized = _cents(book.realized_pnl, signed=True)
     amounts = tuple(_cents(x) for x in (
@@ -288,6 +293,8 @@ def recheck_flat_opening_on_book(
                 or _cents(D(book._meta("starting_cash"))) !=
                 _cents(state.policy.starting_equity_usd)):
             raise ValueError("FLAT_ROLLOVER_BOOK_POLICY_MISMATCH")
+        if _cents(actual.session_open_equity) != _cents(state.opening_equity):
+            raise ValueError("FLAT_ROLLOVER_BOOK_OPENING_EQUITY_MISMATCH")
         if actual != opening.book or actual != closing.book:
             raise ValueError("FLAT_ROLLOVER_BOOK_SNAPSHOT_MISMATCH")
         candidate = preflight_flat_opening(

@@ -62,7 +62,8 @@ class FlatOpeningTests(unittest.TestCase):
         book = PaperBookSnapshot(cash=cash, reserved_cash=D(0),
                                  available_cash=cash, positions=(), pending=(),
                                  halted=False, session_id=state.session_id,
-                                 realized_pnl=cash - state.policy.starting_equity_usd)
+                                 realized_pnl=cash - state.policy.starting_equity_usd,
+                                 session_open_equity=state.opening_equity)
         venue = BrokerAccountSnapshot(mode="paper", equity=cash,
                                       session_open_equity=state.opening_equity,
                                       cash=cash, reserved_cash=D(0),
@@ -320,6 +321,71 @@ os._exit(73)
                 with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_REALIZED_PNL_MISMATCH"):
                     self.check(closing=close, opening=opening)
                 self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_matching_stale_book_opening_equity_is_rejected(self):
+        # Both supplied views can agree on the wrong denominator even while
+        # their cash, realized P&L, checkpoint and venue all reconcile.
+        state = replace(self.state, opening_equity=D("101000"))
+        close, opening = self.views(state)
+        self.assertEqual(self.check(state=state, closing=close,
+                                    opening=opening).opening_equity, D("105000"))
+        for value in (D("100000"), D("101000.01"), D("100999.99")):
+            stale_close = replace(close, book=replace(
+                close.book, session_open_equity=value))
+            stale_open = replace(opening, book=replace(
+                opening.book, session_open_equity=value))
+            for a, b in ((stale_close, opening), (close, stale_open),
+                         (stale_close, stale_open)):
+                with self.subTest(value=value, closing=a, opening=b):
+                    with self.assertRaisesRegex(
+                            ValueError, "FLAT_ROLLOVER_BOOK_OPENING_EQUITY_MISMATCH"):
+                        self.check(state=state, closing=a, opening=b)
+        self.assertEqual(self.store.snapshot(), self.state)
+
+    def test_durable_checkpoint_cannot_override_runtime_book_baseline(self):
+        # Actual file-backed book remains genesis-only. A separately advanced
+        # checkpoint is not sufficient to authorize a different denominator.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "book.db"
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                store = SessionEquityCheckpoint(book._db)
+                initial = store.bootstrap("2026-11-25", D("100000"), A,
+                                          proven_new_book=True)
+                marked = store.observe(
+                    session_id="2026-11-25", equity=D("101000"), receipt="c" * 64,
+                    expected_revision=initial.revision, reconciled=True,
+                    marks_verified=True)
+                rolled = store.rollover(
+                    previous_session=marked.session_id, next_session=PRIOR,
+                    opening_equity=D("101000"), opening_receipt="d" * 64,
+                    expected_revision=marked.revision, reconciled=True,
+                    zero_pending=True, verified_calendar=True)
+                state = store.observe(
+                    session_id=PRIOR, equity=D("100000"), receipt=B,
+                    expected_revision=rolled.revision, reconciled=True,
+                    marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+                args = dict(expected_candidate=candidate, calendar=self.calendar,
+                            expected_calendar_sha256=self.calendar.sha256,
+                            expected_venue_mic="XNYS", next_session=NEXT,
+                            expected_final_mark_receipt=B, expected_opening_receipt=E,
+                            expected_policy_receipt=state.policy_receipt)
+                before = book.snapshot()
+                self.assertEqual(before.session_open_equity, D("100000"))
+                self.assertEqual(before.cash, state.last_equity)
+                self.assertEqual(state.opening_equity, D("101000"))
+                with self.assertRaisesRegex(
+                        ValueError, "FLAT_ROLLOVER_BOOK_OPENING_EQUITY_MISMATCH"):
+                    recheck_flat_opening_on_book(book, close, opening, **args)
+                self.assertEqual(book.snapshot(), before)
+                self.assertEqual(store.snapshot(), state)
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                with self.assertRaisesRegex(
+                        ValueError, "FLAT_ROLLOVER_BOOK_OPENING_EQUITY_MISMATCH"):
+                    recheck_flat_opening_on_book(book, close, opening, **args)
+                self.assertEqual(book.snapshot(), before)
+                self.assertEqual(SessionEquityCheckpoint(book._db).snapshot(), state)
 
     def test_actual_flat_book_guard_survives_reopen_and_blocks_candidate(self):
         # A real durable flat book and ledger plus the offline paper
