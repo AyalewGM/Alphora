@@ -471,6 +471,28 @@ class OfflineReservations:
                 or self._guard_state() != guard_before):
             raise ValueError("PAPER_BOOK_HALT_WRITE_MISMATCH")
 
+    def _halt_if_flat_loss(self, state):
+        """Persist a loss proven by settled cash, without a market mark.
+
+        Called under the accounting transaction, including on a SELL retry.
+        With no holdings, equity is cash; reserved cash is not a loss.
+        This does not authorize rollover or infer marks for open positions.
+        """
+        if state.positions or self._meta("halted") == "1":
+            return state
+        try:
+            with localcontext() as context:
+                context.prec = 80
+                context.traps[Inexact] = True
+                floor = state.session_open_equity * (
+                    D(1) - self._policy.daily_loss_fraction)
+        except DecimalException as exc:
+            raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
+        if state.cash <= floor:
+            self._persist_terminal_halt()
+            return self._snapshot()
+        return state
+
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
         # A missing or corrupt halt row must not produce a successful pause
@@ -861,7 +883,7 @@ class OfflineReservations:
         must never be bypassed by this bookkeeping option. Default denies it.
 
         """
-        with self._validated_write():
+        with self._validated_write(allow_terminal_halt=True):
             return self._record_sell_fill_locked(
                 fill_id, symbol, qty, price, fee=fee, allow_halted=allow_halted)
 
@@ -895,6 +917,8 @@ class OfflineReservations:
                 or type(allow_halted) is not bool):
             raise ValueError("INVALID_SYNTHETIC_SELL")
         state = self._snapshot()
+        halt_before = self._meta("halted")
+        guard_before = self._guard_state()
         existing = self._db.execute(
             "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
             (fill_id,)).fetchone()
@@ -903,7 +927,7 @@ class OfflineReservations:
                     or _decimal(existing[2]) != price
                     or _decimal(existing[3]) != fee):
                 raise ValueError("CONFLICTING_SELL_FILL_ID")
-            return state
+            return self._halt_if_flat_loss(state)
         if state.halted and not allow_halted:
             raise ValueError("PAPER_BOOK_HALTED")
         if state.pending:
@@ -942,7 +966,12 @@ class OfflineReservations:
         self._db.execute(
             "UPDATE book_meta SET value=? WHERE key='cash'",
             (str(new_cash),))
-        return self._snapshot()
+        # Only the explicit cash-proven halt may change the safety state.
+        # Check here as well as at commit: preflight rolls back its savepoint.
+        if (self._meta("halted") != halt_before
+                or self._guard_state() != guard_before):
+            raise ValueError("ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH")
+        return self._halt_if_flat_loss(self._snapshot())
 
     def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None):
         """Release a hold; local rejection recovery supplies immutable identity.
