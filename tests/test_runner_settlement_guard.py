@@ -562,3 +562,129 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), replace(before, halted=True))
         self.assertEqual(self.ledger.orders(), orders)
         self.assertEqual(self.venue.account_snapshot(), venue)
+
+    def test_protective_sell_cannot_erase_terminal_loss_halt(self):
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        self.assertEqual(before.cash, D("90000"))
+        self.assertEqual(before.positions, (("SPY", 200, D("10000")),))
+        account = PaperAccount(D("98000"), D("100000"), D("90000"),
+                               D("-2000"), SESSION)
+        self.book.observe_daily_loss(account, reconciled=True)
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        before = self.book.snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER sell_cash_erases_halt AFTER UPDATE
+                ON book_meta WHEN NEW.key='cash'
+                BEGIN UPDATE book_meta SET value='0' WHERE key='halted'; END""")
+        with self.assertRaisesRegex(ValueError, "ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH"):
+            self.book.record_hypothetical_sell(
+                "protective-receipt", "SPY", 200, D("40"), allow_halted=True)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assert_guarded(terminal=True)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", token))
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM hypothetical_sells").fetchone(), (0,))
+            db.execute("DROP TRIGGER sell_cash_erases_halt")
+        # The same receipt can settle once the faulty write is removed.
+        settled = self.book.record_hypothetical_sell(
+            "protective-receipt", "SPY", 200, D("40"), allow_halted=True)
+        self.assertEqual(settled.cash, D("98000"))
+        self.assertEqual(settled.positions, ())
+        self.assertTrue(self.book.terminal_halted())
+        self.assert_guarded(terminal=True)
+
+    def test_accepted_buy_fill_cannot_release_reconciliation_guard(self):
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D("0"), SESSION)
+        self.book.reserve_buy("accepted", account,
+                              BuyProposal("SPY", D(1), D("50"), D("45")),
+                              reconciled=True)
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        before = self.book.snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER fill_cash_releases_guard AFTER UPDATE
+                ON book_meta WHEN NEW.key='cash'
+                BEGIN UPDATE reconciliation_guard SET state='CLEAR',token=NULL
+                WHERE id=1; END""")
+        with self.assertRaisesRegex(ValueError, "ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH"):
+            self.book.record_hypothetical_fill("accepted", "fill-receipt", 1, D("50"))
+        self.assertEqual(self.book.snapshot(), before)
+        self.assert_guarded()
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", token))
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM hypothetical_fills").fetchone(), (0,))
+            db.execute("DROP TRIGGER fill_cash_releases_guard")
+        # No lost receipt or duplicated cash debit on supervised retry.
+        settled = self.book.record_hypothetical_fill(
+            "accepted", "fill-receipt", 1, D("50"))
+        self.assertEqual(settled.cash, D("99950"))
+        self.assertEqual(settled.positions, (("SPY", 1, D("50")),))
+        self.assertEqual(self.book.record_hypothetical_fill(
+            "accepted", "fill-receipt", 1, D("50")), settled)
+        self.assert_guarded()
+
+    def test_reservation_insert_cannot_silently_halt_book(self):
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D("0"), SESSION)
+        before = self.book.snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER reserve_sets_halt AFTER INSERT
+                ON buy_intents
+                BEGIN UPDATE book_meta SET value='1' WHERE key='halted'; END""")
+        with self.assertRaisesRegex(ValueError, "ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH"):
+            self.book.reserve_buy("reserve-retry", account,
+                                  BuyProposal("SPY", D(1), D("50"), D("45")),
+                                  reconciled=True)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertEqual(reopened.snapshot(), before)
+            self.assertFalse(reopened.terminal_halted())
+        finally:
+            reopened.close()
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER reserve_sets_halt")
+        settled = self.book.reserve_buy("reserve-retry", account,
+                                         BuyProposal("SPY", D(1), D("50"), D("45")),
+                                         reconciled=True)
+        self.assertEqual(settled.reserved_cash, D("50"))
+
+    def test_cancel_cannot_release_guard_or_erase_halt(self):
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D("0"), SESSION)
+        self.book.reserve_buy("cancel-retry", account,
+                              BuyProposal("SPY", D(1), D("50"), D("45")),
+                              reconciled=True)
+        self.book.halt()
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        before = self.book.snapshot()
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER cancel_erases_safety AFTER UPDATE
+                ON buy_intents WHEN NEW.status='CANCELLED'
+                BEGIN
+                    UPDATE book_meta SET value='0' WHERE key='halted';
+                    UPDATE reconciliation_guard SET state='CLEAR',token=NULL WHERE id=1;
+                END""")
+        with self.assertRaisesRegex(ValueError, "ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH"):
+            self.book.cancel_remaining("cancel-retry")
+        self.assertEqual(self.book.snapshot(), before)
+        self.assert_guarded(terminal=True)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone(),
+                ("CHECKING", token))
+            db.execute("DROP TRIGGER cancel_erases_safety")
+        settled = self.book.cancel_remaining("cancel-retry")
+        self.assertEqual(settled.reserved_cash, D("0"))
+        self.assertEqual(settled.cash, before.cash)
+        self.assertEqual(self.book.cancel_remaining("cancel-retry"), settled)
+        self.assert_guarded(terminal=True)

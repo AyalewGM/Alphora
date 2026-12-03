@@ -285,17 +285,28 @@ class OfflineReservations:
             return None, fault
 
     @contextmanager
-    def _validated_write(self):
-        """Preflight existing state under the accounting transaction lock.
+    def _validated_write(self, *, allow_terminal_halt=False):
+        """Preflight and preserve safety state under the accounting lock.
 
         If a valid guard observes existing corruption, commit ONLY the FATAL
         guard before raising; no accounting operation has started. Errors
         after yielding still roll back the entire accounting transaction.
+        Ordinary accounting (including allowed reduce-only SELL settlement)
+        must not alter either safety record. Only explicit halt paths may
+        change the permanent flag from zero to one, never the reverse.
         """
         with self._write():
             snapshot, fault = self._snapshot_or_quarantine()
             if fault is None:
+                guard_before = self._guard_state()
+                halt_before = self._meta("halted")
                 yield snapshot
+                halt_after = self._meta("halted")
+                if (self._guard_state() != guard_before
+                        or (halt_after != halt_before and not (
+                            allow_terminal_halt and halt_before == "0"
+                            and halt_after == "1"))):
+                    raise ValueError("ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH")
         if fault is not None:
             raise fault
 
@@ -465,7 +476,7 @@ class OfflineReservations:
         # A missing or corrupt halt row must not produce a successful pause
         # acknowledgement. Validate before mutation and retain the FATAL
         # quarantine on observed corruption, including after metadata repair.
-        with self._validated_write():
+        with self._validated_write(allow_terminal_halt=True):
             self._persist_terminal_halt()
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False):
@@ -478,7 +489,7 @@ class OfflineReservations:
         """
         if not isinstance(account, PaperAccount) or reconciled is not True:
             raise ValueError("INVALID_OR_UNRECONCILED_ACCOUNT")
-        with self._validated_write() as snapshot:
+        with self._validated_write(allow_terminal_halt=True) as snapshot:
             # The public snapshot is also halted while reconciliation is
             # CHECKING/FATAL. Only an already-persisted terminal halt may
             # skip the loss observer: the guard must not swallow a real
@@ -548,7 +559,7 @@ class OfflineReservations:
         observed = self.observe_daily_loss(account, reconciled=reconciled)
         if observed.halted:
             raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
-        with self._validated_write() as snapshot:
+        with self._validated_write(allow_terminal_halt=True) as snapshot:
             if snapshot.halted:
                 raise ValueError("PAPER_BOOK_HALTED")
             if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
@@ -658,7 +669,7 @@ class OfflineReservations:
                 # not merely a rejection of this particular proposal.
                 # Commit the halt in the same transaction as the risk check;
                 # raising inside _write() would roll back the shutdown.
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+                self._persist_terminal_halt()
             else:
                 # A maximum synthetic fee is potential loss at the stop.
                 # The pre-trade guard checks price-to-stop risk alone, so
@@ -686,6 +697,8 @@ class OfflineReservations:
                     (intent_id, proposal.symbol, quantity, str(proposal.price),
                      str(proposal.stop_price), str(fee_budget)),
                 )
+                if self._meta("halted") != "0":
+                    raise ValueError("ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH")
                 return self._snapshot()
         # The only successful transaction without a reservation is the
         # durable risk shutdown; keep the public veto contract unchanged.
