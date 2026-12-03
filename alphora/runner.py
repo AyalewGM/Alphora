@@ -166,7 +166,7 @@ class PaperSessionRunner:
         return PaperAccount(equity, snap.session_open_equity, snap.cash,
                             day_pnl, snap.session_id)
 
-    def _reconcile_observed(self, *, at, settle=None):
+    def _reconcile_observed(self, *, at, settle=None, loss_marks=None):
         """Quarantine dispatch before inspection; persist FATAL immediately.
 
         A CHECKING guard survives interruption at any point before a verdict.
@@ -177,7 +177,9 @@ class PaperSessionRunner:
         Optional settlement runs under the same durable guard: an advance,
         sync or expiration refusal (or process death) cannot skip the later
         loss observation and leave a CLEAR book available for new BUYs.
-        This is containment, not an atomic cross-domain settlement receipt.
+        A CLEAN settlement's loss observation is committed before releasing
+        CHECKING, so interruption cannot expose a CLEAR book before a known
+        loss is recorded. This is not an atomic cross-domain receipt.
         """
         token = self._book.begin_reconciliation()
         if token is None:
@@ -188,6 +190,10 @@ class PaperSessionRunner:
             if settle is not None:
                 settle()
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
+            if (loss_marks is not None and certificate.status == "CLEAN"
+                    and token is not None and not self._fatal_recon_seen):
+                account = self._account(self._book.snapshot(), loss_marks)
+                self._book.observe_daily_loss(account, reconciled=True)
         except BaseException:
             # Leave the persisted CHECKING token unresolved on any exception.
             self._fatal_recon_seen = True
@@ -340,7 +346,8 @@ class PaperSessionRunner:
                 continue
             actions = []
             recon = self._reconcile_observed(
-                at=now, settle=lambda: self._advance_actions(actions, marks, at=now))
+                at=now, settle=lambda: self._advance_actions(actions, marks, at=now),
+                loss_marks=marks)
             snap = self._book.snapshot()
             account = self._account(snap, marks)
             # Exits first: they free shares and cash for same-day re-entry.
@@ -371,18 +378,21 @@ class PaperSessionRunner:
                     actions.append(f"EXIT:{sym}:{view.status}")
                 except ValueError as exc:
                     actions.append(f"EXIT_VETO:{sym}:{exc}")
-            # Settle this day's exit fills BEFORE arming the loss halt —
-            # liquidation proceeds must land in the book while it is open.
+            # Settle this day's exit fills and account for fees before
+            # releasing the reconciliation guard. Reduce-only settlement
+            # remains allowed even if the earlier mark already armed a halt.
             # A pre-exit certificate cannot attest the post-exit state.
             # Guard settlement itself, not only the subsequent inspection.
             recon = self._reconcile_observed(
-                at=now, settle=lambda: self._advance_actions(actions, marks, at=now))
-            # Exits settle first, THEN the daily mark is observed as a real
-            # equity mark: risk-reducing liquidation is never blocked by the
-            # one-way loss halt it may arm. New intents face the armed halt.
+                at=now, settle=lambda: self._advance_actions(actions, marks, at=now),
+                loss_marks=marks)
+            # A CLEAN post-exit mark was already observed under the guard.
+            # Preserve the existing conservative non-CLEAN loss observation;
+            # non-CLEAN reconciliation still cannot authorize new dispatch.
             snap = self._book.snapshot()
             account = self._account(snap, marks)
-            self._book.observe_daily_loss(account, reconciled=True)
+            if recon.status != "CLEAN":
+                self._book.observe_daily_loss(account, reconciled=True)
             # Entries: only signals the caller marked eligible.
             for sym, signal in sorted(day.signals.items()):
                 if sym not in marks:
@@ -431,14 +441,12 @@ class PaperSessionRunner:
             # the final certificate; a refusal must not reopen dispatch.
             final_recon = self._reconcile_observed(
                 at=now, settle=lambda: self._advance_actions(
-                    actions, marks, at=now, expire=True))
+                    actions, marks, at=now, expire=True), loss_marks=marks)
             # Entries may fill after the first observation (with simulated
             # fees). Value terminal cash/holdings at verified session marks.
             final = self._book.snapshot()
             settled_account = self._account(final, marks)
-            if final_recon.status == "CLEAN" and not self._fatal_recon_seen:
-                self._book.observe_daily_loss(settled_account, reconciled=True)
-            else:
+            if final_recon.status != "CLEAN" or self._fatal_recon_seen:
                 # A FATAL encountered earlier is not cleared merely because
                 # the venue auto-expired its unknown order. Settle already
                 # accepted fills first; then durably latch the one-way pause.

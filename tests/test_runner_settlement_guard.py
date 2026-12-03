@@ -109,3 +109,54 @@ class RunnerSettlementGuardTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().positions, (("SPY", 200, D("10000")),))
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
         self.assert_guarded_without_terminal_halt()
+
+
+    def test_clean_settlement_persists_loss_before_releasing_guard(self):
+        self.runner().run((session("50", entry=True),))
+        runner = self.runner()
+        original = self.book.finish_reconciliation
+        calls = 0
+
+        def interrupt(token, *, fatal):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.assertFalse(fatal)
+                with sqlite3.connect(self.path) as db:
+                    state = db.execute("SELECT state FROM reconciliation_guard").fetchone()
+                    halted = db.execute("SELECT value FROM book_meta WHERE key='halted'").fetchone()
+                self.assertEqual(state, ("CHECKING",))
+                self.assertEqual(halted, ("1",))
+                raise SystemExit("after loss before guard release")
+            return original(token, fatal=fatal)
+
+        self.book.finish_reconciliation = interrupt
+        with self.assertRaises(SystemExit):
+            runner.run((session("40", entry=True),))
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            account = PaperAccount(D("98000"), D("100000"), D("90000"), D("-2000"), SESSION)
+            proposal = BuyProposal("QQQ", D(1), D("50"), D("45"))
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                reopened.reserve_buy("blocked", account, proposal, reconciled=True)
+        finally:
+            reopened.close()
+
+    def test_clean_settlement_loss_observer_failure_retains_guard(self):
+        self.runner().run((session("50", entry=True),))
+        before = self.book.snapshot()
+        runner = self.runner()
+
+        def refuse(account, *, reconciled=False):
+            self.assertTrue(reconciled)
+            self.assertTrue(self.book.reconciliation_guarded())
+            self.assertEqual(account.equity, D("98000"))
+            raise RuntimeError("SYNTHETIC_LOSS_OBSERVER_FAILURE")
+
+        self.book.observe_daily_loss = refuse
+        with self.assertRaisesRegex(RuntimeError, "SYNTHETIC_LOSS_OBSERVER_FAILURE"):
+            runner.run((session("40", entry=True),))
+        self.assert_guarded_without_terminal_halt()
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
