@@ -185,8 +185,9 @@ class RunnerSettlementGuardTests(unittest.TestCase):
 
     def test_real_startup_warn_halts_before_clear_without_certifying_mark(self):
         from alphora.reconcile import reconcile
-        self.runner().run((session("50", entry=True),))
-        account = PaperAccount(D("100000"), D("100000"), D("90000"), D(0), SESSION)
+        # Flat initial book: no held-instrument mark receipt is necessary
+        # for this book-only reservation. Do not bypass the risk gate.
+        account = PaperAccount(D("100000"), D("100000"), D("100000"), D(0), SESSION)
         proposal = BuyProposal("QQQ", D(1), D("50"), D("45"))
         # Genuine WARN: a book-only reservation (no ledger or venue order).
         self.book.reserve_buy("unlinked", account, proposal, reconciled=True)
