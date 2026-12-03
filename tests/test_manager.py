@@ -1218,12 +1218,24 @@ class ManagerTests(unittest.TestCase):
 
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(), reconciled=True)
-        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        # Admit both distinct-symbol orders while the book is still flat.
+        # A new BUY after any holding exists needs a trusted mark receipt;
+        # the test must not bypass that production risk veto.
         pending_key = "b" * 64
         pending = self.mgr.execute_entry(
             self.entry(pending_key, symbol="QQQ"), self.account(),
-            recon=self.recon(at(2)), now=at(2), reconciled=True)
+            recon=self.recon(at(1)), now=at(1), reconciled=True)
         self.assertEqual(pending.status, "ACKED")
+        flat = self.book.snapshot()
+        self.assertEqual(flat.positions, ())
+        self.assertEqual(flat.cash, D("100000"))
+        self.assertEqual(flat.reserved_cash, D("10000"))
+        fills = self.mgr.advance({"SPY": D("49"), "QQQ": D("51")}, at=at(2))
+        self.assertEqual(len(fills), 1)
+        self.assertEqual((self.ledger.get(KEY).status, self.ledger.get(KEY).filled),
+                         ("FILLED", 100))
+        self.assertEqual((self.ledger.get(pending_key).status,
+                          self.ledger.get(pending_key).filled), ("ACKED", 0))
         self.assertEqual(self.mgr.advance(
             {"SPY": D("29"), "QQQ": D("51")}, at=at(3)), ())
         self.assertEqual(self.recon(at(3)).status, "CLEAN")
@@ -1259,7 +1271,9 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), after)
         self.assertEqual(self.recon(at(5)).status, "CLEAN")
         with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
-            self.mgr.execute_entry(self.entry("c" * 64), self.account(),
+            self.mgr.execute_entry(self.entry("c" * 64),
+                                   self.account(equity=equity,
+                                                day_pnl=equity-D("100000")),
                                    recon=self.recon(at(5)), now=at(5),
                                    reconciled=True)
         self.assertIsNone(self.ledger.get("c" * 64))
