@@ -434,6 +434,14 @@ class OfflineReservations:
             raise fault
         return result
 
+    def terminal_halted(self):
+        """Read the permanent session halt, excluding temporary CHECKING.
+
+        This does not grant permission to dispatch or settle any order.
+        """
+        with self._validated_write():
+            return self._meta("halted") == "1"
+
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
         # A missing or corrupt halt row must not produce a successful pause

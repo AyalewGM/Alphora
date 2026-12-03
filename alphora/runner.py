@@ -215,6 +215,20 @@ class PaperSessionRunner:
 
     def _advance_actions(self, actions, marks, *, at, expire=False):
         """Settle accepted paper orders; called while reconciliation is guarded."""
+        # A permanent halt currently forbids new BUY receipts in the
+        # book. Do not let mark advancement create an unaccountable receipt.
+        # Preserve accepted holds and existing receipts for explicit recovery;
+        # never infer cancellation. Runner containment, not all-writer fencing.
+        if self._book.terminal_halted():
+            pending_ids = {ident for ident, _sym, _qty, _value
+                           in self._book.snapshot().pending}
+            linked_buy = any(order.side == "BUY" and (
+                order.client_order_id in pending_ids or
+                order.status in ("SENT", "ACKED", "PARTIALLY_FILLED", "CANCEL_PENDING"))
+                for order in self._ledger.orders())
+            if linked_buy or any(order.side == "BUY"
+                                 for order in self._adapter.open_orders()):
+                raise RuntimeError("HALTED_BUY_SETTLEMENT_REQUIRES_RECOVERY")
         actions.extend(f"FILL:{e.broker_order_id}"
                        for e in self._mgr.advance(marks, at=at))
         self._mgr.sync(now=at)

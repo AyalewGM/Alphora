@@ -257,3 +257,58 @@ class RunnerSettlementGuardTests(unittest.TestCase):
                 reopened.reserve_buy("stale-buy", account, proposal, reconciled=True)
         finally:
             reopened.close()
+
+    def test_halted_acked_buy_refuses_advance_before_venue_mutation(self):
+        from alphora.reconcile import reconcile
+        runner = self.runner()
+        original = runner._reconcile_observed
+        settlements = 0
+
+        def interrupt(*, at, loss_marks, settle=None):
+            nonlocal settlements
+            if settle is not None:
+                settlements += 1
+                if settlements == 3:
+                    raise SystemExit("before final settlement")
+            return original(at=at, loss_marks=loss_marks, settle=settle)
+
+        runner._reconcile_observed = interrupt
+        with self.assertRaisesRegex(SystemExit, "before final settlement"):
+            runner.run((session("50", entry=True),))
+        order, = self.ledger.orders()
+        self.assertEqual(order.status, "ACKED")
+        self.assertFalse(self.book.reconciliation_guarded())
+        before = self.book.snapshot()
+        self.assertFalse(before.halted)
+        self.assertEqual(before.reserved_cash, D("10000"))
+        venue_order = self.venue.order_status(order.broker_order_id)
+        self.assertEqual(venue_order.status, "ACCEPTED")
+        self.assertEqual(tuple(self.venue.fills(order.broker_order_id)), ())
+        self.assertEqual(reconcile(self.book, self.ledger, self.venue,
+                                   at=NOW).status, "CLEAN")
+
+        # Genuine cash-drift WARN with an existing marketable ACKed BUY.
+        venue_snapshot = self.venue.account_snapshot
+        self.venue.account_snapshot = lambda: replace(
+            venue_snapshot(), cash=D("100000.01"))
+        certificate = reconcile(self.book, self.ledger, self.venue, at=NOW)
+        self.assertEqual(certificate.status, "WARN")
+        self.assertIn("CASH_DRIFT", {d.kind for d in certificate.diffs})
+        with self.assertRaisesRegex(RuntimeError,
+                                    "HALTED_BUY_SETTLEMENT_REQUIRES_RECOVERY"):
+            self.runner().run((session("50", entry=True),))
+        self.venue.account_snapshot = venue_snapshot
+        self.assertEqual(self.venue.order_status(order.broker_order_id), venue_order)
+        self.assertEqual(tuple(self.venue.fills(order.broker_order_id)), ())
+        self.assertEqual(tuple(self.ledger.orders()), (order,))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assert_guarded(terminal=True)
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertTrue(reopened.terminal_halted())
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                reopened.record_hypothetical_fill(
+                    order.client_order_id, "unwitnessed-fill", 1, D("50"))
+        finally:
+            reopened.close()
