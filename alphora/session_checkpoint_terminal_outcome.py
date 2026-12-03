@@ -29,7 +29,7 @@ def terminal_outcome_bytes(identity, provider_witness, attempt, challenge,
         raise ValueError("OUTCOME_IDENTITY")
     fields = identity.fields()
     witness = _digest(provider_witness)
-    if witness == identity.gate_identity_digest:
+    if witness in (identity.gate_identity_digest, identity.authority_id):
         raise ValueError("OUTCOME_WITNESS_NOT_DISTINCT")
     if type(claim) is not CheckpointTicket:
         raise ValueError("OUTCOME_CLAIM")
@@ -74,7 +74,7 @@ class TerminalOutcomeInspector:
             raise ValueError("OUTCOME_IDENTITY")
         pinned_identity.fields()
         witness = _digest(pinned_provider_witness)
-        if witness == pinned_identity.gate_identity_digest:
+        if witness in (pinned_identity.gate_identity_digest, pinned_identity.authority_id):
             raise ValueError("OUTCOME_WITNESS_NOT_DISTINCT")
         if not callable(verify_proof):
             raise ValueError("OUTCOME_VERIFIER")

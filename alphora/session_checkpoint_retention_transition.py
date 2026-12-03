@@ -35,6 +35,34 @@ class RetentionEnrollment:
         return self.transcript(
             "BOUND", None, TerminalOutcome("ABORTED", self.claim.expected_digest))
 
+    def storage_slot(self):
+        """Unique logical attempt within a pinned authority/account generation.
+
+        The storage adapter must enforce uniqueness on this slot, NOT key().
+        Claim, gate, enrollment and witness substitutions must collide in the
+        same slot and be rejected by full transcript comparison. Namespace
+        and generation must be independently pinned before storage access.
+        """
+        self.key()
+        return _canonical(["alphora.retention-slot.v1", self.identity.authority_id,
+                           self.identity.account_digest, self.identity.generation,
+                           self.attempt])
+
+
+def require_enrollment_replay(current, requested):
+    """Existing slot only: exact enrollment replay, never a new reservation.
+
+    The adapter must atomically load the unique slot and independently
+    retained floor. A missing row cannot be authorized by this predicate.
+    """
+    if type(current) is not RetentionEnrollment or type(requested) is not RetentionEnrollment:
+        raise ValueError("RETENTION_ENROLLMENT")
+    if current.storage_slot() != requested.storage_slot():
+        raise ValueError("RETENTION_SLOT_MISMATCH")
+    if current.key() != requested.key():
+        raise ValueError("RETENTION_ENROLLMENT_MISMATCH")
+    return current
+
 
 @dataclass(frozen=True)
 class RetentionState:

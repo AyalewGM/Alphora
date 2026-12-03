@@ -5,7 +5,7 @@ import unittest
 from alphora.session_checkpoint_retention_transition import (
     RetentionEnrollment, bound_reservation, prepare_retention, seal_retention,
     require_prepared_agreement, validate_retention_transition,
-    require_matching_floor,
+    require_matching_floor, require_enrollment_replay,
 )
 from test_session_checkpoint_terminal_seal_reference import (
     IDENTITY, WITNESS, ATTEMPT, CLAIM, SUCCESSOR, ABORTED, COMMITTED,
@@ -112,6 +112,51 @@ class RetentionTransitionTests(unittest.TestCase):
                 prepare_retention(local, floor, SUCCESSOR)
         with self.assertRaisesRegex(ValueError, "RETENTION_STATE_REQUIRED"):
             prepare_retention(self.bound, None, SUCCESSOR)
+
+
+    def test_witness_aliases_rejected_at_enrollment_boundary(self):
+        for changes in (
+            {"provider": IDENTITY.authority_id},
+            {"provider": IDENTITY.gate_identity_digest},
+            {"retention": IDENTITY.authority_id},
+            {"retention": IDENTITY.gate_identity_digest},
+            {"retention": WITNESS},
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                    ValueError, "WITNESS_NOT_DISTINCT"):
+                bound_reservation(replace(self.enrollment, **changes))
+
+    def test_logical_slot_collides_for_altered_claim_and_witnesses(self):
+        self.assertIs(require_enrollment_replay(self.enrollment, self.enrollment),
+                      self.enrollment)
+        for changed in (
+            replace(self.enrollment, claim=replace(CLAIM, revision=1)),
+            replace(self.enrollment, claim=replace(CLAIM, ticket="9" * 64)),
+            replace(self.enrollment, claim=replace(CLAIM, expected_digest="9" * 64)),
+            replace(self.enrollment, provider="9" * 64),
+            replace(self.enrollment, retention="9" * 64),
+            replace(self.enrollment, identity=replace(IDENTITY, gate_identity_digest="9" * 64)),
+            replace(self.enrollment, identity=replace(IDENTITY, enrollment_digest="9" * 64)),
+        ):
+            with self.subTest(changed=changed):
+                self.assertEqual(changed.storage_slot(), self.enrollment.storage_slot())
+                self.assertNotEqual(changed.key(), self.enrollment.key())
+                with self.assertRaisesRegex(ValueError, "RETENTION_ENROLLMENT_MISMATCH"):
+                    require_enrollment_replay(self.enrollment, changed)
+
+    def test_slot_namespaces_and_missing_enrollment_fail_closed(self):
+        for changed in (
+            replace(self.enrollment, attempt="9" * 64),
+            replace(self.enrollment, identity=replace(IDENTITY, account_digest="9" * 64)),
+            replace(self.enrollment, identity=replace(IDENTITY, authority_id="9" * 64)),
+            replace(self.enrollment, identity=replace(IDENTITY, generation=2)),
+        ):
+            with self.subTest(changed=changed):
+                self.assertNotEqual(changed.storage_slot(), self.enrollment.storage_slot())
+                with self.assertRaisesRegex(ValueError, "RETENTION_SLOT_MISMATCH"):
+                    require_enrollment_replay(self.enrollment, changed)
+        with self.assertRaisesRegex(ValueError, "RETENTION_ENROLLMENT"):
+            require_enrollment_replay(None, self.enrollment)
 
 
 if __name__ == "__main__":
