@@ -8,12 +8,14 @@ is separate from opening; absence is never evidence of abort.
 """
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import sqlite3
 
 from .session_checkpoint_retention_transition import (
     RetentionEnrollment, RetentionState, bound_reservation,
     validate_retention_transition,
 )
+from .session_checkpoint_terminal_outcome import TerminalOutcome
 from .session_combined_checkpoint import CombinedCheckpointIdentity
 from .session_authority_contract import _canonical
 
@@ -29,6 +31,40 @@ _EXPECTED_SCHEMA = sorted((
     ("index", "sqlite_autoindex_retained_1", "retained", None),
     ("index", "sqlite_autoindex_retained_2", "retained", None),
 ))
+
+
+def _stored_state(state):
+    """Versioned local envelope, not authenticated or rollback-resistant."""
+    return _canonical(["alphora.reference-retention-row.v2", state.phase,
+                       state.successor,
+                       None if state.terminal is None else state.terminal.outcome,
+                       state.canonical().hex()])
+
+
+def _validated_state(raw, enrollment):
+    # The canonical transcript is a digest, not a reversible successor.
+    # Reconstruct from explicit fields and the expected enrollment.
+    # Never accept opaque bytes or implicitly migrate the previous encoding.
+    if type(raw) is not bytes or len(raw) > 4096:
+        raise ValueError("RETENTION_STORED_STATE")
+    try:
+        version, phase, successor, outcome, _ = json.loads(raw)
+        if version != "alphora.reference-retention-row.v2":
+            raise ValueError("RETENTION_ROW_VERSION")
+        if outcome is None:
+            terminal = None
+        elif outcome == "ABORTED":
+            terminal = TerminalOutcome(outcome, enrollment.claim.expected_digest)
+        elif outcome == "COMMITTED":
+            terminal = TerminalOutcome(outcome, successor)
+        else:
+            raise ValueError("RETENTION_ROW_OUTCOME")
+        state = RetentionState(enrollment, phase, successor, terminal)
+        if _stored_state(state) != raw:
+            raise ValueError("RETENTION_ROW_NONCANONICAL")
+        return state
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise ValueError("RETENTION_STORED_STATE") from exc
 
 
 class ReferenceRetentionCAS:
@@ -115,7 +151,8 @@ class ReferenceRetentionCAS:
         conservative containment until authority reconciliation is specified.
         """
         key = self._key(enrollment)
-        initial = bound_reservation(enrollment).canonical()
+        initial = bound_reservation(enrollment)
+        encoded = _stored_state(initial)
         with self._transaction() as db:
             self._verify_namespace(db)
             row = db.execute("SELECT revision,ticket,attempt,enrollment,state FROM retained WHERE revision=? OR ticket=? OR attempt=?", key[:3]).fetchall()
@@ -123,20 +160,20 @@ class ReferenceRetentionCAS:
                 if len(row) != 1 or row[0][:4] != key:
                     raise ValueError("RETENTION_ADMISSION_CONFLICT")
                 # A replay cannot reset PREPARED or TERMINAL to BOUND.
-                return row[0][4]
-            db.execute("INSERT INTO retained VALUES(?,?,?,?,?)", (*key, initial))
-            if self._read(db, key) != initial:
+                return _validated_state(row[0][4], enrollment).canonical()
+            db.execute("INSERT INTO retained VALUES(?,?,?,?,?)", (*key, encoded))
+            if self._read_raw(db, key) != encoded:
                 raise ValueError("RETENTION_POSTCONDITION")
-            return initial
+            return initial.canonical()
 
     def read(self, enrollment):
         key = self._key(enrollment)
         with self._transaction() as db:
             self._verify_namespace(db)
-            return self._read(db, key)
+            return _validated_state(self._read_raw(db, key), enrollment).canonical()
 
     @staticmethod
-    def _read(db, key):
+    def _read_raw(db, key):
         row = db.execute("SELECT revision,ticket,attempt,enrollment,state FROM retained WHERE revision=?", (key[0],)).fetchone()
         if row is None or row[:4] != key:
             raise ValueError("RETENTION_ADMISSION_MISSING_OR_CONFLICT")
@@ -152,14 +189,16 @@ class ReferenceRetentionCAS:
             raise ValueError("RETENTION_STATE_REQUIRED")
         key = self._key(current.enrollment)
         desired = validate_retention_transition(current, retained_floor, requested)
-        old, new = current.canonical(), desired.canonical()
+        old, new = _stored_state(current), _stored_state(desired)
         with self._transaction() as db:
             self._verify_namespace(db)
-            if self._read(db, key) != old:
+            stored = self._read_raw(db, key)
+            _validated_state(stored, current.enrollment)
+            if stored != old:
                 raise ValueError("RETENTION_CAS_STALE")
             result = db.execute("UPDATE retained SET state=? WHERE revision=? AND state=?", (new, key[0], old))
             if result.rowcount != 1:
                 raise ValueError("RETENTION_CAS_STALE")
-            if self._read(db, key) != new:
+            if self._read_raw(db, key) != new:
                 raise ValueError("RETENTION_POSTCONDITION")
-        return new
+        return desired.canonical()

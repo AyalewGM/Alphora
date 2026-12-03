@@ -4,11 +4,14 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+import json
 import sqlite3
 import unittest
 from unittest.mock import patch
 
-from alphora.session_checkpoint_retention_cas_reference import ReferenceRetentionCAS
+from alphora.session_checkpoint_retention_cas_reference import (
+    ReferenceRetentionCAS, _stored_state,
+)
 from alphora.session_checkpoint_retention_transition import (
     RetentionEnrollment, bound_reservation, prepare_retention, seal_retention,
 )
@@ -136,6 +139,44 @@ class RetentionCASReferenceTests(unittest.TestCase):
                 self.store.compare_and_swap(self.prepared, self.prepared, aborted)
         self.execute_ddl("DROP TRIGGER undo_update")
         self.assertEqual(self.reopen().read(self.enrollment), self.prepared.canonical())
+
+    def test_corrupt_state_rejected_by_read_replay_and_cas(self):
+        self.store.reserve_reference(self.enrollment)
+        valid = _stored_state(self.prepared)
+        foreign = bound_reservation(replace(self.enrollment, attempt="9" * 64))
+        envelope = json.loads(valid)
+        for corrupt in (
+            b"not json", b"[]", b" " + valid,
+            self.bound.canonical(),
+            _stored_state(foreign),
+            json.dumps([*envelope[:2], "9" * 64, *envelope[3:]],
+                       separators=(",", ":")).encode("ascii"),
+            json.dumps([envelope[0], "BOUND", None, "COMMITTED", envelope[4]],
+                       separators=(",", ":")).encode("ascii"),
+            "not a blob",
+        ):
+            with self.subTest(corrupt=corrupt):
+                with sqlite3.connect(self.path) as db:
+                    db.execute("UPDATE retained SET state=?", (corrupt,))
+                reopened = self.reopen()
+                for action in (
+                    lambda: reopened.read(self.enrollment),
+                    lambda: reopened.reserve_reference(self.enrollment),
+                    lambda: reopened.compare_and_swap(self.bound, self.bound, self.prepared),
+                ):
+                    with self.assertRaisesRegex(ValueError, "RETENTION_STORED_STATE"):
+                        action()
+                with sqlite3.connect(self.path) as db:
+                    self.assertEqual(db.execute("SELECT state FROM retained").fetchone()[0], corrupt)
+
+    def test_consistent_local_rewrite_is_not_authentication(self):
+        # Negative control: a privileged writer can replace valid state with
+        # different valid state; this is not an independent retained floor.
+        self.store.reserve_reference(self.enrollment)
+        self.store.compare_and_swap(self.bound, self.bound, self.prepared)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE retained SET state=?", (_stored_state(self.bound),))
+        self.assertEqual(self.reopen().read(self.enrollment), self.bound.canonical())
 
 
 if __name__ == "__main__":
