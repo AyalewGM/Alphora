@@ -9,6 +9,7 @@ from pathlib import Path
 from alphora._financial_transaction import FinancialTransactionError, _financial_write
 from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reservations import OfflineReservations
+from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_equity_history import equity_epoch_snapshot
 
@@ -167,3 +168,34 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertTrue(read().state.halted)
         self.assertEqual(read().epoch_digest, before.epoch_digest)
         # This exercises checkpoint evidence only; no actual admission veto.
+
+    def test_guard_only_delta_rejects_valid_looking_reservation_shrink(self):
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D("0"), SESSION)
+        self.book.reserve_buy(OID, account,
+                              BuyProposal("SPY", D("100"), D("50"), D("48")),
+                              reconciled=True)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+        before = self.book.snapshot()
+        self.assertEqual(before.reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(OID).qty, 100)
+        self.db.execute("CREATE TRIGGER fault AFTER UPDATE ON reconciliation_guard "
+                        "BEGIN UPDATE buy_intents SET qty=99 WHERE id='" + OID + "'; END")
+        with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                with self.assertRaisesRegex(ValueError,
+                                            "RECONCILIATION_GUARD_WRITE_MISMATCH"):
+                    self.guard(tx)
+        reader = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertEqual(reader.snapshot(), before)
+            self.assertEqual(reader._guard_state(), ("CLEAR", None))
+        finally:
+            reader.close()
+        self.assertEqual(self.ledger.get(OID).qty, 100)
+        self.db.execute("DROP TRIGGER fault")
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.guard(tx)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book._guard_state(), ("CHECKING", TOKEN))

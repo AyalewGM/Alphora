@@ -206,6 +206,10 @@ class OfflineReservations:
         """Read-only exact book state; does not mutate or clear quarantine."""
         self._snapshot()
         self._guard_state()
+        return self._raw_transaction_rows()
+
+    def _raw_transaction_rows(self):
+        """Capture raw evidence even if accounting reconstruction fails."""
         return (
             tuple(self._db.execute("SELECT * FROM book_meta ORDER BY key")),
             tuple(self._db.execute("SELECT * FROM buy_intents ORDER BY id")),
@@ -216,19 +220,17 @@ class OfflineReservations:
         )
 
     def _persist_guard(self, state, token):
-        """Require the actual local write postcondition before acknowledging it."""
-        # A guard transition must never clear or rewrite the independent
-        # terminal loss flag. Preserve even corrupt/missing halt evidence
-        # when latching FATAL after a failed snapshot validation.
-        halt_before = self._db.execute(
-            "SELECT value FROM book_meta WHERE key='halted'").fetchall()
+        """Verify the exact guard-only delta, including corrupt raw evidence."""
+        # A FATAL transition can follow a failed snapshot reconstruction.
+        # Do not require a valid book to preserve its existing raw evidence.
+        self._guard_state()
+        before = self._raw_transaction_rows()
+        expected = before[:4] + (((1, state, token),),) + before[5:]
         updated = self._db.execute(
             "UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
             (state, token))
-        halt_after = self._db.execute(
-            "SELECT value FROM book_meta WHERE key='halted'").fetchall()
         if (updated.rowcount != 1 or self._guard_state() != (state, token)
-                or halt_after != halt_before):
+                or self._raw_transaction_rows() != expected):
             raise ValueError("RECONCILIATION_GUARD_WRITE_MISMATCH")
 
     def reconciliation_guarded(self):

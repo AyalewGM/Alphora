@@ -70,6 +70,14 @@ def reconcile(book: OfflineReservations, ledger: OrderLedger,
     diffs = []
     book_snap = book.snapshot()
     venue_snap = adapter.account_snapshot()
+    # Cash/positions alone do not reconcile the daily-loss baseline. A
+    # venue with a different opening anchor can report a different daily
+    # loss for identical current holdings. No tolerance or rollover here.
+    opening = venue_snap.session_open_equity
+    if (type(opening) is not D or not opening.is_finite()
+            or opening != book_snap.session_open_equity):
+        diffs.append(Diff(FATAL, "SESSION_OPEN_EQUITY_MISMATCH",
+                          "venue opening equity differs from durable book"))
     venue_positions = {p.symbol: p for p in adapter.positions()}
     ledger_orders = {o.client_order_id: o for o in ledger.orders()}
     ledger_open = {o.client_order_id: o for o in ledger.open_orders()}
