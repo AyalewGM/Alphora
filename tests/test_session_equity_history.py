@@ -4,7 +4,7 @@ import unittest
 from decimal import Decimal as D
 
 from alphora.session_equity import SessionEquityCheckpoint
-from alphora.session_equity_history import equity_history_digest
+from alphora.session_equity_history import equity_epoch_snapshot, equity_history_digest
 
 
 class EquityHistoryTests(unittest.TestCase):
@@ -86,3 +86,57 @@ class EquityHistoryTests(unittest.TestCase):
         self.db.execute("ROLLBACK")
         self.assertEqual(before, self.digest())
         self.assertFalse(self.store.snapshot().halted)
+
+    def epoch(self, db=None, **overrides):
+        context = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+        context.update(overrides)
+        return equity_epoch_snapshot(self.db if db is None else db, **context)
+
+    def test_epoch_changes_only_at_opening_not_marks_or_halt(self):
+        initial = self.epoch()
+        self.assertEqual(initial.opening_revision, 0)
+        self.mark("105000", "d")
+        closing = self.epoch()
+        self.assertEqual(initial.epoch_digest, closing.epoch_digest)
+        self.assertNotEqual(initial.history_digest, closing.history_digest)
+        args = dict(previous_session="2026-11-02", next_session="2026-11-03",
+                    opening_equity=D("105000"), opening_receipt="e"*64,
+                    expected_revision=1, reconciled=True, zero_pending=True,
+                    verified_calendar=True)
+        self.store.rollover(**args)
+        opened = self.epoch()
+        self.assertNotEqual(closing.epoch_digest, opened.epoch_digest)
+        self.assertEqual(opened.opening_revision, 2)
+        self.assertEqual(opened.state.opening_equity, D("105000"))
+        self.assertEqual(opened.history_digest, self.digest())
+        self.assertFalse(self.mark("102900.01", "1").halted)
+        self.assertTrue(self.mark("102900.00", "2").halted)
+        self.assertTrue(self.mark("105000", "3").halted)
+        self.store.rollover(**args)  # historical retry cannot clear halt
+        later = self.epoch()
+        self.assertEqual(opened.epoch_digest, later.epoch_digest)
+        self.assertEqual(later.opening_revision, 2)
+        self.assertTrue(later.state.halted)
+        self.assertGreater(later.state.revision, later.opening_revision)
+        self.assertNotEqual(opened.history_digest, later.history_digest)
+        copy = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(copy.close)
+        self.db.backup(copy)
+        self.assertEqual(later, self.epoch(copy))
+        self.assertNotEqual(later.epoch_digest, self.epoch(generation=2).epoch_digest)
+
+    def test_epoch_tentative_rollover_and_schema_refusal(self):
+        self.mark("105000", "d")
+        before = self.epoch()
+        self.db.execute("BEGIN IMMEDIATE")
+        self.store.rollover(previous_session="2026-11-02", next_session="2026-11-03",
+                            opening_equity=D("105000"), opening_receipt="e"*64,
+                            expected_revision=1, reconciled=True, zero_pending=True,
+                            verified_calendar=True)
+        self.assertNotEqual(before.epoch_digest, self.epoch().epoch_digest)
+        self.assertTrue(self.db.in_transaction)
+        self.db.execute("ROLLBACK")
+        self.assertEqual(before, self.epoch())
+        self.db.execute("CREATE TEMP TABLE session_equity_rollovers(revision INTEGER)")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA"):
+            self.epoch()
