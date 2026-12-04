@@ -89,6 +89,69 @@ class OrderLedgerTests(unittest.TestCase):
         finally:
             reader.close()
 
+    def test_locked_creation_refusal_and_reads_require_transaction(self):
+        args = dict(symbol="SPY", side="BUY", qty=100, limit_price=D("50"),
+                    stop_price=D("48"), now=at())
+        operations = (
+            lambda: self.ledger._create_locked(self.oid, **args),
+            lambda: self.ledger._select_one_locked(self.oid),
+            lambda: self.ledger._mark_dispatch_refused_locked(
+                self.oid, "INSUFFICIENT_CASH", now=at(2)),
+            lambda: self.ledger._dispatch_refusal_receipt_locked(self.oid),
+        )
+        for operation in operations:
+            with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+                operation()
+        self.assertEqual(self.ledger.orders(), ())
+
+    def test_locked_creation_and_refusal_commit_or_rollback_as_unit(self):
+        args = dict(symbol="SPY", side="BUY", qty=100, limit_price=D("50"),
+                    stop_price=D("48"), now=at())
+        reader = OrderLedger(self.path, session_id="2026-11-02")
+
+        def stage():
+            self.assertIsNone(self.ledger._select_one_locked(self.oid))
+            with self.assertRaisesRegex(ValueError, "REAL_TRADING_DISABLED"):
+                self.ledger._create_locked(self.oid, **args, mode="live")
+            created = self.ledger._create_locked(self.oid, **args)
+            self.assertEqual(self.ledger._create_locked(self.oid, **args), created)
+            with self.assertRaisesRegex(ValueError, "CONFLICTING_ORDER_ID"):
+                self.ledger._create_locked(self.oid, **{**args, "qty": 99})
+            self.ledger._mark_sent_locked(
+                self.oid, now=at(1), require_dispatch_slot=True)
+            with self.assertRaisesRegex(ValueError, "INVALID_DISPATCH_REFUSAL"):
+                self.ledger._mark_dispatch_refused_locked(
+                    self.oid, "INSUFFICIENT_SHARES", now=at(2))
+            refused = self.ledger._mark_dispatch_refused_locked(
+                self.oid, "INSUFFICIENT_CASH", now=at(2))
+            self.assertEqual(self.ledger._select_one_locked(self.oid), refused)
+            self.assertEqual(
+                self.ledger._dispatch_refusal_receipt_locked(self.oid), refused)
+            self.assertTrue(self.ledger._db.in_transaction)
+            self.assertIsNone(reader.get(self.oid))
+            self.assertEqual(reader.orders(), ())
+            return refused
+
+        try:
+            with self.assertRaisesRegex(RuntimeError, "injected owner failure"):
+                with self.ledger._write():
+                    stage()
+                    raise RuntimeError("injected owner failure")
+            self.reopen()
+            self.assertIsNone(self.ledger.get(self.oid))
+            self.assertEqual(self.ledger._db.execute(
+                "SELECT COUNT(*) FROM order_events").fetchone(), (0,))
+            with self.ledger._write():
+                refused = stage()
+            self.reopen()
+            self.assertEqual(self.ledger.get(self.oid), refused)
+            self.assertEqual(reader.dispatch_refusal_receipt(self.oid), refused)
+            self.assertEqual(self.ledger._db.execute(
+                "SELECT COUNT(*) FROM order_events").fetchone(), (3,))
+            self.assertEqual(self.ledger.fills(self.oid), ())
+        finally:
+            reader.close()
+
     def test_distinct_dispatch_refusal_receipt_survives_reopen(self):
         self.create()
         self.ledger.mark_sent(self.oid, now=at(1))
