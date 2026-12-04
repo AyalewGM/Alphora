@@ -206,7 +206,7 @@ class OrderLedger:
             self._db.execute("PRAGMA foreign_keys=ON")
             _configure_wal(self._db)
             self._db.execute("PRAGMA synchronous=FULL")
-            with self._write():
+            with self._write(schema_initialization=True):
                 self._db.execute(
                     "CREATE TABLE IF NOT EXISTS ledger_meta "
                     "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -253,9 +253,18 @@ class OrderLedger:
             raise
 
     @contextmanager
-    def _write(self):
+    def _write(self, *, schema_initialization=False):
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            # Check under the same write lock as the mutation. A handle
+            # opened before component enrollment must also fail closed.
+            # Schema initialization remains a fixture/bootstrap exception;
+            # read helpers and owner-managed private primitives are separate.
+            if not schema_initialization and self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master "
+                    "WHERE lower(name) IN ('book_meta', 'enrollment') LIMIT 1"
+                    ).fetchone() is not None:
+                raise LedgerIntegrityError("COMBINED_LEDGER_OWNER_REQUIRED")
             yield
             self._db.execute("COMMIT")
         except BaseException:

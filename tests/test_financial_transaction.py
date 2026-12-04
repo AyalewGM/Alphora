@@ -60,6 +60,35 @@ class SharedFinancialWriteTests(unittest.TestCase):
         finally:
             reader.close()
 
+    def test_combined_ledger_rejects_standalone_writes_under_lock(self):
+        # Both the original handle and a separately reopened handle must
+        # reject public financial writes on the combined store. The private
+        # owner path remains available for the synthetic integration fixture.
+        other = OrderLedger(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        before = self.ledger._transaction_rows()
+        for writer in (self.ledger, other):
+            with self.assertRaisesRegex(
+                    LedgerIntegrityError, "COMBINED_LEDGER_OWNER_REQUIRED"):
+                writer.create(OID, symbol="SPY", side="BUY", qty=100,
+                              limit_price=D("50"), stop_price=D("48"), now=NOW)
+            self.assertFalse(writer._db.in_transaction)
+            self.assertEqual(writer._transaction_rows(), before)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+        created = self.ledger._transaction_rows()
+        for writer in (self.ledger, other):
+            with self.assertRaisesRegex(
+                    LedgerIntegrityError, "COMBINED_LEDGER_OWNER_REQUIRED"):
+                writer.mark_sent(OID, now=NOW, require_dispatch_slot=True)
+            self.assertFalse(writer._db.in_transaction)
+            self.assertEqual(writer._transaction_rows(), created)
+            self.assertEqual(writer.get(OID).status, "CREATED")
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("ledger", self.ledger._mark_sent_locked, OID,
+                     now=NOW, require_dispatch_slot=True)
+        self.assertEqual(other.get(OID).status, "SENT")
+
     def test_caught_component_error_poison_and_retry(self):
         self.db.execute("CREATE TRIGGER fault BEFORE INSERT ON order_events "
                         "BEGIN SELECT RAISE(IGNORE); END")
