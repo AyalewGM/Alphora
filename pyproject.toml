@@ -7,7 +7,14 @@ name = "alphora"
 version = "0.1.0"
 description = "Local-first paper-only quantitative research"
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1"]
+# CI #71: known passing FastAPI/telemetry pair. OpenTelemetry 1.46.0
+# caused get_logger positional-argument errors in API safety tests.
+# Revisit together after clean-install compatibility and independent review.
+dependencies = [
+    "fastapi==0.165.1",
+    "opentelemetry-api==1.45.3",
+    "uvicorn>=0.30,<1",
+]
 
 [project.optional-dependencies]
 test = ["httpx>=0.27,<1"]
