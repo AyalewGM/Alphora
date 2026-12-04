@@ -321,3 +321,79 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
                          D("5000"))
         self.assertEqual(other.checkpoint_digest_fixture(), before)
+
+    def test_genesis_reservation_ledger_venue_atomic_admission_fixture(self):
+        replay = self.bind_replay_fixture()
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), SESSION)
+        proposal = BuyProposal("SPY", D(100), D("50"), D("48"))
+        before = replay.checkpoint_digest_fixture()
+
+        def reserve(tx):
+            return tx.apply("book", self.book._reserve_genesis_buy_locked,
+                            OID, account, proposal, reconciled=True)
+
+        def admit(tx):
+            self.assertEqual(reserve(tx).reserved_cash, D("5000"))
+            self.create(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, OID,
+                     now=NOW, require_dispatch_slot=True)
+            receipt = self.dispatch_fixture(tx, replay)
+            self.assertTrue(receipt["accepted"])
+            tx.apply("ledger", self.ledger._mark_acked_locked, OID,
+                     receipt["broker_order_id"], now=NOW)
+            return receipt
+
+        with self.assertRaisesRegex(ValueError, "BOOK_TRANSACTION_REQUIRED"):
+            self.book._reserve_genesis_buy_locked(
+                OID, account, proposal, reconciled=True)
+        for ddl in (
+                "BEFORE INSERT ON buy_intents BEGIN SELECT RAISE(IGNORE); END",
+                "AFTER INSERT ON buy_intents BEGIN UPDATE buy_intents SET qty=99; END",
+                "BEFORE UPDATE ON orders WHEN NEW.status='ACKED' "
+                "BEGIN SELECT RAISE(IGNORE); END"):
+            # ACKED uses a later independent component write: its failure
+            # must roll back the reservation and provisional venue receipt.
+            self.db.execute("CREATE TRIGGER fault " + ddl)
+            with self.assertRaises((ValueError, LedgerIntegrityError,
+                                    FinancialTransactionError)):
+                with _financial_write(self.db, self.snapshots) as tx:
+                    admit(tx)
+            self.assert_reopened_empty()
+            self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+            self.assertEqual(replay.checkpoint_digest_fixture(), before)
+            self.db.execute("DROP TRIGGER fault")
+        with self.assertRaisesRegex(RuntimeError, "abort after ACK"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                admit(tx)
+                raise RuntimeError("abort after ACK")
+        self.assert_reopened_empty()
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(replay.checkpoint_digest_fixture(), before)
+
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.guard(tx)
+        with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                admit(tx)
+        self.assertEqual(self.book._guard_state(), ("CHECKING", TOKEN))
+        self.assertEqual(replay.checkpoint_digest_fixture(), before)
+        self.assertFalse(self.book.finish_reconciliation(TOKEN, fatal=False))
+
+        with _financial_write(self.db, self.snapshots) as tx:
+            receipt = admit(tx)
+        after = replay.checkpoint_digest_fixture()
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.assertEqual(reserve(tx).reserved_cash, D("5000"))
+            self.assertEqual(self.dispatch_fixture(tx, replay), receipt)
+        self.assertEqual(replay.checkpoint_digest_fixture(), after)
+        reader = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            self.assertEqual(reader.snapshot().reserved_cash, D("5000"))
+        finally:
+            reader.close()
+        self.assertEqual(self.ledger.get(OID).status, "ACKED")
+        self.assertEqual(self.ledger.get(OID).broker_order_id,
+                         receipt["broker_order_id"])
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
