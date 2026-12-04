@@ -137,11 +137,15 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now):
 
 @dataclass(frozen=True)
 class _HistoricalGenesisAck:
-    """Diagnostic evidence of a prior ACK, never an admission receipt."""
+    """Historical snapshot evidence, never an admission or settlement grant.
+
+    A competing writer may commit a guard or halt while this WAL reader
+    still observes the earlier snapshot. Expose no positive permission flag.
+    """
     order_id: str
     broker_order_id: str
-    guard: str
-    admission_blocked: bool
+    guard_at_inspection: str
+    book_halted_at_inspection: bool
 
 
 def _inspect_genesis_ack_fixture(db, book, ledger, replay, intent):
@@ -158,9 +162,9 @@ def _inspect_genesis_ack_fixture(db, book, ledger, replay, intent):
         receipt = _verify_genesis_buy(db, book, ledger, replay, intent,
                                       historical=True)
         guard, _ = book._guard_state()
-        blocked = book._snapshot().halted or guard != "CLEAR"
+        halted = book._snapshot().halted
         return _HistoricalGenesisAck(intent.order_id, receipt["broker_order_id"],
-                                     guard, blocked)
+                                     guard, halted)
     finally:
         # Diagnostic reads have no commit path, even if validation fails.
         if db.in_transaction:

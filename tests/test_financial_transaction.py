@@ -4,6 +4,7 @@ from dataclasses import replace
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 from decimal import Decimal as D
 from pathlib import Path
@@ -486,8 +487,8 @@ class SharedFinancialWriteTests(unittest.TestCase):
         receipt = admit()
         result = inspect()
         self.assertEqual(result.broker_order_id, receipt["broker_order_id"])
-        self.assertFalse(result.admission_blocked)
-        self.assertEqual(result.guard, "CLEAR")
+        self.assertFalse(result.book_halted_at_inspection)
+        self.assertEqual(result.guard_at_inspection, "CLEAR")
         for guard in ("CHECKING", "FATAL"):
             with self.subTest(guard=guard):
                 with _financial_write(self.db, self.snapshots) as tx:
@@ -497,8 +498,8 @@ class SharedFinancialWriteTests(unittest.TestCase):
                 result = inspect()
                 self.assertEqual(result.order_id, OID)
                 self.assertEqual(result.broker_order_id, receipt["broker_order_id"])
-                self.assertEqual(result.guard, guard)
-                self.assertTrue(result.admission_blocked)
+                self.assertEqual(result.guard_at_inspection, guard)
+                self.assertTrue(result.book_halted_at_inspection)
                 with self.assertRaises(FinancialTransactionError):
                     admit()
                 with self.assertRaises(FinancialTransactionError):
@@ -511,8 +512,46 @@ class SharedFinancialWriteTests(unittest.TestCase):
                     self.assertFalse(self.book.finish_reconciliation(TOKEN, fatal=False))
                     self.book.halt()
                     before = evidence()
-                    self.assertTrue(inspect().admission_blocked)
-                    self.assertEqual(inspect().guard, "CLEAR")
+                    self.assertTrue(inspect().book_halted_at_inspection)
+                    self.assertEqual(inspect().guard_at_inspection, "CLEAR")
                     with self.assertRaises(FinancialTransactionError):
                         admit()
                     self.assertEqual(evidence(), before)
+
+    def test_historical_ack_snapshot_cannot_authorize_retry_after_guard_commit(self):
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+
+        def admit():
+            return _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                               replay, intent, now=NOW)
+
+        receipt = admit()
+        prior = (self.ledger.get(OID), replay.checkpoint_digest_fixture())
+        writer = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(writer.close)
+
+        def verify_then_quarantine(*args, **kwargs):
+            result = _verify_genesis_buy(*args, **kwargs)
+            # Verification has established the reader's WAL snapshot. Commit
+            # FATAL on an independent connection before inspection returns.
+            self.assertTrue(writer.finish_reconciliation(None, fatal=True))
+            return result
+
+        with patch("alphora._genesis_admission._verify_genesis_buy",
+                   side_effect=verify_then_quarantine):
+            evidence = _inspect_genesis_ack_fixture(
+                self.db, self.book, self.ledger, replay, intent)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(evidence.broker_order_id, receipt["broker_order_id"])
+        self.assertEqual(evidence.guard_at_inspection, "CLEAR")
+        self.assertFalse(evidence.book_halted_at_inspection)
+        self.assertFalse(hasattr(evidence, "admission_blocked"))
+        self.assertEqual(self.book._guard_state(), ("FATAL", None))
+        before = self.book._raw_transaction_rows()
+        with self.assertRaises(FinancialTransactionError):
+            admit()
+        self.assertEqual(self.book._raw_transaction_rows(), before)
+        self.assertEqual((self.ledger.get(OID), replay.checkpoint_digest_fixture()),
+                         prior)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
