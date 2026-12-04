@@ -236,6 +236,20 @@ class SessionRiskBindingTests(unittest.TestCase):
         self.assertTrue(validate_buy(account, altered, expected_session_id=session_id).permitted)
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_VECTOR_MISMATCH"):
             check({"A": D(40), "B": D(60)}, altered)
+        # Force a mutation of the original input after digest verification
+        # but before exposure reconstruction. The same aggregate equity
+        # cannot legitimize understated instrument exposure in this window.
+        from unittest.mock import patch
+        from alphora.session_risk_binding import _require_fresh_mark_vector
+        mutable_marks = marks.copy()
+        def mutate_after_digest(**kwargs):
+            _require_fresh_mark_vector(**kwargs)
+            mutable_marks.update({"A": D(40), "B": D(60)})
+        with patch("alphora.session_risk_binding._require_fresh_mark_vector",
+                   side_effect=mutate_after_digest):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROPOSAL_EXPOSURE_MISMATCH"):
+                check(mutable_marks, altered)
+        self.assertEqual(mutable_marks, {"A": D(40), "B": D(60)})
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_VECTOR_MISMATCH"):
             check(marks, genuine, when="2026-11-02T15:00:01Z")
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_VECTOR_MISMATCH"):

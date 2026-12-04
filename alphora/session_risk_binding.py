@@ -136,9 +136,15 @@ def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
     if (type(proposal) is not BuyProposal or type(proposal.symbol) is not str
             or not _SYMBOL.fullmatch(proposal.symbol) or type(marks) is not dict):
         raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
+    # Use one private snapshot for both the content commitment and all
+    # subsequent calculations. A mutable caller dictionary must not permit
+    # a different vector to be used after its digest has been checked.
+    # The owner still must bind this observation to its immutable admission
+    # intent; this is not protection against a later venue-side substitution.
+    mark_snapshot = marks.copy()
     if canonical_mark_vector_receipt(
             session_id=current.state.session_id, observed_at=observed_at,
-            source_receipt=source_receipt, marks=marks) != current.state.last_mark_receipt:
+            source_receipt=source_receipt, marks=mark_snapshot) != current.state.last_mark_receipt:
         raise ValueError("SESSION_RISK_MARK_VECTOR_MISMATCH")
     _require_fresh_mark_vector(session_id=current.state.session_id,
                                observed_at=observed_at, evaluated_at=evaluated_at)
@@ -166,9 +172,9 @@ def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
                 pending_ids.add(ident)
                 required.add(symbol)
                 reserved += _amount(value, positive=True)
-            if not required.issubset(marks):
+            if not required.issubset(mark_snapshot):
                 raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
-            checked = {symbol: _amount(marks[symbol], positive=True)
+            checked = {symbol: _amount(mark_snapshot[symbol], positive=True)
                        for symbol in required}
             for symbol, qty, _basis in book.positions:
                 equity += Decimal(qty) * checked[symbol]
