@@ -1,6 +1,6 @@
 """Actual checkpoint and risk guard with synthetic non-genesis book views."""
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D, localcontext
 import hashlib
 import sqlite3
@@ -154,7 +154,9 @@ class SessionRiskBindingTests(unittest.TestCase):
             return revalidate_marked_buy_inputs(
                 db, current, **self.identity, book=b, account=a, proposal=p,
                 marks={"SPY": D(51)} if marks is None else marks,
-                observed_at=observed_at, source_receipt=source_receipt,
+                observed_at=observed_at,
+                evaluated_at=datetime.fromisoformat("2026-11-02T15:00:00+00:00"),
+                source_receipt=source_receipt,
                 effective_policy=state.policy.risk_policy(),
                 expected_policy_receipt=state.policy_receipt,
                 expected_mark_receipt=state.last_mark_receipt)
@@ -212,14 +214,24 @@ class SessionRiskBindingTests(unittest.TestCase):
         account = PaperAccount(D(100000), D(100000), D(90000), D(0), session_id)
         genuine = BuyProposal("A", D(110), D(50), D(49), D(5000), D(0))
         altered = replace(genuine, existing_instrument_value=D(4000))
-        def check(vector, proposal, when=observed_at, origin=source):
+        evaluated = datetime.fromisoformat("2026-11-02T15:00:00+00:00")
+        def check(vector, proposal, when=observed_at, origin=source, as_of=evaluated):
             return revalidate_marked_buy_inputs(
                 db, view, **self.identity, book=book, account=account,
                 marks=vector, proposal=proposal, observed_at=when,
-                source_receipt=origin, effective_policy=state.policy.risk_policy(),
+                evaluated_at=as_of, source_receipt=origin, effective_policy=state.policy.risk_policy(),
                 expected_policy_receipt=state.policy_receipt,
                 expected_mark_receipt=committed)
         self.assertEqual(check(marks, genuine), view)
+        self.assertEqual(check(marks, genuine, as_of=evaluated + timedelta(seconds=5)), view)
+        for as_of in (evaluated + timedelta(seconds=5, microseconds=1),
+                      evaluated - timedelta(microseconds=1)):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_NOT_FRESH"):
+                check(marks, genuine, as_of=as_of)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_SESSION_MISMATCH"):
+            check(marks, genuine, as_of=evaluated + timedelta(days=1))
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_TIME_REQUIRED"):
+            check(marks, genuine, as_of=evaluated.replace(tzinfo=None))
         self.assertFalse(validate_buy(account, genuine, expected_session_id=session_id).permitted)
         self.assertTrue(validate_buy(account, altered, expected_session_id=session_id).permitted)
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_VECTOR_MISMATCH"):
@@ -230,6 +242,30 @@ class SessionRiskBindingTests(unittest.TestCase):
             check(marks, genuine, origin=receipt("other"))
         self.assertEqual(equity_epoch_snapshot(db, **self.identity), view)
         db.rollback()
+
+    def test_mark_freshness_requires_same_exchange_date_and_aware_clock(self):
+        from alphora.session_risk_binding import _require_fresh_mark_vector
+
+        # Midnight in New York, not UTC: even a one-second-old prior-session
+        # observation cannot become evidence for a new exchange date.
+        observed = "2026-11-03T04:59:59Z"
+        instant = datetime(2026, 11, 3, 5, 0, tzinfo=timezone.utc)
+        for session in ("2026-11-02", "2026-11-03"):
+            with self.subTest(session=session):
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_SESSION_MISMATCH"):
+                    _require_fresh_mark_vector(session_id=session, observed_at=observed,
+                                               evaluated_at=instant)
+        for as_of in (None, "2026-11-03T05:00:00Z", instant.replace(tzinfo=None)):
+            with self.subTest(as_of=as_of):
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_TIME_REQUIRED"):
+                    _require_fresh_mark_vector(session_id="2026-11-03",
+                                               observed_at="2026-11-03T05:00:00Z",
+                                               evaluated_at=as_of)
+        # A timezone-aware clock in another timezone is equivalent.
+        _require_fresh_mark_vector(session_id="2026-11-03",
+                                   observed_at="2026-11-03T05:00:00Z",
+                                   evaluated_at=instant.astimezone(
+                                       timezone(timedelta(hours=-5))))
 
     def test_committed_loss_observation_survives_rejected_speculative_admission(self):
         """Checkpoint transaction contract, not a production OMS admission test."""

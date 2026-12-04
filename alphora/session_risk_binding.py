@@ -3,7 +3,7 @@
 Book and marked account views must be captured by the same checked financial
 owner, with independently authenticated fresh marks and effective policy.
 """
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from decimal import Decimal, DecimalException, Inexact, localcontext
@@ -94,13 +94,38 @@ def canonical_mark_vector_receipt(*, session_id, observed_at, source_receipt, ma
     return hashlib.sha256(wire.encode("ascii")).hexdigest()
 
 
+def _require_fresh_mark_vector(*, session_id, observed_at, evaluated_at):
+    """Compare against an owner-supplied clock, never authenticate that clock."""
+    from .offline_portfolio_mark import MAX_MARK_AGE_SECONDS, _session_id_ok
+
+    try:
+        if (type(evaluated_at) is not datetime or evaluated_at.tzinfo is None
+                or evaluated_at.utcoffset() is None):
+            raise ValueError("missing aware evaluation time")
+        checked = evaluated_at.astimezone(timezone.utc)
+        observed = datetime.strptime(observed_at, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc)
+        if observed.strftime("%Y-%m-%dT%H:%M:%SZ") != observed_at:
+            raise ValueError("noncanonical observation time")
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("SESSION_RISK_MARK_TIME_REQUIRED") from exc
+    if not (_session_id_ok(session_id, observed)
+            and _session_id_ok(session_id, checked)):
+        raise ValueError("SESSION_RISK_MARK_SESSION_MISMATCH")
+    if not timedelta(0) <= checked - observed <= timedelta(seconds=MAX_MARK_AGE_SECONDS):
+        raise ValueError("SESSION_RISK_MARK_NOT_FRESH")
+
+
 def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
-                                 proposal, observed_at, source_receipt, **binding):
+                                 proposal, observed_at, evaluated_at, source_receipt,
+                                 **binding):
     """Reconstruct held/pending exposure from a checked book and mark set.
 
     Internal comparison only. The owner must authenticate the mark set and
-    receipt together, establish freshness and guard state, and check fee
-    funding, available cash, and actual admission under serialized ownership.
+    receipt together, supply a trusted current evaluation time, establish guard
+    state, and check fee funding, available cash, and actual admission under
+    serialized ownership. The owner must recheck freshness at admission, not
+    reuse this comparison as a historical authorization.
     Never treat this return value as order permission.
     """
     from .risk import BuyProposal, _SYMBOL
@@ -115,6 +140,8 @@ def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
             session_id=current.state.session_id, observed_at=observed_at,
             source_receipt=source_receipt, marks=marks) != current.state.last_mark_receipt:
         raise ValueError("SESSION_RISK_MARK_VECTOR_MISMATCH")
+    _require_fresh_mark_vector(session_id=current.state.session_id,
+                               observed_at=observed_at, evaluated_at=evaluated_at)
     try:
         with localcontext() as ctx:
             ctx.prec = 50
