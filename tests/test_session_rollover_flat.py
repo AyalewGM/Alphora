@@ -714,3 +714,52 @@ os._exit(73)
                             recheck()
                     self.assertEqual(store.snapshot(), state)
                     self.assertEqual(book.snapshot(), close.book)
+
+    def test_two_store_recheck_rejects_unbound_terminal_buy_intents(self):
+        # Cancellation releases all cash, so snapshots and fill sets alone
+        # cannot distinguish a matching terminal lifecycle from an orphan.
+        for case in ("matching", "orphan", "quantity", "limit", "stop", "side"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                with closing_db(OfflineReservations(Path(folder) / "book.db",
+                                                    session_id=PRIOR)) as book, closing_db(
+                        OrderLedger(Path(folder) / "ledger.db", session_id=PRIOR)) as ledger:
+                    store = SessionEquityCheckpoint(book._db)
+                    initial = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                    state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                          expected_revision=initial.revision,
+                                          reconciled=True, marks_verified=True)
+                    close, opening = self.views(state)
+                    candidate = self.check(state=state, closing=close, opening=opening)
+                    ident = "a" * 64
+                    book.reserve_buy(ident, PaperAccount(
+                        D("100000"), D("100000"), D("100000"), D(0), PRIOR),
+                        BuyProposal("SPY", D(1), D("100"), D("99")), reconciled=True)
+                    book.cancel_remaining(ident)
+                    if case != "orphan":
+                        now = at(27, 10)
+                        ledger.create(ident, symbol="SPY",
+                                      side="SELL" if case == "side" else "BUY",
+                                      qty=2 if case == "quantity" else 1,
+                                      limit_price=D("101") if case == "limit" else D("100"),
+                                      stop_price=None if case == "side" else (
+                                          D("98") if case == "stop" else D("99")),
+                                      now=now)
+                        ledger.mark_rejected(ident, "synthetic rejection", now=now)
+                    self.assertEqual(book.snapshot(), close.book)
+                    self.assertEqual(ledger.open_orders(), ())
+
+                    def recheck():
+                        return recheck_flat_opening_on_book(
+                            book, close, opening, expected_candidate=candidate,
+                            calendar=self.calendar, expected_calendar_sha256=self.calendar.sha256,
+                            expected_venue_mic="XNYS", next_session=NEXT,
+                            expected_final_mark_receipt=B, expected_opening_receipt=E,
+                            expected_policy_receipt=state.policy_receipt, ledger=ledger)
+
+                    if case == "matching":
+                        self.assertEqual(recheck(), candidate)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_BUY_INTENT_MISMATCH"):
+                            recheck()
+                    self.assertEqual(store.snapshot(), state)
+                    self.assertEqual(book.snapshot(), close.book)

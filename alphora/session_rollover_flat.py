@@ -220,6 +220,22 @@ def _verify_flat_ledger_locked(book, ledger, session_id, previous_close):
         occurred = datetime.fromisoformat(json.loads(canonical)["occurred_at"])
         if _utc(occurred) > cutoff:
             raise ValueError("FLAT_ROLLOVER_POST_CLOSE_ACTIVITY")
+    # Flat balances and identical fill receipts do not bind the original
+    # BUY reservation to the ledger's order terms. Even a cancelled,
+    # zero-fill reservation needs an identified terminal ledger order;
+    # an orphan cannot prove its lifecycle at the boundary. Ledger-only
+    # zero-fill rejections can legitimately precede any reservation.
+    for ident, symbol, qty, limit, stop, filled, status in book._db.execute(
+        "SELECT id,symbol,qty,limit_price,stop_price,filled,status "
+        "FROM buy_intents"
+    ):
+        order = orders.get(ident)
+        if (order is None or order.side != "BUY" or order.symbol != symbol
+                or order.qty != qty or order.limit_price != D(limit)
+                or order.stop_price != D(stop) or order.filled != filled
+                or (status == "FILLED") != (order.status == "FILLED")
+                or status not in ("FILLED", "CANCELLED")):
+            raise ValueError("FLAT_ROLLOVER_BUY_INTENT_MISMATCH")
     expected = {}
     for row in ledger._db.execute(
         "SELECT fill_id,client_order_id,qty,price,fee,occurred_at FROM order_fills"
