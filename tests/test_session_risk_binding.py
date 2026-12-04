@@ -230,3 +230,76 @@ class SessionRiskBindingTests(unittest.TestCase):
             check(marks, genuine, origin=receipt("other"))
         self.assertEqual(equity_epoch_snapshot(db, **self.identity), view)
         db.rollback()
+
+    def test_committed_loss_observation_survives_rejected_speculative_admission(self):
+        """Checkpoint transaction contract, not a production OMS admission test."""
+        from alphora.session_risk_binding import canonical_mark_vector_receipt
+
+        for closes, above, breach in [
+            (["105000"], "102900.01", "102900.00"),
+            (["98500", "97000", "95600", "95000"], "93100.01", "93100.00"),
+        ]:
+            with self.subTest(opening=closes[-1]):
+                db, store = self.setup_checkpoint(closes)
+                before = self.mark(store, above, "pre-breach")
+                db.execute("CREATE TABLE speculative_admission (id TEXT PRIMARY KEY)")
+                db.commit()
+                path = db.execute("PRAGMA database_list").fetchone()[2]
+                source = receipt("verified-loss-fixture")
+                mark_receipt = canonical_mark_vector_receipt(
+                    session_id=before.session_id,
+                    observed_at=before.session_id + "T15:00:00Z",
+                    source_receipt=source, marks={"SPY": D(50)})
+                args = dict(session_id=before.session_id, equity=D(breach),
+                            receipt=mark_receipt, expected_revision=before.revision,
+                            reconciled=True, marks_verified=True)
+
+                def assert_buy_denied(state):
+                    _book, account = self.views(state)
+                    decision = validate_buy(
+                        account, BuyProposal("SPY", D(1), D(50), D(49)),
+                        expected_session_id=state.session_id,
+                        policy=state.policy.risk_policy())
+                    self.assertFalse(decision.permitted)
+                    self.assertEqual(decision.reason, "DAILY_LOSS_HALT")
+
+                # Negative control: joining a speculative admission transaction
+                # discards a valid loss observation when that transaction rolls
+                # back. This is deliberately NOT the required owner protocol.
+                db.execute("BEGIN IMMEDIATE")
+                tentative = store.observe(**args)
+                self.assertTrue(tentative.halted)
+                assert_buy_denied(tentative)
+                db.rollback()
+                self.assertEqual(store.snapshot(), before)
+                self.assertFalse(store.snapshot().halted)
+
+                # Required ordering: durable observation first, separate
+                # speculative admission transaction second. The future owner
+                # must revalidate the committed revision/guard before admitting.
+                committed = store.observe(**args)
+                self.assertTrue(committed.halted)
+                self.assertFalse(db.in_transaction)
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT INTO speculative_admission VALUES ('trial')")
+                view = equity_epoch_snapshot(db, **self.identity)
+                book, account = self.views(committed)
+                self.assertEqual(self.bind(db, view, book, account), view)
+                assert_buy_denied(committed)
+                db.rollback()
+
+                # Reopen the physical store and retry the exact receipt; no
+                # speculative effects, no duplicate observation, no halt reset.
+                reopened = sqlite3.connect(path, isolation_level=None)
+                try:
+                    recovered = SessionEquityCheckpoint(reopened)
+                    self.assertEqual(recovered.snapshot(), committed)
+                    self.assertEqual(reopened.execute(
+                        "SELECT count(*) FROM speculative_admission").fetchone()[0], 0)
+                    self.assertEqual(recovered.observe(**args), committed)
+                    rebound = self.mark(recovered, closes[-1], "rebound-after-reject")
+                    self.assertTrue(rebound.halted)
+                    assert_buy_denied(rebound)
+                finally:
+                    reopened.close()
+
