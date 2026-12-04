@@ -202,6 +202,19 @@ class OfflineReservations:
             raise ValueError("BOOK_STATE_CORRUPT")
         return state, token
 
+    def _transaction_rows(self):
+        """Read-only exact book state; does not mutate or clear quarantine."""
+        self._snapshot()
+        self._guard_state()
+        return (
+            tuple(self._db.execute("SELECT * FROM book_meta ORDER BY key")),
+            tuple(self._db.execute("SELECT * FROM buy_intents ORDER BY id")),
+            tuple(self._db.execute("SELECT * FROM hypothetical_fills ORDER BY id")),
+            tuple(self._db.execute("SELECT * FROM hypothetical_sells ORDER BY sequence")),
+            tuple(self._db.execute("SELECT * FROM reconciliation_guard ORDER BY id")),
+            self._db.execute("PRAGMA user_version").fetchone(),
+        )
+
     def _persist_guard(self, state, token):
         """Require the actual local write postcondition before acknowledging it."""
         # A guard transition must never clear or rewrite the independent

@@ -414,6 +414,13 @@ class OrderLedger:
                 "record_hash FROM order_events ORDER BY sequence").fetchall(),
         )
 
+    def _transaction_rows(self):
+        """Read-only exact component state for the shared transaction seam."""
+        self._verify()
+        return (tuple(tuple(rows) for rows in self._capture_unchanged_rows("")),
+                self._db.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='order_events'").fetchone())
+
     def _verify_unchanged_rows(self, client_order_id, before, kind, detail, now):
         orders, fills, meta, history = before
         canonical, event_id = _canonical_event(client_order_id, kind, detail, now)
