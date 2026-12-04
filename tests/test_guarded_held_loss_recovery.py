@@ -78,8 +78,10 @@ class GuardedHeldLossRecoveryTests(unittest.TestCase):
                     book.reserve_buy("held", initial,
                                      BuyProposal("SPY", D(100), D(100), D(99)),
                                      reconciled=True)
+                    # Reserve both while flat; preserve the existing containment
+                    # against new BUYs after any position has been filled.
+                    book.reserve_buy("working", initial, proposal, reconciled=True)
                     book.record_hypothetical_fill("held", "fill", 100, D(100))
-                    book.reserve_buy("working", stale, proposal, reconciled=True)
                     original = book.snapshot()
                     self.assertEqual(original.cash, D(90000))
                     self.assertEqual(original.positions, (("SPY", 100, D(10000)),))
