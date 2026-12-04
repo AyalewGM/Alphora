@@ -115,6 +115,10 @@ class PaperOrderManager:
                 raise ValueError("KILL_SWITCH_ENGAGED:HALT_FILE")
             if not reduce_only:
                 self._switch.assert_clear()
+        # A loss-only halt permits protective exits; a financial integrity
+        # quarantine does not. This read is not an atomic dispatch fence.
+        if reduce_only and self._book.reconciliation_guarded():
+            raise ValueError("PAPER_RECONCILIATION_GUARDED")
         if self._book.snapshot().halted and not reduce_only:
             raise ValueError("PAPER_BOOK_HALTED")
 
@@ -690,12 +694,14 @@ class PaperOrderManager:
                     or venue.symbol != view.symbol or venue.side != view.side
                     or venue.qty != view.qty or venue.filled != view.qty
                     or venue.limit_price != view.limit_price):
+                self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("TERMINAL_BUY_ORDER_DIVERGENCE")
             recorded = self._ledger.fills(view.client_order_id)
             asserted = self._adapter.fills(view.broker_order_id)
             by_id = {fill.fill_id: fill for fill in asserted}
             if (len(by_id) != len(asserted) or len(by_id) != len(recorded)
                     or not recorded or sum(f.qty for f in recorded) != view.qty):
+                self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
             for receipt in recorded:
                 fill = by_id.get(receipt.fill_id)
@@ -707,6 +713,7 @@ class PaperOrderManager:
                         or not _aware(fill.occurred_at)
                         or fill.occurred_at.astimezone(timezone.utc)
                            != receipt.occurred_at.astimezone(timezone.utc)):
+                    self._book.finish_reconciliation(None, fatal=True)
                     raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
             # Apply all matched receipts in one book transaction. An
             # interrupted later receipt must not leave a partially replayed

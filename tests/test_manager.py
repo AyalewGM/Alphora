@@ -889,16 +889,21 @@ class ManagerTests(unittest.TestCase):
                           return_value=(replace(receipt, price=D("48.99")),)):
             with self.assertRaisesRegex(RuntimeError, "TERMINAL_BUY_FILL_DIVERGENCE"):
                 self.mgr.sync(now=at(2))
-        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
         self.mgr.sync(now=at(3))
         self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertTrue(self.book.reconciliation_guarded())
 
     def test_terminal_buy_recovery_requires_both_venue_order_indexes(self):
         from unittest.mock import patch
 
+        cached = self.recon()
+        self.assertEqual(cached.status, "CLEAN")
         self.mgr.execute_entry(self.entry(), self.account(),
-                               recon=self.recon(), now=at(), reconciled=True)
+                               recon=cached, now=at(), reconciled=True)
         with patch.object(OfflineReservations, "record_hypothetical_fill",
                           side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
             with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
@@ -909,6 +914,13 @@ class ManagerTests(unittest.TestCase):
         venue_before = self.venue.account_snapshot()
         actual = self.venue.order_by_client(KEY)
         self.assertEqual(actual.status, "FILLED")
+        # Another handle acquired CHECKING before the mismatch. Its older
+        # CLEAN completion must not clear the later FATAL.
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        self.addCleanup(other.close)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
         for inconsistent in (None, replace(actual, limit_price=D("51"))):
             with self.subTest(inconsistent=inconsistent):
                 with patch.object(self.venue, "order_by_client",
@@ -916,10 +928,16 @@ class ManagerTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,
                                                 "TERMINAL_BUY_ORDER_DIVERGENCE"):
                         self.mgr.sync(now=at(2))
-                self.assertEqual(self.book.snapshot(), before)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
                 self.assertEqual(self.ledger.fills(KEY), ledger_before)
                 self.assertEqual(self.venue.account_snapshot(), venue_before)
-        self.reopen()
+                self.reopen()
+                self.assertTrue(self.book.reconciliation_guarded())
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+            other.finish_reconciliation(token, fatal=False)
+        self.assertTrue(other.reconciliation_guarded())
+        # Exact receipts may repair accounting via existing replay but
+        # must not release quarantine or authorize new orders.
         self.mgr.sync(now=at(3))
         settled = self.book.snapshot()
         self.assertEqual(settled.cash, D("95100"))
@@ -928,6 +946,23 @@ class ManagerTests(unittest.TestCase):
         self.mgr.sync(now=at(4))
         self.assertEqual(self.book.snapshot(), settled)
         self.assertEqual(self.ledger.fills(KEY), ledger_before)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertTrue(self.book.snapshot().halted)
+        orders = self.ledger.orders()
+        exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("1"),
+                             "c" * 64, "SPY")
+        with patch.object(self.venue, "dispatch", wraps=self.venue.dispatch) as dispatch:
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                self.mgr.execute_entry(self.entry(key="b" * 64), self.account(),
+                                       recon=cached, now=at(4), reconciled=True)
+            with self.assertRaisesRegex(ValueError, "PAPER_RECONCILIATION_GUARDED"):
+                self.mgr.execute_exit(exit_plan, symbol="SPY", limit_price=D("49"),
+                                      recon=cached, now=at(4))
+            dispatch.assert_not_called()
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertEqual(self.venue.account_snapshot(), venue_before)
 
     def _assert_terminal_buy_reservation_divergence(self, field, value):
         import sqlite3
