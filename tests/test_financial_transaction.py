@@ -9,6 +9,8 @@ from pathlib import Path
 from alphora._financial_transaction import FinancialTransactionError, _financial_write
 from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reservations import OfflineReservations
+from alphora.session_equity import SessionEquityCheckpoint
+from alphora.session_equity_history import equity_epoch_snapshot
 
 SESSION = "2026-11-02"
 NOW = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
@@ -103,3 +105,65 @@ class SharedFinancialWriteTests(unittest.TestCase):
                     self.fail("nested owner entered")
             self.create(tx)
         self.assertEqual(self.ledger.get(OID).qty, 100)
+
+    def bind_checkpoint_fixture(self):
+        # Fresh synthetic fixture only: this is not a runtime enrollment gate.
+        store = SessionEquityCheckpoint(self.db)
+        store.bootstrap(SESSION, D("100000"), "c" * 64, proven_new_book=True)
+        identity = dict(authority_id="d" * 64, account_digest="e" * 64,
+                        generation=1)
+        def read():
+            return equity_epoch_snapshot(self.db, **identity)
+        self.snapshots["equity"] = read
+        return store, read
+
+    def test_actual_equity_sibling_fault_poison_and_reopen(self):
+        store, read = self.bind_checkpoint_fixture()
+        before = read()
+        self.db.execute("CREATE TRIGGER fault AFTER INSERT ON orders BEGIN "
+                        "UPDATE session_equity_checkpoint SET last_equity='99999'; END")
+        with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                tx.apply("equity", store.observe, session_id=SESSION,
+                         equity=D("100000"), receipt="f" * 64,
+                         expected_revision=0, reconciled=True, marks_verified=True)
+                with self.assertRaisesRegex(FinancialTransactionError, "MISMATCH:equity"):
+                    self.create(tx)
+        self.assert_reopened_empty()
+        self.assertEqual(read(), before)
+        self.db.execute("DROP TRIGGER fault")
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("100000"), receipt="f" * 64,
+                     expected_revision=0, reconciled=True, marks_verified=True)
+            self.create(tx)
+        self.assertEqual(read().state.revision, 1)
+        self.assertEqual(self.ledger.get(OID).status, "CREATED")
+
+    def test_actual_equity_snapshot_rollback_and_loss_replay(self):
+        store, read = self.bind_checkpoint_fixture()
+        before = read()
+        args = dict(session_id=SESSION, equity=D("98000"), receipt="f" * 64,
+                    expected_revision=0, reconciled=True, marks_verified=True)
+        with self.assertRaisesRegex(RuntimeError, "fixture rollback"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                self.assertTrue(tx.apply("equity", store.observe, **args).halted)
+                self.guard(tx)
+                raise RuntimeError("fixture rollback")
+        self.assert_reopened_empty()
+        self.assertEqual(read(), before)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.assertTrue(tx.apply("equity", store.observe, **args).halted)
+        halted = read()
+        self.assertTrue(halted.state.halted)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, **args)
+        self.assertEqual(read(), halted)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("100000"), receipt="1" * 64,
+                     expected_revision=halted.state.revision,
+                     reconciled=True, marks_verified=True)
+        self.assertTrue(read().state.halted)
+        self.assertEqual(read().epoch_digest, before.epoch_digest)
+        # This exercises checkpoint evidence only; no actual admission veto.
