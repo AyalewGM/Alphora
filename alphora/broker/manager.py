@@ -64,12 +64,30 @@ class PaperOrderManager:
             raise ValueError("REAL_TRADING_DISABLED")
         if not isinstance(book, OfflineReservations) or not isinstance(ledger, OrderLedger):
             raise ValueError("INVALID_MANAGER_COMPONENTS")
+        self._require_legacy_store_layout(book, ledger)
         if ledger.session_id != book.snapshot().session_id:
             raise ValueError("SESSION_MISMATCH")
         self._book = book
         self._ledger = ledger
         self._adapter = adapter
         self._switch = killswitch
+
+    @staticmethod
+    def _require_legacy_store_layout(book, ledger):
+        """Do not attach the legacy multi-commit manager to a combined store.
+
+        Detect persisted component enrollment rather than compare filenames:
+        even a cross-wired unrelated counterpart must not make a combined
+        financial store eligible for the legacy manager. This is a schema
+        preflight, not a writer lock or proof of authenticated identity.
+        """
+        for db, foreign_metadata in ((book._db, "ledger_meta"),
+                                     (ledger._db, "book_meta")):
+            if db.execute(
+                    "SELECT 1 FROM main.sqlite_master "
+                    "WHERE lower(name) IN (?, 'enrollment') LIMIT 1",
+                    (foreign_metadata,)).fetchone() is not None:
+                raise ValueError("LEGACY_MANAGER_COMBINED_STORE_UNSUPPORTED")
 
     def _require_clean_recon(self, recon, now, max_age_seconds):
         """Dispatch needs a fresh, non-FATAL Reconciliation — not a bare bool.
@@ -133,6 +151,7 @@ class PaperOrderManager:
         same reservation, ledger record and venue order via the intent key.
         A locally rejected or halted plan never reaches the venue.
         """
+        self._require_legacy_store_layout(self._book, self._ledger)
         if (reconciled is not True or not isinstance(plan, EntryPlan)
                 or plan.permitted is not True or plan.proposal is None
                 or not isinstance(plan.intent_key, str)):
@@ -216,6 +235,7 @@ class PaperOrderManager:
         A daily-loss book halt allows reduce-only exits; a manual file halt
         blocks all orders. The venue reserves shares against overcommit.
         """
+        self._require_legacy_store_layout(self._book, self._ledger)
         if (not isinstance(plan, ExitPlan)
                 or plan.action != "PROPOSE_PAPER_SELL"
                 or not isinstance(plan.intent_key, str)
@@ -276,6 +296,7 @@ class PaperOrderManager:
         dispatch. A crash after that claim requires positive reconciliation
         evidence; retry cannot claim an ambiguous SENT a second time.
         """
+        self._require_legacy_store_layout(self._book, self._ledger)
         if view.status == "SENT":
             raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
@@ -368,6 +389,7 @@ class PaperOrderManager:
 
     def cancel(self, client_order_id, *, now):
         """Cancel an order; venue cancel is synchronous in the paper adapter."""
+        self._require_legacy_store_layout(self._book, self._ledger)
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         view = self._ledger.get(client_order_id)
@@ -410,12 +432,14 @@ class PaperOrderManager:
 
     def advance(self, marks, *, at):
         """Feed caller-asserted marks to the venue, then settle fills."""
+        self._require_legacy_store_layout(self._book, self._ledger)
         events = self._adapter.advance(marks, at=at)
         self.sync(now=at)
         return events
 
     def expire_session(self, *, at):
         """Expire venue DAY orders at session end, then settle the fallout."""
+        self._require_legacy_store_layout(self._book, self._ledger)
         expired = self._adapter.expire_session(at=at)
         self.sync(now=at)
         return expired
@@ -428,6 +452,7 @@ class PaperOrderManager:
         SENT orders remain unresolved: a lookup cannot fence in-flight
         dispatch. Reconciliation continues to block new dispatch.
         """
+        self._require_legacy_store_layout(self._book, self._ledger)
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         actions = []

@@ -81,6 +81,53 @@ class ManagerTests(unittest.TestCase):
             finally:
                 other.close()
 
+    def test_legacy_manager_rejects_combined_store_and_cross_wired_handles(self):
+        root = Path(self.tmp.name)
+        combined_ledger = OrderLedger(root / "book.sqlite",
+                                      session_id="2026-11-02")
+        self.addCleanup(combined_ledger.close)
+        other_book = OfflineReservations(root / "other_book.sqlite",
+                                         session_id="2026-11-02")
+        self.addCleanup(other_book.close)
+        for book, ledger in ((self.book, combined_ledger),
+                             (self.book, self.ledger),
+                             (other_book, combined_ledger)):
+            with self.subTest(book=book, ledger=ledger):
+                with self.assertRaisesRegex(
+                        ValueError, "LEGACY_MANAGER_COMBINED_STORE_UNSUPPORTED"):
+                    PaperOrderManager(book=book, ledger=ledger,
+                                      adapter=self.venue)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(combined_ledger.orders()), 0)
+        self.assertEqual(len(self.venue.open_orders()), 0)
+
+    def test_existing_legacy_manager_rejects_later_combined_schema(self):
+        recon = self.recon()
+        account = self.account()
+        combined_ledger = OrderLedger(Path(self.tmp.name) / "book.sqlite",
+                                      session_id="2026-11-02")
+        self.addCleanup(combined_ledger.close)
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.account_snapshot(), self.venue.open_orders())
+        calls = (
+            lambda: self.mgr.execute_entry(self.entry(), account, recon=recon,
+                                           now=at(), reconciled=True),
+            lambda: self.mgr.execute_exit(None, symbol="SPY",
+                                          limit_price=D("50"), recon=recon,
+                                          now=at()),
+            lambda: self.mgr.cancel(KEY, now=at()),
+            lambda: self.mgr.advance({"SPY": D("50")}, at=at()),
+            lambda: self.mgr.expire_session(at=at()),
+            lambda: self.mgr.sync(now=at()),
+        )
+        for call in calls:
+            with self.assertRaisesRegex(
+                    ValueError, "LEGACY_MANAGER_COMBINED_STORE_UNSUPPORTED"):
+                call()
+            self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                              self.venue.account_snapshot(),
+                              self.venue.open_orders()), before)
+
     def test_entry_end_to_end_book_ledger_venue_consistent(self):
         view = self.mgr.execute_entry(self.entry(), self.account(),
                                       recon=self.recon(), now=at(),
