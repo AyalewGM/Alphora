@@ -679,7 +679,12 @@ class PaperOrderManager:
                 continue
             venue = (self._adapter.order_status(view.broker_order_id)
                      if view.broker_order_id else None)
-            if (venue is None or venue.status != "FILLED"
+            # Both simulated lookup indexes must corroborate terminal
+            # identity before a previously executed receipt may be booked.
+            # This is not authentication or a cross-store writer fence.
+            by_client = self._adapter.order_by_client(view.client_order_id)
+            if (not isinstance(venue, BrokerOrderView) or by_client != venue
+                    or venue.status != "FILLED"
                     or venue.broker_order_id != view.broker_order_id
                     or venue.client_order_id != view.client_order_id
                     or venue.symbol != view.symbol or venue.side != view.side

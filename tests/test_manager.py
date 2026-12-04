@@ -894,6 +894,41 @@ class ManagerTests(unittest.TestCase):
         self.mgr.sync(now=at(3))
         self.assertEqual(self.book.snapshot().cash, D("95100"))
 
+    def test_terminal_buy_recovery_requires_both_venue_order_indexes(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.reopen()
+        before = self.book.snapshot()
+        ledger_before = self.ledger.fills(KEY)
+        venue_before = self.venue.account_snapshot()
+        actual = self.venue.order_by_client(KEY)
+        self.assertEqual(actual.status, "FILLED")
+        for inconsistent in (None, replace(actual, limit_price=D("51"))):
+            with self.subTest(inconsistent=inconsistent):
+                with patch.object(self.venue, "order_by_client",
+                                  return_value=inconsistent):
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "TERMINAL_BUY_ORDER_DIVERGENCE"):
+                        self.mgr.sync(now=at(2))
+                self.assertEqual(self.book.snapshot(), before)
+                self.assertEqual(self.ledger.fills(KEY), ledger_before)
+                self.assertEqual(self.venue.account_snapshot(), venue_before)
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        settled = self.book.snapshot()
+        self.assertEqual(settled.cash, D("95100"))
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.positions, (("SPY", 100, D("4900")),))
+        self.mgr.sync(now=at(4))
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertEqual(self.ledger.fills(KEY), ledger_before)
+
     def _assert_terminal_buy_reservation_divergence(self, field, value):
         import sqlite3
         from contextlib import closing
