@@ -56,3 +56,67 @@ def revalidate_session_risk_binding(
     except DecimalException as exc:
         raise ValueError("SESSION_RISK_PNL_MISMATCH") from exc
     return current
+
+
+def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
+                                 proposal, **binding):
+    """Reconstruct held/pending exposure from a checked book and mark set.
+
+    Internal comparison only. The owner must authenticate the mark set and
+    receipt together, establish freshness and guard state, and check fee
+    funding, available cash, and actual admission under serialized ownership.
+    Never treat this return value as order permission.
+    """
+    from .risk import BuyProposal, _SYMBOL
+    from .runner import _marked_instrument_exposure
+
+    current = revalidate_session_risk_binding(
+        db, expected, book=book, account=account, **binding)
+    if (type(proposal) is not BuyProposal or type(proposal.symbol) is not str
+            or not _SYMBOL.fullmatch(proposal.symbol) or type(marks) is not dict):
+        raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 50
+            ctx.traps[Inexact] = True
+            required = {proposal.symbol}
+            held_symbols = set()
+            pending_ids = set()
+            reserved = Decimal(0)
+            equity = _amount(book.cash)
+            for symbol, qty, basis in book.positions:
+                if (type(symbol) is not str or not _SYMBOL.fullmatch(symbol)
+                        or symbol in held_symbols or type(qty) is not int or qty <= 0):
+                    raise ValueError("SESSION_RISK_BOOK_EXPOSURE_MISMATCH")
+                held_symbols.add(symbol)
+                required.add(symbol)
+                _amount(basis)
+            for ident, symbol, qty, value in book.pending:
+                if (type(ident) is not str or not ident or ident in pending_ids
+                        or type(symbol) is not str or not _SYMBOL.fullmatch(symbol)
+                        or type(qty) is not int or qty <= 0):
+                    raise ValueError("SESSION_RISK_BOOK_EXPOSURE_MISMATCH")
+                pending_ids.add(ident)
+                required.add(symbol)
+                reserved += _amount(value, positive=True)
+            if not required.issubset(marks):
+                raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
+            checked = {symbol: _amount(marks[symbol], positive=True)
+                       for symbol in required}
+            for symbol, qty, _basis in book.positions:
+                equity += Decimal(qty) * checked[symbol]
+            if (equity != account.equity or reserved != _amount(book.reserved_cash)
+                    or _amount(book.available_cash) != book.cash - reserved):
+                raise ValueError("SESSION_RISK_BOOK_EXPOSURE_MISMATCH")
+            held, pending = _marked_instrument_exposure(
+                book, proposal.symbol, checked[proposal.symbol])
+            for value in (proposal.existing_instrument_value,
+                          proposal.pending_included_value):
+                if type(value) is not Decimal or not value.is_finite():
+                    raise ValueError("SESSION_RISK_PROPOSAL_EXPOSURE_MISMATCH")
+            if (proposal.existing_instrument_value != held + pending
+                    or proposal.pending_included_value != pending):
+                raise ValueError("SESSION_RISK_PROPOSAL_EXPOSURE_MISMATCH")
+    except (DecimalException, TypeError, OverflowError) as exc:
+        raise ValueError("SESSION_RISK_BOOK_EXPOSURE_MISMATCH") from exc
+    return current

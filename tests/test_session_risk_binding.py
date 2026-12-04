@@ -117,3 +117,53 @@ class SessionRiskBindingTests(unittest.TestCase):
         self.assertEqual(self.bind(db, current, book, account), current)
         db.commit()
         self.assertTrue(store.snapshot().halted)
+
+
+    def test_marked_buy_binding_uses_actual_held_and_pending_snapshot(self):
+        from alphora.reservations import OfflineReservations
+        from alphora.session_risk_binding import revalidate_marked_buy_inputs
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        book = OfflineReservations(Path(tmp.name)/"book.sqlite", session_id="2026-11-02")
+        self.addCleanup(book.close)
+        initial = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), "2026-11-02")
+        book.reserve_buy("held", initial, BuyProposal("SPY", D(120), D(50), D(49)),
+                         reconciled=True)
+        book.reserve_buy("working", initial, BuyProposal("SPY", D(60), D(50), D(49)),
+                         reconciled=True)
+        book.record_hypothetical_fill("held", "fill", 120, D(50))
+        snap = book.snapshot()
+        db, store = self.setup_checkpoint([])
+        state = self.mark(store, "100120", "held-mark")
+        current = equity_epoch_snapshot(db, **self.identity)
+        account = PaperAccount(D("100120"), D("100000"), D("94000"),
+                               D(120), state.session_id)
+        proposal = BuyProposal("SPY", D(16), D(51), D(50), D(9180), D(3060))
+
+        def check(b=snap, a=account, p=proposal, marks=None):
+            return revalidate_marked_buy_inputs(
+                db, current, **self.identity, book=b, account=a, proposal=p,
+                marks={"SPY": D(51)} if marks is None else marks,
+                effective_policy=state.policy.risk_policy(),
+                expected_policy_receipt=state.policy_receipt,
+                expected_mark_receipt=state.last_mark_receipt)
+
+        with localcontext() as ctx:
+            ctx.prec = 3
+            self.assertEqual(check(), current)
+        self.assertTrue(validate_buy(account, proposal,
+                                     expected_session_id=state.session_id).permitted)
+        self.assertFalse(validate_buy(account, replace(proposal, quantity=D(17)),
+                                      expected_session_id=state.session_id).permitted)
+        for p in (replace(proposal, existing_instrument_value=D(9120)),
+                  replace(proposal, pending_included_value=D(3000))):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROPOSAL_EXPOSURE_MISMATCH"):
+                check(p=p)
+        for marks in ({}, {"SPY": D(50)}, {"SPY": D("NaN")}):
+            with self.assertRaises(ValueError):
+                check(marks=marks)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_BOOK_EXPOSURE_MISMATCH"):
+            check(b=replace(snap, reserved_cash=D(2999)))
+        self.assertEqual(book.snapshot(), snap)
+        db.rollback()
