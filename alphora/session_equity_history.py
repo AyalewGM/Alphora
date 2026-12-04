@@ -118,3 +118,27 @@ def equity_history_digest(db, *, authority_id, account_digest, generation):
     return _equity_snapshot(db, authority_id=authority_id,
                             account_digest=account_digest,
                             generation=generation).history_digest
+
+
+def revalidate_equity_epoch_in_transaction(
+        db, expected, *, authority_id, account_digest, generation):
+    """Compare a captured snapshot with current checkpoint evidence.
+
+    Integration seam only: the future common financial owner MUST already
+    hold its serialized writer capability, and separately check the guard,
+    effective policy, marks and order-specific risk. sqlite3.in_transaction
+    only rejects obvious misuse; a deferred read transaction also satisfies
+    it and is NOT a writer capability. This function does not acquire,
+    authorize or release that capability. Matching halted state is evidence,
+    not permission to dispatch. Never use this to authenticate a restore.
+    """
+    if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
+        raise ValueError("EQUITY_EPOCH_OWNER_TRANSACTION_REQUIRED")
+    if type(expected) is not EquityEpochSnapshot:
+        raise ValueError("EQUITY_EPOCH_EXPECTED_SNAPSHOT_REQUIRED")
+    current = equity_epoch_snapshot(db, authority_id=authority_id,
+                                    account_digest=account_digest,
+                                    generation=generation)
+    if current != expected:
+        raise ValueError("STALE_EQUITY_EPOCH_SNAPSHOT")
+    return current

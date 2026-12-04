@@ -1,10 +1,15 @@
 """Synthetic checkpoint fingerprint tests; no runtime authority."""
 import sqlite3
+import tempfile
+from pathlib import Path
 import unittest
 from decimal import Decimal as D
 
 from alphora.session_equity import SessionEquityCheckpoint
-from alphora.session_equity_history import equity_epoch_snapshot, equity_history_digest
+from alphora.session_equity_history import (
+    equity_epoch_snapshot, equity_history_digest,
+    revalidate_equity_epoch_in_transaction,
+)
 
 
 class EquityHistoryTests(unittest.TestCase):
@@ -140,3 +145,61 @@ class EquityHistoryTests(unittest.TestCase):
         self.db.execute("CREATE TEMP TABLE session_equity_rollovers(revision INTEGER)")
         with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA"):
             self.epoch()
+
+
+    def test_epoch_revalidation_rejects_same_epoch_stale_marks_and_halt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "equity.sqlite"
+            writer = sqlite3.connect(path, isolation_level=None, timeout=0)
+            other = sqlite3.connect(path, isolation_level=None, timeout=0)
+            try:
+                store = SessionEquityCheckpoint(writer)
+                competing = SessionEquityCheckpoint(other)
+                store.bootstrap("2026-11-02", D("100000"), "a"*64,
+                                proven_new_book=True)
+                store.observe(session_id="2026-11-02", equity=D("105000"),
+                              receipt="d"*64, expected_revision=0,
+                              reconciled=True, marks_verified=True)
+                store.rollover(previous_session="2026-11-02",
+                               next_session="2026-11-03",
+                               opening_equity=D("105000"), opening_receipt="e"*64,
+                               expected_revision=1, reconciled=True,
+                               zero_pending=True, verified_calendar=True)
+                identity = dict(authority_id="b"*64, account_digest="c"*64,
+                                generation=1)
+                prior = equity_epoch_snapshot(writer, **identity)
+                with self.assertRaisesRegex(ValueError, "OWNER_TRANSACTION_REQUIRED"):
+                    revalidate_equity_epoch_in_transaction(writer, prior, **identity)
+                for amount, receipt, halted in (
+                        ("102900.01", "1", False),
+                        ("102900.00", "2", True),
+                        ("105000.00", "3", True)):
+                    competing.observe(session_id="2026-11-03", equity=D(amount),
+                                      receipt=receipt*64,
+                                      expected_revision=prior.state.revision,
+                                      reconciled=True, marks_verified=True)
+                    writer.execute("BEGIN IMMEDIATE")
+                    try:
+                        current = equity_epoch_snapshot(writer, **identity)
+                        self.assertEqual(current.epoch_digest, prior.epoch_digest)
+                        self.assertIs(current.state.halted, halted)
+                        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                            revalidate_equity_epoch_in_transaction(writer, prior, **identity)
+                        self.assertEqual(
+                            revalidate_equity_epoch_in_transaction(writer, current, **identity),
+                            current)
+                        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                            revalidate_equity_epoch_in_transaction(
+                                writer, current, **dict(identity, generation=2))
+                        # Actual BEGIN IMMEDIATE, not the helper, excludes
+                        # a competing writer until the outer transaction ends.
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                            other.execute("BEGIN IMMEDIATE")
+                        self.assertTrue(writer.in_transaction)
+                    finally:
+                        writer.execute("ROLLBACK")
+                    prior = current
+                self.assertTrue(equity_epoch_snapshot(other, **identity).state.halted)
+            finally:
+                writer.close()
+                other.close()
