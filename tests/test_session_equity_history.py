@@ -203,3 +203,99 @@ class EquityHistoryTests(unittest.TestCase):
             finally:
                 writer.close()
                 other.close()
+
+    def test_sibling_write_requires_owner_rollback(self):
+        """Actual checkpoint seam, synthetic sibling, NOT the operational OMS owner.
+
+        A later component can corrupt a checkpoint after its own postcondition
+        passes. The final comparison detects this; only the outer owner can
+        ensure the whole transaction aborts, including unrelated writes.
+        """
+        identity = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+        for unsafe_commit in (False, True):
+            with self.subTest(unsafe_commit=unsafe_commit):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "shared.sqlite"
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        db.execute("PRAGMA journal_mode=WAL")
+                        db.execute("PRAGMA synchronous=FULL")
+                        store = SessionEquityCheckpoint(db)
+                        store.bootstrap("2026-11-02", D("100000"), "a"*64,
+                                        proven_new_book=True)
+                        store.observe(session_id="2026-11-02", equity=D("101000"),
+                                      receipt="d"*64, expected_revision=0,
+                                      reconciled=True, marks_verified=True)
+                        store.observe(session_id="2026-11-02", equity=D("105000"),
+                                      receipt="e"*64, expected_revision=1,
+                                      reconciled=True, marks_verified=True)
+                        # Privileged fault fixture: retain the trigger name but
+                        # replace its body BEFORE capturing the baseline. This
+                        # is not a claim that a normal writer can alter schema.
+                        db.execute("DROP TRIGGER session_equity_marks_no_update")
+                        db.execute("""CREATE TRIGGER session_equity_marks_no_update
+                            BEFORE UPDATE ON session_equity_marks BEGIN SELECT 1; END""")
+                        db.execute("CREATE TABLE sibling_receipt(id INTEGER PRIMARY KEY)")
+                        db.execute("""CREATE TRIGGER injected_sibling_fault
+                            AFTER INSERT ON sibling_receipt BEGIN
+                              UPDATE session_equity_marks SET equity='101001'
+                              WHERE session_id='2026-11-02' AND observation_number=1;
+                            END""")
+                        before = equity_epoch_snapshot(db, **identity)
+                        args = dict(previous_session="2026-11-02",
+                                    next_session="2026-11-03",
+                                    opening_equity=D("105000"), opening_receipt="f"*64,
+                                    expected_revision=before.state.revision,
+                                    reconciled=True, zero_pending=True, verified_calendar=True)
+                        db.execute("BEGIN IMMEDIATE")
+                        store.rollover(**args)
+                        tentative = equity_epoch_snapshot(db, **identity)
+                        self.assertEqual(revalidate_equity_epoch_in_transaction(
+                            db, tentative, **identity), tentative)
+                        db.execute("INSERT INTO sibling_receipt VALUES(1)")
+                        altered = equity_epoch_snapshot(db, **identity)
+                        self.assertEqual(altered.state, tentative.state)
+                        self.assertEqual(altered.epoch_digest, tentative.epoch_digest)
+                        self.assertNotEqual(altered.history_digest, tentative.history_digest)
+                        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                            revalidate_equity_epoch_in_transaction(db, tentative, **identity)
+                        # The inert read helper does not own the outer write.
+                        # Deliberately demonstrate the unsafe catch-and-commit
+                        # control, separately from the required rollback path.
+                        self.assertTrue(db.in_transaction)
+                        db.execute("COMMIT" if unsafe_commit else "ROLLBACK")
+                    finally:
+                        db.close()
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        reopened = equity_epoch_snapshot(db, **identity)
+                        receipts = db.execute("SELECT id FROM sibling_receipt").fetchall()
+                        if unsafe_commit:
+                            self.assertEqual(reopened, altered)
+                            self.assertEqual(receipts, [(1,)])
+                            continue  # known misuse, never operational acceptance
+                        self.assertEqual(reopened, before)
+                        self.assertEqual(receipts, [])
+                        # Remove the injected sibling fault and retry the entire
+                        # original transition exactly once under the owner.
+                        db.execute("DROP TRIGGER injected_sibling_fault")
+                        store = SessionEquityCheckpoint(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        store.rollover(**args)
+                        valid = equity_epoch_snapshot(db, **identity)
+                        db.execute("INSERT INTO sibling_receipt VALUES(1)")
+                        self.assertEqual(revalidate_equity_epoch_in_transaction(
+                            db, valid, **identity), valid)
+                        db.execute("COMMIT")
+                        self.assertEqual(store.rollover(**args), valid.state)
+                        self.assertEqual(equity_epoch_snapshot(db, **identity), valid)
+                        stopped = store.observe(
+                            session_id="2026-11-03", equity=D("102900.00"),
+                            receipt="1"*64, expected_revision=valid.state.revision,
+                            reconciled=True, marks_verified=True)
+                        self.assertTrue(stopped.halted)
+                        self.assertTrue(store.rollover(**args).halted)
+                        self.assertEqual(db.execute(
+                            "SELECT COUNT(*) FROM sibling_receipt").fetchone(), (1,))
+                    finally:
+                        db.close()
