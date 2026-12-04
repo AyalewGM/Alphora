@@ -904,6 +904,50 @@ class SessionEquityCheckpointTests(unittest.TestCase):
         self.assertEqual(stopped.revision, old.revision + 1)
         self.assertEqual(self.store.halt(), stopped)
 
+    def test_valid_but_rewritten_history_rejects_checkpoint_mutations(self):
+        self.initial()
+        self.mark("101000", B)
+        old = self.mark("105000", C)
+        # A privileged schema fault changes an earlier, non-breaching mark.
+        # The reconstructed current state remains valid without a write-set
+        # postcondition. This is not an unprivileged trigger-install exploit.
+        self.conn.execute("DROP TRIGGER session_equity_marks_no_update")
+        self.conn.execute("""
+            CREATE TRIGGER injected_history_change
+            AFTER UPDATE ON session_equity_checkpoint
+            BEGIN
+                UPDATE session_equity_marks SET equity='101001'
+                WHERE session_id='2026-11-02' AND receipt='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+            END
+        """)
+        for operation in (
+                lambda: self.mark("106000", "d" * 64),
+                lambda: self.mark("98000", "d" * 64),
+                lambda: self.rollover("105000", "e" * 64),
+                self.store.halt):
+            with self.subTest(operation=operation):
+                self.conn.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(
+                        ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+                    operation()
+                self.assertTrue(self.conn.in_transaction)
+                self.assertEqual(self.store.snapshot(), old)
+                self.assertEqual(self.conn.execute(
+                    "SELECT equity FROM session_equity_marks WHERE receipt=?",
+                    (B,)).fetchone(), ("101000",))
+                self.conn.execute("COMMIT")
+        self.conn.execute("DROP TRIGGER injected_history_change")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), old)
+        opened = self.rollover("105000", "e" * 64)
+        self.assertEqual(opened.revision, old.revision + 1)
+        self.assertTrue(self.mark("102900.00", "d" * 64).halted)
+        self.assertEqual(self.conn.execute(
+            "SELECT equity FROM session_equity_marks WHERE receipt=?",
+            (B,)).fetchone(), ("101000",))
+
     def test_strict_decimal_and_session_id_input(self):
         for value in (D("1.001"), D("NaN"), -D("1"), 100000):
             with self.subTest(value=value):
