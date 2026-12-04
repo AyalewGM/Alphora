@@ -41,6 +41,54 @@ class OrderLedgerTests(unittest.TestCase):
         args.update(kw)
         return self.ledger.create(oid or self.oid, **args)
 
+    def test_locked_dispatch_transitions_require_transaction(self):
+        self.create()
+        with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+            self.ledger._mark_sent_locked(
+                self.oid, now=at(1), require_dispatch_slot=True)
+        with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+            self.ledger._mark_acked_locked(self.oid, "paper-1", now=at(2))
+        self.reopen()
+        self.assertEqual(self.ledger.get(self.oid).status, "CREATED")
+
+    def test_locked_dispatch_transitions_rollback_and_commit_together(self):
+        original = self.create()
+        # A separate connection must not see provisional SENT or ACKED.
+        reader = sqlite3.connect(str(self.path), isolation_level=None)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "injected owner failure"):
+                with self.ledger._write():
+                    sent = self.ledger._mark_sent_locked(
+                        self.oid, now=at(1), require_dispatch_slot=True)
+                    self.assertEqual(sent.status, "SENT")
+                    acked = self.ledger._mark_acked_locked(
+                        self.oid, "paper-1", now=at(2))
+                    self.assertEqual(acked.status, "ACKED")
+                    self.assertTrue(self.ledger._db.in_transaction)
+                    self.assertEqual(reader.execute(
+                        "SELECT status FROM orders WHERE client_order_id=?",
+                        (self.oid,)).fetchone(), ("CREATED",))
+                    self.assertEqual(reader.execute(
+                        "SELECT COUNT(*) FROM order_events").fetchone(), (1,))
+                    raise RuntimeError("injected owner failure")
+            self.reopen()
+            self.assertEqual(self.ledger.get(self.oid), original)
+            self.assertEqual(reader.execute(
+                "SELECT COUNT(*) FROM order_events").fetchone(), (1,))
+            with self.ledger._write():
+                self.ledger._mark_sent_locked(
+                    self.oid, now=at(1), require_dispatch_slot=True)
+                acked = self.ledger._mark_acked_locked(
+                    self.oid, "paper-1", now=at(2))
+                self.assertEqual(self.ledger._mark_acked_locked(
+                    self.oid, "paper-1", now=at(2)), acked)
+            self.reopen()
+            self.assertEqual(self.ledger.get(self.oid), acked)
+            self.assertEqual(reader.execute(
+                "SELECT COUNT(*) FROM order_events").fetchone(), (3,))
+        finally:
+            reader.close()
+
     def test_distinct_dispatch_refusal_receipt_survives_reopen(self):
         self.create()
         self.ledger.mark_sent(self.oid, now=at(1))
