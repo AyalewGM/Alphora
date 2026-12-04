@@ -528,9 +528,20 @@ class BoundedLocalReplay:
                 adapter, gate, authority_id=self._guarded_authority).transaction() as tx:
             yield tx
 
+    @staticmethod
+    def _require_standalone_writer(db):
+        # Called only after BEGIN IMMEDIATE: enrollment and a public writer
+        # cannot race across this check. Read-only fixture APIs remain open.
+        if db.execute(
+                "SELECT 1 FROM main.sqlite_master "
+                "WHERE lower(name) IN ('book_meta', 'ledger_meta') LIMIT 1"
+        ).fetchone():
+            raise ValueError("COMBINED_REPLAY_OWNER_REQUIRED")
+
     @contextmanager
     def _checkpoint_transaction(self):
         with self._transaction() as db:
+            self._require_standalone_writer(db)
             tx = _ReplayCheckpointTransaction(self, db)
             try:
                 yield tx
@@ -564,6 +575,7 @@ class BoundedLocalReplay:
         if self._guarded_authority is not None:
             raise ValueError("REPLAY_GUARDED_WRITER_REQUIRED")
         with self._transaction() as db:
+            self._require_standalone_writer(db)
             return self._execute_in_transaction(db, operation, command_json,
                                                 transition=transition)
 

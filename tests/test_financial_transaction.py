@@ -237,7 +237,7 @@ class SharedFinancialWriteTests(unittest.TestCase):
 
     def bind_replay_fixture(self):
         # Fresh synthetic shared DB only; existing runtime storage must not
-        # be enrolled automatically. Existing public venue APIs are unfenced.
+        # be enrolled automatically. Combined venue mutations require the owner.
         replay = BoundedLocalReplay(self.path, account="shared-fixture",
                                     generation="genesis", max_events=8)
         with self.assertRaisesRegex(ValueError, "TRANSACTION_BINDING"):
@@ -266,6 +266,44 @@ class SharedFinancialWriteTests(unittest.TestCase):
                              separators=(",", ":"))
         return tx.apply("venue", replay._execute_in_transaction, self.db,
                         "dispatch-fixture", command, transition=False)
+
+    def test_combined_replay_rejects_standalone_writes_under_lock(self):
+        replay = self.bind_replay_fixture()
+        other = BoundedLocalReplay(self.path, account="shared-fixture",
+                                   generation="genesis", max_events=8)
+        command = json.dumps(["dispatch", OID, "SPY", "BUY", 100, "50"],
+                             separators=(",", ":"))
+
+        def evidence():
+            return (self.book._transaction_rows(),
+                    self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture(),
+                    tuple(self.db.execute("SELECT * FROM events ORDER BY seq")),
+                    tuple(self.db.execute("SELECT * FROM enrollment ORDER BY id")))
+
+        before = evidence()
+        for writer in (replay, other):
+            with self.assertRaisesRegex(ValueError, "COMBINED_REPLAY_OWNER_REQUIRED"):
+                writer.execute_fixture("dispatch-fixture", command)
+            with self.assertRaisesRegex(ValueError, "COMBINED_REPLAY_OWNER_REQUIRED"):
+                with writer.transaction():
+                    self.fail("standalone checkpoint transaction yielded")
+            self.assertEqual(evidence(), before)
+            self.assertEqual(writer.inspect_fixture().open_orders(), ())
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+            receipt = self.dispatch_fixture(tx, replay)
+            self.assertTrue(receipt["accepted"])
+        after = evidence()
+        self.assertNotEqual(after, before)
+        with self.assertRaisesRegex(ValueError, "COMBINED_REPLAY_OWNER_REQUIRED"):
+            other.execute_fixture("dispatch-fixture", command)
+        self.assertEqual(evidence(), after)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.assertEqual(self.dispatch_fixture(tx, replay), receipt)
+        self.assertEqual(evidence(), after)
+        self.assertEqual(other.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
 
     def test_actual_venue_ledger_rollback_and_receipt_replay(self):
         replay = self.bind_replay_fixture()
