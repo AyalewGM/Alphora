@@ -216,15 +216,21 @@ def _verify_flat_ledger_locked(book, ledger, session_id, previous_close):
     if any(_utc(order.created_at) > cutoff or _utc(order.updated_at) > cutoff
            for order in orders.values()):
         raise ValueError("FLAT_ROLLOVER_POST_CLOSE_ACTIVITY")
-    for (canonical,) in ledger._db.execute("SELECT canonical FROM order_events"):
-        occurred = datetime.fromisoformat(json.loads(canonical)["occurred_at"])
+    histories = {}
+    for (canonical,) in ledger._db.execute(
+        "SELECT canonical FROM order_events ORDER BY sequence"
+    ):
+        event = json.loads(canonical)
+        occurred = datetime.fromisoformat(event["occurred_at"])
         if _utc(occurred) > cutoff:
             raise ValueError("FLAT_ROLLOVER_POST_CLOSE_ACTIVITY")
+        histories.setdefault(event["client_order_id"], []).append(event["kind"])
     # Flat balances and identical fill receipts do not bind the original
     # BUY reservation to the ledger's order terms. Even a cancelled,
     # zero-fill reservation needs an identified terminal ledger order;
     # an orphan cannot prove its lifecycle at the boundary. Ledger-only
     # zero-fill rejections can legitimately precede any reservation.
+    bound_buys = set()
     for ident, symbol, qty, limit, stop, filled, status in book._db.execute(
         "SELECT id,symbol,qty,limit_price,stop_price,filled,status "
         "FROM buy_intents"
@@ -236,6 +242,7 @@ def _verify_flat_ledger_locked(book, ledger, session_id, previous_close):
                 or (status == "FILLED") != (order.status == "FILLED")
                 or status not in ("FILLED", "CANCELLED")):
             raise ValueError("FLAT_ROLLOVER_BUY_INTENT_MISMATCH")
+        bound_buys.add(ident)
     expected = {}
     for row in ledger._db.execute(
         "SELECT fill_id,client_order_id,qty,price,fee,occurred_at FROM order_fills"
@@ -263,6 +270,16 @@ def _verify_flat_ledger_locked(book, ledger, session_id, previous_close):
         actual[ident] = ("SELL", symbol, None, qty, D(price), D(fee))
     if expected != actual:
         raise ValueError("FLAT_ROLLOVER_SETTLEMENT_MISMATCH")
+    # The reverse direction matters even for zero fills. Only a ledger
+    # history consisting of creation and direct rejection can qualify
+    # for the pre-dispatch rejection exception. Terminal status alone
+    # cannot erase a prior SENT/ACKED or other lifecycle event.
+    for ident, order in orders.items():
+        if order.side == "BUY" and ident not in bound_buys:
+            if (order.status != "REJECTED" or order.filled != 0
+                    or order.broker_order_id is not None
+                    or histories.get(ident) != ["CREATED", "REJECTED"]):
+                raise ValueError("FLAT_ROLLOVER_BUY_INTENT_MISMATCH")
 
 
 def recheck_flat_opening_on_book(

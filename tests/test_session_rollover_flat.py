@@ -763,3 +763,61 @@ os._exit(73)
                             recheck()
                     self.assertEqual(store.snapshot(), state)
                     self.assertEqual(book.snapshot(), close.book)
+
+    def test_two_store_recheck_rejects_unbound_dispatched_zero_fill_buys(self):
+        # Local ledger events only. A rejection before dispatch is valid
+        # without a reservation, unlike terminal history after dispatch.
+        for case in ("local_reject", "sent_reject", "acked_reject",
+                     "expired", "sent_cancelled", "local_cancelled", "bound_expired"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                with closing_db(OfflineReservations(Path(folder) / "book.db",
+                                                    session_id=PRIOR)) as book, closing_db(
+                        OrderLedger(Path(folder) / "ledger.db", session_id=PRIOR)) as ledger:
+                    store = SessionEquityCheckpoint(book._db)
+                    initial = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                    state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                          expected_revision=initial.revision,
+                                          reconciled=True, marks_verified=True)
+                    close, opening = self.views(state)
+                    candidate = self.check(state=state, closing=close, opening=opening)
+                    ident, now = "c" * 64, at(27, 10)
+                    if case == "bound_expired":
+                        book.reserve_buy(ident, PaperAccount(
+                            D("100000"), D("100000"), D("100000"), D(0), PRIOR),
+                            BuyProposal("SPY", D(1), D("100"), D("99")), reconciled=True)
+                        book.cancel_remaining(ident)
+                    ledger.create(ident, symbol="SPY", side="BUY", qty=1,
+                                  limit_price=D("100"), stop_price=D("99"), now=now)
+                    if case not in ("local_reject", "local_cancelled"):
+                        ledger.mark_sent(ident, now=now)
+                    if case in ("acked_reject", "expired", "bound_expired"):
+                        ledger.mark_acked(ident, "venue-buy", now=now)
+                    if case in ("expired", "bound_expired"):
+                        ledger.mark_expired(ident, now=now)
+                    elif case == "sent_cancelled":
+                        ledger.mark_cancelled(ident, now=now, confirmed_absent=True)
+                    elif case == "local_cancelled":
+                        ledger.request_cancel(ident, now=now)
+                    else:
+                        ledger.mark_rejected(ident, "synthetic rejection", now=now)
+                    before = tuple(ledger._db.iterdump())
+                    self.assertEqual(ledger.open_orders(), ())
+                    self.assertEqual(book.snapshot(), close.book)
+
+                    def recheck():
+                        return recheck_flat_opening_on_book(
+                            book, close, opening, expected_candidate=candidate,
+                            calendar=self.calendar,
+                            expected_calendar_sha256=self.calendar.sha256,
+                            expected_venue_mic="XNYS", next_session=NEXT,
+                            expected_final_mark_receipt=B, expected_opening_receipt=E,
+                            expected_policy_receipt=state.policy_receipt, ledger=ledger)
+
+                    if case in ("local_reject", "bound_expired"):
+                        self.assertEqual(recheck(), candidate)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_BUY_INTENT_MISMATCH"):
+                            recheck()
+                    self.assertEqual(tuple(ledger._db.iterdump()), before)
+                    self.assertEqual(store.snapshot(), state)
+                    self.assertEqual(book.snapshot(), close.book)
