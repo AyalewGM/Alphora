@@ -67,6 +67,66 @@ class GenesisOpeningIntegrationTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_opening_mismatch_interrupted_fatal_stays_guarded_after_repair(self):
+        # A one-cent difference in the loss denominator is not a cash
+        # tolerance. The actual runner must persist CHECKING before seeing it.
+        class PennyOpeningVenue(PaperBrokerAdapter):
+            def account_snapshot(self):
+                return replace(super().account_snapshot(),
+                               session_open_equity=D("100000.01"))
+
+        venue = PennyOpeningVenue()
+        day = SessionDay(SESSION, NOW,
+                         {"SPY": Bar(date(2026, 11, 2), *([D("50")] * 4), 1000)},
+                         {"SPY": SessionSignal("WATCHLIST", "VERIFIED")})
+        before = self.book.snapshot()
+        venue_before = venue.account_snapshot()
+        self.assertEqual(before.cash, venue_before.cash)
+        certificate = reconcile(self.book, self.ledger, venue, at=NOW)
+        self.assertEqual(certificate.status, "FATAL")
+        self.assertIn("SESSION_OPEN_EQUITY_MISMATCH",
+                      {diff.kind for diff in certificate.diffs})
+
+        # Simulate a failed FATAL write after the real mismatch is observed.
+        # CHECKING must already be durable; failing to latch FATAL is not
+        # permission to admit a new order or silently clear on clean restart.
+        with sqlite3.connect(self.path) as db:
+            db.execute("""CREATE TRIGGER ignore_opening_fatal BEFORE UPDATE
+                ON reconciliation_guard WHEN NEW.state='FATAL'
+                BEGIN SELECT RAISE(IGNORE); END""")
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_WRITE_MISMATCH"):
+            PaperSessionRunner(book=self.book, ledger=self.ledger,
+                               adapter=venue).run((day,))
+        with sqlite3.connect(self.path) as db:
+            guard = db.execute(
+                "SELECT state,token FROM reconciliation_guard").fetchone()
+            self.assertEqual(guard[0], "CHECKING")
+            self.assertIsNotNone(guard[1])
+            db.execute("DROP TRIGGER ignore_opening_fatal")
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), ())
+        self.assertEqual(venue.account_snapshot(), venue_before)
+        self.assertEqual(venue.open_orders(), ())
+
+        reopened = OfflineReservations(self.path, session_id=SESSION)
+        try:
+            clean = PaperBrokerAdapter()
+            self.assertEqual(reconcile(reopened, self.ledger, clean,
+                                       at=NOW).status, "CLEAN")
+            retry = PaperSessionRunner(book=reopened, ledger=self.ledger,
+                                       adapter=clean).run((day,))
+            self.assertTrue(retry.halted)
+            self.assertEqual(retry.days[0].recon_status, "FATAL")
+            self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            self.assertEqual(self.ledger.orders(), ())
+            self.assertEqual(clean.open_orders(), ())
+            with sqlite3.connect(self.path) as db:
+                self.assertEqual(db.execute(
+                    "SELECT state,token FROM reconciliation_guard").fetchone(),
+                    guard)
+        finally:
+            reopened.close()
+
     def test_corrupted_persisted_opening_is_not_new_session(self):
         for value in ("105000", "95000", "NaN"):
             with self.subTest(value=value):
