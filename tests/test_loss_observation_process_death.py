@@ -59,6 +59,14 @@ class LossObservationProcessDeathTests(unittest.TestCase):
                                        D(0), SESSION)
                 book = OfflineReservations(path, session_id=SESSION)
                 try:
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        store = SessionEquityCheckpoint(db)
+                        store.bootstrap(SESSION, D("100000"), GENESIS,
+                                        proven_new_book=True)
+                        before = store.snapshot()
+                    finally:
+                        db.close()
                     book.reserve_buy("existing", account,
                                      BuyProposal("SPY", D(2), D(50), D(49)),
                                      reconciled=True)
@@ -66,15 +74,6 @@ class LossObservationProcessDeathTests(unittest.TestCase):
                     self.assertFalse(original_book.halted)
                 finally:
                     book.close()
-                db = sqlite3.connect(path, isolation_level=None)
-                try:
-                    store = SessionEquityCheckpoint(db)
-                    store.bootstrap(SESSION, D("100000"), GENESIS,
-                                             proven_new_book=True)
-                    # Read back instead of depending on the bootstrap return contract.
-                    before = store.snapshot()
-                finally:
-                    db.close()
 
                 child = subprocess.run(
                     [sys.executable, "-c", CHILD, str(path), SESSION, LOSS, boundary],
