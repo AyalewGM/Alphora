@@ -187,3 +187,71 @@ def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
     except (DecimalException, TypeError, OverflowError) as exc:
         raise ValueError("SESSION_RISK_BOOK_EXPOSURE_MISMATCH") from exc
     return current
+
+
+def require_admission_mark_window(*, calendar, expected_calendar_sha256,
+                                  expected_venue_mic, session_id,
+                                  observed_at, evaluated_at):
+    """Inert comparison; the owner must authenticate calendar pin and clock.
+
+    Reject sessions containing venue halts in the first integration slice,
+    and reject at the close (half-open interval). Not an admission permit.
+    """
+    from .research.session_calendar import CalendarReceipt, inspect_session_calendar
+
+    _require_fresh_mark_vector(session_id=session_id, observed_at=observed_at,
+                               evaluated_at=evaluated_at)
+    _receipt(expected_calendar_sha256)
+    if (type(calendar) is not CalendarReceipt
+            or calendar.sha256 != expected_calendar_sha256
+            or calendar.venue_mic != expected_venue_mic):
+        raise ValueError("SESSION_RISK_CALENDAR_PIN_MISMATCH")
+    try:
+        verified = inspect_session_calendar(
+            calendar.days, venue_mic=calendar.venue_mic,
+            start=calendar.start, end=calendar.end, source=calendar.source,
+            revision=calendar.revision, license_claim=calendar.license_claim,
+            as_of=calendar.as_of, expected_sha256=expected_calendar_sha256)
+        observed = datetime.strptime(observed_at, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc)
+        evaluated = evaluated_at.astimezone(timezone.utc)
+    except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+        raise ValueError("SESSION_RISK_CALENDAR_INVALID") from exc
+    if verified.as_of.astimezone(timezone.utc) > observed:
+        raise ValueError("SESSION_RISK_CALENDAR_LOOKAHEAD")
+    day = next((d for d in verified.days if d.day.isoformat() == session_id), None)
+    if day is None or day.kind == "CLOSED" or day.venue_halts:
+        raise ValueError("SESSION_RISK_CALENDAR_UNSUPPORTED_SESSION")
+    if not (day.opens_at.astimezone(timezone.utc) <= observed <= evaluated
+            < day.closes_at.astimezone(timezone.utc)):
+        raise ValueError("SESSION_RISK_MARK_OUTSIDE_SESSION")
+
+
+def revalidate_admission_marked_buy_inputs(
+        db, expected, *, calendar, expected_calendar_sha256, expected_venue_mic,
+        read_clock, observed_at, **inputs):
+    """Compare inside the caller's existing write transaction, not a permit.
+
+    Sample after owner lock acquisition, then again after risk comparison.
+    Neither a callable nor in_transaction establishes clock authentication
+    or writer ownership. Owner must recheck before final venue mutation.
+    """
+    if not db.in_transaction or not callable(read_clock):
+        raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
+
+    def check_window(now):
+        require_admission_mark_window(
+            calendar=calendar, expected_calendar_sha256=expected_calendar_sha256,
+            expected_venue_mic=expected_venue_mic,
+            session_id=expected.state.session_id, observed_at=observed_at,
+            evaluated_at=now)
+
+    first = read_clock()
+    check_window(first)
+    current = revalidate_marked_buy_inputs(
+        db, expected, observed_at=observed_at, evaluated_at=first, **inputs)
+    final = read_clock()
+    check_window(final)
+    if final.astimezone(timezone.utc) < first.astimezone(timezone.utc):
+        raise ValueError("SESSION_RISK_CLOCK_REGRESSION")
+    return current

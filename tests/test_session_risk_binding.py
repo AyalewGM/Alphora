@@ -339,3 +339,78 @@ class SessionRiskBindingTests(unittest.TestCase):
                 finally:
                     reopened.close()
 
+    def test_admission_window_rechecks_clock_and_pinned_calendar(self):
+        from alphora.research.session_calendar import (VenueDay, VenueHalt,
+                                                        inspect_session_calendar)
+        from alphora.session_risk_binding import (canonical_mark_vector_receipt,
+            require_admission_mark_window, revalidate_admission_marked_buy_inputs)
+
+        db, store = self.setup_checkpoint([])
+        session = "2026-11-02"
+        day = date.fromisoformat(session)
+        opening = datetime(2026, 11, 2, 14, 30, tzinfo=timezone.utc)
+        closing = opening + timedelta(hours=6, minutes=30)
+        published = opening - timedelta(days=1)
+        def calendar_for(record, as_of=published):
+            return inspect_session_calendar((record,), venue_mic="XNYS",
+                start=day, end=day, source="synthetic", revision="v1",
+                license_claim="synthetic", as_of=as_of)
+        record = VenueDay(day, "REGULAR", opening, closing, published)
+        calendar = calendar_for(record)
+        observed = "2026-11-02T15:00:00Z"
+        mark_time = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
+        source = receipt("admission-clock-fixture")
+        marks = {"SPY": D(50)}
+        digest = canonical_mark_vector_receipt(session_id=session,
+            observed_at=observed, source_receipt=source, marks=marks)
+        state = store.observe(session_id=session, equity=D(100000), receipt=digest,
+            expected_revision=store.snapshot().revision, reconciled=True, marks_verified=True)
+        current = equity_epoch_snapshot(db, **self.identity)
+        book, account = self.views(state)
+        args = dict(self.identity, book=book, account=account, marks=marks,
+            proposal=BuyProposal("SPY", D(1), D(50), D(49)),
+            source_receipt=source, effective_policy=state.policy.risk_policy(),
+            expected_policy_receipt=state.policy_receipt, expected_mark_receipt=digest)
+        def check(times):
+            return revalidate_admission_marked_buy_inputs(db, current, calendar=calendar,
+                expected_calendar_sha256=calendar.sha256, expected_venue_mic="XNYS",
+                read_clock=iter(times).__next__, observed_at=observed, **args)
+        self.assertEqual(check([mark_time, mark_time + timedelta(seconds=5)]), current)
+        late = mark_time + timedelta(seconds=5, microseconds=1)
+        for times in ([late], [mark_time, late]):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_NOT_FRESH"):
+                check(times)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_CLOCK_REGRESSION"):
+            check([mark_time + timedelta(seconds=1), mark_time])
+        def window(cal, instant, *, pin=None, venue="XNYS"):
+            require_admission_mark_window(calendar=cal,
+                expected_calendar_sha256=cal.sha256 if pin is None else pin,
+                expected_venue_mic=venue, session_id=session,
+                observed_at=instant.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                evaluated_at=instant)
+        window(calendar, opening)
+        for instant in (opening - timedelta(seconds=1), closing):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_OUTSIDE_SESSION"):
+                window(calendar, instant)
+        early_close = opening + timedelta(hours=3, minutes=30)
+        early = calendar_for(replace(record, kind="EARLY_CLOSE", closes_at=early_close))
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_OUTSIDE_SESSION"):
+            window(early, early_close)
+        closed = calendar_for(VenueDay(day, "CLOSED", None, None, published, "HOLIDAY"))
+        halted = calendar_for(replace(record, venue_halts=(
+            VenueHalt(opening, opening + timedelta(minutes=1)),)))
+        for cal in (closed, halted):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_CALENDAR_UNSUPPORTED_SESSION"):
+                window(cal, mark_time)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_CALENDAR_PIN_MISMATCH"):
+            window(calendar, mark_time, pin="a"*64)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_CALENDAR_PIN_MISMATCH"):
+            window(calendar, mark_time, venue="XNAS")
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_CALENDAR_INVALID"):
+            window(replace(calendar, days=early.days), mark_time)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_CALENDAR_LOOKAHEAD"):
+            window(calendar_for(record, mark_time + timedelta(seconds=1)), mark_time)
+        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+        db.rollback()
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_ADMISSION_CONTEXT_REQUIRED"):
+            check([mark_time, mark_time])
