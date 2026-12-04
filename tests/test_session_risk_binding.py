@@ -411,6 +411,45 @@ class SessionRiskBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_CALENDAR_LOOKAHEAD"):
             window(calendar_for(record, mark_time + timedelta(seconds=1)), mark_time)
         self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
-        db.rollback()
+        db.commit()
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_ADMISSION_CONTEXT_REQUIRED"):
             check([mark_time, mark_time])
+
+        # Exercise actual SQLite writer contention, not just two clock samples.
+        # Nonblocking acquisition fails while another connection holds the lock;
+        # retry after release with a deterministic clock advanced past freshness.
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        contender = sqlite3.connect(path, isolation_level=None, timeout=0)
+        self.addCleanup(contender.close)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                contender.execute("BEGIN IMMEDIATE")
+            self.assertFalse(contender.in_transaction)
+        finally:
+            db.rollback()
+        contender.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_NOT_FRESH"):
+                revalidate_admission_marked_buy_inputs(
+                    contender, current, calendar=calendar,
+                    expected_calendar_sha256=calendar.sha256,
+                    expected_venue_mic="XNYS", read_clock=lambda: late,
+                    observed_at=observed, **args)
+            # A newer owner-supplied pin must invalidate the previously valid
+            # calendar, even if its trading hours are identical.
+            revised = inspect_session_calendar(
+                (record,), venue_mic="XNYS", start=day, end=day,
+                source="synthetic", revision="v2", license_claim="synthetic",
+                as_of=published)
+            self.assertNotEqual(revised.sha256, calendar.sha256)
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_CALENDAR_PIN_MISMATCH"):
+                revalidate_admission_marked_buy_inputs(
+                    contender, current, calendar=calendar,
+                    expected_calendar_sha256=revised.sha256,
+                    expected_venue_mic="XNYS", read_clock=lambda: mark_time,
+                    observed_at=observed, **args)
+            self.assertEqual(equity_epoch_snapshot(contender, **self.identity), current)
+        finally:
+            contender.rollback()
+        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
