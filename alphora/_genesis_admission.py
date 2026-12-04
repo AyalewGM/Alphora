@@ -1,0 +1,134 @@
+"""Single-order, flat-genesis integration seam, NOT a runtime authority.
+
+All writes derive from one frozen intent. Only zero-fee, unguarded synthetic
+replay is supported; no enrollment, marks, rollover, fills or legacy writer
+exclusion. Caller pins are synthetic, not authenticated identity.
+"""
+from dataclasses import dataclass
+from decimal import Decimal as D, localcontext, Inexact
+import json
+
+from ._financial_transaction import FinancialTransactionError, _financial_write
+from .risk import BuyProposal, PaperAccount
+
+
+@dataclass(frozen=True)
+class _GenesisBuyIntent:
+    order_id: str
+    session_id: str
+    policy_digest: str
+    replay_enrollment: str
+    symbol: str
+    qty: int
+    price: D
+    stop: D
+
+    def command(self):
+        return json.dumps(["dispatch", self.order_id, self.symbol, "BUY",
+                           self.qty, str(self.price)], separators=(",", ":"))
+
+
+def _require(condition):
+    if not condition:
+        raise FinancialTransactionError("GENESIS_ADMISSION_MISMATCH")
+
+
+def _bind(db, book, ledger, replay, intent):
+    _require(type(intent) is _GenesisBuyIntent and
+             type(intent.qty) is int and intent.qty > 0 and
+             type(intent.price) is D and type(intent.stop) is D and
+             intent.price.is_finite() and intent.stop.is_finite() and
+             D(0) < intent.stop < intent.price and
+             book._db is db and ledger._db is db and
+             book._session == ledger._session == intent.session_id and
+             book._policy.fingerprint() == intent.policy_digest and
+             replay._enrollment == intent.replay_enrollment and
+             replay._fee == D(0) and replay._guarded_authority is None)
+    replay._require_transaction_binding(db)
+
+
+def _verify_genesis_buy(db, book, ledger, replay, intent):
+    """Read-only semantic check in the owner transaction, before commit."""
+    _bind(db, book, ledger, replay, intent)
+    state = book._snapshot()
+    rows = db.execute(
+        "SELECT id,symbol,qty,limit_price,stop_price,fee_budget,filled,"
+        "fees_paid,status FROM buy_intents").fetchall()
+    _require(len(rows) == 1)
+    ident, symbol, qty, price, stop, fee, filled, paid, status = rows[0]
+    _require((ident, symbol, qty, D(price), D(stop), D(fee), filled,
+              D(paid), status) ==
+             (intent.order_id, intent.symbol, intent.qty, intent.price,
+              intent.stop, D(0), 0, D(0), "OPEN"))
+    order = ledger._select_one_locked(intent.order_id)
+    _require(order is not None and db.execute("SELECT COUNT(*) FROM orders")
+             .fetchone() == (1,))
+    _require((order.symbol, order.side, order.qty, order.limit_price,
+              order.stop_price, order.session_id, order.mode, order.order_type,
+              order.time_in_force, order.status, order.filled) ==
+             (intent.symbol, "BUY", intent.qty, intent.price, intent.stop,
+              intent.session_id, "paper", "LIMIT", "DAY", "ACKED", 0))
+    venue, n, _, _ = replay._rebuild_with_capacity(db)
+    working = venue.order_by_client(intent.order_id)
+    _require(n == 1 and working is not None and len(venue.open_orders()) == 1)
+    _require((working.symbol, working.side, working.qty, working.limit_price,
+              working.status, working.filled, working.broker_order_id) ==
+             (intent.symbol, "BUY", intent.qty, intent.price, "ACCEPTED", 0,
+              order.broker_order_id))
+    history = db.execute("SELECT operation,command,receipt FROM events").fetchall()
+    _require(len(history) == 1 and history[0][:2] ==
+             (intent.order_id, intent.command()))
+    receipt = json.loads(history[0][2])
+    _require(receipt.get("accepted") is True and
+             receipt.get("broker_order_id") == order.broker_order_id)
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ctx.traps[Inexact] = True
+        hold = intent.qty * intent.price
+        available = state.cash - hold
+    venue_account = venue.account_snapshot()
+    _require(not state.halted and not state.positions and
+             book._guard_state()[0] == "CLEAR" and
+             state.cash == state.session_open_equity == venue_account.cash ==
+             venue_account.equity == venue_account.session_open_equity and
+             state.reserved_cash == venue_account.reserved_cash == hold and
+             state.available_cash == venue_account.available_cash == available and
+             state.pending == ((intent.order_id, intent.symbol, intent.qty, hold),))
+    return receipt
+
+
+def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now):
+    """One synthetic intent, one owner, exact full retry; no public call site."""
+    snapshots = {"book": book._transaction_rows,
+                 "ledger": ledger._transaction_rows,
+                 "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
+    with _financial_write(db, snapshots) as tx:
+        _bind(db, book, ledger, replay, intent)
+        state = book._snapshot()
+        existing = ledger._select_one_locked(intent.order_id)
+        if existing is not None:
+            # Never replay SENT, CREATED, terminal or ambiguous component state.
+            # The immutable intent must match every already committed component.
+            return _verify_genesis_buy(db, book, ledger, replay, intent)
+        _, n, _, _ = replay._rebuild_with_capacity(db)
+        _require(n == 0 and db.execute("SELECT COUNT(*) FROM orders")
+                 .fetchone() == (0,) and
+                 db.execute("SELECT COUNT(*) FROM buy_intents").fetchone() == (0,))
+        _require(not state.halted and not state.positions and
+                 state.cash == state.session_open_equity)
+        account = PaperAccount(state.cash, state.session_open_equity,
+                               state.cash, D(0), intent.session_id)
+        proposal = BuyProposal(intent.symbol, D(intent.qty), intent.price, intent.stop)
+        tx.apply("book", book._reserve_genesis_buy_locked, intent.order_id,
+                 account, proposal, reconciled=True)
+        tx.apply("ledger", ledger._create_locked, intent.order_id,
+                 symbol=intent.symbol, side="BUY", qty=intent.qty,
+                 limit_price=intent.price, stop_price=intent.stop, now=now)
+        tx.apply("ledger", ledger._mark_sent_locked, intent.order_id,
+                 now=now, require_dispatch_slot=True)
+        receipt = tx.apply("venue", replay._execute_in_transaction, db,
+                           intent.order_id, intent.command(), transition=False)
+        _require(receipt.get("accepted") is True)
+        tx.apply("ledger", ledger._mark_acked_locked, intent.order_id,
+                 receipt["broker_order_id"], now=now)
+        return _verify_genesis_buy(db, book, ledger, replay, intent)

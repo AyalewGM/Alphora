@@ -1,5 +1,6 @@
 """Actual book and ledger on one connection; no manager, venue or dispatch."""
 import json
+from dataclasses import replace
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ from pathlib import Path
 
 from alphora._financial_transaction import FinancialTransactionError, _financial_write
 from alphora.broker.bounded_local_replay import BoundedLocalReplay
+from alphora._genesis_admission import (_GenesisBuyIntent, _admit_genesis_buy_fixture,
+                                       _verify_genesis_buy)
 from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
@@ -397,3 +400,64 @@ class SharedFinancialWriteTests(unittest.TestCase):
                          receipt["broker_order_id"])
         self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
                          D("5000"))
+
+    def genesis_intent(self, replay):
+        return _GenesisBuyIntent(OID, SESSION, self.book._policy.fingerprint(),
+                                 replay._enrollment, "SPY", 100, D("50"), D("48"))
+
+    def test_genesis_owner_full_retry_and_conflicting_intent(self):
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+
+        def admit(value):
+            return _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                               replay, value, now=NOW)
+
+        receipt = admit(intent)
+        before = (self.book.snapshot(), self.ledger.get(OID),
+                  replay.checkpoint_digest_fixture())
+        self.assertEqual(admit(intent), receipt)
+        for different in (replace(intent, qty=99), replace(intent, price=D("49")),
+                          replace(intent, stop=D("47")),
+                          replace(intent, policy_digest="0" * 64)):
+            with self.assertRaises(FinancialTransactionError):
+                admit(different)
+        self.assertEqual((self.book.snapshot(), self.ledger.get(OID),
+                          replay.checkpoint_digest_fixture()), before)
+        self.assertEqual(before[0].reserved_cash, D("5000"))
+
+    def test_semantic_invariant_rejects_individually_valid_component_writes(self):
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        account = PaperAccount(D("100000"), D("100000"), D("100000"), D(0), SESSION)
+        before = replay.checkpoint_digest_fixture()
+        # All component mutations are structurally valid. An owner-level
+        # semantic mismatch must abort the entire transaction nonetheless.
+        for book_qty, ledger_qty, venue_qty, fee in (
+                (99, 100, 100, D(0)), (100, 99, 100, D(0)),
+                (100, 100, 99, D(0)), (100, 100, 100, D("1"))):
+            with self.subTest(book=book_qty, ledger=ledger_qty, venue=venue_qty, fee=fee):
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "GENESIS_ADMISSION_MISMATCH"):
+                    with _financial_write(self.db, self.snapshots) as tx:
+                        tx.apply("book", self.book._reserve_genesis_buy_locked,
+                                 OID, account, BuyProposal("SPY", D(book_qty),
+                                 D("50"), D("48")), fee_budget=fee, reconciled=True)
+                        tx.apply("ledger", self.ledger._create_locked, OID,
+                                 symbol="SPY", side="BUY", qty=ledger_qty,
+                                 limit_price=D("50"), stop_price=D("48"), now=NOW)
+                        tx.apply("ledger", self.ledger._mark_sent_locked, OID,
+                                 now=NOW, require_dispatch_slot=True)
+                        receipt = tx.apply("venue", replay._execute_in_transaction,
+                                           self.db, OID,
+                                           replace(intent, qty=venue_qty).command(),
+                                           transition=False)
+                        self.assertTrue(receipt["accepted"])
+                        tx.apply("ledger", self.ledger._mark_acked_locked, OID,
+                                 receipt["broker_order_id"], now=NOW)
+                        _verify_genesis_buy(self.db, self.book, self.ledger, replay, intent)
+                self.assert_reopened_empty()
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+                self.assertEqual(replay.checkpoint_digest_fixture(), before)
+        self.assertTrue(_admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                                   replay, intent, now=NOW)["accepted"])
