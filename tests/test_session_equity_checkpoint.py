@@ -840,6 +840,70 @@ class SessionEquityCheckpointTests(unittest.TestCase):
             "WHERE session_id='2026-11-02'")
         self.assertEqual(self.store.snapshot(), opened)
 
+    def _ignore_checkpoint_writes(self, tables):
+        for i, (event, table) in enumerate(tables):
+            self.conn.execute(
+                f"CREATE TRIGGER injected_ignore_{i} BEFORE {event} ON {table} "
+                "BEGIN SELECT RAISE(IGNORE); END")
+
+    def _remove_ignored_writes_and_reopen(self, count):
+        for i in range(count):
+            self.conn.execute(f"DROP TRIGGER injected_ignore_{i}")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+
+    def test_ignored_loss_checkpoint_writes_do_not_acknowledge_mark(self):
+        self.reach_next_open("105000")
+        old = self.store.snapshot()
+        self._ignore_checkpoint_writes((
+            ("INSERT", "session_equity_marks"),
+            ("INSERT", "session_equity_halt_events"),
+            ("UPDATE", "session_equity_checkpoint")))
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+            self.mark("102900.00")
+        self.assertTrue(self.conn.in_transaction)
+        self.assertEqual(self.store.snapshot(), old)
+        self.conn.execute("COMMIT")
+        self._remove_ignored_writes_and_reopen(3)
+        self.assertEqual(self.store.snapshot(), old)
+        stopped = self.mark("102900.00")
+        self.assertTrue(stopped.halted)
+        self.assertEqual(stopped.revision, old.revision + 1)
+        self.assertEqual(self.mark("102900.00"), stopped)
+
+    def test_ignored_rollover_writes_do_not_acknowledge_new_session(self):
+        self.initial()
+        old = self.mark("105000")
+        self._ignore_checkpoint_writes((
+            ("INSERT", "session_equity_rollovers"),
+            ("UPDATE", "session_equity_checkpoint")))
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+            self.rollover("105000")
+        self.assertEqual(self.store.snapshot(), old)
+        self._remove_ignored_writes_and_reopen(2)
+        self.assertEqual(self.store.snapshot(), old)
+        opened = self.rollover("105000")
+        self.assertEqual(opened.opening_equity, D("105000"))
+        self.assertEqual(opened.revision, old.revision + 1)
+        self.assertTrue(self.mark("102000").halted)
+
+    def test_ignored_manual_halt_writes_do_not_acknowledge_halt(self):
+        old = self.initial()
+        self._ignore_checkpoint_writes((
+            ("INSERT", "session_equity_halt_events"),
+            ("UPDATE", "session_equity_checkpoint")))
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+            self.store.halt()
+        self.assertEqual(self.store.snapshot(), old)
+        self._remove_ignored_writes_and_reopen(2)
+        self.assertEqual(self.store.snapshot(), old)
+        stopped = self.store.halt()
+        self.assertTrue(stopped.halted)
+        self.assertEqual(stopped.revision, old.revision + 1)
+        self.assertEqual(self.store.halt(), stopped)
+
     def test_strict_decimal_and_session_id_input(self):
         for value in (D("1.001"), D("NaN"), -D("1"), 100000):
             with self.subTest(value=value):

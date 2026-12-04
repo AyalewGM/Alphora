@@ -6,7 +6,7 @@ identity and pending-order state. Synthetic receipts are not market provenance.
 No public API, broker access, or unattended multi-session execution.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal as D, DecimalException, Inexact, localcontext
 from itertools import count
@@ -467,6 +467,14 @@ class SessionEquityCheckpoint:
         except (sqlite3.Error, TypeError, ValueError, ArithmeticError) as exc:
             raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
+    def _require_written_state(self, expected):
+        # A syntactically valid old checkpoint is not acknowledgement of a
+        # requested transition: SQLite triggers can silently ignore writes.
+        actual = self._read()
+        if actual != expected:
+            raise ValueError("SESSION_CHECKPOINT_WRITE_MISMATCH")
+        return actual
+
     def snapshot(self):
         with self._atomic():
             return self._read()
@@ -519,7 +527,10 @@ class SessionEquityCheckpoint:
                              "observations=?,halted=? WHERE id=1",
                              (str(equity), receipt, old.revision + 1,
                               old.observations + 1, int(halted)))
-            return self._read()
+            return self._require_written_state(replace(
+                old, last_equity=equity, last_mark_receipt=receipt,
+                revision=old.revision + 1, observations=old.observations + 1,
+                halted=halted))
 
     def rollover(self, *, previous_session, next_session, opening_equity,
                  opening_receipt, expected_revision, reconciled=False,
@@ -582,7 +593,11 @@ class SessionEquityCheckpoint:
                              "revision=?,observations=0 WHERE id=1",
                              (next_session, str(opening_equity), str(opening_equity),
                               opening_receipt, old.revision + 1))
-            return self._read()
+            return self._require_written_state(replace(
+                old, session_id=next_session, opening_equity=opening_equity,
+                last_equity=opening_equity, opening_receipt=opening_receipt,
+                last_mark_receipt=None, revision=old.revision + 1,
+                observations=0))
 
     def halt(self):
         """Manual/FATAL permanent veto; no clear method exists."""
@@ -596,4 +611,6 @@ class SessionEquityCheckpoint:
                 self._db.execute("UPDATE session_equity_checkpoint "
                                  "SET halted=1,revision=? WHERE id=1",
                                  (old.revision + 1,))
-            return self._read()
+                return self._require_written_state(replace(
+                    old, halted=True, revision=old.revision + 1))
+            return old
