@@ -385,11 +385,27 @@ class SessionRiskBindingTests(unittest.TestCase):
             proposal=BuyProposal("SPY", D(1), D(50), D(49)),
             source_receipt=source, effective_policy=state.policy.risk_policy(),
             expected_policy_receipt=state.policy_receipt, expected_mark_receipt=digest)
-        def check(times):
+        def check(times, **overrides):
             return revalidate_admission_marked_buy_inputs(db, current, calendar=calendar,
                 expected_calendar_sha256=calendar.sha256, expected_venue_mic="XNYS",
-                read_clock=iter(times).__next__, observed_at=observed, **args)
+                read_clock=iter(times).__next__, observed_at=observed, **(args | overrides))
         self.assertEqual(check([mark_time, mark_time + timedelta(seconds=5)]), current)
+        # A low limit does not make the new working quantity's marked
+        # exposure smaller. The pure risk gate passes this limit notional,
+        # while the admission comparison must veto the prospective pending
+        # exposure. Exactly 10% remains valid at this comparison seam.
+        below_mark = BuyProposal("SPY", D(200), D(40), D(39))
+        self.assertEqual(check([mark_time, mark_time], proposal=below_mark), current)
+        over = replace(below_mark, quantity=D(201))
+        self.assertTrue(validate_buy(account, over, expected_session_id=session).permitted)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED"):
+            check([mark_time, mark_time], proposal=over)
+        # Above-market limits retain their higher notional floor.
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED"):
+            check([mark_time, mark_time], proposal=BuyProposal("SPY", D(167), D(60), D(59)))
+        for qty in (D("1.5"), D(0), D("NaN")):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_INVALID"):
+                check([mark_time, mark_time], proposal=replace(below_mark, quantity=qty))
         late = mark_time + timedelta(seconds=5, microseconds=1)
         for times in ([late], [mark_time, late]):
             with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_NOT_FRESH"):

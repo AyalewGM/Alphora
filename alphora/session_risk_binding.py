@@ -254,8 +254,33 @@ def revalidate_admission_marked_buy_inputs(
 
     first = read_clock()
     check_window(first)
+    # A prospective pending BUY must use the same conservative valuation
+    # as existing pending BUYs: at least the current mark or limit notional,
+    # whichever is higher. The pure risk gate alone uses limit notional.
+    # Keep a private vector for both checks; fee funding and fee-inclusive
+    # reservation exposure still belong to the financial owner.
+    if type(inputs.get("marks")) is not dict:
+        raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
+    inputs["marks"] = inputs["marks"].copy()
     current = revalidate_marked_buy_inputs(
         db, expected, observed_at=observed_at, evaluated_at=first, **inputs)
+    proposal = inputs["proposal"]
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 50
+            ctx.traps[Inexact] = True
+            quantity = proposal.quantity
+            if (type(quantity) is not Decimal or not quantity.is_finite()
+                    or quantity <= 0 or quantity != quantity.to_integral_value()):
+                raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_INVALID")
+            price = _amount(proposal.price, positive=True)
+            mark = _amount(inputs["marks"][proposal.symbol], positive=True)
+            projected = proposal.existing_instrument_value + quantity * max(price, mark)
+            ceiling = current.state.last_equity * current.state.policy.risk_policy().max_instrument_fraction
+            if projected > ceiling:
+                raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED")
+    except (DecimalException, TypeError, OverflowError) as exc:
+        raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_INVALID") from exc
     final = read_clock()
     check_window(final)
     if final.astimezone(timezone.utc) < first.astimezone(timezone.utc):
