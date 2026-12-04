@@ -111,6 +111,86 @@ class OrderLedgerTests(unittest.TestCase):
         self.reopen()
         self.assertEqual(self.ledger.get(self.oid), original)
 
+    def test_fill_write_set_rejects_faults_and_preserves_cancel_pending(self):
+        other = "b" * 64
+        self.create(other)
+        self.create()
+        self.ledger.mark_sent(self.oid, now=at(1))
+        self.ledger.mark_acked(self.oid, "paper-1", now=at(2))
+        self.ledger.mark_sent(other, now=at(1))
+        self.ledger.mark_acked(other, "paper-2", now=at(2))
+        self.ledger.record_fill(other, "prior", 1, D("49"),
+                                occurred_at=at(3), now=at(3))
+        def settle(fid, qty, stamp):
+            return self.ledger.record_fill(
+                self.oid, fid, qty, D("49"), fee=D("0.25"),
+                occurred_at=at(stamp), now=at(stamp))
+        for phase, fid, qty, stamp in (
+                ("ACKED", "f1", 10, 4),
+                ("CANCEL_PENDING", "f2", 10, 6),
+                ("CANCEL_PENDING", "f3", 80, 7)):
+            if fid == "f2":
+                self.ledger.request_cancel(self.oid, now=at(5))
+            original = self.ledger.orders()
+            self.assertEqual(self.ledger.get(self.oid).status, phase)
+            history = self.ledger._db.execute(
+                "SELECT * FROM order_events ORDER BY sequence").fetchall()
+            fills = self.ledger._db.execute(
+                "SELECT * FROM order_fills ORDER BY fill_id").fetchall()
+            for trigger in (
+                "BEFORE INSERT ON order_fills BEGIN SELECT RAISE(IGNORE); END",
+                "AFTER INSERT ON order_fills BEGIN UPDATE order_fills "
+                "SET fee='9' WHERE fill_id=NEW.fill_id; END",
+                "AFTER INSERT ON order_fills BEGIN UPDATE order_fills "
+                "SET fee='9' WHERE fill_id='prior'; END",
+                "AFTER INSERT ON order_fills BEGIN UPDATE orders "
+                "SET qty=99 WHERE client_order_id='" + other + "'; END",
+                "AFTER INSERT ON order_fills BEGIN UPDATE order_events "
+                "SET record_hash='bad' WHERE sequence=1; END",
+                "BEFORE UPDATE ON orders BEGIN SELECT RAISE(IGNORE); END",
+                "BEFORE INSERT ON order_events BEGIN SELECT RAISE(IGNORE); END",
+            ):
+                with self.subTest(phase=phase, fid=fid, trigger=trigger):
+                    self.ledger._db.execute("CREATE TRIGGER fill_fault " + trigger)
+                    with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_WRITE_MISMATCH"):
+                        settle(fid, qty, stamp)
+                    self.reopen()
+                    self.assertEqual(self.ledger.orders(), original)
+                    self.assertEqual(self.ledger._db.execute(
+                        "SELECT * FROM order_events ORDER BY sequence").fetchall(), history)
+                    self.assertEqual(self.ledger._db.execute(
+                        "SELECT * FROM order_fills ORDER BY fill_id").fetchall(), fills)
+                    self.ledger._db.execute("DROP TRIGGER fill_fault")
+            result = settle(fid, qty, stamp)
+            self.assertEqual(result.status, {"f1": "PARTIALLY_FILLED",
+                "f2": "CANCEL_PENDING", "f3": "FILLED"}[fid])
+            self.reopen()
+            self.assertEqual(settle(fid, qty, stamp), result)
+        self.assertEqual(self.ledger.get(self.oid).filled, 100)
+        self.assertEqual(len(self.ledger.fills(self.oid)), 3)
+
+    def test_locked_fill_requires_transaction_and_rolls_back(self):
+        self.create()
+        self.ledger.mark_sent(self.oid, now=at(1))
+        original = self.ledger.mark_acked(self.oid, "paper-1", now=at(2))
+        def stage():
+            return self.ledger._record_fill_locked(
+                self.oid, "f1", 10, D("49"), occurred_at=at(3), now=at(3))
+        with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+            stage()
+        with self.assertRaisesRegex(RuntimeError, "owner rollback"):
+            with self.ledger._write():
+                self.assertEqual(stage().filled, 10)
+                raise RuntimeError("owner rollback")
+        self.reopen()
+        self.assertEqual(self.ledger.get(self.oid), original)
+        self.assertEqual(self.ledger.fills(self.oid), ())
+        with self.ledger._write():
+            expected = stage()
+        self.reopen()
+        self.assertEqual(self.ledger.get(self.oid), expected)
+        self.assertEqual(len(self.ledger.fills(self.oid)), 1)
+
     def test_locked_dispatch_transitions_require_transaction(self):
         self.create()
         with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
