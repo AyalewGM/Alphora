@@ -89,6 +89,55 @@ class SharedFinancialWriteTests(unittest.TestCase):
                      now=NOW, require_dispatch_slot=True)
         self.assertEqual(other.get(OID).status, "SENT")
 
+    def test_combined_book_fences_financial_writes_but_preserves_safety(self):
+        other = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), SESSION)
+        proposal = BuyProposal("SPY", D(100), D("50"), D("48"))
+        before = self.book._transaction_rows()
+        for writer in (self.book, other):
+            with self.assertRaisesRegex(ValueError, "COMBINED_BOOK_OWNER_REQUIRED"):
+                writer.reserve_buy(OID, account, proposal, reconciled=True)
+            self.assertFalse(writer._db.in_transaction)
+            self.assertEqual(writer._transaction_rows(), before)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("book", self.book._reserve_genesis_buy_locked,
+                     OID, account, proposal, reconciled=True)
+            self.create(tx)
+        reserved = self.book._transaction_rows()
+        ledger_before = self.ledger._transaction_rows()
+        for writer in (self.book, other):
+            actions = (
+                lambda: writer.reserve_buy(OID, account, proposal, reconciled=True),
+                lambda: writer.record_hypothetical_fill(OID, "fill", 1, D("50")),
+                lambda: writer.record_hypothetical_sell("sell", "SPY", 1, D("50"),
+                                                        allow_halted=True),
+                lambda: writer.cancel_remaining(OID),
+                lambda: writer._recover_terminal_buy_fill_batch(
+                    OID, (object(),), expected_order=None),
+                lambda: writer.preflight_buy_fill_batch(
+                    OID, (object(),), expected_order=None),
+                lambda: writer.preflight_sell_fill_batch((object(),)),
+            )
+            for action in actions:
+                with self.assertRaisesRegex(ValueError, "COMBINED_BOOK_OWNER_REQUIRED"):
+                    action()
+                self.assertFalse(writer._db.in_transaction)
+                self.assertEqual(writer._transaction_rows(), reserved)
+                self.assertEqual(self.ledger._transaction_rows(), ledger_before)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        loss = PaperAccount(D("98000"), D("100000"), D("100000"),
+                            D("-2000"), SESSION)
+        self.assertTrue(other.observe_daily_loss(loss, reconciled=True).halted)
+        self.assertFalse(other.finish_reconciliation(token, fatal=False))
+        self.assertTrue(self.book.terminal_halted())
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger._transaction_rows(), ledger_before)
+        self.assertTrue(other.finish_reconciliation(None, fatal=True))
+        self.assertEqual(self.book._guard_state(), ("FATAL", None))
+
     def test_caught_component_error_poison_and_retry(self):
         self.db.execute("CREATE TRIGGER fault BEFORE INSERT ON order_events "
                         "BEGIN SELECT RAISE(IGNORE); END")
@@ -207,10 +256,10 @@ class SharedFinancialWriteTests(unittest.TestCase):
     def test_guard_only_delta_rejects_valid_looking_reservation_shrink(self):
         account = PaperAccount(D("100000"), D("100000"), D("100000"),
                                D("0"), SESSION)
-        self.book.reserve_buy(OID, account,
-                              BuyProposal("SPY", D("100"), D("50"), D("48")),
-                              reconciled=True)
         with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("book", self.book._reserve_genesis_buy_locked,
+                     OID, account, BuyProposal("SPY", D("100"), D("50"), D("48")),
+                     reconciled=True)
             self.create(tx)
         before = self.book.snapshot()
         self.assertEqual(before.reserved_cash, D("5000"))

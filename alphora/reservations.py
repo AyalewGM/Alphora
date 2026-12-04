@@ -307,7 +307,8 @@ class OfflineReservations:
             return None, fault
 
     @contextmanager
-    def _validated_write(self, *, allow_terminal_halt=False):
+    def _validated_write(self, *, allow_terminal_halt=False,
+                         financial_mutation=False):
         """Preflight and preserve safety state under the accounting lock.
 
         If a valid guard observes existing corruption, commit ONLY the FATAL
@@ -320,6 +321,14 @@ class OfflineReservations:
         with self._write():
             snapshot, fault = self._snapshot_or_quarantine()
             if fault is None:
+                # Fence standalone cash/receipt changes under the same write
+                # lock. Explicit safety observations and diagnostic reads may
+                # still persist quarantine or a one-way halt independently.
+                if financial_mutation and self._db.execute(
+                        "SELECT 1 FROM main.sqlite_master "
+                        "WHERE lower(name) IN ('ledger_meta', 'enrollment') LIMIT 1"
+                        ).fetchone() is not None:
+                    raise ValueError("COMBINED_BOOK_OWNER_REQUIRED")
                 guard_before = self._guard_state()
                 halt_before = self._meta("halted")
                 yield snapshot
@@ -603,7 +612,8 @@ class OfflineReservations:
         observed = self.observe_daily_loss(account, reconciled=reconciled)
         if observed.halted:
             raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
-        with self._validated_write(allow_terminal_halt=True) as snapshot:
+        with self._validated_write(allow_terminal_halt=True,
+                                   financial_mutation=True) as snapshot:
             result = self._reserve_buy_under_lock(
                 intent_id, account, proposal, fee_budget, snapshot,
                 persist_loss=True)
@@ -808,7 +818,7 @@ class OfflineReservations:
         Validate it under the same write lock as the receipt, even on replay.
         This additional check never bypasses the halt or other book vetoes.
         """
-        with self._validated_write():
+        with self._validated_write(financial_mutation=True):
             return self._record_buy_fill_locked(
                 intent_id, fill_id, qty, price, fee=fee,
                 expected_order=expected_order)
@@ -823,7 +833,7 @@ class OfflineReservations:
         """
         if not fills:
             raise ValueError("EMPTY_TERMINAL_BUY_RECEIPTS")
-        with self._validated_write():
+        with self._validated_write(financial_mutation=True):
             for fill in fills:
                 self._record_buy_fill_locked(
                     intent_id, fill.fill_id, fill.qty, fill.price,
@@ -839,7 +849,7 @@ class OfflineReservations:
         """
         if not fills:
             return
-        with self._validated_write():
+        with self._validated_write(financial_mutation=True):
             self._db.execute("SAVEPOINT buy_fill_preflight")
             try:
                 for fill in fills:
@@ -956,7 +966,8 @@ class OfflineReservations:
         must never be bypassed by this bookkeeping option. Default denies it.
 
         """
-        with self._validated_write(allow_terminal_halt=True):
+        with self._validated_write(allow_terminal_halt=True,
+                                   financial_mutation=True):
             return self._record_sell_fill_locked(
                 fill_id, symbol, qty, price, fee=fee, allow_halted=allow_halted)
 
@@ -968,7 +979,7 @@ class OfflineReservations:
         """
         if not fills:
             return
-        with self._validated_write():
+        with self._validated_write(financial_mutation=True):
             self._db.execute("SAVEPOINT sell_fill_preflight")
             try:
                 for fill in fills:
@@ -1054,7 +1065,7 @@ class OfflineReservations:
         """
         if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
             raise ValueError("INVALID_INTENT_ID")
-        with self._validated_write():
+        with self._validated_write(financial_mutation=True):
             row = self._db.execute(
                 "SELECT status,symbol,qty,limit_price,stop_price,filled,fees_paid "
                 "FROM buy_intents WHERE id=?", (intent_id,)).fetchone()
