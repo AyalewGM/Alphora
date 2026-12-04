@@ -47,7 +47,7 @@ def _bind(db, book, ledger, replay, intent):
     replay._require_transaction_binding(db)
 
 
-def _verify_genesis_buy(db, book, ledger, replay, intent):
+def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False):
     """Read-only semantic check in the owner transaction, before commit."""
     _bind(db, book, ledger, replay, intent)
     state = book._snapshot()
@@ -87,8 +87,9 @@ def _verify_genesis_buy(db, book, ledger, replay, intent):
         hold = intent.qty * intent.price
         available = state.cash - hold
     venue_account = venue.account_snapshot()
-    _require(not state.halted and not state.positions and
-             book._guard_state()[0] == "CLEAR" and
+    guard, _ = book._guard_state()
+    _require((historical is True or (not state.halted and guard == "CLEAR")) and
+             not state.positions and
              state.cash == state.session_open_equity == venue_account.cash ==
              venue_account.equity == venue_account.session_open_equity and
              state.reserved_cash == venue_account.reserved_cash == hold and
@@ -132,3 +133,35 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now):
         tx.apply("ledger", ledger._mark_acked_locked, intent.order_id,
                  receipt["broker_order_id"], now=now)
         return _verify_genesis_buy(db, book, ledger, replay, intent)
+
+
+@dataclass(frozen=True)
+class _HistoricalGenesisAck:
+    """Diagnostic evidence of a prior ACK, never an admission receipt."""
+    order_id: str
+    broker_order_id: str
+    guard: str
+    admission_blocked: bool
+
+
+def _inspect_genesis_ack_fixture(db, book, ledger, replay, intent):
+    """Inspect an exact existing ACK under one read transaction, even on halt.
+
+    No new admission, guard clearing, settlement or recovery mutation. This
+    restricted fixture rejects missing, changed, partial or terminal evidence.
+    It does not authenticate historical storage or authorize later actions.
+    """
+    if db.in_transaction:
+        raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
+    db.execute("BEGIN")
+    try:
+        receipt = _verify_genesis_buy(db, book, ledger, replay, intent,
+                                      historical=True)
+        guard, _ = book._guard_state()
+        blocked = book._snapshot().halted or guard != "CLEAR"
+        return _HistoricalGenesisAck(intent.order_id, receipt["broker_order_id"],
+                                     guard, blocked)
+    finally:
+        # Diagnostic reads have no commit path, even if validation fails.
+        if db.in_transaction:
+            db.execute("ROLLBACK")

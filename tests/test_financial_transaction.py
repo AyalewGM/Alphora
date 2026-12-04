@@ -11,7 +11,7 @@ from pathlib import Path
 from alphora._financial_transaction import FinancialTransactionError, _financial_write
 from alphora.broker.bounded_local_replay import BoundedLocalReplay
 from alphora._genesis_admission import (_GenesisBuyIntent, _admit_genesis_buy_fixture,
-                                       _verify_genesis_buy)
+                                       _verify_genesis_buy, _inspect_genesis_ack_fixture)
 from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
@@ -461,3 +461,58 @@ class SharedFinancialWriteTests(unittest.TestCase):
                 self.assertEqual(replay.checkpoint_digest_fixture(), before)
         self.assertTrue(_admit_genesis_buy_fixture(self.db, self.book, self.ledger,
                                                    replay, intent, now=NOW)["accepted"])
+
+    def test_historical_ack_inspection_does_not_admit_or_clear_guard(self):
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+
+        def inspect(value=intent):
+            return _inspect_genesis_ack_fixture(self.db, self.book, self.ledger,
+                                                replay, value)
+
+        def admit(value=intent):
+            return _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                               replay, value, now=NOW)
+
+        def evidence():
+            return (self.book._raw_transaction_rows(),
+                    self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+
+        before = evidence()
+        with self.assertRaises(FinancialTransactionError):
+            inspect()
+        self.assertEqual(evidence(), before)
+        receipt = admit()
+        result = inspect()
+        self.assertEqual(result.broker_order_id, receipt["broker_order_id"])
+        self.assertFalse(result.admission_blocked)
+        self.assertEqual(result.guard, "CLEAR")
+        for guard in ("CHECKING", "FATAL"):
+            with self.subTest(guard=guard):
+                with _financial_write(self.db, self.snapshots) as tx:
+                    tx.apply("book", self.book._persist_guard, guard,
+                             TOKEN if guard == "CHECKING" else None)
+                before = evidence()
+                result = inspect()
+                self.assertEqual(result.order_id, OID)
+                self.assertEqual(result.broker_order_id, receipt["broker_order_id"])
+                self.assertEqual(result.guard, guard)
+                self.assertTrue(result.admission_blocked)
+                with self.assertRaises(FinancialTransactionError):
+                    admit()
+                with self.assertRaises(FinancialTransactionError):
+                    inspect(replace(intent, qty=99))
+                with self.assertRaises(FinancialTransactionError):
+                    inspect(replace(intent, order_id="c" * 64))
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(evidence(), before)
+                if guard == "CHECKING":
+                    self.assertFalse(self.book.finish_reconciliation(TOKEN, fatal=False))
+                    self.book.halt()
+                    before = evidence()
+                    self.assertTrue(inspect().admission_blocked)
+                    self.assertEqual(inspect().guard, "CLEAR")
+                    with self.assertRaises(FinancialTransactionError):
+                        admit()
+                    self.assertEqual(evidence(), before)
