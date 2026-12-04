@@ -770,6 +770,89 @@ class ManagerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def _demonstrate_unfenced_dispatch(self, *, side, guard):
+        """Negative control ONLY: reproduce the known admission race.
+
+        The second SQLite handle commits after the last guard check but
+        before local venue dispatch. This passing control is NOT evidence
+        of safety; replace it with a no-dispatch regression with the fix.
+        """
+        from unittest.mock import patch
+
+        if side == "SELL":
+            self.mgr.execute_entry(self.entry(), self.account(),
+                                   recon=self.recon(), now=at(),
+                                   reconciled=True)
+            self.mgr.advance({"SPY": D("49")}, at=at(1))
+            key = "e" * 64
+            plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT",
+                            D("40"), key, "SPY")
+            now = at(2)
+        else:
+            key = KEY
+            now = at()
+        clean = self.recon(now)
+        self.assertEqual(clean.status, "CLEAN")
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        original = self.mgr._assert_dispatchable
+        dispatch = self.venue.dispatch
+        committed = []
+
+        def interleave(**kwargs):
+            original(**kwargs)
+            order = self.ledger.get(key)
+            if order is not None and order.status == "SENT":
+                self.assertFalse(committed)
+                if guard == "CHECKING":
+                    self.assertIsNotNone(other.begin_reconciliation())
+                else:
+                    self.assertTrue(other.finish_reconciliation(None, fatal=True))
+                self.assertTrue(other.reconciliation_guarded())
+                committed.append(guard)
+
+        def observe_dispatch(request, *, client_order_id):
+            self.assertEqual(committed, [guard])
+            self.assertTrue(other.reconciliation_guarded())
+            self.assertEqual(request.side, side)
+            self.assertEqual(client_order_id, key)
+            return dispatch(request, client_order_id=client_order_id)
+
+        try:
+            with patch.object(self.mgr, "_assert_dispatchable",
+                              side_effect=interleave), patch.object(
+                    self.venue, "dispatch", side_effect=observe_dispatch) as send:
+                if side == "BUY":
+                    result = self.mgr.execute_entry(
+                        self.entry(), self.account(), recon=clean, now=now,
+                        reconciled=True)
+                else:
+                    result = self.mgr.execute_exit(
+                        plan, symbol="SPY", limit_price=D("48"),
+                        recon=clean, now=now)
+                # Known defect: a new local venue order is admitted even
+                # though the competing guard was durably committed first.
+                send.assert_called_once()
+                self.assertEqual(result.status, "ACKED")
+                self.assertIsNotNone(self.venue.order_by_client(key))
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+            self.assertEqual(self.ledger.get(key).status, "ACKED")
+        finally:
+            other.close()
+
+    def test_known_dispatch_fence_gap_buy_checking(self):
+        self._demonstrate_unfenced_dispatch(side="BUY", guard="CHECKING")
+
+    def test_known_dispatch_fence_gap_buy_fatal(self):
+        self._demonstrate_unfenced_dispatch(side="BUY", guard="FATAL")
+
+    def test_known_dispatch_fence_gap_sell_checking(self):
+        self._demonstrate_unfenced_dispatch(side="SELL", guard="CHECKING")
+
+    def test_known_dispatch_fence_gap_sell_fatal(self):
+        self._demonstrate_unfenced_dispatch(side="SELL", guard="FATAL")
+
     def test_sync_during_dispatch_does_not_release_hold(self):
         from unittest.mock import patch
 
