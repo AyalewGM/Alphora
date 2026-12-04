@@ -407,6 +407,11 @@ class PaperSessionRunner:
                     # A previous exit can mutate the venue, ledger and book.
                     # Refresh the certificate before each distinct SELL dispatch.
                     recon = self._reconcile_observed(at=now, loss_marks=marks)
+                    # A CLEAN reconciliation result is not a dispatch grant
+                    # after this runner loses guard ownership or observes FATAL.
+                    # The loss halt alone still permits a protective exit.
+                    if self._fatal_recon_seen or self._book.reconciliation_guarded():
+                        raise ValueError("FATAL_RECONCILIATION")
                     view = self._mgr.execute_exit(
                         plan, symbol=sym, limit_price=marks[sym],
                         recon=recon, fee_budget=self._fee, now=now)
