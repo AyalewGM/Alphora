@@ -108,6 +108,14 @@ def commit_provider_cas(store: AuthorityTransactionStore, request,
                 or enrollment.generation != request.proposal.expected.generation):
             raise ValueError("AUTHORITY_PROVIDER_SCOPE_MISMATCH")
         now = _observe_provider_time(tx)
+        # A clock-only write must not alter the locked business records.
+        # Check before planning, outside the semantic-rejection handler:
+        # expiry and historical retry may commit the clock but no other
+        # change. A storage mismatch must roll back even on those paths.
+        if (tx.enrollment(scope) != enrollment
+                or tx.challenge(scope, request.challenge) != challenge
+                or tx.operation(scope, request.proposal.operation_id) != prior):
+            raise ValueError("AUTHORITY_PROVIDER_WRITE_MISMATCH")
         # A semantic rejection (including expiry) must not roll back the
         # observed time. Commit only the floor, then report the rejection.
         # Storage failures and uncertain commits still propagate and require

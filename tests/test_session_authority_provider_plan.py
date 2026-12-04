@@ -418,12 +418,52 @@ class ProviderPersistenceTest(unittest.TestCase):
         self.assertEqual(self.commit(), CommittedOnly(self.f.plan().record))
         self.assertEqual(self.commit(now=200), HistoricalOnly(self.f.plan().record))
 
+    def test_clock_only_paths_reject_cross_write_corruption(self):
+        def floor():
+            with sqlite3.connect(self.path) as db:
+                return db.execute("SELECT observed FROM clock_floor").fetchone()[0]
+
+        def reject_faults(actions, now):
+            before, before_floor = self.snapshot(), floor()
+            for action in actions:
+                with self.subTest(now=now, action=action):
+                    with sqlite3.connect(self.path) as db:
+                        db.execute("CREATE TRIGGER corrupt_clock AFTER UPDATE ON clock_floor "
+                                   f"BEGIN {action} END")
+                    try:
+                        with self.assertRaisesRegex(ValueError, "AUTHORITY_PROVIDER_WRITE_MISMATCH"):
+                            self.commit(now=now)
+                        self.assertEqual(self.snapshot(), before)
+                        self.assertEqual(floor(), before_floor)
+                    finally:
+                        with sqlite3.connect(self.path) as db:
+                            db.execute("DROP TRIGGER corrupt_clock")
+
+        common = ("UPDATE enrollment SET quarantine=1;",
+                  "DELETE FROM challenge;")
+        # Expired requests normally commit only the observed time; corruption
+        # must roll back that time too, rather than report normal expiry.
+        reject_faults(common + ("UPDATE challenge SET consumed=1;",), 100)
+        expected = self.f.plan().record
+        self.assertEqual(self.commit(), CommittedOnly(expected))
+        # Exact retry normally commits only the observed time and returns the
+        # existing receipt. It must never acknowledge an erased receipt.
+        reject_faults(common + ("UPDATE challenge SET consumed=0;",
+                                "DELETE FROM operation;"), 200)
+        after = self.snapshot()
+        self.assertEqual(self.commit(now=200), HistoricalOnly(expected))
+        self.assertEqual(self.snapshot(), after)
+        self.assertEqual(floor(), 200)
+
     def test_expiry_and_principal_reject_without_mutation(self):
         before = self.snapshot()
         for kwargs in (dict(now=100), dict(principal="0" * 64)):
             with self.assertRaises(ValueError):
                 self.commit(**kwargs)
             self.assertEqual(self.snapshot(), before)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT observed FROM clock_floor").fetchone(), (100,))
 
     def test_two_exact_concurrent_requests_one_commit_one_history(self):
         barrier = Barrier(2, timeout=5)
