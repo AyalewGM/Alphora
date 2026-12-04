@@ -555,3 +555,108 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual((self.ledger.get(OID), replay.checkpoint_digest_fixture()),
                          prior)
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+
+    def test_genesis_owner_guard_first_denies_new_admission(self):
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        writer = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(writer.close)
+        token = writer.begin_reconciliation()
+        self.assertIsNotNone(token)
+        for guard in ("CHECKING", "FATAL"):
+            with self.subTest(guard=guard):
+                if guard == "FATAL":
+                    self.assertTrue(writer.finish_reconciliation(None, fatal=True))
+                self.assertEqual(self.book._guard_state()[0], guard)
+                before = (self.book._raw_transaction_rows(),
+                          self.ledger._transaction_rows(),
+                          replay.checkpoint_digest_fixture())
+                with self.assertRaises((ValueError, FinancialTransactionError)):
+                    _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                               replay, intent, now=NOW)
+                self.assertEqual((self.book._raw_transaction_rows(),
+                                  self.ledger._transaction_rows(),
+                                  replay.checkpoint_digest_fixture()), before)
+                self.assertIsNone(self.ledger.get(OID))
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+                self.assertEqual(replay.inspect_fixture().open_orders(), ())
+
+    def test_genesis_owner_abrupt_process_exit_at_commit_boundary(self):
+        # A fresh interpreter opens the actual persisted stores. Exit after
+        # semantic verification but before COMMIT, then after a complete
+        # successful admission. No inherited SQLite connection or cleanup.
+        import subprocess
+        import sys
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        initial = replay.checkpoint_digest_fixture()
+        worker = r"""
+import os
+import sys
+from datetime import datetime, timezone
+from decimal import Decimal as D
+from unittest.mock import patch
+from alphora._genesis_admission import (
+    _GenesisBuyIntent, _admit_genesis_buy_fixture, _verify_genesis_buy)
+from alphora.broker.bounded_local_replay import BoundedLocalReplay
+from alphora.orders import OrderLedger
+from alphora.reservations import OfflineReservations
+
+path, phase = sys.argv[1:]
+session = "2026-11-02"
+book = OfflineReservations(path, session_id=session)
+ledger = OrderLedger(path, session_id=session)
+book.close()
+book._db = ledger._db
+venue = BoundedLocalReplay(path, account="shared-fixture",
+                           generation="genesis", max_events=8)
+intent = _GenesisBuyIntent("a" * 64, session, book._policy.fingerprint(),
+                          venue._enrollment, "SPY", 100, D("50"), D("48"))
+now = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
+
+def die_after_verification(*args, **kwargs):
+    result = _verify_genesis_buy(*args, **kwargs)
+    if result.get("accepted") is not True or not ledger._db.in_transaction:
+        raise AssertionError("expected provisional acceptance")
+    os._exit(71)
+
+if phase == "before":
+    with patch("alphora._genesis_admission._verify_genesis_buy",
+               side_effect=die_after_verification):
+        _admit_genesis_buy_fixture(ledger._db, book, ledger, venue, intent, now=now)
+    raise AssertionError("expected abrupt exit")
+receipt = _admit_genesis_buy_fixture(
+    ledger._db, book, ledger, venue, intent, now=now)
+if receipt.get("accepted") is not True or ledger._db.in_transaction:
+    raise AssertionError("expected committed acceptance")
+os._exit(72)
+"""
+        def run(phase, code):
+            result = subprocess.run(
+                [sys.executable, "-c", worker, str(self.path), phase],
+                capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, code,
+                             result.stdout + result.stderr)
+
+        run("before", 71)
+        self.assert_reopened_empty()
+        self.assertIsNone(self.ledger.get(OID))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(replay.checkpoint_digest_fixture(), initial)
+        run("after", 72)
+        self.assertEqual(self.ledger.get(OID).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
+        before = (self.book._raw_transaction_rows(),
+                  self.ledger._transaction_rows(),
+                  replay.checkpoint_digest_fixture())
+        receipt = _admit_genesis_buy_fixture(
+            self.db, self.book, self.ledger, replay, intent, now=NOW)
+        self.assertTrue(receipt["accepted"])
+        self.assertEqual(receipt["broker_order_id"],
+                         self.ledger.get(OID).broker_order_id)
+        self.assertEqual((self.book._raw_transaction_rows(),
+                          self.ledger._transaction_rows(),
+                          replay.checkpoint_digest_fixture()), before)
