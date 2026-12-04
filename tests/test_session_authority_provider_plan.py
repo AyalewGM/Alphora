@@ -388,6 +388,36 @@ class ProviderPersistenceTest(unittest.TestCase):
             self.commit(now=200)
         self.assertEqual(self.snapshot(), quarantined)
 
+    def test_cas_rejects_false_success_with_cross_write_corruption(self):
+        # SQLite reports a successful INSERT/UPDATE even if an AFTER trigger
+        # restores a prior value or removes the operation. All effects,
+        # including the observed clock, must roll back as one transaction.
+        faults = (
+            ("UPDATE", "clock_floor", "UPDATE clock_floor SET observed=OLD.observed;"),
+            ("INSERT", "operation", "UPDATE enrollment SET quarantine=1;"),
+            ("INSERT", "operation", "UPDATE challenge SET consumed=0;"),
+            ("INSERT", "operation", "DELETE FROM operation WHERE op=NEW.op;"),
+            ("INSERT", "operation", "UPDATE clock_floor SET observed=0;"),
+        )
+        before = self.snapshot()
+        for event, table, action in faults:
+            with self.subTest(action=action):
+                with sqlite3.connect(self.path) as db:
+                    db.execute(f"CREATE TRIGGER false_success AFTER {event} ON {table} "
+                               f"BEGIN {action} END")
+                try:
+                    with self.assertRaisesRegex(ValueError, "AUTHORITY_PROVIDER_WRITE_MISMATCH"):
+                        self.commit()
+                    self.assertEqual(self.snapshot(), before)
+                    with sqlite3.connect(self.path) as db:
+                        self.assertEqual(db.execute(
+                            "SELECT observed FROM clock_floor").fetchone(), (0,))
+                finally:
+                    with sqlite3.connect(self.path) as db:
+                        db.execute("DROP TRIGGER false_success")
+        self.assertEqual(self.commit(), CommittedOnly(self.f.plan().record))
+        self.assertEqual(self.commit(now=200), HistoricalOnly(self.f.plan().record))
+
     def test_expiry_and_principal_reject_without_mutation(self):
         before = self.snapshot()
         for kwargs in (dict(now=100), dict(principal="0" * 64)):

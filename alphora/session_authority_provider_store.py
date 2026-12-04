@@ -6,7 +6,7 @@ obtain the principal from its verified authentication boundary. A local
 fixture is not an independent provider or proof of restore resistance.
 """
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from .session_authority_contract import AuthorityStateCandidate
@@ -72,6 +72,9 @@ def _observe_provider_time(tx):
         raise ValueError("AUTHORITY_PROVIDER_CLOCK_ROLLBACK")
     if now > floor:
         _one_row(tx.advance_clock_floor(floor, now))
+        persisted = tx.clock_floor()
+        if type(persisted) is not int or persisted != now:
+            raise ValueError("AUTHORITY_PROVIDER_WRITE_MISMATCH")
     return now
 
 
@@ -127,6 +130,17 @@ def commit_provider_cas(store: AuthorityTransactionStore, request,
             _one_row(tx.consume_challenge(scope, plan.consume_challenge))
             _one_row(tx.insert_operation(scope, plan.operation_id,
                                          plan.consume_challenge, plan.record))
+            # Row counts alone do not establish durable intent: a faulty
+            # trigger/adapter can undo an earlier write while reporting one
+            # affected row. Re-read all affected records under the same locks
+            # after the final write, before acknowledging a new transition.
+            floor = tx.clock_floor()
+            if (tx.enrollment(scope) != replace(enrollment, current=plan.successor)
+                    or tx.challenge(scope, plan.consume_challenge)
+                    != replace(challenge, consumed=True)
+                    or tx.operation(scope, plan.operation_id) != plan.record
+                    or type(floor) is not int or floor != now):
+                raise ValueError("AUTHORITY_PROVIDER_WRITE_MISMATCH")
             result = CommittedOnly(plan.record)
         else:
             raise ValueError("AUTHORITY_PROVIDER_UNKNOWN_PLAN")
