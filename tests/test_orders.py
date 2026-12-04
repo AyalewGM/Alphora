@@ -41,6 +41,43 @@ class OrderLedgerTests(unittest.TestCase):
         args.update(kw)
         return self.ledger.create(oid or self.oid, **args)
 
+    def test_creation_write_postcondition_rolls_back_silent_faults(self):
+        for trigger in (
+            "BEFORE INSERT ON orders BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER INSERT ON orders BEGIN UPDATE orders SET qty=99; END",
+            "BEFORE INSERT ON order_events BEGIN SELECT RAISE(IGNORE); END",
+        ):
+            with self.subTest(trigger=trigger):
+                self.ledger._db.execute("CREATE TRIGGER fault " + trigger)
+                with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_WRITE_MISMATCH"):
+                    self.create()
+                self.reopen()
+                self.assertEqual(self.ledger.orders(), ())
+                self.assertEqual(self.ledger._db.execute(
+                    "SELECT COUNT(*) FROM order_events").fetchone(), (0,))
+                self.ledger._db.execute("DROP TRIGGER fault")
+        self.assertEqual(self.create().qty, 100)
+
+    def test_transition_write_postcondition_rolls_back_silent_faults(self):
+        original = self.create()
+        for trigger in (
+            "BEFORE UPDATE ON orders BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER UPDATE ON orders BEGIN UPDATE orders SET qty=99; END",
+            "BEFORE INSERT ON order_events BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER INSERT ON order_events BEGIN UPDATE order_events "
+            "SET record_hash='bad' WHERE sequence=NEW.sequence; END",
+        ):
+            with self.subTest(trigger=trigger):
+                self.ledger._db.execute("CREATE TRIGGER fault " + trigger)
+                with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_WRITE_MISMATCH"):
+                    self.ledger.mark_sent(self.oid, now=at(1))
+                self.reopen()
+                self.assertEqual(self.ledger.get(self.oid), original)
+                self.assertEqual(self.ledger._db.execute(
+                    "SELECT COUNT(*) FROM order_events").fetchone(), (1,))
+                self.ledger._db.execute("DROP TRIGGER fault")
+        self.assertEqual(self.ledger.mark_sent(self.oid, now=at(1)).status, "SENT")
+
     def test_locked_dispatch_transitions_require_transaction(self):
         self.create()
         with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):

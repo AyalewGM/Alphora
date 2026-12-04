@@ -9,7 +9,7 @@ OfflineReservations book's responsibility; atomic coupling of cash and order
 state is a later manager milestone. See docs/BROKER_ADAPTER.md.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
 from hashlib import sha256
@@ -399,14 +399,20 @@ class OrderLedger:
     def _append_event(self, client_order_id, kind, detail, occurred_at):
         canonical, event_id = _canonical_event(client_order_id, kind, detail, occurred_at)
         tail = self._db.execute(
-            "SELECT record_hash FROM order_events ORDER BY sequence DESC LIMIT 1"
+            "SELECT sequence,record_hash FROM order_events ORDER BY sequence DESC LIMIT 1"
         ).fetchone()
-        previous = tail[0] if tail else _GENESIS
-        self._db.execute(
+        sequence, previous = tail if tail else (0, _GENESIS)
+        expected = (event_id, client_order_id, canonical, previous,
+                    _digest(previous, canonical))
+        written = self._db.execute(
             "INSERT INTO order_events(event_id,client_order_id,canonical,"
-            "previous_hash,record_hash) VALUES(?,?,?,?,?)",
-            (event_id, client_order_id, canonical, previous,
-             _digest(previous, canonical)))
+            "previous_hash,record_hash) VALUES(?,?,?,?,?)", expected)
+        actual = self._db.execute(
+            "SELECT sequence,event_id,client_order_id,canonical,previous_hash,"
+            "record_hash FROM order_events ORDER BY sequence DESC LIMIT 1"
+        ).fetchone()
+        if written.rowcount != 1 or actual != (sequence + 1, *expected):
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
 
     def _transition(self, view, target, now, *, kind, detail,
                     broker_order_id=None, terminal_reason=None, filled=None,
@@ -424,11 +430,21 @@ class OrderLedger:
             fields.append("filled=?")
             values.append(filled)
         values.append(view.client_order_id)
-        self._db.execute(
+        written = self._db.execute(
             f"UPDATE orders SET {', '.join(fields)} WHERE client_order_id=?",
             tuple(values))
+        if written.rowcount != 1:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
         self._append_event(view.client_order_id, kind, detail, now)
-        return self._order_row(view.client_order_id)
+        expected = replace(
+            view, status=target, updated_at=now.astimezone(timezone.utc),
+            broker_order_id=broker_order_id if set_broker else view.broker_order_id,
+            terminal_reason=terminal_reason if set_reason else view.terminal_reason,
+            filled=filled if filled is not None else view.filled)
+        actual = self._order_row(view.client_order_id)
+        if actual != expected:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        return actual
 
     # ---- mutations -----------------------------------------------------
 
@@ -480,7 +496,7 @@ class OrderLedger:
                             stop_price, time_in_force):
                 return self._order_row(client_order_id)
             raise ValueError("CONFLICTING_ORDER_ID")
-        self._db.execute(
+        written = self._db.execute(
             "INSERT INTO orders(client_order_id,symbol,side,qty,order_type,"
             "limit_price,stop_price,time_in_force,status,session_id,mode,"
             "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -488,12 +504,21 @@ class OrderLedger:
              str(stop_price) if stop_price is not None else None,
              time_in_force, "CREATED", self._session, "paper",
              _iso(now), _iso(now)))
+        if written.rowcount != 1:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
         self._append_event(client_order_id, "CREATED", {
             "symbol": symbol, "side": side, "qty": qty,
             "limit_price": str(limit_price),
             "stop_price": str(stop_price) if stop_price is not None else None,
             "time_in_force": time_in_force}, now)
-        return self._order_row(client_order_id)
+        stamp = now.astimezone(timezone.utc)
+        expected = OrderView(client_order_id, symbol, side, qty, "LIMIT",
+                             limit_price, stop_price, time_in_force, "CREATED",
+                             0, None, None, self._session, "paper", stamp, stamp)
+        actual = self._order_row(client_order_id)
+        if actual != expected:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        return actual
 
     def mark_sent(self, client_order_id, *, now, require_dispatch_slot=False):
         """Assert handoff; manager claims an exclusive unresolved dispatch slot.
