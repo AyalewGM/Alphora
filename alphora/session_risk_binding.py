@@ -3,10 +3,13 @@
 Book and marked account views must be captured by the same checked financial
 owner, with independently authenticated fresh marks and effective policy.
 """
+from datetime import datetime
+import hashlib
+import json
 from decimal import Decimal, DecimalException, Inexact, localcontext
 from .reservations import PaperBookSnapshot
 from .risk import PaperAccount, RiskPolicy
-from .session_equity import _amount, _receipt
+from .session_equity import _amount, _receipt, _session
 from .session_equity_history import revalidate_equity_epoch_in_transaction
 
 
@@ -58,8 +61,41 @@ def revalidate_session_risk_binding(
     return current
 
 
+def canonical_mark_vector_receipt(*, session_id, observed_at, source_receipt, marks):
+    """Versioned content commitment, not a signature or freshness proof.
+
+    The trusted owner must authenticate source_receipt and its observation
+    time, persist this digest with the equity observation, and use the same
+    complete mark vector for risk and reservation. No historical opaque
+    receipt is silently accepted as a v1 vector commitment.
+    """
+    from .risk import _SYMBOL
+
+    _session(session_id)
+    _receipt(source_receipt)
+    if type(observed_at) is not str or len(observed_at) != 20:
+        raise ValueError("SESSION_RISK_MARK_TIME_REQUIRED")
+    try:
+        instant = datetime.strptime(observed_at, "%Y-%m-%dT%H:%M:%SZ")
+        if instant.strftime("%Y-%m-%dT%H:%M:%SZ") != observed_at:
+            raise ValueError("SESSION_RISK_MARK_TIME_REQUIRED")
+    except ValueError as exc:
+        raise ValueError("SESSION_RISK_MARK_TIME_REQUIRED") from exc
+    if type(marks) is not dict or not marks:
+        raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
+    checked = []
+    for symbol, value in marks.items():
+        if type(symbol) is not str or not _SYMBOL.fullmatch(symbol):
+            raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
+        checked.append((symbol, format(_amount(value, positive=True), ".2f")))
+    wire = json.dumps(["alphora-mark-vector-v1", session_id, observed_at,
+                       source_receipt, sorted(checked)],
+                      ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(wire.encode("ascii")).hexdigest()
+
+
 def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
-                                 proposal, **binding):
+                                 proposal, observed_at, source_receipt, **binding):
     """Reconstruct held/pending exposure from a checked book and mark set.
 
     Internal comparison only. The owner must authenticate the mark set and
@@ -75,6 +111,10 @@ def revalidate_marked_buy_inputs(db, expected, *, book, account, marks,
     if (type(proposal) is not BuyProposal or type(proposal.symbol) is not str
             or not _SYMBOL.fullmatch(proposal.symbol) or type(marks) is not dict):
         raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
+    if canonical_mark_vector_receipt(
+            session_id=current.state.session_id, observed_at=observed_at,
+            source_receipt=source_receipt, marks=marks) != current.state.last_mark_receipt:
+        raise ValueError("SESSION_RISK_MARK_VECTOR_MISMATCH")
     try:
         with localcontext() as ctx:
             ctx.prec = 50

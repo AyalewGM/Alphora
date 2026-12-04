@@ -121,7 +121,8 @@ class SessionRiskBindingTests(unittest.TestCase):
 
     def test_marked_buy_binding_uses_actual_held_and_pending_snapshot(self):
         from alphora.reservations import OfflineReservations
-        from alphora.session_risk_binding import revalidate_marked_buy_inputs
+        from alphora.session_risk_binding import (canonical_mark_vector_receipt,
+                                                  revalidate_marked_buy_inputs)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         book = OfflineReservations(Path(tmp.name)/"book.sqlite", session_id="2026-11-02")
@@ -135,7 +136,15 @@ class SessionRiskBindingTests(unittest.TestCase):
         book.record_hypothetical_fill("held", "fill", 120, D(50))
         snap = book.snapshot()
         db, store = self.setup_checkpoint([])
-        state = self.mark(store, "100120", "held-mark")
+        observed_at = "2026-11-02T15:00:00Z"
+        source_receipt = receipt("held-mark")
+        old = store.snapshot()
+        state = store.observe(session_id=old.session_id, equity=D("100120"),
+                              receipt=canonical_mark_vector_receipt(
+                                  session_id=old.session_id, observed_at=observed_at,
+                                  source_receipt=source_receipt, marks={"SPY": D(51)}),
+                              expected_revision=old.revision, reconciled=True,
+                              marks_verified=True)
         current = equity_epoch_snapshot(db, **self.identity)
         account = PaperAccount(D("100120"), D("100000"), D("94000"),
                                D(120), state.session_id)
@@ -145,6 +154,7 @@ class SessionRiskBindingTests(unittest.TestCase):
             return revalidate_marked_buy_inputs(
                 db, current, **self.identity, book=b, account=a, proposal=p,
                 marks={"SPY": D(51)} if marks is None else marks,
+                observed_at=observed_at, source_receipt=source_receipt,
                 effective_policy=state.policy.risk_policy(),
                 expected_policy_receipt=state.policy_receipt,
                 expected_mark_receipt=state.last_mark_receipt)
@@ -166,4 +176,57 @@ class SessionRiskBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_BOOK_EXPOSURE_MISMATCH"):
             check(b=replace(snap, reserved_cash=D(2999)))
         self.assertEqual(book.snapshot(), snap)
+        db.rollback()
+
+
+    def test_offsetting_marks_cannot_reuse_durable_vector_receipt(self):
+        from alphora.session_risk_binding import (canonical_mark_vector_receipt,
+                                                  revalidate_marked_buy_inputs)
+        db, store = self.setup_checkpoint([])
+        old = store.snapshot()
+        session_id = old.session_id
+        observed_at = "2026-11-02T15:00:00Z"
+        source = receipt("synthetic-vector-source")
+        marks = {"A": D(50), "B": D(50)}
+        def digest(vector, when=observed_at, origin=source, session=session_id):
+            return canonical_mark_vector_receipt(
+                session_id=session, observed_at=when, source_receipt=origin,
+                marks=vector)
+        committed = digest(marks)
+        self.assertEqual(committed, digest({"B": D("50.00"), "A": D("50.0")}))
+        for vector in ({"A": D(40), "B": D(60)}, {"A": D(50)}, 
+                       {"A": D(50), "B": D(50), "C": D(1)}):
+            self.assertNotEqual(committed, digest(vector))
+        self.assertNotEqual(committed, digest(marks, "2026-11-02T15:00:01Z"))
+        self.assertNotEqual(committed, digest(marks, origin=receipt("other")))
+        self.assertNotEqual(committed, digest(marks, session="2026-11-03"))
+        state = store.observe(session_id=session_id, equity=D(100000),
+                              receipt=committed, expected_revision=old.revision,
+                              reconciled=True, marks_verified=True)
+        view = equity_epoch_snapshot(db, **self.identity)
+        book = PaperBookSnapshot(cash=D(90000), reserved_cash=D(0),
+                                 available_cash=D(90000),
+                                 positions=(("A", 100, D(5000)), ("B", 100, D(5000))),
+                                 pending=(), halted=False, session_id=session_id,
+                                 session_open_equity=D(100000), realized_pnl=D(0))
+        account = PaperAccount(D(100000), D(100000), D(90000), D(0), session_id)
+        genuine = BuyProposal("A", D(110), D(50), D(49), D(5000), D(0))
+        altered = replace(genuine, existing_instrument_value=D(4000))
+        def check(vector, proposal, when=observed_at, origin=source):
+            return revalidate_marked_buy_inputs(
+                db, view, **self.identity, book=book, account=account,
+                marks=vector, proposal=proposal, observed_at=when,
+                source_receipt=origin, effective_policy=state.policy.risk_policy(),
+                expected_policy_receipt=state.policy_receipt,
+                expected_mark_receipt=committed)
+        self.assertEqual(check(marks, genuine), view)
+        self.assertFalse(validate_buy(account, genuine, expected_session_id=session_id).permitted)
+        self.assertTrue(validate_buy(account, altered, expected_session_id=session_id).permitted)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_VECTOR_MISMATCH"):
+            check({"A": D(40), "B": D(60)}, altered)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_VECTOR_MISMATCH"):
+            check(marks, genuine, when="2026-11-02T15:00:01Z")
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_VECTOR_MISMATCH"):
+            check(marks, genuine, origin=receipt("other"))
+        self.assertEqual(equity_epoch_snapshot(db, **self.identity), view)
         db.rollback()
