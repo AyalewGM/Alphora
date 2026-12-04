@@ -78,6 +78,39 @@ class OrderLedgerTests(unittest.TestCase):
                 self.ledger._db.execute("DROP TRIGGER fault")
         self.assertEqual(self.ledger.mark_sent(self.oid, now=at(1)).status, "SENT")
 
+    def test_create_and_transition_reject_cross_row_mutation(self):
+        original = self.create()
+        other = "b" * 64
+        for phase in ("create", "transition"):
+            if phase == "transition":
+                self.create(other)
+            before = self.ledger.orders()
+            history = self.ledger._db.execute(
+                "SELECT * FROM order_events ORDER BY sequence").fetchall()
+            for action in (
+                "UPDATE orders SET qty=99 WHERE client_order_id='" + self.oid + "'",
+                "UPDATE order_events SET record_hash='bad' WHERE sequence=1",
+            ):
+                with self.subTest(phase=phase, action=action):
+                    event = "INSERT" if phase == "create" else "UPDATE"
+                    self.ledger._db.execute(
+                        "CREATE TRIGGER cross_fault AFTER " + event +
+                        " ON orders BEGIN " + action + "; END")
+                    with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_WRITE_MISMATCH"):
+                        if phase == "create":
+                            self.create(other)
+                        else:
+                            self.ledger.mark_sent(other, now=at(1))
+                    self.reopen()
+                    self.assertEqual(self.ledger.orders(), before)
+                    self.assertEqual(self.ledger.get(self.oid), original)
+                    self.assertEqual(self.ledger._db.execute(
+                        "SELECT * FROM order_events ORDER BY sequence").fetchall(), history)
+                    self.ledger._db.execute("DROP TRIGGER cross_fault")
+        self.assertEqual(self.ledger.mark_sent(other, now=at(1)).status, "SENT")
+        self.reopen()
+        self.assertEqual(self.ledger.get(self.oid), original)
+
     def test_locked_dispatch_transitions_require_transaction(self):
         self.create()
         with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
