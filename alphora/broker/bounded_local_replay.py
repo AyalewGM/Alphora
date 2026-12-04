@@ -226,22 +226,38 @@ class BoundedLocalReplay:
         with self.path.open("xb"):
             pass
         with self._transaction() as db:
-            db.execute("CREATE TABLE enrollment (id INTEGER PRIMARY KEY "
-                       "CHECK(id=1), config TEXT NOT NULL, n INTEGER NOT NULL, "
-                       "anchor TEXT NOT NULL)")
-            db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, "
+            self._enroll_locked(db)
+
+    def _enroll_locked(self, db):
+        """Create replay schema inside an existing fixture-owned transaction.
+
+        Private integration seam; not permission to enroll an existing runtime
+        account. The owner must prove fresh storage and pin the enrollment.
+        """
+        main = [filename for _, name, filename in db.execute("PRAGMA database_list")
+                if name == "main"]
+        if (not db.in_transaction or len(main) != 1 or not main[0]
+                or Path(main[0]).resolve() != self.path):
+            raise ValueError("REPLAY_TRANSACTION_BINDING_REQUIRED")
+        db.execute("CREATE TABLE enrollment (id INTEGER PRIMARY KEY "
+                   "CHECK(id=1), config TEXT NOT NULL, n INTEGER NOT NULL, "
+                   "anchor TEXT NOT NULL)")
+        db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, "
+                   "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
+                   "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
+        if self._archive_sealed:
+            db.execute("CREATE TABLE archive_events (seq INTEGER PRIMARY KEY, "
                        "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
                        "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
-            if self._archive_sealed:
-                db.execute("CREATE TABLE archive_events (seq INTEGER PRIMARY KEY, "
-                           "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
-                           "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
-            if self._segment_events is not None:
-                db.execute("CREATE TABLE segment_seals (segment INTEGER PRIMARY KEY, "
-                           "end_seq INTEGER UNIQUE NOT NULL, anchor TEXT NOT NULL, "
-                           "state_digest TEXT NOT NULL)")
-            db.execute("INSERT INTO enrollment VALUES (1, ?, 0, ?)",
-                       (self._enrollment, self._genesis))
+        if self._segment_events is not None:
+            db.execute("CREATE TABLE segment_seals (segment INTEGER PRIMARY KEY, "
+                       "end_seq INTEGER UNIQUE NOT NULL, anchor TEXT NOT NULL, "
+                       "state_digest TEXT NOT NULL)")
+        db.execute("INSERT INTO enrollment VALUES (1, ?, 0, ?)",
+                   (self._enrollment, self._genesis))
+        _, n, anchor, cap = self._rebuild_with_capacity(db)
+        if (n, anchor, cap) != (0, self._genesis, self._cap):
+            raise ValueError("REPLAY_ENROLLMENT_WRITE_MISMATCH")
 
     def _segment_seal(self, venue, seq, anchor):
         # Import lazily: the witness itself uses this module\'s encoder.
@@ -605,8 +621,15 @@ class BoundedLocalReplay:
                     raise ValueError("REPLAY_ARCHIVE_SEGMENT_COUNT")
                 if db.execute("DELETE FROM events").rowcount != moved:
                     raise ValueError("REPLAY_ARCHIVE_SEGMENT_COUNT")
-        db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
-                   (n + 1, digest))
+        updated = db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
+                             (n + 1, digest))
+        # A trigger can silently ignore either mutation or change the new
+        # receipt. Rebuild against the exact intended successor before the
+        # caller is allowed to acknowledge a provisional venue result.
+        _, actual_n, actual_anchor, actual_cap = self._rebuild_with_capacity(db)
+        if (updated.rowcount != 1
+                or (actual_n, actual_anchor, actual_cap) != (n + 1, digest, cap)):
+            raise ValueError("REPLAY_WRITE_MISMATCH")
         decoded = json.loads(result)
         return (True, decoded) if report_capacity_refusal else decoded
 

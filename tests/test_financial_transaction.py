@@ -1,4 +1,5 @@
 """Actual book and ledger on one connection; no manager, venue or dispatch."""
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from decimal import Decimal as D
 from pathlib import Path
 
 from alphora._financial_transaction import FinancialTransactionError, _financial_write
+from alphora.broker.bounded_local_replay import BoundedLocalReplay
 from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
@@ -199,3 +201,86 @@ class SharedFinancialWriteTests(unittest.TestCase):
             self.guard(tx)
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.book._guard_state(), ("CHECKING", TOKEN))
+
+    def bind_replay_fixture(self):
+        # Fresh synthetic shared DB only; existing runtime storage must not
+        # be enrolled automatically. Existing public venue APIs are unfenced.
+        replay = BoundedLocalReplay(self.path, account="shared-fixture",
+                                    generation="genesis", max_events=8)
+        with self.assertRaisesRegex(ValueError, "TRANSACTION_BINDING"):
+            replay._enroll_locked(self.db)
+        other = self.path.with_name("wrong.sqlite")
+        with sqlite3.connect(other, isolation_level=None) as wrong:
+            wrong.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaisesRegex(ValueError, "TRANSACTION_BINDING"):
+                    replay._enroll_locked(wrong)
+            finally:
+                wrong.execute("ROLLBACK")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            replay._enroll_locked(self.db)
+            self.db.execute("COMMIT")
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        self.snapshots["venue"] = lambda: replay._checkpoint_digest_in_transaction(self.db)
+        return replay
+
+    def dispatch_fixture(self, tx, replay):
+        command = json.dumps(["dispatch", OID, "SPY", "BUY", 100, "50"],
+                             separators=(",", ":"))
+        return tx.apply("venue", replay._execute_in_transaction, self.db,
+                        "dispatch-fixture", command, transition=False)
+
+    def test_actual_venue_ledger_rollback_and_receipt_replay(self):
+        replay = self.bind_replay_fixture()
+        before = replay.checkpoint_digest_fixture()
+        # Acceptance and ledger intent remain provisional until owner commit.
+        with self.assertRaisesRegex(RuntimeError, "abort fixture"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                self.create(tx)
+                self.assertTrue(self.dispatch_fixture(tx, replay)["accepted"])
+                raise RuntimeError("abort fixture")
+        self.assert_reopened_empty()
+        self.assertEqual(replay.checkpoint_digest_fixture(), before)
+        self.assertEqual(replay.inspect_fixture().open_orders(), ())
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+            receipt = self.dispatch_fixture(tx, replay)
+            self.assertTrue(receipt["accepted"])
+        self.assertEqual(self.ledger.get(OID).status, "CREATED")
+        after = replay.checkpoint_digest_fixture()
+        self.assertNotEqual(after, before)
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.assertEqual(self.dispatch_fixture(tx, replay), receipt)
+        self.assertEqual(replay.checkpoint_digest_fixture(), after)
+        # No accounting reservation, SENT/ACKED settlement or risk admission
+        # is provided by this fixture. It is a physical transaction proof.
+
+    def test_actual_venue_silent_fault_and_sibling_rollback(self):
+        replay = self.bind_replay_fixture()
+        before = replay.checkpoint_digest_fixture()
+        for ddl in (
+                "BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END",
+                "BEFORE UPDATE ON enrollment BEGIN SELECT RAISE(IGNORE); END",
+                "AFTER INSERT ON events BEGIN UPDATE orders SET qty=99; END"):
+            with self.subTest(ddl=ddl):
+                self.db.execute("CREATE TRIGGER fault " + ddl)
+                with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+                    with _financial_write(self.db, self.snapshots) as tx:
+                        self.create(tx)
+                        with self.assertRaises((ValueError, FinancialTransactionError,
+                                                LedgerIntegrityError)):
+                            self.dispatch_fixture(tx, replay)
+                self.assert_reopened_empty()
+                self.assertEqual(replay.checkpoint_digest_fixture(), before)
+                self.db.execute("DROP TRIGGER fault")
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+            self.assertTrue(self.dispatch_fixture(tx, replay)["accepted"])
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
