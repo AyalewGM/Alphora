@@ -228,17 +228,22 @@ class BoundedLocalReplay:
         with self._transaction() as db:
             self._enroll_locked(db)
 
+    def _require_transaction_binding(self, db):
+        # Misuse check only: an active transaction and matching main filename
+        # do not prove owner identity, a write lock or a guarded capability.
+        main = [filename for _, name, filename in db.execute("PRAGMA database_list")
+                if name == "main"]
+        if (not db.in_transaction or len(main) != 1 or not main[0]
+                or Path(main[0]).resolve() != self.path):
+            raise ValueError("REPLAY_TRANSACTION_BINDING_REQUIRED")
+
     def _enroll_locked(self, db):
         """Create replay schema inside an existing fixture-owned transaction.
 
         Private integration seam; not permission to enroll an existing runtime
         account. The owner must prove fresh storage and pin the enrollment.
         """
-        main = [filename for _, name, filename in db.execute("PRAGMA database_list")
-                if name == "main"]
-        if (not db.in_transaction or len(main) != 1 or not main[0]
-                or Path(main[0]).resolve() != self.path):
-            raise ValueError("REPLAY_TRANSACTION_BINDING_REQUIRED")
+        self._require_transaction_binding(db)
         db.execute("CREATE TABLE enrollment (id INTEGER PRIMARY KEY "
                    "CHECK(id=1), config TEXT NOT NULL, n INTEGER NOT NULL, "
                    "anchor TEXT NOT NULL)")
@@ -484,6 +489,7 @@ class BoundedLocalReplay:
             return self._checkpoint_digest_in_transaction(db)
 
     def _checkpoint_digest_in_transaction(self, db):
+        self._require_transaction_binding(db)
         from .replay_state_witness import replay_state_witness
         venue, n, anchor, cap = self._rebuild_with_capacity(db)
         with localcontext(_replay_context()):
@@ -563,6 +569,7 @@ class BoundedLocalReplay:
 
     def _execute_in_transaction(self, db, operation, command_json, *, transition,
                                 report_capacity_refusal=False):
+        self._require_transaction_binding(db)
         if report_capacity_refusal and not self._reserve_archive_exit:
             raise ValueError("REPLAY_ARCHIVE_EXIT_POLICY_REQUIRED")
         _ident(operation)

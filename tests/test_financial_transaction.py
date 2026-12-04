@@ -284,3 +284,40 @@ class SharedFinancialWriteTests(unittest.TestCase):
             self.assertTrue(self.dispatch_fixture(tx, replay)["accepted"])
         self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
                          D("5000"))
+
+    def test_replay_transaction_binding_rejects_autocommit_and_wrong_store(self):
+        replay = self.bind_replay_fixture()
+        other_path = self.path.with_name("other-enrolled.sqlite")
+        # Equal enrollment and initial digest deliberately do not prove that
+        # the supplied connection belongs to the intended replay store.
+        other = BoundedLocalReplay(other_path, account="shared-fixture",
+                                   generation="genesis", max_events=8)
+        other.enroll_new()
+        before = replay.checkpoint_digest_fixture()
+        self.assertEqual(other.checkpoint_digest_fixture(), before)
+        command = json.dumps(["dispatch", OID, "SPY", "BUY", 100, "50"],
+                             separators=(",", ":"))
+
+        def assert_refused(db):
+            with self.assertRaisesRegex(ValueError, "TRANSACTION_BINDING"):
+                replay._checkpoint_digest_in_transaction(db)
+            with self.assertRaisesRegex(ValueError, "TRANSACTION_BINDING"):
+                replay._execute_in_transaction(db, "binding-test", command,
+                                               transition=False)
+
+        self.assertFalse(self.db.in_transaction)
+        assert_refused(self.db)
+        wrong = sqlite3.connect(other_path, isolation_level=None)
+        try:
+            wrong.execute("BEGIN IMMEDIATE")
+            assert_refused(wrong)
+            wrong.execute("COMMIT")
+        finally:
+            wrong.close()
+        self.assertEqual(replay.checkpoint_digest_fixture(), before)
+        self.assertEqual(other.checkpoint_digest_fixture(), before)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.assertTrue(self.dispatch_fixture(tx, replay)["accepted"])
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
+        self.assertEqual(other.checkpoint_digest_fixture(), before)
