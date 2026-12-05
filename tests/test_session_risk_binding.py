@@ -374,7 +374,7 @@ class SessionRiskBindingTests(unittest.TestCase):
         observed = "2026-11-02T15:00:00Z"
         mark_time = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
         source = receipt("admission-clock-fixture")
-        marks = {"SPY": D(50)}
+        marks = {"SPY": D(50), "QQQ": D(50)}
         digest = canonical_mark_vector_receipt(session_id=session,
             observed_at=observed, source_receipt=source, marks=marks)
         state = store.observe(session_id=session, equity=D(100000), receipt=digest,
@@ -419,6 +419,30 @@ class SessionRiskBindingTests(unittest.TestCase):
         for qty in (D("1.5"), D(0), D("NaN")):
             with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_INVALID"):
                 check([mark_time, mark_time], proposal=replace(below_mark, quantity=qty))
+        # Planned risk includes the new fee even when exposure is well below cap.
+        risk_boundary = BuyProposal("SPY", D(100), D(50), D("45.01"))
+        for fee in (D("0.99"), D("1.00")):
+            self.assertEqual(check([mark_time, mark_time], proposal=risk_boundary,
+                                   fee_budget=fee), current)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED"):
+            check([mark_time, mark_time], proposal=risk_boundary, fee_budget=D("1.01"))
+        for stop in (D(0), D(50), D(51), D("49.001"), D("NaN")):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_STOP_INVALID"):
+                check([mark_time, mark_time], proposal=replace(args["proposal"], stop_price=stop))
+        # A concentrated legacy holding can leave very little cash even
+        # with unchanged marked equity. A pending QQQ hold reduces free
+        # cash further; a new SPY order must not spend that reserved cash.
+        cash_book = replace(book, cash=D(100), reserved_cash=D(49),
+                            available_cash=D(51), positions=(("QQQ", 1998, D(99900)),),
+                            pending=(("working-qqq", "QQQ", 1, D(49)),))
+        cash_account = replace(account, cash=D(100))
+        for fee in (D("0.99"), D("1.00")):
+            self.assertEqual(check([mark_time, mark_time], book=cash_book,
+                                   account=cash_account, fee_budget=fee), current)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_CASH_EXCEEDED"):
+            check([mark_time, mark_time], book=cash_book, account=cash_account,
+                  fee_budget=D("1.01"))
+        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
         late = mark_time + timedelta(seconds=5, microseconds=1)
         for times in ([late], [mark_time, late]):
             with self.assertRaisesRegex(ValueError, "SESSION_RISK_MARK_NOT_FRESH"):
