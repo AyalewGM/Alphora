@@ -133,13 +133,16 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False,
 
 def _checkpoint_schema_present(db):
     """Detect even a partial checkpoint enrollment without initializing TEMP."""
-    from .session_equity_history import _TABLES
-    names = tuple(table for table, _ in _TABLES) + ("book_equity_enrollment",)
-    slots = ",".join("?" for _ in names)
+    # Match the reservation and legacy manager veto's entire marker family,
+    # not only the currently recognized tables. An unknown or damaged
+    # checkpoint object is not evidence that this is a checkpoint-free store.
     return db.execute(
-        f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
-        f"({slots}) OR lower(tbl_name) IN ({slots}) LIMIT 1",
-        names + names).fetchone() is not None
+        "SELECT 1 FROM main.sqlite_master "
+        "WHERE lower(name) GLOB 'session_equity_*' "
+        "OR lower(tbl_name) GLOB 'session_equity_*' "
+        "OR lower(name) = 'book_equity_enrollment' "
+        "OR lower(tbl_name) = 'book_equity_enrollment' LIMIT 1"
+    ).fetchone() is not None
 
 
 def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,

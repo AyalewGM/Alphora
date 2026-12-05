@@ -1251,7 +1251,8 @@ class SharedFinancialWriteTests(unittest.TestCase):
         acknowledged = evidence()
         # A partial checkpoint schema or surviving enrollment witness is
         # not a checkpoint-free fixture, even with no checkpoint tables.
-        for marker in ("session_equity_marks", "book_equity_enrollment"):
+        for marker in ("session_equity_marks", "book_equity_enrollment",
+                       "session_equity_unknown_fixture"):
             with self.subTest(marker=marker):
                 self.db.execute(f"CREATE TABLE {marker}(dummy INTEGER)")
                 try:
@@ -1284,6 +1285,53 @@ class SharedFinancialWriteTests(unittest.TestCase):
             manager.advance({"SPY": D("49.01")}, at=at)
         self.assertEqual(evidence(), committed)
         self.assertFalse(self.db.in_transaction)
+
+    def test_shared_manager_fill_serializes_competing_enrollment_writer(self):
+        # Actual manager path: a competing writer cannot enroll after
+        # the last checkpoint check but before local venue mutation.
+        from datetime import timedelta
+        from alphora.broker.manager import PaperOrderManager
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                    adapter=None, _shared_genesis_replay=replay)
+        _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                   replay, intent, now=NOW)
+        writer = sqlite3.connect(self.path, timeout=0, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA busy_timeout=0")
+        original = replay._execute_in_transaction
+
+        def contend(*args, **kwargs):
+            self.assertTrue(self.db.in_transaction)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                writer.execute("CREATE TABLE session_equity_unknown_fixture(dummy INTEGER)")
+            self.assertFalse(writer.in_transaction)
+            self.assertEqual(writer.execute(
+                "SELECT status FROM orders WHERE client_order_id=?", (OID,)
+            ).fetchone(), ("ACKED",))
+            self.assertEqual(writer.execute(
+                "SELECT COUNT(*) FROM order_fills").fetchone(), (0,))
+            return original(*args, **kwargs)
+
+        at = NOW + timedelta(seconds=1)
+        with patch.object(replay, "_execute_in_transaction",
+                          side_effect=contend) as execute:
+            fills = manager.advance({"SPY": D("49")}, at=at)
+            execute.assert_called_once()
+        self.assertEqual(len(fills), 1)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(writer.execute(
+            "SELECT status FROM orders WHERE client_order_id=?", (OID,)
+        ).fetchone(), ("FILLED",))
+        self.assertEqual(writer.execute(
+            "SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        # Once settlement commits the same competing DDL can obtain the
+        # writer slot. This is serialization, not permanent schema immunity.
+        writer.execute("CREATE TABLE session_equity_unknown_fixture(dummy INTEGER)")
 
     def test_shared_manager_atomic_unfilled_cancellation_fixture(self):
         from datetime import timedelta
