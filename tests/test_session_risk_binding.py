@@ -550,14 +550,47 @@ class SessionRiskBindingTests(unittest.TestCase):
             return revalidate_locked_book_enrolled_buy_inputs(
                 db, checkpoint, **(args | overrides))
 
+        # Exercise contention against the actual book API, not merely a
+        # second connection's BEGIN statement. The contender must not
+        # persist any reservation while the owner holds the write lock.
+        competitor._db.execute("PRAGMA busy_timeout=0")
         db.execute("BEGIN IMMEDIATE")
         try:
             self.assertEqual(locked_compare(proposal),
                              equity_epoch_snapshot(db, **self.identity))
+            with self.assertRaises(sqlite3.OperationalError) as blocked:
+                competitor.reserve_buy("competing-fixture", account, proposal,
+                                       reconciled=True)
+            self.assertEqual(blocked.exception.sqlite_errorcode,
+                             sqlite3.SQLITE_BUSY)
+            self.assertFalse(competitor._db.in_transaction)
+            self.assertEqual(book._snapshot(), stale)
+            self.assertEqual(locked_compare(proposal),
+                             equity_epoch_snapshot(db, **self.identity))
         finally:
             db.rollback()
-        committed = competitor.reserve_buy("competing-fixture", account, proposal,
-                                           reconciled=True)
+        self.assertEqual(competitor.snapshot(), stale)
+
+        # Negative ownership control: a deferred WAL reader is NOT the
+        # financial owner even though in_transaction and repeated comparisons
+        # can both succeed. A real competing reservation can commit while the
+        # reader still sees the old state; its attempted write upgrade must
+        # fail. Roll back and discard this evidence before reacquiring.
+        db.execute("BEGIN")
+        try:
+            before = equity_epoch_snapshot(db, **self.identity)
+            self.assertEqual(locked_compare(proposal), before)
+            committed = competitor.reserve_buy("competing-fixture", account,
+                                               proposal, reconciled=True)
+            self.assertEqual(book._snapshot(), stale)
+            self.assertEqual(locked_compare(proposal), before)
+            self.assertTrue(db.in_transaction)
+            with self.assertRaises(sqlite3.OperationalError) as upgrade:
+                db.execute("UPDATE book_meta SET value=value WHERE key='cash'")
+            self.assertEqual(upgrade.exception.sqlite_errorcode,
+                             sqlite3.SQLITE_BUSY_SNAPSHOT)
+        finally:
+            db.rollback()
         self.assertEqual(committed.reserved_cash, D(9000))
         self.assertEqual(committed.cash, stale.cash)
         for finish in (db.commit, db.rollback):
