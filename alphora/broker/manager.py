@@ -87,7 +87,7 @@ class PaperOrderManager:
 
     @staticmethod
     def _admit_shared_genesis_fixture(*, book, ledger, replay, intent, now,
-                                      expected_account=None):
+                                      expected_account=None, expected_reconciliation=None):
         """Explicit offline-only manager integration seam, not a runtime switch.
 
         No BrokerAdapter, credentials, external I/O, settlement or session
@@ -109,7 +109,8 @@ class PaperOrderManager:
         if any(name != "main" for _, name, _ in db.execute("PRAGMA database_list")):
             raise ValueError("SHARED_GENESIS_BINDING_REQUIRED")
         return _admit_genesis_buy_fixture(db, book, ledger, replay, intent, now=now,
-                                          expected_account=expected_account)
+                                          expected_account=expected_account,
+                                          expected_reconciliation=expected_reconciliation)
 
     @staticmethod
     def _require_legacy_store_layout(book, ledger):
@@ -229,7 +230,9 @@ class PaperOrderManager:
             proposal.price, proposal.stop_price)
         receipt = self._admit_shared_genesis_fixture(
             book=self._book, ledger=self._ledger, replay=replay,
-            intent=intent, now=now, expected_account=account)
+            intent=intent, now=now, expected_account=account,
+            expected_reconciliation=(recon.book_cash, recon.venue_cash,
+                                     recon.open_order_count))
         view = self._ledger.get(intent.order_id)
         if (view is None or view.status != "ACKED"
                 or view.broker_order_id != receipt["broker_order_id"]):

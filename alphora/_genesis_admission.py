@@ -101,8 +101,12 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False):
 
 
 def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
-                               expected_account=None):
-    """One synthetic intent, one owner, exact retry; explicit fixture route only."""
+                               expected_account=None, expected_reconciliation=None):
+    """One synthetic intent, one owner, exact retry; explicit fixture route only.
+
+    Manager certificate facts are caller-asserted; compare them to locked
+    book and reconstructed venue state, not to another caller assertion.
+    """
     snapshots = {"book": book._transaction_rows,
                  "ledger": ledger._transaction_rows,
                  "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
@@ -115,11 +119,24 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
             _require(type(expected_account) is PaperAccount and
                      expected_account == account)
         existing = ledger._select_one_locked(intent.order_id)
+        venue, n, _, _ = replay._rebuild_with_capacity(db)
+        if expected_reconciliation is not None:
+            book_cash, venue_cash, open_count = expected_reconciliation
+            actual_open = len(venue.open_orders())
+            # A verified exact ACK retry may reuse its original pre-admission
+            # certificate (zero orders) or a current one. No new order may
+            # use a certificate with an inconsistent open-order count.
+            _require(type(book_cash) is D and book_cash.is_finite() and
+                     type(venue_cash) is D and venue_cash.is_finite() and
+                     book_cash == state.cash and
+                     venue_cash == venue.account_snapshot().cash == state.cash and
+                     type(open_count) is int and
+                     (open_count == actual_open or
+                      (existing is not None and open_count == 0)))
         if existing is not None:
             # Never replay SENT, CREATED, terminal or ambiguous component state.
             # The immutable intent must match every already committed component.
             return _verify_genesis_buy(db, book, ledger, replay, intent)
-        _, n, _, _ = replay._rebuild_with_capacity(db)
         _require(n == 0 and db.execute("SELECT COUNT(*) FROM orders")
                  .fetchone() == (0,) and
                  db.execute("SELECT COUNT(*) FROM buy_intents").fetchone() == (0,))

@@ -692,6 +692,11 @@ class SharedFinancialWriteTests(unittest.TestCase):
                              recon=replace(recon, checked_at=NOW + timedelta(seconds=121))),
                         dict(fee_budget=D("0.01")),
                         dict(recon=replace(recon, status="WARN")),
+                        dict(recon=replace(recon, book_cash=D("99999.99"))),
+                        dict(recon=replace(recon, venue_cash=D("99999.99"))),
+                        dict(recon=replace(recon, open_order_count=1)),
+                        dict(recon=replace(recon, open_order_count=False)),
+                        dict(recon=replace(recon, venue_cash=D("NaN"))),
                         dict(account=replace(account, cash=D("99999")))):
             with self.assertRaises((ValueError, FinancialTransactionError)):
                 admit(**changes)
@@ -705,6 +710,14 @@ class SharedFinancialWriteTests(unittest.TestCase):
                          D("5000"))
         committed = evidence()
         self.assertEqual(admit(), view)
+        self.assertEqual(admit(recon=replace(recon, open_order_count=1)), view)
+        for invalid in (replace(recon, book_cash=D("99999.99")),
+                        replace(recon, venue_cash=D("99999.99")),
+                        replace(recon, open_order_count=2)):
+            with self.assertRaises(FinancialTransactionError):
+                admit(recon=invalid)
+            self.assertEqual(evidence(), committed)
+            self.assertFalse(self.db.in_transaction)
         for operation in (
                 lambda: manager.execute_exit(None, symbol="SPY", limit_price=D("48"),
                                              recon=recon, now=NOW),
