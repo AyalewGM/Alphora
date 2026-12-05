@@ -50,7 +50,10 @@ def _equity_snapshot(db, *, authority_id, account_digest, generation):
         with checkpoint._atomic():
             # The checkpoint reader uses unqualified names. Refuse temp
             # shadowing instead of validating one table and hashing another.
-            if db.execute(
+            # Do not initialize TEMP just to check for shadowing. The
+            # main-only financial owner requires unchanged topology.
+            has_temp = any(row[1] == "temp" for row in db.execute("PRAGMA database_list"))
+            if has_temp and db.execute(
                     f"SELECT 1 FROM temp.sqlite_master WHERE lower(name) IN "
                     f"({placeholders}) OR lower(tbl_name) IN ({placeholders})",
                     names + names).fetchone() is not None:

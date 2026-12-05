@@ -295,6 +295,82 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.snapshots["equity"] = read
         return store, read
 
+    def test_pinned_risk_comparison_and_actual_reservation_share_owner(self):
+        # Synthetic composition only; no venue dispatch or runtime authority.
+        from datetime import timedelta
+        from alphora.research.session_calendar import VenueDay, inspect_session_calendar
+        from alphora.session_risk_binding import (
+            canonical_mark_vector_receipt, canonical_paper_buy_cost_intent_receipt,
+            revalidate_locked_book_enrolled_buy_inputs)
+
+        store, read = self.bind_checkpoint_fixture()
+        identity = dict(authority_id="d" * 64, account_digest="e" * 64,
+                        generation=1)
+        opening = NOW - timedelta(minutes=30)
+        closing = opening + timedelta(hours=6, minutes=30)
+        published = opening - timedelta(days=1)
+        day = NOW.date()
+        calendar = inspect_session_calendar(
+            (VenueDay(day, "REGULAR", opening, closing, published),),
+            venue_mic="XNYS", start=day, end=day, source="synthetic",
+            revision="v1", license_claim="synthetic", as_of=published)
+        marks = {"SPY": D("50")}
+        source = "f" * 64
+        observed = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+        digest = canonical_mark_vector_receipt(
+            session_id=SESSION, observed_at=observed, source_receipt=source,
+            marks=marks)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("100000"), receipt=digest, expected_revision=0,
+                     reconciled=True, marks_verified=True)
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), SESSION)
+        proposal = BuyProposal("SPY", D(100), D("50"), D("48"))
+        enrollment = dict(order_id=OID, enrollment_digest="1" * 64,
+                          fee_per_order=D(0), slippage_bps=D(0))
+
+        def compare(**overrides):
+            checkpoint = read()
+            pin = canonical_paper_buy_cost_intent_receipt(
+                expected=checkpoint, proposal=proposal, **enrollment)
+            args = dict(identity, reservation_book=self.book, account=account,
+                        marks=marks, proposal=proposal, source_receipt=source,
+                        effective_policy=checkpoint.state.policy.risk_policy(),
+                        expected_policy_receipt=checkpoint.state.policy_receipt,
+                        expected_mark_receipt=digest, calendar=calendar,
+                        expected_calendar_sha256=calendar.sha256,
+                        expected_venue_mic="XNYS", read_clock=lambda: NOW,
+                        observed_at=observed, expected_cost_intent_receipt=pin,
+                        **enrollment)
+            return revalidate_locked_book_enrolled_buy_inputs(
+                self.db, checkpoint, **(args | overrides))
+
+        before = self.book.snapshot()
+        checkpoint = read()
+        self.assertEqual([row[1] for row in self.db.execute(
+            "PRAGMA database_list")], ["main"])
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_COST_INTENT_MISMATCH"):
+            with _financial_write(self.db, self.snapshots):
+                compare(expected_cost_intent_receipt="2" * 64)
+        self.assertEqual(self.book.snapshot(), before)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.assertEqual(compare(), checkpoint)
+            tx.apply("book", self.book._reserve_genesis_buy_locked,
+                     OID, account, proposal, reconciled=True)
+            self.create(tx)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(OID).status, "CREATED")
+        self.assertEqual(read(), checkpoint)
+        # A formerly correct flat-account proposal is now stale.
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROPOSAL_EXPOSURE_MISMATCH"):
+            with _financial_write(self.db, self.snapshots):
+                compare()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(read(), checkpoint)
+        self.assertEqual([row[1] for row in self.db.execute(
+            "PRAGMA database_list")], ["main"])
+
     def test_actual_equity_sibling_fault_poison_and_reopen(self):
         store, read = self.bind_checkpoint_fixture()
         before = read()
