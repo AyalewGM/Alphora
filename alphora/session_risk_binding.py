@@ -6,7 +6,8 @@ owner, with independently authenticated fresh marks and effective policy.
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-from decimal import Decimal, DecimalException, Inexact, localcontext
+from decimal import (Context, Decimal, DecimalException, Inexact,
+                     ROUND_CEILING, localcontext)
 from .reservations import PaperBookSnapshot
 from .risk import PaperAccount, RiskPolicy
 from .session_equity import _amount, _receipt, _session
@@ -231,6 +232,42 @@ def require_admission_mark_window(*, calendar, expected_calendar_sha256,
     if not (day.opens_at.astimezone(timezone.utc) <= observed <= evaluated
             < day.closes_at.astimezone(timezone.utc)):
         raise ValueError("SESSION_RISK_MARK_OUTSIDE_SESSION")
+
+
+def derive_paper_round_trip_costs(*, stop_price, fee_per_order, slippage_bps):
+    """Derive comparison budgets from the owner's pinned simulator settings.
+
+    One full entry and one full exit, with the existing per-order fee and
+    proportional adverse SELL price adjustment at the proposed stop mark.
+    Round the adverse amount UP to cents, conservatively bounding the
+    simulator's nearest-cent price rounding at that mark. This does not
+    cover gaps through the stop, replacement/partial orders or later
+    execution. The owner must authenticate the replay enrollment, derive
+    these settings under its transaction and bind the result to the intent.
+    The result is neither a policy receipt nor permission to dispatch.
+    """
+    try:
+        stop = _amount(stop_price, positive=True)
+        fee = _amount(fee_per_order)
+        # Match the bounded replay's decimal wire domain (up to eight
+        # fractional digits), not arbitrary user-supplied Decimal exponents.
+        if (type(slippage_bps) is not Decimal or not slippage_bps.is_finite()
+                or not Decimal(0) <= slippage_bps < Decimal(10000)):
+            raise ValueError("invalid slippage")
+        parts = slippage_bps.as_tuple()
+        if len(parts.digits) > 12 or not -8 <= parts.exponent <= 4:
+            raise ValueError("invalid slippage")
+        with localcontext(Context(prec=100)) as ctx:
+            ctx.traps[Inexact] = True
+            adverse = stop * slippage_bps / Decimal(10000)
+            # This is the sole intentional inexact operation. All prior
+            # arithmetic must remain exact irrespective of caller context.
+            ctx.traps[Inexact] = False
+            adverse = adverse.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+        return dict(fee_budget=fee, exit_fee_budget=fee,
+                    exit_slippage_per_share=adverse)
+    except (DecimalException, ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("SESSION_RISK_EXECUTION_COST_POLICY_INVALID") from exc
 
 
 def revalidate_admission_marked_buy_inputs(

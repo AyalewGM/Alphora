@@ -353,6 +353,44 @@ class SessionRiskBindingTests(unittest.TestCase):
                 finally:
                     reopened.close()
 
+    def test_paper_cost_budget_rounds_up_from_pinned_settings(self):
+        from decimal import ROUND_HALF_EVEN
+        from alphora.session_risk_binding import derive_paper_round_trip_costs
+
+        for stop, bps, adverse in (
+                ("45.01", "0", "0.00"),
+                ("45.01", "0.01", "0.01"),
+                ("50", "1", "0.01"),
+                ("50", "2", "0.01"),
+                ("50", "2.00000001", "0.02"),
+                ("50", "37", "0.19"),
+                ("0.01", "9999.99999999", "0.01")):
+            with self.subTest(stop=stop, bps=bps):
+                with localcontext() as ctx:
+                    ctx.prec = 3
+                    result = derive_paper_round_trip_costs(stop_price=D(stop),
+                        fee_per_order=D("0.37"), slippage_bps=D(bps))
+                self.assertEqual(result, dict(fee_budget=D("0.37"),
+                    exit_fee_budget=D("0.37"), exit_slippage_per_share=D(adverse)))
+                # Match the venue's SELL price rounding at the stop mark,
+                # not at an arbitrary future mark below the stop.
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    adjusted = (D(stop) * (1 - D(bps) / D(10000))).quantize(
+                        D("0.01"), rounding=ROUND_HALF_EVEN)
+                    self.assertGreaterEqual(result["exit_slippage_per_share"],
+                                            D(stop) - adjusted)
+        valid = dict(stop_price=D(50), fee_per_order=D(0), slippage_bps=D(0))
+        for name, values in (
+                ("stop_price", (None, D(0), D("0.001"), D("NaN"))),
+                ("fee_per_order", (None, D("-0.01"), D("0.001"), D("Infinity"))),
+                ("slippage_bps", (None, 0, "0", D(-1), D(10000),
+                                  D("0.000000001"), D("NaN"), D("Infinity")))):
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    with self.assertRaisesRegex(ValueError, "SESSION_RISK_EXECUTION_COST_POLICY_INVALID"):
+                        derive_paper_round_trip_costs(**(valid | {name: value}))
+
     def test_admission_window_rechecks_clock_and_pinned_calendar(self):
         from alphora.research.session_calendar import (VenueDay, VenueHalt,
                                                         inspect_session_calendar)
@@ -448,6 +486,17 @@ class SessionRiskBindingTests(unittest.TestCase):
         for stop in (D(0), D(50), D(51), D("49.001"), D("NaN")):
             with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_STOP_INVALID"):
                 check([mark_time, mark_time], proposal=replace(args["proposal"], stop_price=stop))
+        # The owner must derive the budgets from the enrolled simulator, not
+        # accept a zero-cost estimate from a request. A fractional-cent
+        # adjustment is rounded up; the fee is charged once per order.
+        from alphora.session_risk_binding import derive_paper_round_trip_costs
+        derived = derive_paper_round_trip_costs(stop_price=risk_boundary.stop_price,
+            fee_per_order=D("0.01"), slippage_bps=D("0.01"))
+        self.assertEqual(derived, dict(fee_budget=D("0.01"), exit_fee_budget=D("0.01"),
+                                       exit_slippage_per_share=D("0.01")))
+        self.assertEqual(check([mark_time, mark_time], proposal=risk_boundary), current)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED"):
+            check([mark_time, mark_time], proposal=risk_boundary, **derived)
         # A concentrated legacy holding can leave very little cash even
         # with unchanged marked equity. A pending QQQ hold reduces free
         # cash further; a new SPY order must not spend that reserved cash.
