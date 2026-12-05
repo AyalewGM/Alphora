@@ -100,14 +100,20 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False):
     return receipt
 
 
-def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now):
-    """One synthetic intent, one owner, exact full retry; no public call site."""
+def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
+                               expected_account=None):
+    """One synthetic intent, one owner, exact retry; explicit fixture route only."""
     snapshots = {"book": book._transaction_rows,
                  "ledger": ledger._transaction_rows,
                  "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
     with _financial_write(db, snapshots) as tx:
         _bind(db, book, ledger, replay, intent)
         state = book._snapshot()
+        account = PaperAccount(state.cash, state.session_open_equity,
+                               state.cash, D(0), intent.session_id)
+        if expected_account is not None:
+            _require(type(expected_account) is PaperAccount and
+                     expected_account == account)
         existing = ledger._select_one_locked(intent.order_id)
         if existing is not None:
             # Never replay SENT, CREATED, terminal or ambiguous component state.
@@ -119,8 +125,6 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now):
                  db.execute("SELECT COUNT(*) FROM buy_intents").fetchone() == (0,))
         _require(not state.halted and not state.positions and
                  state.cash == state.session_open_equity)
-        account = PaperAccount(state.cash, state.session_open_equity,
-                               state.cash, D(0), intent.session_id)
         proposal = BuyProposal(intent.symbol, D(intent.qty), intent.price, intent.stop)
         tx.apply("book", book._reserve_genesis_buy_locked, intent.order_id,
                  account, proposal, reconciled=True)

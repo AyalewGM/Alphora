@@ -24,7 +24,7 @@ from ..decision import (EntryPlan, ExitPlan, MAX_QUOTE_AGE_SECONDS,
 from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
-from ..risk import PaperAccount, validate_buy
+from ..risk import BuyProposal, PaperAccount, validate_buy
 from .base import BrokerAdapter, BrokerOrderView, DispatchAck, DispatchRequest
 
 MAX_RECON_AGE_SECONDS = 120
@@ -59,12 +59,25 @@ class PaperOrderManager:
     """Drives paper order intents through book, ledger and venue."""
 
     def __init__(self, *, book: OfflineReservations, ledger: OrderLedger,
-                 adapter: BrokerAdapter, killswitch=None):
-        if getattr(adapter, "mode", None) != "paper":
-            raise ValueError("REAL_TRADING_DISABLED")
-        if not isinstance(book, OfflineReservations) or not isinstance(ledger, OrderLedger):
-            raise ValueError("INVALID_MANAGER_COMPONENTS")
-        self._require_legacy_store_layout(book, ledger)
+                 adapter: BrokerAdapter, killswitch=None,
+                 _shared_genesis_replay=None):
+        # Explicit fixture-only opt-in. Never infer a shared execution mode
+        # from database layout or attach a broker adapter to this seam.
+        self._shared_genesis_replay = _shared_genesis_replay
+        if _shared_genesis_replay is None:
+            if getattr(adapter, "mode", None) != "paper":
+                raise ValueError("REAL_TRADING_DISABLED")
+            if not isinstance(book, OfflineReservations) or not isinstance(ledger, OrderLedger):
+                raise ValueError("INVALID_MANAGER_COMPONENTS")
+            self._require_legacy_store_layout(book, ledger)
+        else:
+            from .bounded_local_replay import BoundedLocalReplay
+            if (adapter is not None or killswitch is not None
+                    or type(book) is not OfflineReservations
+                    or type(ledger) is not OrderLedger
+                    or type(_shared_genesis_replay) is not BoundedLocalReplay
+                    or book._db is not ledger._db):
+                raise ValueError("SHARED_GENESIS_BINDING_REQUIRED")
         if ledger.session_id != book.snapshot().session_id:
             raise ValueError("SESSION_MISMATCH")
         self._book = book
@@ -73,11 +86,12 @@ class PaperOrderManager:
         self._switch = killswitch
 
     @staticmethod
-    def _admit_shared_genesis_fixture(*, book, ledger, replay, intent, now):
+    def _admit_shared_genesis_fixture(*, book, ledger, replay, intent, now,
+                                      expected_account=None):
         """Explicit offline-only manager integration seam, not a runtime switch.
 
         No BrokerAdapter, credentials, external I/O, settlement or session
-        rollover. Normal manager construction still rejects combined stores.
+        rollover. Default manager construction still rejects combined stores.
         Only the existing zero-cost, flat-genesis transaction owner may write;
         the owner revalidates intent/session/enrollment under its write lock.
         """
@@ -94,7 +108,8 @@ class PaperOrderManager:
         db = book._db
         if any(name != "main" for _, name, _ in db.execute("PRAGMA database_list")):
             raise ValueError("SHARED_GENESIS_BINDING_REQUIRED")
-        return _admit_genesis_buy_fixture(db, book, ledger, replay, intent, now=now)
+        return _admit_genesis_buy_fixture(db, book, ledger, replay, intent, now=now,
+                                          expected_account=expected_account)
 
     @staticmethod
     def _require_legacy_store_layout(book, ledger):
@@ -113,13 +128,13 @@ class PaperOrderManager:
                     (foreign_metadata,)).fetchone() is not None:
                 raise ValueError("LEGACY_MANAGER_COMBINED_STORE_UNSUPPORTED")
 
-    def _require_clean_recon(self, recon, now, max_age_seconds):
-        """Dispatch needs a fresh, non-FATAL Reconciliation — not a bare bool.
+    def _require_legacy_runtime(self):
+        if self._shared_genesis_replay is not None:
+            raise ValueError("SHARED_GENESIS_LIFECYCLE_UNSUPPORTED")
+        self._require_legacy_store_layout(self._book, self._ledger)
 
-        FATAL certificates and LOST_ACK block every dispatch here. Entries and
-        exits additionally require CLEAN (see execute_entry/execute_exit);
-        the remedy for WARN is sync(), which requires no certificate.
-        """
+    def _require_recon_certificate(self, recon, now, max_age_seconds):
+        """Shared read-only certificate preflight; not authenticated evidence."""
         if (type(max_age_seconds) is not int
                 or not 0 <= max_age_seconds <= MAX_RECON_AGE_SECONDS):
             raise ValueError("INVALID_FRESHNESS_POLICY")
@@ -140,6 +155,9 @@ class PaperOrderManager:
         if (recon.status == "FATAL" or
                 any(d.kind == "LOST_ACK" for d in recon.diffs)):
             raise ValueError("STALE_OR_UNCLEAN_RECONCILIATION")
+    def _require_clean_recon(self, recon, now, max_age_seconds):
+        """Legacy preflight with additional reconciliation side effects."""
+        self._require_recon_certificate(recon, now, max_age_seconds)
         # A cached CLEAN receipt cannot authorize new orders after a
         # SELL fill was journaled but not fully booked.
         self._require_sell_receipts()
@@ -166,6 +184,58 @@ class PaperOrderManager:
 
     # ---- order entry -----------------------------------------------------
 
+    def _execute_shared_genesis_entry_fixture(self, plan, account, *, recon,
+                                              fee_budget, now, reconciled,
+                                              max_recon_age_seconds):
+        """Route a witnessed synthetic EntryPlan through the existing owner.
+
+        Only a zero-cost flat genesis BUY and its exact retry are supported.
+        The owner rebuilds financial evidence under its write lock; neither
+        this preflight nor caller-supplied receipts authenticate market data.
+        """
+        from .._genesis_admission import _GenesisBuyIntent
+
+        if (reconciled is not True or type(plan) is not EntryPlan
+                or plan.permitted is not True
+                or type(plan.proposal) is not BuyProposal
+                or type(account) is not PaperAccount
+                or type(fee_budget) is not D or fee_budget != D(0)):
+            raise ValueError("INVALID_SHARED_GENESIS_PLAN")
+        self._require_recon_certificate(recon, now, max_recon_age_seconds)
+        if recon.status != "CLEAN" or recon.diffs:
+            raise ValueError("STALE_OR_UNCLEAN_RECONCILIATION")
+        proposal = plan.proposal
+        if (not _cent_price(proposal.price) or not _cent_price(proposal.stop_price)
+                or not _money(proposal.quantity)
+                or proposal.quantity != proposal.quantity.to_integral_value()
+                or proposal.existing_instrument_value != D(0)
+                or proposal.pending_included_value != D(0)):
+            raise ValueError("INVALID_SHARED_GENESIS_PLAN")
+        observation = verified_entry_observation(
+            plan, expected_session_id=self._ledger.session_id)
+        if observation is None:
+            raise ValueError("SHARED_GENESIS_WITNESS_REQUIRED")
+        try:
+            age = (now.astimezone(timezone.utc) - observation).total_seconds()
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("STALE_OR_FUTURE_DATA") from exc
+        if not 0 <= age <= MAX_QUOTE_AGE_SECONDS:
+            raise ValueError("STALE_OR_FUTURE_DATA")
+        replay = self._shared_genesis_replay
+        intent = _GenesisBuyIntent(
+            plan.intent_key, self._ledger.session_id,
+            self._book._policy.fingerprint(), replay._enrollment,
+            proposal.symbol, int(proposal.quantity),
+            proposal.price, proposal.stop_price)
+        receipt = self._admit_shared_genesis_fixture(
+            book=self._book, ledger=self._ledger, replay=replay,
+            intent=intent, now=now, expected_account=account)
+        view = self._ledger.get(intent.order_id)
+        if (view is None or view.status != "ACKED"
+                or view.broker_order_id != receipt["broker_order_id"]):
+            raise RuntimeError("SHARED_GENESIS_ACK_DIVERGENCE")
+        return view
+
     def execute_entry(self, plan: EntryPlan, account: PaperAccount, *,
                       recon, fee_budget=D(0), now, reconciled=False,
                       max_recon_age_seconds=MAX_RECON_AGE_SECONDS):
@@ -175,7 +245,11 @@ class PaperOrderManager:
         same reservation, ledger record and venue order via the intent key.
         A locally rejected or halted plan never reaches the venue.
         """
-        self._require_legacy_store_layout(self._book, self._ledger)
+        if self._shared_genesis_replay is not None:
+            return self._execute_shared_genesis_entry_fixture(
+                plan, account, recon=recon, fee_budget=fee_budget, now=now,
+                reconciled=reconciled, max_recon_age_seconds=max_recon_age_seconds)
+        self._require_legacy_runtime()
         if (reconciled is not True or not isinstance(plan, EntryPlan)
                 or plan.permitted is not True or plan.proposal is None
                 or not isinstance(plan.intent_key, str)):
@@ -259,7 +333,7 @@ class PaperOrderManager:
         A daily-loss book halt allows reduce-only exits; a manual file halt
         blocks all orders. The venue reserves shares against overcommit.
         """
-        self._require_legacy_store_layout(self._book, self._ledger)
+        self._require_legacy_runtime()
         if (not isinstance(plan, ExitPlan)
                 or plan.action != "PROPOSE_PAPER_SELL"
                 or not isinstance(plan.intent_key, str)
@@ -320,7 +394,7 @@ class PaperOrderManager:
         dispatch. A crash after that claim requires positive reconciliation
         evidence; retry cannot claim an ambiguous SENT a second time.
         """
-        self._require_legacy_store_layout(self._book, self._ledger)
+        self._require_legacy_runtime()
         if view.status == "SENT":
             raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
@@ -413,7 +487,7 @@ class PaperOrderManager:
 
     def cancel(self, client_order_id, *, now):
         """Cancel an order; venue cancel is synchronous in the paper adapter."""
-        self._require_legacy_store_layout(self._book, self._ledger)
+        self._require_legacy_runtime()
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         view = self._ledger.get(client_order_id)
@@ -456,14 +530,14 @@ class PaperOrderManager:
 
     def advance(self, marks, *, at):
         """Feed caller-asserted marks to the venue, then settle fills."""
-        self._require_legacy_store_layout(self._book, self._ledger)
+        self._require_legacy_runtime()
         events = self._adapter.advance(marks, at=at)
         self.sync(now=at)
         return events
 
     def expire_session(self, *, at):
         """Expire venue DAY orders at session end, then settle the fallout."""
-        self._require_legacy_store_layout(self._book, self._ledger)
+        self._require_legacy_runtime()
         expired = self._adapter.expire_session(at=at)
         self.sync(now=at)
         return expired
@@ -476,7 +550,7 @@ class PaperOrderManager:
         SENT orders remain unresolved: a lookup cannot fence in-flight
         dispatch. Reconciliation continues to block new dispatch.
         """
-        self._require_legacy_store_layout(self._book, self._ledger)
+        self._require_legacy_runtime()
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         actions = []

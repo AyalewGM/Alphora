@@ -659,6 +659,69 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.ledger.get(OID).status, "ACKED")
 
+    def test_explicit_shared_manager_entry_routes_witnessed_plan_to_owner(self):
+        from datetime import timedelta
+        from alphora.broker.manager import PaperOrderManager
+        from alphora.decision import EntryPlan, entry_intent_key
+        from alphora.reconcile import Reconciliation
+
+        replay = self.bind_replay_fixture()
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                    adapter=None, _shared_genesis_replay=replay)
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), SESSION)
+        proposal = BuyProposal("SPY", D(100), D("50"), D("48"))
+        key = entry_intent_key(SESSION, proposal, NOW)
+        plan = EntryPlan(True, "SYNTHETIC", proposal, key, NOW)
+        recon = Reconciliation("CLEAN", SESSION, NOW, (), D("100000"),
+                               D("100000"), 0)
+
+        def admit(**changes):
+            args = dict(plan=plan, account=account, recon=recon, now=NOW,
+                        reconciled=True)
+            args.update(changes)
+            return manager.execute_entry(**args)
+
+        def evidence():
+            return (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+
+        before = evidence()
+        for changes in (dict(plan=replace(plan, observed_at=None)),
+                        dict(now=NOW + timedelta(seconds=121),
+                             recon=replace(recon, checked_at=NOW + timedelta(seconds=121))),
+                        dict(fee_budget=D("0.01")),
+                        dict(recon=replace(recon, status="WARN")),
+                        dict(account=replace(account, cash=D("99999")))):
+            with self.assertRaises((ValueError, FinancialTransactionError)):
+                admit(**changes)
+            self.assertEqual(evidence(), before)
+            self.assertFalse(self.db.in_transaction)
+        view = admit()
+        self.assertEqual(view.client_order_id, key)
+        self.assertEqual(view.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
+        committed = evidence()
+        self.assertEqual(admit(), view)
+        for operation in (
+                lambda: manager.execute_exit(None, symbol="SPY", limit_price=D("48"),
+                                             recon=recon, now=NOW),
+                lambda: manager.cancel(key, now=NOW),
+                lambda: manager.advance({"SPY": D("49")}, at=NOW),
+                lambda: manager.expire_session(at=NOW),
+                lambda: manager.sync(now=NOW)):
+            with self.assertRaisesRegex(ValueError,
+                                        "SHARED_GENESIS_LIFECYCLE_UNSUPPORTED"):
+                operation()
+            self.assertEqual(evidence(), committed)
+        self.assertTrue(self.book.finish_reconciliation(None, fatal=True))
+        guarded = evidence()
+        with self.assertRaises(FinancialTransactionError):
+            admit()
+        self.assertEqual(evidence(), guarded)
+
     def test_genesis_owner_rejects_nonzero_enrolled_slippage(self):
         replay = self.bind_replay_fixture(slippage_bps="1")
         intent = self.genesis_intent(replay)
