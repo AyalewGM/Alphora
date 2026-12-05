@@ -1064,7 +1064,27 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(read(), checkpoint)
         committed = rows()
         self.assertEqual(replay._risk_enrollment_digest(), enrollment_digest)
-        self.assertEqual(admit(evidence), view)
+        # The original risk pin is not persisted with the ACK. Neither an
+        # identical request nor altered evidence can authorize an entry retry.
+        def refuse_retry(ev, expected_rows):
+            with patch.object(replay, "_execute_in_transaction") as execute:
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "GENESIS_ACK_INSPECTION_REQUIRED"):
+                    admit(ev)
+                execute.assert_not_called()
+            self.assertEqual(rows(), expected_rows)
+            self.assertFalse(self.db.in_transaction)
+
+        for retry in (evidence, replace(evidence, cost_intent_receipt=alternate_pin),
+                      replace(evidence, mark=D("51")),
+                      replace(evidence, source_receipt="3" * 64),
+                      replace(evidence, calendar_digest="4" * 64)):
+            refuse_retry(retry, committed)
+        from alphora._genesis_admission import _inspect_genesis_ack_fixture
+        intent = replace(self.genesis_intent(replay), order_id=key)
+        historical = _inspect_genesis_ack_fixture(
+            self.db, self.book, self.ledger, replay, intent)
+        self.assertEqual(historical.order_id, key)
         self.assertEqual(rows(), committed)
         with self.assertRaisesRegex(FinancialTransactionError,
                                     "GENESIS_RISK_EVIDENCE_REQUIRED"):
@@ -1092,8 +1112,24 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(rows(), committed)
         with _financial_write(self.db, self.snapshots) as tx:
             tx.apply("equity", store.observe, session_id=SESSION,
-                     equity=D("98000"), receipt="9" * 64,
+                     equity=D("100000"), receipt="8" * 64,
                      expected_revision=checkpoint.state.revision,
+                     reconciled=True, marks_verified=True)
+        repinned = read()
+        self.assertFalse(repinned.state.halted)
+        self.assertNotEqual(repinned, checkpoint)
+        repinned_cost = canonical_paper_buy_cost_intent_receipt(
+            expected=repinned, proposal=proposal, order_id=key,
+            enrollment_digest=enrollment_digest, fee_per_order=replay._fee,
+            slippage_bps=replay._slippage)
+        after_repin = rows()
+        self.assertEqual(after_repin[:3], committed[:3])
+        refuse_retry(replace(evidence, expected=repinned,
+                             cost_intent_receipt=repinned_cost), after_repin)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("98000"), receipt="9" * 64,
+                     expected_revision=repinned.state.revision,
                      reconciled=True, marks_verified=True)
         halted = read()
         self.assertTrue(halted.state.halted)
@@ -1103,13 +1139,7 @@ class SharedFinancialWriteTests(unittest.TestCase):
         # Neither the old admission pin nor an updated halted snapshot
         # can be returned as a current ACK by the admission endpoint.
         for retry in (evidence, replace(evidence, expected=halted)):
-            with self.assertRaisesRegex(FinancialTransactionError,
-                                        "GENESIS_ACK_CHECKPOINT_STALE_OR_HALTED"):
-                admit(retry)
-            self.assertEqual(rows(), after_halt)
-            self.assertFalse(self.db.in_transaction)
-        from alphora._genesis_admission import _inspect_genesis_ack_fixture
-        intent = replace(self.genesis_intent(replay), order_id=key)
+            refuse_retry(retry, after_halt)
         historical = _inspect_genesis_ack_fixture(
             self.db, self.book, self.ledger, replay, intent)
         self.assertEqual(historical.order_id, key)

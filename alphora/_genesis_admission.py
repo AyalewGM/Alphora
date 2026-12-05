@@ -145,7 +145,7 @@ def _checkpoint_schema_present(db):
 def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
                                expected_account=None, expected_reconciliation=None,
                                risk_evidence=None):
-    """One synthetic intent, one owner, exact retry; explicit fixture route only.
+    """One synthetic intent, one owner; retry only without checkpoint schema.
 
     Manager certificate facts are caller-asserted; compare them to locked
     book and reconstructed venue state, not to another caller assertion.
@@ -189,13 +189,11 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
         if existing is not None:
             # Never replay SENT, CREATED, terminal or ambiguous component state.
             # The immutable intent must match every already committed component.
-            # An admission retry is not historical inspection. A changed or
-            # halted checkpoint must not return an apparently current ACK.
+            # No original risk pin is durably bound to this ACK. Even a
+            # current nonhalted checkpoint cannot prove an exact admission
+            # retry. Route recovery to the separate read-only inspector.
             if risk_evidence is not None:
-                current = equity_epoch_snapshot(db, **risk_evidence.identity())
-                if (type(risk_evidence.expected) is not type(current) or
-                        current != risk_evidence.expected or current.state.halted):
-                    raise FinancialTransactionError("GENESIS_ACK_CHECKPOINT_STALE_OR_HALTED")
+                raise FinancialTransactionError("GENESIS_ACK_INSPECTION_REQUIRED")
             return _verify_genesis_buy(db, book, ledger, replay, intent)
         _require(n == 0 and db.execute("SELECT COUNT(*) FROM orders")
                  .fetchone() == (0,) and

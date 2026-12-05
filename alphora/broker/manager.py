@@ -198,7 +198,8 @@ class PaperOrderManager:
                                               max_recon_age_seconds):
         """Route a witnessed synthetic EntryPlan through the existing owner.
 
-        Only a zero-cost flat genesis BUY and its exact retry are supported.
+        Only a zero-cost flat genesis BUY is supported. Checkpoint-bearing
+        ACK recovery requires separate historical inspection, not entry retry.
         The owner rebuilds financial evidence under its write lock; neither
         this preflight nor caller-supplied receipts authenticate market data.
         """
