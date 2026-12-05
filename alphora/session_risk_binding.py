@@ -279,15 +279,17 @@ def _clock_schema_snapshot(db):
     contents. This is not a trusted schema pin or a sandbox for callbacks.
     The financial owner must prohibit connection-capable callbacks in runtime.
     """
+    # Inspect topology first: even a read of temp.sqlite_schema initializes
+    # TEMP on a clean connection, incompatible with a main-only owner.
+    topology = tuple(tuple(row) for row in db.execute("PRAGMA database_list"))
+    schemas = ("main", "temp") if any(row[1] == "temp" for row in topology) else ("main",)
     catalogs = []
-    for schema in ("main", "temp"):
+    for schema in schemas:
         version = db.execute(f"PRAGMA {schema}.schema_version").fetchone()[0]
         rows = tuple(tuple(row) for row in db.execute(
             f"SELECT type, name, tbl_name, rootpage, sql "
             f"FROM {schema}.sqlite_schema ORDER BY type, name"))
         catalogs.append((schema, version, rows))
-    # Reading the TEMP catalog may initialize it; observe topology afterwards.
-    topology = tuple(tuple(row) for row in db.execute("PRAGMA database_list"))
     return topology, tuple(catalogs)
 
 

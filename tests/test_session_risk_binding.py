@@ -391,6 +391,38 @@ class SessionRiskBindingTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "SESSION_RISK_EXECUTION_COST_POLICY_INVALID"):
                         derive_paper_round_trip_costs(**(valid | {name: value}))
 
+    def test_clock_sampling_preserves_main_only_topology_across_transactions(self):
+        from alphora.session_risk_binding import _sample_admission_clock
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE sibling_fixture (value INTEGER)")
+        now = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
+        topology = tuple(db.execute("PRAGMA database_list"))
+        self.assertEqual([row[1] for row in topology], ["main"])
+        for finish in (db.commit, db.rollback, db.commit):
+            db.execute("BEGIN IMMEDIATE")
+            for _ in range(2):
+                self.assertEqual(_sample_admission_clock(db, lambda: now), now)
+                self.assertEqual(tuple(db.execute("PRAGMA database_list")), topology)
+            finish()
+            self.assertEqual(tuple(db.execute("PRAGMA database_list")), topology)
+
+        # Newly initialized TEMP is still a detectable change, not silently
+        # normalized away. Rollback removes the object but not TEMP itself;
+        # the main-only financial owner must discard/quarantine this connection.
+        db.execute("BEGIN IMMEDIATE")
+        def initialize_temp():
+            db.execute("CREATE TEMP TABLE clock_temp (value INTEGER)")
+            return now
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_ADMISSION_CONTEXT_CHANGED"):
+            _sample_admission_clock(db, initialize_temp)
+        db.rollback()
+        self.assertEqual(db.execute(
+            "SELECT count(*) FROM temp.sqlite_schema WHERE name = 'clock_temp'"
+        ).fetchone()[0], 0)
+        self.assertIn("temp", [row[1] for row in db.execute("PRAGMA database_list")])
+
     def test_admission_window_rechecks_clock_and_pinned_calendar(self):
         from alphora.research.session_calendar import (VenueDay, VenueHalt,
                                                         inspect_session_calendar)
@@ -428,7 +460,10 @@ class SessionRiskBindingTests(unittest.TestCase):
             return revalidate_admission_marked_buy_inputs(db, current, calendar=calendar,
                 expected_calendar_sha256=calendar.sha256, expected_venue_mic="XNYS",
                 read_clock=iter(times).__next__, observed_at=observed, **(args | overrides))
+        topology = tuple(db.execute("PRAGMA database_list"))
+        self.assertEqual([row[1] for row in topology], ["main"])
         self.assertEqual(check([mark_time, mark_time + timedelta(seconds=5)]), current)
+        self.assertEqual(tuple(db.execute("PRAGMA database_list")), topology)
         # A low limit does not make the new working quantity's marked
         # exposure smaller. The pure risk gate passes this limit notional,
         # while the admission comparison must veto the prospective pending
