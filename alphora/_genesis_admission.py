@@ -189,6 +189,13 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
         if existing is not None:
             # Never replay SENT, CREATED, terminal or ambiguous component state.
             # The immutable intent must match every already committed component.
+            # An admission retry is not historical inspection. A changed or
+            # halted checkpoint must not return an apparently current ACK.
+            if risk_evidence is not None:
+                current = equity_epoch_snapshot(db, **risk_evidence.identity())
+                if (type(risk_evidence.expected) is not type(current) or
+                        current != risk_evidence.expected or current.state.halted):
+                    raise FinancialTransactionError("GENESIS_ACK_CHECKPOINT_STALE_OR_HALTED")
             return _verify_genesis_buy(db, book, ledger, replay, intent)
         _require(n == 0 and db.execute("SELECT COUNT(*) FROM orders")
                  .fetchone() == (0,) and

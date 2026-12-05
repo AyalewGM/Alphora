@@ -1100,6 +1100,20 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertFalse(self.book.snapshot().halted)
         after_halt = rows()
         self.assertEqual(after_halt[:3], committed[:3])
+        # Neither the old admission pin nor an updated halted snapshot
+        # can be returned as a current ACK by the admission endpoint.
+        for retry in (evidence, replace(evidence, expected=halted)):
+            with self.assertRaisesRegex(FinancialTransactionError,
+                                        "GENESIS_ACK_CHECKPOINT_STALE_OR_HALTED"):
+                admit(retry)
+            self.assertEqual(rows(), after_halt)
+            self.assertFalse(self.db.in_transaction)
+        from alphora._genesis_admission import _inspect_genesis_ack_fixture
+        intent = replace(self.genesis_intent(replay), order_id=key)
+        historical = _inspect_genesis_ack_fixture(
+            self.db, self.book, self.ledger, replay, intent)
+        self.assertEqual(historical.order_id, key)
+        self.assertEqual(rows(), after_halt)
         refuse_advance()
         self.assertEqual(rows(), after_halt)
         self.assertEqual(self.ledger.get(key).status, "ACKED")
