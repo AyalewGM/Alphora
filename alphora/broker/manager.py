@@ -73,6 +73,30 @@ class PaperOrderManager:
         self._switch = killswitch
 
     @staticmethod
+    def _admit_shared_genesis_fixture(*, book, ledger, replay, intent, now):
+        """Explicit offline-only manager integration seam, not a runtime switch.
+
+        No BrokerAdapter, credentials, external I/O, settlement or session
+        rollover. Normal manager construction still rejects combined stores.
+        Only the existing zero-cost, flat-genesis transaction owner may write;
+        the owner revalidates intent/session/enrollment under its write lock.
+        """
+        from .._genesis_admission import _admit_genesis_buy_fixture
+        from .bounded_local_replay import BoundedLocalReplay
+
+        if (type(book) is not OfflineReservations or type(ledger) is not OrderLedger
+                or type(replay) is not BoundedLocalReplay
+                or book._db is not ledger._db
+                or not _aware(now)
+                or replay._fee != D(0) or replay._slippage != D(0)
+                or replay._guarded_authority is not None):
+            raise ValueError("SHARED_GENESIS_BINDING_REQUIRED")
+        db = book._db
+        if any(name != "main" for _, name, _ in db.execute("PRAGMA database_list")):
+            raise ValueError("SHARED_GENESIS_BINDING_REQUIRED")
+        return _admit_genesis_buy_fixture(db, book, ledger, replay, intent, now=now)
+
+    @staticmethod
     def _require_legacy_store_layout(book, ledger):
         """Do not attach the legacy multi-commit manager to a combined store.
 

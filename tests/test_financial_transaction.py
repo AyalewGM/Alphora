@@ -614,6 +614,50 @@ class SharedFinancialWriteTests(unittest.TestCase):
         return _GenesisBuyIntent(OID, SESSION, self.book._policy.fingerprint(),
                                  replay._enrollment, "SPY", 100, D("50"), D("48"))
 
+    def test_manager_shared_genesis_fixture_only_checked_owner(self):
+        from alphora.broker.manager import PaperOrderManager
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        other = OrderLedger(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        wrong = BoundedLocalReplay(self.path.with_name("wrong.sqlite"),
+                                   account="shared-fixture", generation="genesis",
+                                   max_events=8)
+        nonzero = BoundedLocalReplay(self.path, account="shared-fixture",
+                                     generation="genesis", max_events=8,
+                                     slippage_bps="1")
+
+        def admit(**changes):
+            args = dict(book=self.book, ledger=self.ledger, replay=replay,
+                        intent=intent, now=NOW)
+            args.update(changes)
+            return PaperOrderManager._admit_shared_genesis_fixture(**args)
+
+        def evidence():
+            return (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+
+        before = evidence()
+        for changes in (dict(ledger=other), dict(replay=nonzero),
+                        dict(now=NOW.replace(tzinfo=None))):
+            with self.assertRaisesRegex(ValueError, "SHARED_GENESIS_BINDING_REQUIRED"):
+                admit(**changes)
+            self.assertEqual(evidence(), before)
+        with self.assertRaises(ValueError):
+            admit(replay=wrong)
+        with self.assertRaises(FinancialTransactionError):
+            admit(intent=replace(intent, session_id="2026-11-03"))
+        self.assertEqual(evidence(), before)
+        self.assertFalse(self.db.in_transaction)
+        receipt = admit()
+        self.assertTrue(receipt["accepted"])
+        committed = evidence()
+        self.assertEqual(admit(), receipt)
+        self.assertEqual(evidence(), committed)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(OID).status, "ACKED")
+
     def test_genesis_owner_full_retry_and_conflicting_intent(self):
         replay = self.bind_replay_fixture()
         intent = self.genesis_intent(replay)
