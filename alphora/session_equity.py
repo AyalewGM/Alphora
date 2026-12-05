@@ -22,6 +22,24 @@ _CENT = D("0.01")
 _SAVEPOINT_SEQUENCE = count()
 
 
+def _book_enrollment_present(db):
+    """Treat any case-insensitive witness catalog marker as enrollment evidence.
+
+    Only the canonical table is supported; unexpected objects or renamed
+    witness layouts are integrity failures, not legacy compatibility.
+    """
+    rows = db.execute(
+        "SELECT type,name,tbl_name FROM main.sqlite_master "
+        "WHERE lower(name)='book_equity_enrollment' "
+        "OR lower(tbl_name)='book_equity_enrollment'"
+    ).fetchall()
+    if not rows:
+        return False
+    if rows != [("table", "book_equity_enrollment", "book_equity_enrollment")]:
+        raise ValueError("BOOK_EQUITY_ENROLLMENT_SCHEMA_INVALID")
+    return True
+
+
 def _session(value):
     if type(value) is not str or len(value) != 10:
         raise ValueError("INVALID_EXCHANGE_SESSION")
@@ -167,8 +185,7 @@ class SessionEquityCheckpoint:
             # Keep a local witness outside the checkpoint table family for
             # book-backed fixtures. It is not independent storage or a
             # trusted external enrollment, and cannot detect whole-file restore.
-            if self._db.execute("SELECT 1 FROM main.sqlite_master WHERE "
-                                "name='book_equity_enrollment'").fetchone():
+            if _book_enrollment_present(self._db):
                 raise ValueError("BOOK_EQUITY_ENROLLMENT_EXISTS")
             book_backed = self._db.execute(
                 "SELECT 1 FROM main.sqlite_master WHERE type='table' "
@@ -503,9 +520,7 @@ class SessionEquityCheckpoint:
 
     def _book_enrollment(self, state):
         """Validate the local witness before observing or mutating a book-backed checkpoint."""
-        if not self._db.execute(
-                "SELECT 1 FROM main.sqlite_master WHERE name='book_equity_enrollment'"
-        ).fetchone():
+        if not _book_enrollment_present(self._db):
             if self._db.execute(
                     "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='book_meta'"
             ).fetchone():

@@ -10,7 +10,9 @@ import hashlib
 import sqlite3
 
 from .session_authority_contract import _canonical, valid_authority_generation
-from .session_equity import SessionEquityCheckpoint, SessionEquityState
+from .session_equity import (
+    SessionEquityCheckpoint, SessionEquityState, _book_enrollment_present,
+)
 from .session_writer_fence import _digest
 
 _TABLES = (
@@ -164,9 +166,7 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
         "SELECT type,name FROM main.sqlite_master "
         "WHERE lower(name) GLOB 'session_equity_*' "
         "OR lower(tbl_name) GLOB 'session_equity_*'").fetchall()
-    witness_present = db.execute(
-        "SELECT 1 FROM main.sqlite_master WHERE name='book_equity_enrollment'"
-    ).fetchone() is not None
+    witness_present = _book_enrollment_present(db)
     if not schema:
         if witness_present:
             raise ValueError("CHECKPOINT_BUY_ENROLLED_SCHEMA_MISSING")
