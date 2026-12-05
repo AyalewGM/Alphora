@@ -286,3 +286,133 @@ def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now):
         tx.apply("book", _release_genesis_hold_locked, db, book, order_id)
         _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True)
         return terminal
+
+def _verify_genesis_full_fill(db, book, ledger, replay, intent, *, command, at):
+    """Verify a single zero-fee full fill against all three locked stores."""
+    from dataclasses import asdict
+    from .broker.bounded_local_replay import _encode
+
+    _bind(db, book, ledger, replay, intent)
+    order = ledger._select_one_locked(intent.order_id)
+    _require(order is not None and db.execute("SELECT COUNT(*) FROM orders")
+             .fetchone() == (1,))
+    _require((order.symbol, order.side, order.qty, order.limit_price,
+              order.stop_price, order.session_id, order.mode, order.order_type,
+              order.time_in_force, order.status, order.filled, order.updated_at) ==
+             (intent.symbol, "BUY", intent.qty, intent.price, intent.stop,
+              intent.session_id, "paper", "LIMIT", "DAY", "FILLED", intent.qty, at))
+    venue, n, _, _ = replay._rebuild_with_capacity(db)
+    working = venue.order_by_client(intent.order_id)
+    _require(n == 2 and working is not None and not venue.open_orders())
+    _require((working.symbol, working.side, working.qty, working.limit_price,
+              working.status, working.filled, working.broker_order_id) ==
+             (intent.symbol, "BUY", intent.qty, intent.price,
+              "FILLED", intent.qty, order.broker_order_id))
+    fills = venue.fills(order.broker_order_id)
+    _require(len(fills) == 1)
+    fill = fills[0]
+    mark = D(json.loads(command)[1][intent.symbol])
+    _require((fill.client_order_id, fill.broker_order_id, fill.symbol, fill.side,
+              fill.qty, fill.price, fill.fee, fill.occurred_at) ==
+             (intent.order_id, order.broker_order_id, intent.symbol, "BUY",
+              intent.qty, mark, D(0), at) and working.avg_fill_price == mark)
+    history = db.execute(
+        "SELECT operation,command,receipt FROM events ORDER BY seq").fetchall()
+    _require(len(history) == 2 and history[0][:2] ==
+             (intent.order_id, intent.command()) and history[1] ==
+             ("fill:" + intent.order_id, command, _encode([asdict(fill)])))
+    ack = json.loads(history[0][2])
+    _require(ack.get("accepted") is True and
+             ack.get("broker_order_id") == order.broker_order_id)
+    ledger_fills = db.execute(
+        "SELECT fill_id,client_order_id,qty,price,fee,occurred_at FROM order_fills"
+    ).fetchall()
+    _require(len(ledger_fills) == 1)
+    entry = ledger._fill_view(ledger_fills[0])
+    _require((entry.fill_id, entry.client_order_id, entry.qty, entry.price,
+              entry.fee, entry.occurred_at) ==
+             (fill.fill_id, intent.order_id, intent.qty, mark, D(0), at))
+    rows = db.execute(
+        "SELECT id,symbol,qty,limit_price,stop_price,fee_budget,filled,"
+        "fees_paid,status FROM buy_intents").fetchall()
+    _require(len(rows) == 1)
+    ident, symbol, qty, limit, stop, fee, filled, paid, status = rows[0]
+    _require((ident, symbol, qty, D(limit), D(stop), D(fee), filled,
+              D(paid), status) ==
+             (intent.order_id, intent.symbol, intent.qty, intent.price,
+              intent.stop, D(0), intent.qty, D(0), "FILLED"))
+    receipts = db.execute(
+        "SELECT id,intent_id,qty,price,fee FROM hypothetical_fills").fetchall()
+    _require(len(receipts) == 1 and receipts[0][:3] ==
+             (fill.fill_id, intent.order_id, intent.qty) and
+             D(receipts[0][3]) == mark and D(receipts[0][4]) == D(0))
+    _require(db.execute("SELECT COUNT(*) FROM hypothetical_sells").fetchone() == (0,))
+    state, account = book._snapshot(), venue.account_snapshot()
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ctx.traps[Inexact] = True
+        cost = intent.qty * mark
+        cash = state.session_open_equity - cost
+    positions = venue.positions()
+    _require(not state.halted and book._guard_state()[0] == "CLEAR" and
+             state.positions == ((intent.symbol, intent.qty, cost),) and
+             len(positions) == 1 and
+             (positions[0].symbol, positions[0].qty, positions[0].avg_price) ==
+             (intent.symbol, intent.qty, mark) and not state.pending and
+             state.cash == state.available_cash == account.cash ==
+             account.available_cash == cash and
+             state.reserved_cash == account.reserved_cash == D(0) and
+             account.equity == account.session_open_equity == state.session_open_equity)
+    return fill
+
+
+def _settle_genesis_full_buy_fixture(db, book, ledger, replay, intent, *, mark, at):
+    """Disconnected, one full synthetic BUY fill; no public manager routing.
+
+    Only CLEAR, unhalted, zero-cost, single-order genesis is supported.
+    No partial fills, external receipts, protective actions or new exposure
+    after settlement. Exact retry checks the committed cross-store receipt.
+    """
+    from datetime import datetime, timezone
+    from dataclasses import asdict
+    from .broker.bounded_local_replay import _encode
+
+    _require(type(at) is datetime and at.tzinfo is not None and
+             at.utcoffset() is not None and type(mark) is D and mark.is_finite())
+    at = at.astimezone(timezone.utc)
+    command = _encode(["advance", {intent.symbol: str(mark)}, at.isoformat()])
+    snapshots = {"book": book._transaction_rows,
+                 "ledger": ledger._transaction_rows,
+                 "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
+    with _financial_write(db, snapshots) as tx:
+        _bind(db, book, ledger, replay, intent)
+        _require(intent.stop < mark <= intent.price and
+                 mark == mark.quantize(D("0.01")) and
+                 not book._snapshot().halted)
+        order = ledger._select_one_locked(intent.order_id)
+        _require(order is not None)
+        if order.status == "FILLED":
+            return _verify_genesis_full_fill(
+                db, book, ledger, replay, intent, command=command, at=at)
+        _require(order.status == "ACKED" and at >= order.updated_at)
+        _verify_genesis_buy(db, book, ledger, replay, intent)
+        receipt = tx.apply("venue", replay._execute_in_transaction, db,
+                           "fill:" + intent.order_id, command, transition=False)
+        venue, _, _, _ = replay._rebuild_with_capacity(db)
+        fills = venue.fills(order.broker_order_id)
+        _require(len(fills) == 1)
+        fill = fills[0]
+        _require(receipt == json.loads(_encode([asdict(fill)])) and
+                 (fill.client_order_id, fill.broker_order_id, fill.symbol,
+                  fill.side, fill.qty, fill.price, fill.fee, fill.occurred_at) ==
+                 (intent.order_id, order.broker_order_id, intent.symbol,
+                  "BUY", intent.qty, mark, D(0), at))
+        tx.apply("ledger", ledger._record_fill_locked, intent.order_id,
+                 fill.fill_id, fill.qty, fill.price, fee=fill.fee,
+                 occurred_at=fill.occurred_at, now=at)
+        tx.apply("book", book._record_checked_buy_fill_locked, intent.order_id,
+                 fill.fill_id, fill.qty, fill.price, fee=fill.fee,
+                 expected_order=(intent.symbol, intent.qty, intent.price, intent.stop))
+        return _verify_genesis_full_fill(
+            db, book, ledger, replay, intent, command=command, at=at)
+

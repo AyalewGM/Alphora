@@ -657,6 +657,64 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(self.book._transaction_rows(), before)
         self.assertEqual(self.ledger.get(OID).status, "ACKED")
 
+
+    def test_genesis_full_buy_settlement_is_atomic_and_exact_retry(self):
+        from datetime import timedelta
+        from alphora._genesis_admission import _settle_genesis_full_buy_fixture
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        _admit_genesis_buy_fixture(self.db, self.book, self.ledger, replay,
+                                   intent, now=NOW)
+        at = NOW + timedelta(seconds=1)
+
+        def settle(mark=D("49"), when=at):
+            return _settle_genesis_full_buy_fixture(
+                self.db, self.book, self.ledger, replay, intent, mark=mark, at=when)
+
+        def evidence():
+            return (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+
+        before = evidence()
+        # Fail after the venue and ledger have already been provisionally
+        # updated. The owner must roll back every component, not only cash.
+        with patch.object(self.book, "_record_checked_buy_fill_locked",
+                          side_effect=RuntimeError("injected settlement failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected settlement failure"):
+                settle()
+        self.assertEqual(evidence(), before)
+        self.assertEqual(self.ledger.get(OID).status, "ACKED")
+        with self.assertRaises(FinancialTransactionError):
+            settle(D("48"))
+        self.assertEqual(evidence(), before)
+        fill = settle()
+        self.assertEqual((fill.qty, fill.price, fill.fee), (100, D("49"), D(0)))
+        state = self.book.snapshot()
+        self.assertEqual((state.cash, state.reserved_cash, state.positions),
+                         (D("95100"), D(0), (("SPY", 100, D("4900")),)))
+        self.assertEqual(self.ledger.get(OID).status, "FILLED")
+        self.assertEqual(len(self.ledger.fills(OID)), 1)
+        after = evidence()
+        changes = self.db.total_changes
+        self.assertEqual(settle(), fill)
+        self.assertEqual(self.db.total_changes, changes)
+        self.assertEqual(evidence(), after)
+        with self.assertRaises(FinancialTransactionError):
+            settle(D("49.50"))
+        with self.assertRaises(FinancialTransactionError):
+            settle(when=at + timedelta(seconds=1))
+        self.assertEqual(evidence(), after)
+        reader = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(reader.execute("SELECT COUNT(*) FROM events").fetchone(), (2,))
+            self.assertEqual(reader.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+            self.assertEqual(reader.execute("SELECT COUNT(*) FROM hypothetical_fills").fetchone(), (1,))
+            self.assertEqual(D(reader.execute("SELECT value FROM book_meta WHERE key='cash'")
+                               .fetchone()[0]), D("95100"))
+        finally:
+            reader.close()
+
     def test_manager_shared_genesis_fixture_only_checked_owner(self):
         from alphora.broker.manager import PaperOrderManager
 
