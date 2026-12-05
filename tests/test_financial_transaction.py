@@ -894,10 +894,17 @@ class SharedFinancialWriteTests(unittest.TestCase):
                 writer.finish_reconciliation(None, fatal=True)
             self.assertFalse(writer._db.in_transaction)
             # The independent reader must see no provisional order or hold.
-            self.assertEqual(writer.snapshot().reserved_cash, D(0))
-            self.assertEqual(writer._guard_state(), ("CLEAR", None))
-            self.assertEqual(writer._db.execute(
-                "SELECT COUNT(*) FROM orders").fetchone(), (0,))
+            # Public snapshot() itself acquires a write lock to quarantine
+            # corrupt data, so use an explicitly read-only SQL observation.
+            writer._db.execute("BEGIN")
+            try:
+                self.assertEqual(writer._db.execute(
+                    "SELECT COUNT(*) FROM buy_intents").fetchone(), (0,))
+                self.assertEqual(writer._guard_state(), ("CLEAR", None))
+                self.assertEqual(writer._db.execute(
+                    "SELECT COUNT(*) FROM orders").fetchone(), (0,))
+            finally:
+                writer._db.execute("ROLLBACK")
             return result
 
         with patch("alphora._genesis_admission._verify_genesis_buy",
