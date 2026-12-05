@@ -872,7 +872,6 @@ class SharedFinancialWriteTests(unittest.TestCase):
         for operation in (
                 lambda: manager.execute_exit(None, symbol="SPY", limit_price=D("48"),
                                              recon=recon, now=NOW),
-                lambda: manager.advance({"SPY": D("49")}, at=NOW),
                 lambda: manager.expire_session(at=NOW),
                 lambda: manager.sync(now=NOW)):
             with self.assertRaisesRegex(ValueError,
@@ -884,6 +883,48 @@ class SharedFinancialWriteTests(unittest.TestCase):
         with self.assertRaises(FinancialTransactionError):
             admit()
         self.assertEqual(evidence(), guarded)
+
+    def test_shared_manager_full_buy_advance_routes_to_owner(self):
+        from datetime import timedelta
+        from alphora.broker.manager import PaperOrderManager
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                    adapter=None, _shared_genesis_replay=replay)
+        def evidence():
+            return (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+        at = NOW + timedelta(seconds=1)
+        before = evidence()
+        with self.assertRaises(FinancialTransactionError):
+            manager.advance({"SPY": D("49")}, at=at)
+        self.assertEqual(evidence(), before)
+        PaperOrderManager._admit_shared_genesis_fixture(
+            book=self.book, ledger=self.ledger, replay=replay, intent=intent, now=NOW)
+        acknowledged = evidence()
+        for marks in ({}, {"QQQ": D("49")}, {"SPY": D("49"), "QQQ": D("49")},
+                      {"SPY": D("51")}, {"SPY": D("48")}, {"SPY": D("NaN")}):
+            with self.assertRaises(FinancialTransactionError):
+                manager.advance(marks, at=at)
+            self.assertEqual(evidence(), acknowledged)
+        with patch.object(self.book, "_record_checked_buy_fill_locked",
+                          side_effect=RuntimeError("injected settlement failure")):
+            with self.assertRaises((RuntimeError, FinancialTransactionError)):
+                manager.advance({"SPY": D("49")}, at=at)
+        self.assertEqual(evidence(), acknowledged)
+        fills = manager.advance({"SPY": D("49")}, at=at)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].client_order_id, OID)
+        self.assertEqual(self.ledger.get(OID).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        committed = evidence()
+        self.assertEqual(manager.advance({"SPY": D("49")}, at=at), fills)
+        with self.assertRaises(FinancialTransactionError):
+            manager.advance({"SPY": D("49.01")}, at=at)
+        self.assertEqual(evidence(), committed)
+        self.assertFalse(self.db.in_transaction)
 
     def test_shared_manager_atomic_unfilled_cancellation_fixture(self):
         from datetime import timedelta

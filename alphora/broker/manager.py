@@ -538,6 +538,12 @@ class PaperOrderManager:
 
     def advance(self, marks, *, at):
         """Feed caller-asserted marks to the venue, then settle fills."""
+        if self._shared_genesis_replay is not None:
+            from .._genesis_admission import _settle_genesis_full_buy_fixture
+            fill = _settle_genesis_full_buy_fixture(
+                self._book._db, self._book, self._ledger,
+                self._shared_genesis_replay, None, marks=marks, at=at)
+            return (fill,)
         self._require_legacy_runtime()
         events = self._adapter.advance(marks, at=at)
         self.sync(now=at)

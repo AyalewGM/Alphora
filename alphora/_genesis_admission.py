@@ -366,8 +366,9 @@ def _verify_genesis_full_fill(db, book, ledger, replay, intent, *, command, at):
     return fill
 
 
-def _settle_genesis_full_buy_fixture(db, book, ledger, replay, intent, *, mark, at):
-    """Disconnected, one full synthetic BUY fill; no public manager routing.
+def _settle_genesis_full_buy_fixture(db, book, ledger, replay, intent, *,
+                                     mark=None, at, marks=None):
+    """Disconnected, one full synthetic BUY fill; explicit fixture only.
 
     Only CLEAR, unhalted, zero-cost, single-order genesis is supported.
     No partial fills, external receipts, protective actions or new exposure
@@ -378,14 +379,36 @@ def _settle_genesis_full_buy_fixture(db, book, ledger, replay, intent, *, mark, 
     from .broker.bounded_local_replay import _encode
 
     _require(type(at) is datetime and at.tzinfo is not None and
-             at.utcoffset() is not None and type(mark) is D and mark.is_finite())
+             at.utcoffset() is not None)
     at = at.astimezone(timezone.utc)
-    command = _encode(["advance", {intent.symbol: str(mark)}, at.isoformat()])
+    # The manager supplies exactly one mark, not a caller-created intent.
+    # Freeze the mapping before acquiring the writer; derive order identity
+    # only after the owner has acquired its mandatory writer lock.
+    if intent is None:
+        _require(mark is None and type(marks) is dict and len(marks) == 1)
+        marks = dict(marks)
+        _require(len(marks) == 1 and all(type(k) is str and type(v) is D
+                                         and v.is_finite() for k, v in marks.items()))
+    else:
+        _require(marks is None and type(mark) is D and mark.is_finite())
     snapshots = {"book": book._transaction_rows,
                  "ledger": ledger._transaction_rows,
                  "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
     with _financial_write(db, snapshots) as tx:
+        if intent is None:
+            ids = db.execute("SELECT client_order_id FROM orders").fetchall()
+            _require(len(ids) == 1)
+            view = ledger._select_one_locked(ids[0][0])
+            _require(view is not None and view.side == "BUY" and
+                     view.status in ("ACKED", "FILLED") and
+                     set(marks) == {view.symbol})
+            intent = _GenesisBuyIntent(view.client_order_id, book._session,
+                                       book._policy.fingerprint(), replay._enrollment,
+                                       view.symbol, view.qty, view.limit_price,
+                                       view.stop_price)
+            mark = marks[view.symbol]
         _bind(db, book, ledger, replay, intent)
+        command = _encode(["advance", {intent.symbol: str(mark)}, at.isoformat()])
         _require(intent.stop < mark <= intent.price and
                  mark == mark.quantize(D("0.01")) and
                  not book._snapshot().halted)
