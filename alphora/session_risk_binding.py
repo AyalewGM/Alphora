@@ -235,15 +235,19 @@ def require_admission_mark_window(*, calendar, expected_calendar_sha256,
 
 def revalidate_admission_marked_buy_inputs(
         db, expected, *, calendar, expected_calendar_sha256, expected_venue_mic,
-        read_clock, observed_at, fee_budget, **inputs):
+        read_clock, observed_at, fee_budget, exit_fee_budget,
+        exit_slippage_per_share, **inputs):
     """Compare inside the caller's existing write transaction, not a permit.
 
     Sample after owner lock acquisition, then again after risk comparison.
     Neither a callable nor in_transaction establishes clock authentication
     or writer ownership. Owner must recheck before final venue mutation.
-    The explicit fee budget must be bound to the immutable reservation intent.
-    Planned stop loss and cash funding include fees, but this does not
-    authenticate costs, guarantee stop execution or authorize an order.
+    The entry fee budget must be bound to the immutable reservation intent.
+    Exit fee and adverse per-share exit slippage are explicit planned-loss
+    inputs, in cents; the owner must derive them from its pinned execution
+    cost policy, not an untrusted request. They are not a stop-fill guarantee.
+    Entry funding and exposure include entry fees only; actual exit funding
+    and settlement need their own owner-managed checks. No authorization.
     """
     if not db.in_transaction or not callable(read_clock):
         raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
@@ -302,7 +306,14 @@ def revalidate_admission_marked_buy_inputs(
                 raise ValueError("SESSION_RISK_PROSPECTIVE_STOP_INVALID") from exc
             if stop >= price:
                 raise ValueError("SESSION_RISK_PROSPECTIVE_STOP_INVALID")
-            planned_loss = quantity * (price - stop) + fees
+            try:
+                exit_fees = _amount(exit_fee_budget)
+                adverse_exit = _amount(exit_slippage_per_share)
+            except ValueError as exc:
+                raise ValueError("SESSION_RISK_PROSPECTIVE_EXIT_COST_INVALID") from exc
+            if adverse_exit > stop:
+                raise ValueError("SESSION_RISK_PROSPECTIVE_EXIT_COST_INVALID")
+            planned_loss = quantity * (price - stop + adverse_exit) + fees + exit_fees
             if planned_loss > current.state.last_equity * policy.risk_per_trade_fraction:
                 raise ValueError("SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED")
             if quantity * price + fees > _amount(inputs["book"].available_cash):

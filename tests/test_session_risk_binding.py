@@ -383,7 +383,7 @@ class SessionRiskBindingTests(unittest.TestCase):
         book, account = self.views(state)
         args = dict(self.identity, book=book, account=account, marks=marks,
             proposal=BuyProposal("SPY", D(1), D(50), D(49)),
-            fee_budget=D(0),
+            fee_budget=D(0), exit_fee_budget=D(0), exit_slippage_per_share=D(0),
             source_receipt=source, effective_policy=state.policy.risk_policy(),
             expected_policy_receipt=state.policy_receipt, expected_mark_receipt=digest)
         def check(times, **overrides):
@@ -426,6 +426,25 @@ class SessionRiskBindingTests(unittest.TestCase):
                                    fee_budget=fee), current)
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED"):
             check([mark_time, mark_time], proposal=risk_boundary, fee_budget=D("1.01"))
+        # An entry fee and an exit fee are distinct obligations. Adverse
+        # exit slippage is per share, so one cent on 100 shares adds $1.
+        for entry_fee, exit_fee, slip in ((D("0.49"), D("0.50"), D(0)),
+                (D("0.50"), D("0.50"), D(0)), (D(0), D(0), D("0.01"))):
+            self.assertEqual(check([mark_time, mark_time], proposal=risk_boundary,
+                fee_budget=entry_fee, exit_fee_budget=exit_fee,
+                exit_slippage_per_share=slip), current)
+        for entry_fee, exit_fee, slip in ((D("0.50"), D("0.51"), D(0)),
+                (D("0.01"), D(0), D("0.01")), (D(1), D(0), D("0.01"))):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED"):
+                check([mark_time, mark_time], proposal=risk_boundary,
+                    fee_budget=entry_fee, exit_fee_budget=exit_fee,
+                    exit_slippage_per_share=slip)
+        for name in ("exit_fee_budget", "exit_slippage_per_share"):
+            for invalid in (None, 0, "0", D("-0.01"), D("0.001"), D("NaN"), D("Infinity")):
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXIT_COST_INVALID"):
+                    check([mark_time, mark_time], **{name: invalid})
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXIT_COST_INVALID"):
+            check([mark_time, mark_time], exit_slippage_per_share=D(50))
         for stop in (D(0), D(50), D(51), D("49.001"), D("NaN")):
             with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_STOP_INVALID"):
                 check([mark_time, mark_time], proposal=replace(args["proposal"], stop_price=stop))
@@ -572,7 +591,8 @@ class SessionRiskBindingTests(unittest.TestCase):
                                 expected_calendar_sha256=calendar.sha256,
                                 expected_venue_mic="XNYS",
                                 read_clock=lambda: instant, observed_at=observed,
-                                fee_budget=D(0), book=book, account=account,
+                                fee_budget=D(0), exit_fee_budget=D(0),
+                                exit_slippage_per_share=D(0), book=book, account=account,
                                 marks=marks, proposal=proposal, source_receipt=source,
                                 effective_policy=state.policy.risk_policy(),
                                 expected_policy_receipt=state.policy_receipt,
