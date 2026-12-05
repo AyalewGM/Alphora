@@ -616,6 +616,47 @@ class SharedFinancialWriteTests(unittest.TestCase):
         return _GenesisBuyIntent(OID, SESSION, self.book._policy.fingerprint(),
                                  replay._enrollment, "SPY", 100, D("50"), D("48"))
 
+    def test_checked_buy_fill_component_delta_and_rollback(self):
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        _admit_genesis_buy_fixture(self.db, self.book, self.ledger, replay,
+                                   intent, now=NOW)
+        before = self.book._transaction_rows()
+        identity = (intent.symbol, intent.qty, intent.price, intent.stop)
+
+        def settle(tx, ident, qty):
+            return tx.apply("book", self.book._record_checked_buy_fill_locked,
+                            OID, ident, qty, D("49"), fee=D(0),
+                            expected_order=identity)
+
+        with self.assertRaisesRegex(ValueError, "BOOK_TRANSACTION_REQUIRED"):
+            self.book._record_checked_buy_fill_locked(
+                OID, "fill-1", 40, D("49"), fee=D(0), expected_order=identity)
+        self.db.execute(
+            "CREATE TRIGGER fault AFTER INSERT ON hypothetical_fills "
+            "BEGIN UPDATE reconciliation_guard SET state='FATAL', token=NULL "
+            "WHERE id=1; END")
+        with self.assertRaisesRegex(ValueError, "BUY_FILL_WRITE_MISMATCH"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                settle(tx, "fill-1", 40)
+        self.assertEqual(self.book._transaction_rows(), before)
+        self.db.execute("DROP TRIGGER fault")
+
+        # Exercise partial/full and exact retry, but never commit a
+        # component-only settlement without the matching venue and ledger.
+        with self.assertRaisesRegex(RuntimeError, "component-only rollback"):
+            with _financial_write(self.db, self.snapshots) as tx:
+                partial = settle(tx, "fill-1", 40)
+                self.assertEqual(partial.cash, D("98040"))
+                self.assertEqual(partial.reserved_cash, D("3000"))
+                self.assertEqual(settle(tx, "fill-1", 40), partial)
+                complete = settle(tx, "fill-2", 60)
+                self.assertEqual(complete.cash, D("95100"))
+                self.assertEqual(complete.reserved_cash, D(0))
+                raise RuntimeError("component-only rollback")
+        self.assertEqual(self.book._transaction_rows(), before)
+        self.assertEqual(self.ledger.get(OID).status, "ACKED")
+
     def test_manager_shared_genesis_fixture_only_checked_owner(self):
         from alphora.broker.manager import PaperOrderManager
 

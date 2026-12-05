@@ -947,6 +947,49 @@ class OfflineReservations:
         return self._snapshot()
 
 
+    def _record_checked_buy_fill_locked(self, intent_id, fill_id, qty, price, *,
+                                        fee, expected_order):
+        """Checked provisional BUY fill for the disconnected shared owner.
+
+        Reuse the existing receipt arithmetic, but verify the entire intended
+        accounting delta. A valid reconstructed snapshot alone cannot detect
+        a sibling guard mutation or a different internally consistent fill.
+        The owner must still bind the venue receipt and ledger and roll back.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        if expected_order is None or self._guard_state()[0] != "CLEAR":
+            raise ValueError("CHECKED_BUY_FILL_PRECONDITION")
+        before = self._transaction_rows()
+        changes = self._db.total_changes
+        result = self._record_buy_fill_locked(
+            intent_id, fill_id, qty, price, fee=fee,
+            expected_order=expected_order)
+        if any(row[0] == fill_id for row in before[2]):
+            expected, count = before, 0
+        else:
+            row = next(row for row in before[1] if row[0] == intent_id)
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                cash = D(dict(before[0])["cash"]) - (qty * price + fee)
+                paid = D(row[7]) + fee
+            filled = row[6] + qty
+            successor = row[:6] + (filled, str(paid),
+                                   "FILLED" if filled == row[2] else "OPEN")
+            metadata = tuple((key, str(cash) if key == "cash" else value)
+                             for key, value in before[0])
+            intents = tuple(successor if item[0] == intent_id else item
+                            for item in before[1])
+            fills = tuple(sorted((*before[2],
+                                  (fill_id, intent_id, qty, str(price), str(fee))),
+                                 key=lambda item: item[0]))
+            expected = (metadata, intents, fills) + before[3:]
+            count = 3
+        if (self._db.total_changes - changes != count
+                or self._raw_transaction_rows() != expected):
+            raise ValueError("BUY_FILL_WRITE_MISMATCH")
+        return result
+
     def has_exact_sell_receipts(self, symbol, fills):
         """Read-only comparison of immutable local ledger SELL receipts.
 
