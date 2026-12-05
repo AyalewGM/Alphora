@@ -36,6 +36,7 @@ def _equity_snapshot(db, *, authority_id, account_digest, generation):
     If called inside an outer transaction the digest describes its tentative
     state; it is never proof of a durable commit. Exact stored text is bound
     intentionally (even equivalent decimal spellings change the fingerprint).
+    A book-backed checkpoint must also match its local enrollment witness.
     A future adapter must retain the digest independently and atomically bind
     all settlement state before allowing admission.
     """
@@ -66,6 +67,7 @@ def _equity_snapshot(db, *, authority_id, account_digest, generation):
                     or {row[1] for row in schema if row[0] == "trigger"} != _TRIGGERS):
                 raise ValueError("EQUITY_HISTORY_SCHEMA")
             state = checkpoint._read()
+            checkpoint._book_enrollment(state)
             records = []
             for table, order in _TABLES:
                 cursor = db.execute(f"SELECT * FROM main.{table} ORDER BY {order}")

@@ -502,7 +502,7 @@ class SessionEquityCheckpoint:
             "FROM session_equity_halt_events ORDER BY session_id"))
 
     def _book_enrollment(self, state):
-        """Validate the local witness before mutating a book-backed checkpoint."""
+        """Validate the local witness before observing or mutating a book-backed checkpoint."""
         if not self._db.execute(
                 "SELECT 1 FROM main.sqlite_master WHERE name='book_equity_enrollment'"
         ).fetchone():
@@ -540,8 +540,15 @@ class SessionEquityCheckpoint:
         return actual
 
     def snapshot(self):
+        """Read locally consistent state, never independently authenticated authority.
+
+        A missing or inconsistent book witness is an integrity failure, not
+        an unhalted view. An outer transaction still describes tentative state.
+        """
         with self._atomic():
-            return self._read()
+            state = self._read()
+            self._book_enrollment(state)
+            return state
 
     def observe(self, *, session_id, equity, receipt, expected_revision,
                 reconciled=False, marks_verified=False):

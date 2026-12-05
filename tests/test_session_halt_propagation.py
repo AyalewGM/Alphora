@@ -11,7 +11,7 @@ import unittest
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
-from alphora.session_equity_history import equity_epoch_snapshot
+from alphora.session_equity_history import equity_epoch_snapshot, equity_history_digest
 from alphora.session_halt_propagation import propagate_committed_checkpoint_halt
 
 
@@ -169,7 +169,7 @@ os._exit(73)
                 book.close()
 
     def test_book_enrollment_refuses_checkpoint_only_deletion_or_rollback(self):
-        for damage in ("delete", "restore"):
+        for damage in ("delete", "restore", "witness_delete"):
             with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "book.sqlite"
                 book = OfflineReservations(path, session_id=self.session)
@@ -190,8 +190,12 @@ os._exit(73)
                     self.assertEqual(db.execute(
                         "SELECT revision,halted FROM book_equity_enrollment"
                     ).fetchone(), (1, 1))
+                    self.assertTrue(cp.snapshot().halted)
+                    self.assertTrue(equity_epoch_snapshot(db, **self.identity).state.halted)
                     db.execute("BEGIN IMMEDIATE")
-                    if damage == "delete":
+                    if damage == "witness_delete":
+                        db.execute("DROP TABLE main.book_equity_enrollment")
+                    elif damage == "delete":
                         for name, in db.execute(
                                 "SELECT name FROM main.sqlite_master WHERE type='table' "
                                 "AND name GLOB 'session_equity_*'").fetchall():
@@ -215,11 +219,23 @@ os._exit(73)
                     book.close()
                 book = OfflineReservations(path, session_id=self.session)
                 try:
-                    expected = ("CHECKPOINT_BUY_ENROLLED_SCHEMA_MISSING"
-                                if damage == "delete"
-                                else "BOOK_EQUITY_ENROLLMENT_MISMATCH")
-                    if damage == "restore":
-                        self.assertFalse(SessionEquityCheckpoint(book._db).snapshot().halted)
+                    expected = {
+                        "delete": "CHECKPOINT_BUY_ENROLLED_SCHEMA_MISSING",
+                        "restore": "BOOK_EQUITY_ENROLLMENT_MISMATCH",
+                        "witness_delete": "BOOK_EQUITY_ENROLLMENT_MISSING",
+                    }[damage]
+                    # No observer may report an apparently active state or
+                    # produce a usable history digest from damaged enrollment.
+                    for read in (
+                        SessionEquityCheckpoint(book._db).snapshot,
+                        lambda: equity_epoch_snapshot(book._db, **self.identity),
+                        lambda: equity_history_digest(book._db, **self.identity),
+                    ):
+                        with self.assertRaises(ValueError) as failure:
+                            read()
+                        if damage != "delete":
+                            self.assertIn(expected, str(failure.exception))
+                        self.assertFalse(book._db.in_transaction)
                     for intent in ("new", "pending"):
                         with self.assertRaisesRegex(ValueError, expected):
                             book.reserve_buy(intent, account, proposal, reconciled=True)
