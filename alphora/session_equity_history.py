@@ -36,6 +36,7 @@ def _equity_snapshot(db, *, authority_id, account_digest, generation):
     If called inside an outer transaction the digest describes its tentative
     state; it is never proof of a durable commit. Exact stored text is bound
     intentionally (even equivalent decimal spellings change the fingerprint).
+    A book-backed checkpoint must also match its local enrollment witness.
     A future adapter must retain the digest independently and atomically bind
     all settlement state before allowing admission.
     """
@@ -66,6 +67,7 @@ def _equity_snapshot(db, *, authority_id, account_digest, generation):
                     or {row[1] for row in schema if row[0] == "trigger"} != _TRIGGERS):
                 raise ValueError("EQUITY_HISTORY_SCHEMA")
             state = checkpoint._read()
+            checkpoint._book_enrollment(state)
             records = []
             for table, order in _TABLES:
                 cursor = db.execute(f"SELECT * FROM main.{table} ORDER BY {order}")
@@ -153,7 +155,8 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
     Never authorizes a BUY, proves enrollment, or substitutes for mandatory
     OMS dispatch ownership. The caller already owns BEGIN IMMEDIATE; a
     deferred reader is not sufficient. No checkpoint objects is the legacy
-    compatibility case, not evidence against deletion of an enrolled store.
+    compatibility case only if no local enrollment witness remains. A full 
+    file restore or removal of both families still requires independent trust.
     """
     if not db.in_transaction:
         raise ValueError("CHECKPOINT_BUY_OWNER_REQUIRED")
@@ -161,7 +164,12 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
         "SELECT type,name FROM main.sqlite_master "
         "WHERE lower(name) GLOB 'session_equity_*' "
         "OR lower(tbl_name) GLOB 'session_equity_*'").fetchall()
+    witness_present = db.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE name='book_equity_enrollment'"
+    ).fetchone() is not None
     if not schema:
+        if witness_present:
+            raise ValueError("CHECKPOINT_BUY_ENROLLED_SCHEMA_MISSING")
         return
     if ([row[1] for row in db.execute("PRAGMA database_list")] != ["main"]
             or {name for kind, name in schema if kind == "table"}
@@ -170,7 +178,9 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
             or any(kind not in ("table", "trigger", "index")
                    for kind, _ in schema)):
         raise ValueError("CHECKPOINT_BUY_SCHEMA_INVALID")
-    state = SessionEquityCheckpoint(db)._read()
+    checkpoint = SessionEquityCheckpoint(db)
+    state = checkpoint._read()
+    checkpoint._book_enrollment(state)
     if (state.session_id != book_snapshot.session_id
             or state.opening_equity != book_snapshot.session_open_equity
             or state.policy.risk_policy() != policy):

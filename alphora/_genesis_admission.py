@@ -134,7 +134,7 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False,
 def _checkpoint_schema_present(db):
     """Detect even a partial checkpoint enrollment without initializing TEMP."""
     from .session_equity_history import _TABLES
-    names = tuple(table for table, _ in _TABLES)
+    names = tuple(table for table, _ in _TABLES) + ("book_equity_enrollment",)
     slots = ",".join("?" for _ in names)
     return db.execute(
         f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "

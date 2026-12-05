@@ -1215,6 +1215,20 @@ class SharedFinancialWriteTests(unittest.TestCase):
             self.assertEqual(equity_epoch_snapshot(
                 reader, authority_id="d" * 64, account_digest="e" * 64,
                 generation=1), halted)
+        # A surviving witness alone must not be mistaken for legacy genesis.
+        self.db.execute("BEGIN IMMEDIATE")
+        for name, in self.db.execute(
+                "SELECT name FROM main.sqlite_master WHERE type='table' "
+                "AND name GLOB 'session_equity_*'").fetchall():
+            self.db.execute(f'DROP TABLE "{name}"')
+        self.db.commit()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "GENESIS_RISK_EVIDENCE_REQUIRED"):
+            _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                       replay, intent, now=NOW)
+        self.assertEqual((self.book._transaction_rows(), self.ledger._transaction_rows(),
+                          replay.checkpoint_digest_fixture()), before)
+        self.assertFalse(self.db.in_transaction)
 
     def test_shared_manager_full_buy_advance_routes_to_owner(self):
         from datetime import timedelta
@@ -1235,16 +1249,19 @@ class SharedFinancialWriteTests(unittest.TestCase):
         PaperOrderManager._admit_shared_genesis_fixture(
             book=self.book, ledger=self.ledger, replay=replay, intent=intent, now=NOW)
         acknowledged = evidence()
-        # A partial checkpoint schema is not a checkpoint-free fixture.
-        self.db.execute("CREATE TABLE session_equity_marks(dummy INTEGER)")
-        try:
-            with self.assertRaisesRegex(FinancialTransactionError,
-                                        "GENESIS_FILL_CHECKPOINT_UNSUPPORTED"):
-                manager.advance({"SPY": D("49")}, at=at)
-            self.assertEqual(evidence(), acknowledged)
-            self.assertFalse(self.db.in_transaction)
-        finally:
-            self.db.execute("DROP TABLE session_equity_marks")
+        # A partial checkpoint schema or surviving enrollment witness is
+        # not a checkpoint-free fixture, even with no checkpoint tables.
+        for marker in ("session_equity_marks", "book_equity_enrollment"):
+            with self.subTest(marker=marker):
+                self.db.execute(f"CREATE TABLE {marker}(dummy INTEGER)")
+                try:
+                    with self.assertRaisesRegex(FinancialTransactionError,
+                                                "GENESIS_FILL_CHECKPOINT_UNSUPPORTED"):
+                        manager.advance({"SPY": D("49")}, at=at)
+                    self.assertEqual(evidence(), acknowledged)
+                    self.assertFalse(self.db.in_transaction)
+                finally:
+                    self.db.execute(f"DROP TABLE {marker}")
         for marks in ({}, {"QQQ": D("49")}, {"SPY": D("49"), "QQQ": D("49")},
                       {"SPY": D("51")}, {"SPY": D("48")}, {"SPY": D("NaN")}):
             with self.assertRaises(FinancialTransactionError):
