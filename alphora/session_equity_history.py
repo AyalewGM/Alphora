@@ -153,7 +153,8 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
     Never authorizes a BUY, proves enrollment, or substitutes for mandatory
     OMS dispatch ownership. The caller already owns BEGIN IMMEDIATE; a
     deferred reader is not sufficient. No checkpoint objects is the legacy
-    compatibility case, not evidence against deletion of an enrolled store.
+    compatibility case only if no local enrollment witness remains. A full 
+    file restore or removal of both families still requires independent trust.
     """
     if not db.in_transaction:
         raise ValueError("CHECKPOINT_BUY_OWNER_REQUIRED")
@@ -161,7 +162,12 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
         "SELECT type,name FROM main.sqlite_master "
         "WHERE lower(name) GLOB 'session_equity_*' "
         "OR lower(tbl_name) GLOB 'session_equity_*'").fetchall()
+    witness_present = db.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE name='book_equity_enrollment'"
+    ).fetchone() is not None
     if not schema:
+        if witness_present:
+            raise ValueError("CHECKPOINT_BUY_ENROLLED_SCHEMA_MISSING")
         return
     if ([row[1] for row in db.execute("PRAGMA database_list")] != ["main"]
             or {name for kind, name in schema if kind == "table"}
@@ -170,7 +176,9 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
             or any(kind not in ("table", "trigger", "index")
                    for kind, _ in schema)):
         raise ValueError("CHECKPOINT_BUY_SCHEMA_INVALID")
-    state = SessionEquityCheckpoint(db)._read()
+    checkpoint = SessionEquityCheckpoint(db)
+    state = checkpoint._read()
+    checkpoint._book_enrollment(state)
     if (state.session_id != book_snapshot.session_id
             or state.opening_equity != book_snapshot.session_open_equity
             or state.policy.risk_policy() != policy):

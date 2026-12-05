@@ -164,6 +164,23 @@ class SessionEquityCheckpoint:
             if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                 "AND name='session_equity_checkpoint'").fetchone():
                 raise ValueError("SESSION_CHECKPOINT_EXISTS")
+            # Keep a local witness outside the checkpoint table family for
+            # book-backed fixtures. It is not independent storage or a
+            # trusted external enrollment, and cannot detect whole-file restore.
+            if self._db.execute("SELECT 1 FROM main.sqlite_master WHERE "
+                                "name='book_equity_enrollment'").fetchone():
+                raise ValueError("BOOK_EQUITY_ENROLLMENT_EXISTS")
+            book_backed = self._db.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='table' "
+                "AND name='book_meta'").fetchone() is not None
+            if book_backed:
+                self._db.execute("""CREATE TABLE book_equity_enrollment (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    genesis_receipt TEXT NOT NULL, revision INTEGER NOT NULL,
+                    halted INTEGER NOT NULL CHECK(halted IN (0,1))
+                )""")
+                self._db.execute("INSERT INTO book_equity_enrollment VALUES(1,?,0,0)",
+                                 (opening_receipt,))
             self._db.execute("""CREATE TABLE session_equity_checkpoint (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
@@ -482,12 +499,41 @@ class SessionEquityCheckpoint:
             "SELECT session_id,reason,revision,mark_receipt "
             "FROM session_equity_halt_events ORDER BY session_id"))
 
+    def _book_enrollment(self, state):
+        """Validate the local witness before mutating a book-backed checkpoint."""
+        if not self._db.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE name='book_equity_enrollment'"
+        ).fetchone():
+            if self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='book_meta'"
+            ).fetchone():
+                raise ValueError("BOOK_EQUITY_ENROLLMENT_MISSING")
+            return False
+        genesis = self._db.execute(
+            "SELECT opening_receipt FROM main.session_equity_genesis WHERE id=1"
+        ).fetchone()
+        witness = self._db.execute(
+            "SELECT id,genesis_receipt,revision,halted FROM main.book_equity_enrollment"
+        ).fetchall()
+        if genesis is None or witness != [(1, genesis[0], state.revision, int(state.halted))]:
+            raise ValueError("BOOK_EQUITY_ENROLLMENT_MISMATCH")
+        return True
+
     def _require_written_state(self, expected, history):
         # A syntactically valid old checkpoint is not acknowledgement of a
         # requested transition: SQLite triggers can silently ignore writes.
         actual = self._read()
         if actual != expected or self._immutable_history() != history:
             raise ValueError("SESSION_CHECKPOINT_WRITE_MISMATCH")
+        if self._db.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE name='book_equity_enrollment'"
+        ).fetchone():
+            self._db.execute(
+                "UPDATE main.book_equity_enrollment SET revision=?,halted=? "
+                "WHERE id=1 AND revision=? AND halted<=?",
+                (actual.revision, int(actual.halted), actual.revision - 1,
+                 int(actual.halted)))
+            self._book_enrollment(actual)
         return actual
 
     def snapshot(self):
@@ -508,6 +554,7 @@ class SessionEquityCheckpoint:
             raise ValueError("UNVERIFIED_SESSION_MARK")
         with self._atomic():
             old = self._read()
+            self._book_enrollment(old)
             if old.session_id != session_id:
                 raise ValueError("SESSION_MISMATCH")
             # Non-adjacent replay is idempotent, not a new observation.
@@ -566,6 +613,7 @@ class SessionEquityCheckpoint:
         _receipt(opening_receipt)
         with self._atomic():
             old = self._read()
+            self._book_enrollment(old)
             if old.session_id == next_session:
                 # A retry is valid only for the exact, previously committed
                 # transition. Matching the active opening alone mistakenly
@@ -627,6 +675,7 @@ class SessionEquityCheckpoint:
         """Manual/FATAL permanent veto; no clear method exists."""
         with self._atomic():
             old = self._read()
+            self._book_enrollment(old)
             if not old.halted:
                 genesis, marks, rollovers, halts = self._immutable_history()
                 halts += ((old.session_id, "MANUAL", old.revision + 1, None),)

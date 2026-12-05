@@ -167,3 +167,63 @@ os._exit(73)
                 self.assertFalse(book._db.in_transaction)
             finally:
                 book.close()
+
+    def test_book_enrollment_refuses_checkpoint_only_deletion_or_rollback(self):
+        for damage in ("delete", "restore"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "book.sqlite"
+                book = OfflineReservations(path, session_id=self.session)
+                account = PaperAccount(D(100000), D(100000), D(100000),
+                                       D(0), self.session)
+                proposal = BuyProposal("SPY", D(100), D(40), D(39))
+                try:
+                    db = book._db
+                    cp = SessionEquityCheckpoint(db)
+                    cp.bootstrap(self.session, D(100000), "c" * 64,
+                                 proven_new_book=True)
+                    before = book.reserve_buy("pending", account, proposal,
+                                              reconciled=True)
+                    cp.observe(session_id=self.session, equity=D(98000),
+                               receipt="d" * 64, expected_revision=0,
+                               reconciled=True, marks_verified=True)
+                    self.assertFalse(book.terminal_halted())
+                    self.assertEqual(db.execute(
+                        "SELECT revision,halted FROM book_equity_enrollment"
+                    ).fetchone(), (1, 1))
+                    db.execute("BEGIN IMMEDIATE")
+                    if damage == "delete":
+                        for name, in db.execute(
+                                "SELECT name FROM main.sqlite_master WHERE type='table' "
+                                "AND name GLOB 'session_equity_*'").fetchall():
+                            db.execute(f'DROP TABLE "{name}"')
+                    else:
+                        for name in ("session_equity_marks_no_delete",
+                                     "session_equity_halts_no_delete"):
+                            sql, = db.execute(
+                                "SELECT sql FROM main.sqlite_master WHERE name=?",
+                                (name,)).fetchone()
+                            db.execute(f'DROP TRIGGER "{name}"')
+                            table = ("session_equity_marks" if "marks" in name
+                                     else "session_equity_halt_events")
+                            db.execute(f'DELETE FROM "{table}"')
+                            db.execute(sql)
+                        db.execute("UPDATE session_equity_checkpoint SET "
+                                   "last_equity=opening_equity,last_mark_receipt=NULL,"
+                                   "revision=0,observations=0,halted=0")
+                    db.commit()
+                finally:
+                    book.close()
+                book = OfflineReservations(path, session_id=self.session)
+                try:
+                    expected = ("CHECKPOINT_BUY_ENROLLED_SCHEMA_MISSING"
+                                if damage == "delete"
+                                else "BOOK_EQUITY_ENROLLMENT_MISMATCH")
+                    if damage == "restore":
+                        self.assertFalse(SessionEquityCheckpoint(book._db).snapshot().halted)
+                    for intent in ("new", "pending"):
+                        with self.assertRaisesRegex(ValueError, expected):
+                            book.reserve_buy(intent, account, proposal, reconciled=True)
+                    self.assertEqual(book.snapshot(), before)
+                    self.assertFalse(book._db.in_transaction)
+                finally:
+                    book.close()
