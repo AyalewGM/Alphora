@@ -235,12 +235,13 @@ def require_admission_mark_window(*, calendar, expected_calendar_sha256,
 
 def revalidate_admission_marked_buy_inputs(
         db, expected, *, calendar, expected_calendar_sha256, expected_venue_mic,
-        read_clock, observed_at, **inputs):
+        read_clock, observed_at, fee_budget, **inputs):
     """Compare inside the caller's existing write transaction, not a permit.
 
     Sample after owner lock acquisition, then again after risk comparison.
     Neither a callable nor in_transaction establishes clock authentication
     or writer ownership. Owner must recheck before final venue mutation.
+    The explicit fee budget must be bound to the immutable reservation intent.
     """
     if not db.in_transaction or not callable(read_clock):
         raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
@@ -257,8 +258,9 @@ def revalidate_admission_marked_buy_inputs(
     # A prospective pending BUY must use the same conservative valuation
     # as existing pending BUYs: at least the current mark or limit notional,
     # whichever is higher. The pure risk gate alone uses limit notional.
-    # Keep a private vector for both checks; fee funding and fee-inclusive
-    # reservation exposure still belong to the financial owner.
+    # Keep a private vector for both checks. Conservatively add the new fee
+    # budget even when the mark dominates the limit; existing pending fees
+    # are already included in reconstructed exposure. Owner must bind fees.
     if type(inputs.get("marks")) is not dict:
         raise ValueError("SESSION_RISK_MARK_INPUT_REQUIRED")
     inputs["marks"] = inputs["marks"].copy()
@@ -275,7 +277,12 @@ def revalidate_admission_marked_buy_inputs(
                 raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_INVALID")
             price = _amount(proposal.price, positive=True)
             mark = _amount(inputs["marks"][proposal.symbol], positive=True)
-            projected = proposal.existing_instrument_value + quantity * max(price, mark)
+            try:
+                fees = _amount(fee_budget)
+            except ValueError as exc:
+                raise ValueError("SESSION_RISK_PROSPECTIVE_FEE_INVALID") from exc
+            projected = (proposal.existing_instrument_value
+                         + quantity * max(price, mark) + fees)
             ceiling = current.state.last_equity * current.state.policy.risk_policy().max_instrument_fraction
             if projected > ceiling:
                 raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED")

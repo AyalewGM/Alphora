@@ -383,6 +383,7 @@ class SessionRiskBindingTests(unittest.TestCase):
         book, account = self.views(state)
         args = dict(self.identity, book=book, account=account, marks=marks,
             proposal=BuyProposal("SPY", D(1), D(50), D(49)),
+            fee_budget=D(0),
             source_receipt=source, effective_policy=state.policy.risk_policy(),
             expected_policy_receipt=state.policy_receipt, expected_mark_receipt=digest)
         def check(times, **overrides):
@@ -396,6 +397,18 @@ class SessionRiskBindingTests(unittest.TestCase):
         # exposure. Exactly 10% remains valid at this comparison seam.
         below_mark = BuyProposal("SPY", D(200), D(40), D(39))
         self.assertEqual(check([mark_time, mark_time], proposal=below_mark), current)
+        # A one-cent fee at the exact marked cap must not be omitted.
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED"):
+            check([mark_time, mark_time], proposal=below_mark, fee_budget=D("0.01"))
+        one_less = replace(below_mark, quantity=D(199))
+        for fee in (D("49.99"), D("50.00")):
+            self.assertEqual(check([mark_time, mark_time], proposal=one_less,
+                                   fee_budget=fee), current)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED"):
+            check([mark_time, mark_time], proposal=one_less, fee_budget=D("50.01"))
+        for invalid in (None, 0, "0", D("-0.01"), D("0.001"), D("NaN"), D("Infinity")):
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_FEE_INVALID"):
+                check([mark_time, mark_time], fee_budget=invalid)
         over = replace(below_mark, quantity=D(201))
         self.assertTrue(validate_buy(account, over, expected_session_id=session).permitted)
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED"):
