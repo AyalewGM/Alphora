@@ -150,6 +150,49 @@ os._exit(73)
             finally:
                 book.close()
 
+    def test_case_renamed_book_metadata_cannot_disable_enrollment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = OfflineReservations(Path(tmp) / "book.sqlite",
+                                       session_id=self.session)
+            try:
+                db = book._db
+                cp = SessionEquityCheckpoint(db)
+                args = (self.session, D(100000), "c" * 64)
+                db.execute("ALTER TABLE book_meta RENAME TO meta_intermediate")
+                db.execute("ALTER TABLE meta_intermediate RENAME TO BOOK_META")
+                # Actual book SQL still resolves the noncanonical name.
+                before = book.snapshot()
+                with self.assertRaisesRegex(ValueError, "BOOK_EQUITY_METADATA_SCHEMA_INVALID"):
+                    cp.bootstrap(*args, proven_new_book=True)
+                self.assertFalse(db.in_transaction)
+                self.assertIsNone(db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE name='session_equity_checkpoint'"
+                ).fetchone())
+                db.execute("ALTER TABLE BOOK_META RENAME TO meta_intermediate")
+                db.execute("ALTER TABLE meta_intermediate RENAME TO book_meta")
+                cp.bootstrap(*args, proven_new_book=True)
+                self.assertEqual(cp.snapshot().revision, 0)
+                # A missing witness must not be interpreted as standalone
+                # merely because the book metadata is case-renamed.
+                db.execute("DROP TABLE book_equity_enrollment")
+                db.execute("ALTER TABLE book_meta RENAME TO meta_intermediate")
+                db.execute("ALTER TABLE meta_intermediate RENAME TO BOOK_META")
+                account = PaperAccount(D(100000), D(100000), D(100000),
+                                       D(0), self.session)
+                for operation in (
+                    cp.snapshot,
+                    lambda: equity_epoch_snapshot(db, **self.identity),
+                    lambda: book.reserve_buy(
+                        "new", account, BuyProposal("SPY", D(100), D(40), D(39)),
+                        reconciled=True),
+                ):
+                    with self.assertRaisesRegex(ValueError, "BOOK_EQUITY_METADATA_SCHEMA_INVALID"):
+                        operation()
+                    self.assertFalse(db.in_transaction)
+                self.assertEqual(book.snapshot(), before)
+            finally:
+                book.close()
+
     def test_partial_checkpoint_schema_refuses_reservation(self):
         with tempfile.TemporaryDirectory() as tmp:
             book = OfflineReservations(Path(tmp) / "book.sqlite",
