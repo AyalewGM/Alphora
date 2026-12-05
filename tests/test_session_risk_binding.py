@@ -519,6 +519,75 @@ class SessionRiskBindingTests(unittest.TestCase):
             finally:
                 book.close()
 
+        # A competing reservation can change pending exposure without
+        # changing cash or the equity history. Reconstruct under the owner
+        # transaction; never accept the detached pre-reservation snapshot.
+        from alphora.session_risk_binding import (
+            canonical_paper_buy_cost_intent_receipt,
+            revalidate_locked_book_enrolled_buy_inputs)
+
+        book = OfflineReservations(path, session_id=session)
+        self.addCleanup(book.close)
+        competitor = OfflineReservations(path, session_id=session)
+        self.addCleanup(competitor.close)
+        db = book._db
+        stale = book.snapshot()
+        proposal = BuyProposal("SPY", D(100), D(50), D(49), D(5000), D(5000))
+        pinned = dict(order_id=receipt("next-order"), enrollment_digest=receipt("cost-policy"),
+                      fee_per_order=D(0), slippage_bps=D(0))
+        def locked_compare(p, **overrides):
+            checkpoint = equity_epoch_snapshot(db, **self.identity)
+            cost_pin = canonical_paper_buy_cost_intent_receipt(
+                expected=checkpoint, proposal=p, **pinned)
+            args = dict(self.identity, reservation_book=book, account=account,
+                marks=marks, proposal=p, source_receipt=source,
+                effective_policy=checkpoint.state.policy.risk_policy(),
+                expected_policy_receipt=checkpoint.state.policy_receipt,
+                expected_mark_receipt=digest, calendar=calendar,
+                expected_calendar_sha256=calendar.sha256, expected_venue_mic="XNYS",
+                read_clock=lambda: now, observed_at=observed,
+                expected_cost_intent_receipt=cost_pin, **pinned)
+            return revalidate_locked_book_enrolled_buy_inputs(
+                db, checkpoint, **(args | overrides))
+
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.assertEqual(locked_compare(proposal),
+                             equity_epoch_snapshot(db, **self.identity))
+        finally:
+            db.rollback()
+        committed = competitor.reserve_buy("competing-fixture", account, proposal,
+                                           reconciled=True)
+        self.assertEqual(committed.reserved_cash, D(9000))
+        self.assertEqual(committed.cash, stale.cash)
+        for finish in (db.commit, db.rollback):
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self.assertEqual(book._snapshot(), committed)
+                before = equity_epoch_snapshot(db, **self.identity)
+                changes = db.total_changes
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_DETACHED_BOOK_OVERRIDE"):
+                    locked_compare(proposal, book=stale)
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_LOCKED_BOOK_REQUIRED"):
+                    locked_compare(proposal, reservation_book=competitor)
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROPOSAL_EXPOSURE_MISMATCH"):
+                    locked_compare(proposal)
+                extra = BuyProposal("SPY", D(1), D(50), D(49), D(10000), D(10000))
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED"):
+                    locked_compare(extra)
+                self.assertEqual(equity_epoch_snapshot(db, **self.identity), before)
+                self.assertEqual(book._snapshot(), committed)
+                self.assertEqual(db.total_changes, changes)
+            finally:
+                finish()
+        competitor.begin_reconciliation()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_BOOK_GUARDED"):
+                locked_compare(proposal)
+        finally:
+            db.rollback()
+
     def test_admission_window_rechecks_clock_and_pinned_calendar(self):
         from alphora.research.session_calendar import (VenueDay, VenueHalt,
                                                         inspect_session_calendar)

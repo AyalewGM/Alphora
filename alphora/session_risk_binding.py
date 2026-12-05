@@ -512,3 +512,35 @@ def revalidate_enrolled_admission_marked_buy_inputs(
     if actual != expected_cost_intent_receipt:
         raise ValueError("SESSION_RISK_COST_INTENT_MISMATCH")
     return revalidate_admission_marked_buy_inputs(db, expected, **inputs, **costs)
+
+
+def revalidate_locked_book_enrolled_buy_inputs(
+        db, expected, *, reservation_book, **inputs):
+    """Owner-only comparison using the actual book on the same connection.
+
+    A detached snapshot can be stale even if cash, mark and equity history
+    have not changed (a competing reservation does not spend cash). Never
+    accept a caller-provided book view here. This is not an authorization,
+    does not acquire a write lock, and must run under the mandatory financial
+    owner with authenticated marks/cost enrollment. The owner must handle
+    rollback/quarantine on error and reserve atomically before releasing it.
+    """
+    from .reservations import OfflineReservations
+
+    if (type(reservation_book) is not OfflineReservations
+            or reservation_book._db is not db or not db.in_transaction
+            or any(row[1] != "main" for row in db.execute("PRAGMA database_list"))):
+        raise ValueError("SESSION_RISK_LOCKED_BOOK_REQUIRED")
+    if "book" in inputs:
+        raise ValueError("SESSION_RISK_DETACHED_BOOK_OVERRIDE")
+    if reservation_book._guard_state() != ("CLEAR", None):
+        raise ValueError("SESSION_RISK_BOOK_GUARDED")
+    before = reservation_book._snapshot()
+    checked = revalidate_enrolled_admission_marked_buy_inputs(
+        db, expected, book=before, **inputs)
+    if (reservation_book._db is not db or not db.in_transaction
+            or reservation_book._guard_state() != ("CLEAR", None)
+            or reservation_book._snapshot() != before
+            or any(row[1] != "main" for row in db.execute("PRAGMA database_list"))):
+        raise ValueError("SESSION_RISK_LOCKED_BOOK_CHANGED")
+    return checked
