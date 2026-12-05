@@ -331,8 +331,13 @@ class RunnerTests(unittest.TestCase):
                             for a in actions), actions)
         self.assertEqual(len(called), 1)
         self.assertEqual({o.symbol for o in self.ledger.orders()}, {"QQQ"})
-        # The newly observed FATAL must stay latched even if expiration
-        # removes the unknown venue order before terminal reconciliation.
+        # Once FATAL is observed, the runner must not advance or expire
+        # either accepted order. Recovery is explicitly supervised.
+        accepted, = self.ledger.orders()
+        self.assertEqual(accepted.status, "ACKED")
+        self.assertEqual(tuple(self.venue.fills(accepted.broker_order_id)), ())
+        self.assertEqual(len(self.venue.open_orders()), 2)
+        self.assertEqual(report.days[0].recon_status, "FATAL")
         self.assertTrue(report.halted)
         self.assertTrue(self.book.snapshot().halted)
 

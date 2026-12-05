@@ -6,7 +6,7 @@ identity and pending-order state. Synthetic receipts are not market provenance.
 No public API, broker access, or unattended multi-session execution.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal as D, DecimalException, Inexact, localcontext
 from itertools import count
@@ -467,6 +467,29 @@ class SessionEquityCheckpoint:
         except (sqlite3.Error, TypeError, ValueError, ArithmeticError) as exc:
             raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
+    def _immutable_history(self):
+        # Compare the exact permitted append set as well as the reconstructed
+        # state. A structurally valid history can still contain an altered
+        # non-final mark that does not change the current state or halt.
+        return tuple(tuple(self._db.execute(sql).fetchall()) for sql in (
+            "SELECT id,session_id,opening_equity,opening_receipt "
+            "FROM session_equity_genesis ORDER BY id",
+            "SELECT session_id,receipt,equity,observation_number,revision "
+            "FROM session_equity_marks ORDER BY revision",
+            "SELECT ordinal,previous_session,next_session,previous_mark_receipt,"
+            "opening_receipt,opening_equity,revision "
+            "FROM session_equity_rollovers ORDER BY ordinal",
+            "SELECT session_id,reason,revision,mark_receipt "
+            "FROM session_equity_halt_events ORDER BY session_id"))
+
+    def _require_written_state(self, expected, history):
+        # A syntactically valid old checkpoint is not acknowledgement of a
+        # requested transition: SQLite triggers can silently ignore writes.
+        actual = self._read()
+        if actual != expected or self._immutable_history() != history:
+            raise ValueError("SESSION_CHECKPOINT_WRITE_MISMATCH")
+        return actual
+
     def snapshot(self):
         with self._atomic():
             return self._read()
@@ -503,6 +526,10 @@ class SessionEquityCheckpoint:
                 ctx.traps[Inexact] = True
                 floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
                 halted = old.halted or equity <= floor
+            genesis, marks, rollovers, halts = self._immutable_history()
+            mark = (session_id, receipt, str(equity), old.observations + 1,
+                    old.revision + 1)
+            marks += (mark,)
             self._db.execute(
                 "INSERT INTO session_equity_marks "
                 "(session_id,receipt,equity,observation_number,revision) "
@@ -510,6 +537,7 @@ class SessionEquityCheckpoint:
                 (session_id, receipt, str(equity), old.observations + 1,
                  old.revision + 1))
             if halted and not old.halted:
+                halts += ((session_id, "LOSS", old.revision + 1, receipt),)
                 self._db.execute(
                     "INSERT INTO session_equity_halt_events "
                     "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)",
@@ -519,7 +547,10 @@ class SessionEquityCheckpoint:
                              "observations=?,halted=? WHERE id=1",
                              (str(equity), receipt, old.revision + 1,
                               old.observations + 1, int(halted)))
-            return self._read()
+            return self._require_written_state(replace(
+                old, last_equity=equity, last_mark_receipt=receipt,
+                revision=old.revision + 1, observations=old.observations + 1,
+                halted=halted), (genesis, marks, rollovers, halts))
 
     def rollover(self, *, previous_session, next_session, opening_equity,
                  opening_receipt, expected_revision, reconciled=False,
@@ -568,6 +599,10 @@ class SessionEquityCheckpoint:
                 raise ValueError("STALE_SESSION_REVISION")
             if opening_equity != old.last_equity:
                 raise ValueError("OPENING_EQUITY_MISMATCH")
+            genesis, marks, rollovers, halts = self._immutable_history()
+            rollovers += ((len(rollovers) + 1, previous_session, next_session,
+                           old.last_mark_receipt, opening_receipt,
+                           str(opening_equity), old.revision + 1),)
             self._db.execute(
                 "INSERT INTO session_equity_rollovers "
                 "(ordinal,previous_session,next_session,previous_mark_receipt,"
@@ -582,13 +617,19 @@ class SessionEquityCheckpoint:
                              "revision=?,observations=0 WHERE id=1",
                              (next_session, str(opening_equity), str(opening_equity),
                               opening_receipt, old.revision + 1))
-            return self._read()
+            return self._require_written_state(replace(
+                old, session_id=next_session, opening_equity=opening_equity,
+                last_equity=opening_equity, opening_receipt=opening_receipt,
+                last_mark_receipt=None, revision=old.revision + 1,
+                observations=0), (genesis, marks, rollovers, halts))
 
     def halt(self):
         """Manual/FATAL permanent veto; no clear method exists."""
         with self._atomic():
             old = self._read()
             if not old.halted:
+                genesis, marks, rollovers, halts = self._immutable_history()
+                halts += ((old.session_id, "MANUAL", old.revision + 1, None),)
                 self._db.execute(
                     "INSERT INTO session_equity_halt_events "
                     "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
@@ -596,4 +637,7 @@ class SessionEquityCheckpoint:
                 self._db.execute("UPDATE session_equity_checkpoint "
                                  "SET halted=1,revision=? WHERE id=1",
                                  (old.revision + 1,))
-            return self._read()
+                return self._require_written_state(replace(
+                    old, halted=True, revision=old.revision + 1),
+                    (genesis, marks, rollovers, halts))
+            return old

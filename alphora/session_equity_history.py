@@ -1,0 +1,147 @@
+"""Inert fingerprint of the session-equity checkpoint and halt history.
+
+This covers the five existing checkpoint tables only, NOT the actual OMS,
+cash/positions, venue, fees, pending orders or effective runtime policy.
+The identity arguments must come from a future trusted enrollment adapter.
+No signature, retention, admission, recovery, activation or state mutation.
+"""
+from dataclasses import dataclass
+import hashlib
+import sqlite3
+
+from .session_authority_contract import _canonical, valid_authority_generation
+from .session_equity import SessionEquityCheckpoint, SessionEquityState
+from .session_writer_fence import _digest
+
+_TABLES = (
+    ("session_equity_checkpoint", "id"),
+    ("session_equity_genesis", "id"),
+    ("session_equity_marks", "session_id, observation_number"),
+    ("session_equity_rollovers", "ordinal"),
+    ("session_equity_halt_events", "session_id"),
+)
+_TRIGGERS = {
+    "session_equity_policy_no_update",
+    "session_equity_marks_no_update", "session_equity_marks_no_delete",
+    "session_equity_genesis_no_update", "session_equity_genesis_no_delete",
+    "session_equity_rollovers_no_update", "session_equity_rollovers_no_delete",
+    "session_equity_halts_no_update", "session_equity_halts_no_delete",
+}
+
+
+def _equity_snapshot(db, *, authority_id, account_digest, generation):
+    """Bind exact stored records, including historical halt and mark evidence.
+
+    Read and validate under the checkpoint's existing transaction boundary.
+    If called inside an outer transaction the digest describes its tentative
+    state; it is never proof of a durable commit. Exact stored text is bound
+    intentionally (even equivalent decimal spellings change the fingerprint).
+    A future adapter must retain the digest independently and atomically bind
+    all settlement state before allowing admission.
+    """
+    _digest(authority_id)
+    _digest(account_digest)
+    if not valid_authority_generation(generation):
+        raise ValueError("EQUITY_HISTORY_IDENTITY")
+    checkpoint = SessionEquityCheckpoint(db)
+    names = tuple(table for table, _ in _TABLES)
+    placeholders = ",".join("?" for _ in names)
+    try:
+        with checkpoint._atomic():
+            # The checkpoint reader uses unqualified names. Refuse temp
+            # shadowing instead of validating one table and hashing another.
+            # Do not initialize TEMP just to check for shadowing. The
+            # main-only financial owner requires unchanged topology.
+            has_temp = any(row[1] == "temp" for row in db.execute("PRAGMA database_list"))
+            if has_temp and db.execute(
+                    f"SELECT 1 FROM temp.sqlite_master WHERE lower(name) IN "
+                    f"({placeholders}) OR lower(tbl_name) IN ({placeholders})",
+                    names + names).fetchone() is not None:
+                raise ValueError("EQUITY_HISTORY_SCHEMA")
+            schema = db.execute(
+                f"SELECT type,name,tbl_name,sql FROM main.sqlite_master "
+                f"WHERE lower(tbl_name) IN ({placeholders}) ORDER BY type,name",
+                names).fetchall()
+            if ({row[1] for row in schema if row[0] == "table"} != set(names)
+                    or {row[1] for row in schema if row[0] == "trigger"} != _TRIGGERS):
+                raise ValueError("EQUITY_HISTORY_SCHEMA")
+            state = checkpoint._read()
+            records = []
+            for table, order in _TABLES:
+                cursor = db.execute(f"SELECT * FROM main.{table} ORDER BY {order}")
+                rows = [list(row) for row in cursor.fetchall()]
+                if any(type(value) not in (str, int, type(None))
+                       for row in rows for value in row):
+                    raise ValueError("EQUITY_HISTORY_RECORD")
+                records.append([table, [col[0] for col in cursor.description], rows])
+            history = hashlib.sha256(_canonical([
+                "alphora.session-equity-history.v1", authority_id, account_digest,
+                generation, [list(row) for row in schema], records,
+            ])).hexdigest()
+            # _read validates the complete linked rollover history, including
+            # the active opening and all global revisions. The transition
+            # revision stays stable across subsequent marks and halts.
+            row = db.execute("SELECT revision FROM main.session_equity_rollovers "
+                             "WHERE next_session=?", (state.session_id,)).fetchone()
+            opening_revision = 0 if row is None else row[0]
+            epoch = hashlib.sha256(_canonical([
+                "alphora.session-opening-epoch.v1", authority_id, account_digest,
+                generation, state.session_id, opening_revision,
+                state.opening_receipt, format(state.opening_equity, 'f'), state.policy_receipt,
+            ])).hexdigest()
+            return EquityEpochSnapshot(epoch, opening_revision, state, history)
+    except (sqlite3.Error, TypeError, ArithmeticError) as exc:
+        raise ValueError("EQUITY_HISTORY_INVALID") from exc
+
+
+@dataclass(frozen=True)
+class EquityEpochSnapshot:
+    """Local comparison evidence, never admission authority or a commit receipt."""
+    epoch_digest: str
+    opening_revision: int
+    state: SessionEquityState
+    history_digest: str
+
+
+def equity_epoch_snapshot(db, *, authority_id, account_digest, generation):
+    """Read stable opening identity and mutable risk state in one transaction.
+
+    The epoch identifies the validated opening record, not the latest mark.
+    Compare the complete current state/revision and guard inside the future
+    common writer transaction; an epoch match alone never permits dispatch.
+    The caller must pin enrollment independently. An outer transaction makes
+    this view tentative; no runtime activation or restore protection is implied.
+    """
+    return _equity_snapshot(db, authority_id=authority_id,
+                            account_digest=account_digest, generation=generation)
+
+
+def equity_history_digest(db, *, authority_id, account_digest, generation):
+    """Preserve the existing v1 full-history comparison contract."""
+    return _equity_snapshot(db, authority_id=authority_id,
+                            account_digest=account_digest,
+                            generation=generation).history_digest
+
+
+def revalidate_equity_epoch_in_transaction(
+        db, expected, *, authority_id, account_digest, generation):
+    """Compare a captured snapshot with current checkpoint evidence.
+
+    Integration seam only: the future common financial owner MUST already
+    hold its serialized writer capability, and separately check the guard,
+    effective policy, marks and order-specific risk. sqlite3.in_transaction
+    only rejects obvious misuse; a deferred read transaction also satisfies
+    it and is NOT a writer capability. This function does not acquire,
+    authorize or release that capability. Matching halted state is evidence,
+    not permission to dispatch. Never use this to authenticate a restore.
+    """
+    if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
+        raise ValueError("EQUITY_EPOCH_OWNER_TRANSACTION_REQUIRED")
+    if type(expected) is not EquityEpochSnapshot:
+        raise ValueError("EQUITY_EPOCH_EXPECTED_SNAPSHOT_REQUIRED")
+    current = equity_epoch_snapshot(db, authority_id=authority_id,
+                                    account_digest=account_digest,
+                                    generation=generation)
+    if current != expected:
+        raise ValueError("STALE_EQUITY_EPOCH_SNAPSHOT")
+    return current
