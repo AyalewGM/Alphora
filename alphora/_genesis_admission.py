@@ -28,6 +28,25 @@ class _GenesisBuyIntent:
                            self.qty, str(self.price)], separators=(",", ":"))
 
 
+@dataclass(frozen=True)
+class _GenesisRiskEvidence:
+    """Explicit synthetic checkpoint/mark pin, never authenticated authority."""
+    expected: object
+    authority_id: str
+    account_digest: str
+    generation: int
+    calendar: object
+    calendar_digest: str
+    observed_at: str
+    mark: D
+    source_receipt: str
+    cost_intent_receipt: str
+
+    def identity(self):
+        return dict(authority_id=self.authority_id,
+                    account_digest=self.account_digest, generation=self.generation)
+
+
 def _require(condition):
     if not condition:
         raise FinancialTransactionError("GENESIS_ADMISSION_MISMATCH")
@@ -113,7 +132,8 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False,
 
 
 def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
-                               expected_account=None, expected_reconciliation=None):
+                               expected_account=None, expected_reconciliation=None,
+                               risk_evidence=None):
     """One synthetic intent, one owner, exact retry; explicit fixture route only.
 
     Manager certificate facts are caller-asserted; compare them to locked
@@ -122,6 +142,11 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
     snapshots = {"book": book._transaction_rows,
                  "ledger": ledger._transaction_rows,
                  "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
+    if risk_evidence is not None:
+        from .session_equity_history import equity_epoch_snapshot
+        _require(type(risk_evidence) is _GenesisRiskEvidence)
+        snapshots["equity"] = lambda: equity_epoch_snapshot(
+            db, **risk_evidence.identity())
     with _financial_write(db, snapshots) as tx:
         _bind(db, book, ledger, replay, intent)
         state = book._snapshot()
@@ -155,6 +180,31 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
         _require(not state.halted and not state.positions and
                  state.cash == state.session_open_equity)
         proposal = BuyProposal(intent.symbol, D(intent.qty), intent.price, intent.stop)
+        if risk_evidence is not None:
+            from .session_risk_binding import (
+                canonical_mark_vector_receipt,
+                revalidate_locked_book_enrolled_buy_inputs)
+            ev = risk_evidence
+            # The restricted fixture has one instrument and a pinned clock,
+            # not authenticated external data or operational authority.
+            _require(type(ev.mark) is D and ev.mark.is_finite() and
+                     ev.mark == intent.price)
+            marks = {intent.symbol: ev.mark}
+            mark_receipt = canonical_mark_vector_receipt(
+                session_id=intent.session_id, observed_at=ev.observed_at,
+                source_receipt=ev.source_receipt, marks=marks)
+            revalidate_locked_book_enrolled_buy_inputs(
+                db, ev.expected, **ev.identity(), reservation_book=book,
+                account=account, proposal=proposal, marks=marks,
+                source_receipt=ev.source_receipt, observed_at=ev.observed_at,
+                effective_policy=book._policy,
+                expected_policy_receipt=ev.expected.state.policy_receipt,
+                expected_mark_receipt=mark_receipt, calendar=ev.calendar,
+                expected_calendar_sha256=ev.calendar_digest,
+                expected_venue_mic="XNYS", read_clock=lambda: now,
+                order_id=intent.order_id, enrollment_digest=replay._enrollment,
+                fee_per_order=replay._fee, slippage_bps=replay._slippage,
+                expected_cost_intent_receipt=ev.cost_intent_receipt)
         tx.apply("book", book._reserve_genesis_buy_locked, intent.order_id,
                  account, proposal, reconciled=True)
         tx.apply("ledger", ledger._create_locked, intent.order_id,

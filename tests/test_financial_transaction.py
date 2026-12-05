@@ -960,6 +960,90 @@ class SharedFinancialWriteTests(unittest.TestCase):
             admit()
         self.assertEqual(evidence(), guarded)
 
+    def test_shared_manager_risk_pin_and_actual_venue_admission(self):
+        from datetime import timedelta
+        from alphora._genesis_admission import _GenesisRiskEvidence
+        from alphora.broker.manager import PaperOrderManager
+        from alphora.decision import EntryPlan, entry_intent_key
+        from alphora.reconcile import Reconciliation
+        from alphora.research.session_calendar import VenueDay, inspect_session_calendar
+        from alphora.session_risk_binding import (
+            canonical_mark_vector_receipt, canonical_paper_buy_cost_intent_receipt)
+
+        replay = self.bind_replay_fixture()
+        store, read = self.bind_checkpoint_fixture()
+        opening = NOW - timedelta(minutes=30)
+        published = opening - timedelta(days=1)
+        day = NOW.date()
+        calendar = inspect_session_calendar(
+            (VenueDay(day, "REGULAR", opening, opening + timedelta(hours=6, minutes=30),
+                      published),), venue_mic="XNYS", start=day, end=day,
+            source="synthetic", revision="v1", license_claim="synthetic", as_of=published)
+        observed = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+        source = "f" * 64
+        mark = D("50")
+        digest = canonical_mark_vector_receipt(
+            session_id=SESSION, observed_at=observed, source_receipt=source,
+            marks={"SPY": mark})
+        before_mark = read()
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("100000"), receipt=digest, expected_revision=0,
+                     reconciled=True, marks_verified=True)
+        checkpoint = read()
+        account = PaperAccount(D("100000"), D("100000"), D("100000"), D(0), SESSION)
+        proposal = BuyProposal("SPY", D(100), mark, D("48"))
+        key = entry_intent_key(SESSION, proposal, NOW)
+        plan = EntryPlan(True, "SYNTHETIC", proposal, key, NOW)
+        recon = Reconciliation("CLEAN", SESSION, NOW, (), D("100000"), D("100000"), 0)
+        pin = canonical_paper_buy_cost_intent_receipt(
+            expected=checkpoint, proposal=proposal, order_id=key,
+            enrollment_digest=replay._enrollment, fee_per_order=replay._fee,
+            slippage_bps=replay._slippage)
+        evidence = _GenesisRiskEvidence(
+            checkpoint, "d" * 64, "e" * 64, 1, calendar, calendar.sha256,
+            observed, mark, source, pin)
+
+        def admit(ev):
+            manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                        adapter=None, _shared_genesis_replay=replay,
+                                        _shared_genesis_risk=ev)
+            return manager.execute_entry(plan, account, recon=recon, now=NOW,
+                                         reconciled=True)
+
+        def rows():
+            return (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture(), read())
+
+        before = rows()
+        stale_pin = canonical_paper_buy_cost_intent_receipt(
+            expected=before_mark, proposal=proposal, order_id=key,
+            enrollment_digest=replay._enrollment, fee_per_order=replay._fee,
+            slippage_bps=replay._slippage)
+        for invalid in (replace(evidence, cost_intent_receipt="2" * 64),
+                        replace(evidence, expected=before_mark, cost_intent_receipt=stale_pin),
+                        replace(evidence, mark=D("51")),
+                        replace(evidence, observed_at="2026-11-02T14:59:59Z")):
+            with self.assertRaises((ValueError, FinancialTransactionError)):
+                admit(invalid)
+            self.assertEqual(rows(), before)
+            self.assertFalse(self.db.in_transaction)
+        with patch.object(replay, "_execute_in_transaction", side_effect=RuntimeError("venue fault")):
+            with self.assertRaisesRegex(RuntimeError, "venue fault"):
+                admit(evidence)
+        self.assertEqual(rows(), before)
+        view = admit(evidence)
+        self.assertEqual(view.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash,
+                         D("5000"))
+        self.assertEqual(read(), checkpoint)
+        committed = rows()
+        self.assertEqual(admit(evidence), view)
+        self.assertEqual(rows(), committed)
+        self.assertEqual([row[1] for row in self.db.execute(
+            "PRAGMA database_list")], ["main"])
+
     def test_shared_manager_full_buy_advance_routes_to_owner(self):
         from datetime import timedelta
         from alphora.broker.manager import PaperOrderManager

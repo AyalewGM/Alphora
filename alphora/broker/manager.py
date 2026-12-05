@@ -60,10 +60,16 @@ class PaperOrderManager:
 
     def __init__(self, *, book: OfflineReservations, ledger: OrderLedger,
                  adapter: BrokerAdapter, killswitch=None,
-                 _shared_genesis_replay=None):
+                 _shared_genesis_replay=None, _shared_genesis_risk=None):
         # Explicit fixture-only opt-in. Never infer a shared execution mode
         # from database layout or attach a broker adapter to this seam.
         self._shared_genesis_replay = _shared_genesis_replay
+        if _shared_genesis_risk is not None:
+            from .._genesis_admission import _GenesisRiskEvidence
+            if (_shared_genesis_replay is None
+                    or type(_shared_genesis_risk) is not _GenesisRiskEvidence):
+                raise ValueError("SHARED_GENESIS_RISK_FIXTURE_REQUIRED")
+        self._shared_genesis_risk = _shared_genesis_risk
         if _shared_genesis_replay is None:
             if getattr(adapter, "mode", None) != "paper":
                 raise ValueError("REAL_TRADING_DISABLED")
@@ -87,7 +93,8 @@ class PaperOrderManager:
 
     @staticmethod
     def _admit_shared_genesis_fixture(*, book, ledger, replay, intent, now,
-                                      expected_account=None, expected_reconciliation=None):
+                                      expected_account=None, expected_reconciliation=None,
+                                      risk_evidence=None):
         """Explicit offline-only manager integration seam, not a runtime switch.
 
         No BrokerAdapter, credentials, external I/O, settlement or session
@@ -110,7 +117,8 @@ class PaperOrderManager:
             raise ValueError("SHARED_GENESIS_BINDING_REQUIRED")
         return _admit_genesis_buy_fixture(db, book, ledger, replay, intent, now=now,
                                           expected_account=expected_account,
-                                          expected_reconciliation=expected_reconciliation)
+                                          expected_reconciliation=expected_reconciliation,
+                                          risk_evidence=risk_evidence)
 
     @staticmethod
     def _require_legacy_store_layout(book, ledger):
@@ -223,6 +231,11 @@ class PaperOrderManager:
         if not 0 <= age <= MAX_QUOTE_AGE_SECONDS:
             raise ValueError("STALE_OR_FUTURE_DATA")
         replay = self._shared_genesis_replay
+        if self._shared_genesis_risk is not None:
+            observed = observation.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if (observation.microsecond != 0
+                    or self._shared_genesis_risk.observed_at != observed):
+                raise ValueError("SHARED_GENESIS_RISK_WITNESS_MISMATCH")
         intent = _GenesisBuyIntent(
             plan.intent_key, self._ledger.session_id,
             self._book._policy.fingerprint(), replay._enrollment,
@@ -232,7 +245,8 @@ class PaperOrderManager:
             book=self._book, ledger=self._ledger, replay=replay,
             intent=intent, now=now, expected_account=account,
             expected_reconciliation=(recon.book_cash, recon.venue_cash,
-                                     recon.open_order_count))
+                                     recon.open_order_count),
+            risk_evidence=self._shared_genesis_risk)
         view = self._ledger.get(intent.order_id)
         if (view is None or view.status != "ACKED"
                 or view.broker_order_id != receipt["broker_order_id"]):
