@@ -362,3 +362,87 @@ def revalidate_admission_marked_buy_inputs(
     if final.astimezone(timezone.utc) < first.astimezone(timezone.utc):
         raise ValueError("SESSION_RISK_CLOCK_REGRESSION")
     return current
+
+
+def _paper_buy_cost_intent(*, expected, order_id, enrollment_digest,
+                           proposal, fee_per_order, slippage_bps):
+    """Canonical owner comparison evidence for one LIMIT/DAY BUY.
+
+    The enrollment digest and cost settings MUST originate in the checked
+    owner's actual locked replay enrollment. This function neither parses
+    nor authenticates that enrollment. Bind the exact current history as
+    well as the opening epoch: this is a fresh admission witness, not an
+    idempotency key for an already committed historical order.
+    """
+    from .risk import BuyProposal, _SYMBOL
+    from .session_equity_history import EquityEpochSnapshot
+
+    if (type(expected) is not EquityEpochSnapshot
+            or type(proposal) is not BuyProposal
+            or type(proposal.symbol) is not str
+            or not _SYMBOL.fullmatch(proposal.symbol)):
+        raise ValueError("SESSION_RISK_COST_INTENT_INVALID")
+    for value in (order_id, enrollment_digest, expected.epoch_digest,
+                  expected.history_digest, expected.state.policy_receipt):
+        _receipt(value)
+    quantity = proposal.quantity
+    if (type(quantity) is not Decimal or not quantity.is_finite()
+            or not 0 < quantity <= 2**63 - 1
+            or quantity != quantity.to_integral_value()):
+        raise ValueError("SESSION_RISK_COST_INTENT_INVALID")
+    price = _amount(proposal.price, positive=True)
+    stop = _amount(proposal.stop_price, positive=True)
+    if stop >= price:
+        raise ValueError("SESSION_RISK_COST_INTENT_INVALID")
+    costs = derive_paper_round_trip_costs(
+        stop_price=stop, fee_per_order=fee_per_order,
+        slippage_bps=slippage_bps)
+    # The helper above validates and bounds the decimal domain before
+    # serialization. Equivalent decimal spellings have identical identity.
+    bps = format(slippage_bps, "f")
+    if "." in bps:
+        bps = bps.rstrip("0").rstrip(".")
+    if slippage_bps == 0:
+        bps = "0"
+    wire = json.dumps([
+        "alphora-paper-buy-cost-intent-v1", "paper", "BUY", "LIMIT", "DAY",
+        order_id, enrollment_digest, expected.state.session_id,
+        expected.epoch_digest, expected.history_digest,
+        expected.state.policy_receipt, proposal.symbol, int(quantity),
+        format(price, ".2f"), format(stop, ".2f"), bps,
+        [format(costs[name].copy_abs(), ".2f") for name in
+         ("fee_budget", "exit_fee_budget", "exit_slippage_per_share")],
+    ], ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(wire.encode("ascii")).hexdigest(), costs
+
+
+def canonical_paper_buy_cost_intent_receipt(**inputs):
+    """Owner-side content commitment, NOT authenticated evidence or a permit."""
+    receipt, _ = _paper_buy_cost_intent(**inputs)
+    return receipt
+
+
+def revalidate_enrolled_admission_marked_buy_inputs(
+        db, expected, *, order_id, enrollment_digest, fee_per_order,
+        slippage_bps, expected_cost_intent_receipt, **inputs):
+    """Derive costs once and compare an independently pinned intent.
+
+    The owner must pin the receipt independently of the request, verify its
+    actual enrollment and hold mandatory financial-writer ownership. Never
+    accept both a receipt and its preimage from an untrusted caller. Use the
+    same frozen order terms for subsequent reservation and venue mutations.
+    This internal seam is not operational admission or historical ACK replay.
+    """
+    if not db.in_transaction:
+        raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
+    _receipt(expected_cost_intent_receipt)
+    if any(name in inputs for name in
+           ("fee_budget", "exit_fee_budget", "exit_slippage_per_share")):
+        raise ValueError("SESSION_RISK_RAW_COST_OVERRIDE")
+    actual, costs = _paper_buy_cost_intent(
+        expected=expected, order_id=order_id, enrollment_digest=enrollment_digest,
+        proposal=inputs.get("proposal"), fee_per_order=fee_per_order,
+        slippage_bps=slippage_bps)
+    if actual != expected_cost_intent_receipt:
+        raise ValueError("SESSION_RISK_COST_INTENT_MISMATCH")
+    return revalidate_admission_marked_buy_inputs(db, expected, **inputs, **costs)

@@ -497,6 +497,49 @@ class SessionRiskBindingTests(unittest.TestCase):
         self.assertEqual(check([mark_time, mark_time], proposal=risk_boundary), current)
         with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED"):
             check([mark_time, mark_time], proposal=risk_boundary, **derived)
+        # Owner-pinned cost intent: the actual locked checkpoint is used,
+        # but enrollment and receipt pins are synthetic in this fixture.
+        from alphora.session_risk_binding import (
+            canonical_paper_buy_cost_intent_receipt,
+            revalidate_enrolled_admission_marked_buy_inputs)
+        pinned = dict(order_id=receipt("buy-id"),
+                      enrollment_digest=receipt("enrolled-cost-settings"),
+                      fee_per_order=D("0.01"), slippage_bps=D("0.01"))
+        def pin(p, **changes):
+            return canonical_paper_buy_cost_intent_receipt(
+                expected=current, proposal=p, **(pinned | changes))
+        base = {k: v for k, v in args.items() if k not in
+                ("fee_budget", "exit_fee_budget", "exit_slippage_per_share")}
+        def enrolled(p, expected_pin, **changes):
+            return revalidate_enrolled_admission_marked_buy_inputs(
+                db, current, calendar=calendar,
+                expected_calendar_sha256=calendar.sha256, expected_venue_mic="XNYS",
+                read_clock=iter([mark_time, mark_time]).__next__, observed_at=observed,
+                expected_cost_intent_receipt=expected_pin,
+                **(base | pinned | {"proposal": p} | changes))
+        small = args["proposal"]
+        fixed = pin(small)
+        self.assertEqual(fixed, pin(replace(small, price=D("50.00")),
+                                    fee_per_order=D("0.010"),
+                                    slippage_bps=D("0.0100")))
+        self.assertEqual(enrolled(small, fixed), current)
+        for p, changes in (
+                (replace(small, quantity=D(2)), {}),
+                (replace(small, stop_price=D("48.99")), {}),
+                (replace(small, price=D("50.01")), {}),
+                (replace(small, symbol="QQQ"), {}),
+                (small, {"order_id": receipt("other-order")}),
+                (small, {"enrollment_digest": receipt("other-enrollment")}),
+                (small, {"fee_per_order": D(0)}),
+                (small, {"slippage_bps": D(0)})):
+            with self.subTest(proposal=p, changes=changes):
+                with self.assertRaisesRegex(ValueError, "SESSION_RISK_COST_INTENT_MISMATCH"):
+                    enrolled(p, fixed, **changes)
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_RAW_COST_OVERRIDE"):
+            enrolled(small, fixed, fee_budget=D(0))
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED"):
+            enrolled(risk_boundary, pin(risk_boundary))
+        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
         # A concentrated legacy holding can leave very little cash even
         # with unchanged marked equity. A pending QQQ hold reduces free
         # cash further; a new SPY order must not spend that reserved cash.
