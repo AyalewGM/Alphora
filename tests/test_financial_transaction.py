@@ -868,6 +868,58 @@ class SharedFinancialWriteTests(unittest.TestCase):
                 self.assertEqual(self.book.snapshot().reserved_cash, D(0))
                 self.assertEqual(replay.inspect_fixture().open_orders(), ())
 
+    def test_genesis_owner_serializes_competing_quarantine_writer(self):
+        # Test the actual owner lock, not an extra pre-dispatch guard read.
+        # A second connection cannot persist quarantine while provisional
+        # venue acceptance is inside BEGIN IMMEDIATE. No sleeps or timing
+        # assumptions: the second writer requests a zero-timeout lock.
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        writer = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(writer.close)
+        writer._db.execute("PRAGMA busy_timeout=0")
+
+        def admit():
+            return _admit_genesis_buy_fixture(
+                self.db, self.book, self.ledger, replay, intent, now=NOW)
+
+        def verify_under_contention(*args, **kwargs):
+            result = _verify_genesis_buy(*args, **kwargs)
+            self.assertTrue(self.db.in_transaction)
+            self.assertTrue(result["accepted"])
+            # Both guard paths must contend with the same write lock.
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                writer.begin_reconciliation()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                writer.finish_reconciliation(None, fatal=True)
+            self.assertFalse(writer._db.in_transaction)
+            # The independent reader must see no provisional order or hold.
+            self.assertEqual(writer.snapshot().reserved_cash, D(0))
+            self.assertEqual(writer._guard_state(), ("CLEAR", None))
+            self.assertEqual(writer._db.execute(
+                "SELECT COUNT(*) FROM orders").fetchone(), (0,))
+            return result
+
+        with patch("alphora._genesis_admission._verify_genesis_buy",
+                   side_effect=verify_under_contention):
+            receipt = admit()
+
+        self.assertTrue(receipt["accepted"])
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(writer.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(OID).status, "ACKED")
+        self.assertTrue(writer.finish_reconciliation(None, fatal=True))
+        self.assertEqual(self.book._guard_state(), ("FATAL", None))
+        before = (self.book._raw_transaction_rows(),
+                  self.ledger._transaction_rows(),
+                  replay.checkpoint_digest_fixture())
+        with self.assertRaises(FinancialTransactionError):
+            admit()
+        self.assertEqual((self.book._raw_transaction_rows(),
+                          self.ledger._transaction_rows(),
+                          replay.checkpoint_digest_fixture()), before)
+        self.assertFalse(self.db.in_transaction)
+
     def test_genesis_owner_abrupt_process_exit_at_commit_boundary(self):
         # A fresh interpreter opens the actual persisted stores. Exit after
         # semantic verification but before COMMIT, then after a complete
