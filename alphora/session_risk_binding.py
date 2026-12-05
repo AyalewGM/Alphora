@@ -268,6 +268,10 @@ def revalidate_admission_marked_buy_inputs(
     inputs["marks"] = inputs["marks"].copy()
     current = revalidate_marked_buy_inputs(
         db, expected, observed_at=observed_at, evaluated_at=first, **inputs)
+    # Matching halted views are valid for reconciliation, but never for
+    # prospective BUY admission, including after equity has rebounded.
+    if current.state.halted:
+        raise ValueError("SESSION_RISK_DAILY_LOSS_HALT")
     proposal = inputs["proposal"]
     try:
         with localcontext() as ctx:

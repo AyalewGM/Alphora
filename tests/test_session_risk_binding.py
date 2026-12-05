@@ -520,3 +520,70 @@ class SessionRiskBindingTests(unittest.TestCase):
         finally:
             contender.rollback()
         self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+
+    def test_admission_comparison_rejects_committed_loss_halt_after_rebound(self):
+        from alphora.research.session_calendar import VenueDay, inspect_session_calendar
+        from alphora.session_risk_binding import (canonical_mark_vector_receipt,
+            revalidate_admission_marked_buy_inputs)
+
+        for closes, observations in [
+            (["105000"], ["102900.01", "102900.00", "102000", "105000"]),
+            (["98500", "97000", "95600", "95000"],
+             ["93100.01", "93100.00", "93099.99", "95000"]),
+        ]:
+            with self.subTest(opening_equity=closes[-1]):
+                db, store = self.setup_checkpoint(closes)
+                db.commit()
+                session = store.snapshot().session_id
+                day = date.fromisoformat(session)
+                opening = datetime(day.year, day.month, day.day, 14, 30,
+                                   tzinfo=timezone.utc)
+                closing = opening + timedelta(hours=6, minutes=30)
+                published = opening - timedelta(days=1)
+                calendar = inspect_session_calendar(
+                    (VenueDay(day, "REGULAR", opening, closing, published),),
+                    venue_mic="XNYS", start=day, end=day, source="synthetic",
+                    revision="v1", license_claim="synthetic", as_of=published)
+                marks = {"SPY": D(50)}
+                proposal = BuyProposal("SPY", D(1), D(50), D(49))
+                for i, equity in enumerate(observations):
+                    instant = opening + timedelta(minutes=30, seconds=i)
+                    observed = instant.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    source = receipt(f"loss-admission-{session}-{i}")
+                    digest = canonical_mark_vector_receipt(
+                        session_id=session, observed_at=observed,
+                        source_receipt=source, marks=marks)
+                    state = store.observe(
+                        session_id=session, equity=D(equity), receipt=digest,
+                        expected_revision=store.snapshot().revision,
+                        reconciled=True, marks_verified=True)
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(state.halted, i != 0)
+                    book, account = self.views(state)
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        view = equity_epoch_snapshot(db, **self.identity)
+                        # Reconciliation still needs to compare matching halted
+                        # snapshots, unlike prospective BUY admission.
+                        self.assertEqual(self.bind(db, view, book, account), view)
+                        def check():
+                            return revalidate_admission_marked_buy_inputs(
+                                db, view, **self.identity, calendar=calendar,
+                                expected_calendar_sha256=calendar.sha256,
+                                expected_venue_mic="XNYS",
+                                read_clock=lambda: instant, observed_at=observed,
+                                fee_budget=D(0), book=book, account=account,
+                                marks=marks, proposal=proposal, source_receipt=source,
+                                effective_policy=state.policy.risk_policy(),
+                                expected_policy_receipt=state.policy_receipt,
+                                expected_mark_receipt=digest)
+                        if i == 0:
+                            self.assertEqual(check(), view)
+                        else:
+                            with self.assertRaisesRegex(ValueError,
+                                                        "SESSION_RISK_DAILY_LOSS_HALT"):
+                                check()
+                        self.assertEqual(equity_epoch_snapshot(db, **self.identity), view)
+                    finally:
+                        db.rollback()
+                    self.assertEqual(store.snapshot(), state)
