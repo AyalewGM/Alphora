@@ -715,6 +715,57 @@ class SharedFinancialWriteTests(unittest.TestCase):
         finally:
             reader.close()
 
+    def test_genesis_full_buy_settlement_reopened_retry(self):
+        # Exercise durable receipt verification with fresh component instances,
+        # rather than only observing rows from a second SQLite reader.
+        from datetime import timedelta
+        from alphora._genesis_admission import _settle_genesis_full_buy_fixture
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        _admit_genesis_buy_fixture(self.db, self.book, self.ledger, replay,
+                                   intent, now=NOW)
+        at = NOW + timedelta(seconds=1)
+        fill = _settle_genesis_full_buy_fixture(
+            self.db, self.book, self.ledger, replay, intent, mark=D("49"), at=at)
+
+        book = OfflineReservations(self.path, session_id=SESSION)
+        ledger = OrderLedger(self.path, session_id=SESSION)
+        self.addCleanup(ledger.close)
+        book.close()
+        book._db = ledger._db
+        db = ledger._db
+        fresh_replay = BoundedLocalReplay(self.path, account="shared-fixture",
+                                         generation="genesis", max_events=8)
+        fresh_intent = _GenesisBuyIntent(
+            OID, SESSION, book._policy.fingerprint(), fresh_replay._enrollment,
+            "SPY", 100, D("50"), D("48"))
+        self.assertEqual(fresh_intent, intent)
+
+        def evidence():
+            return (book._transaction_rows(), ledger._transaction_rows(),
+                    fresh_replay.checkpoint_digest_fixture())
+
+        before = evidence()
+        changes = db.total_changes
+        result = _settle_genesis_full_buy_fixture(
+            db, book, ledger, fresh_replay, fresh_intent, mark=D("49"), at=at)
+        self.assertEqual(result, fill)
+        self.assertEqual(db.total_changes, changes)
+        self.assertEqual(evidence(), before)
+        with self.assertRaises(FinancialTransactionError):
+            _settle_genesis_full_buy_fixture(
+                db, book, ledger, fresh_replay, fresh_intent,
+                mark=D("49.50"), at=at)
+        self.assertEqual(evidence(), before)
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(ledger.get(OID).status, "FILLED")
+        self.assertEqual((book.snapshot().cash, book.snapshot().reserved_cash),
+                         (D("95100"), D(0)))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone(), (2,))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM hypothetical_fills").fetchone(), (1,))
+
     def test_manager_shared_genesis_fixture_only_checked_owner(self):
         from alphora.broker.manager import PaperOrderManager
 
