@@ -182,13 +182,17 @@ os._exit(73)
                 for operation in (
                     cp.snapshot,
                     lambda: equity_epoch_snapshot(db, **self.identity),
-                    lambda: book.reserve_buy(
-                        "new", account, BuyProposal("SPY", D(100), D(40), D(39)),
-                        reconciled=True),
                 ):
                     with self.assertRaisesRegex(ValueError, "BOOK_EQUITY_METADATA_SCHEMA_INVALID"):
                         operation()
                     self.assertFalse(db.in_transaction)
+                # The reservation writer has an earlier, stricter schema
+                # veto. Assert its own reason, not the observer's reason.
+                with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_SCHEMA_INVALID"):
+                    book.reserve_buy(
+                        "new", account, BuyProposal("SPY", D(100), D(40), D(39)),
+                        reconciled=True)
+                self.assertFalse(db.in_transaction)
                 self.assertEqual(book.snapshot(), before)
             finally:
                 book.close()
