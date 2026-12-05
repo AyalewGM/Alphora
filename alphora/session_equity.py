@@ -146,6 +146,21 @@ class SessionEquityCheckpoint:
             # Generated internally, never user-controlled SQL.
             self._db.execute(f"SAVEPOINT {savepoint}")
         try:
+            # Unqualified checkpoint SQL must never resolve to a temporary
+            # shadow or an attached database if the main table is missing.
+            # Inspect TEMP only when already initialized: a catalog read
+            # would otherwise change the owner's connection topology.
+            schemas = [row[1] for row in self._db.execute("PRAGMA database_list")]
+            if any(name not in ("main", "temp") for name in schemas):
+                raise ValueError("EQUITY_HISTORY_SCHEMA:ATTACHED_DATABASE")
+            if "temp" in schemas and self._db.execute(
+                    "SELECT 1 FROM temp.sqlite_master "
+                    "WHERE lower(name) GLOB 'session_equity_*' "
+                    "OR lower(tbl_name) GLOB 'session_equity_*' "
+                    "OR lower(name) IN ('book_equity_enrollment','book_meta') "
+                    "OR lower(tbl_name) IN ('book_equity_enrollment','book_meta')"
+            ).fetchone() is not None:
+                raise ValueError("EQUITY_HISTORY_SCHEMA:TEMP_SHADOW")
             yield
             if own:
                 self._db.execute("COMMIT")
