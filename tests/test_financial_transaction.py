@@ -842,6 +842,43 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
         self.assertEqual(db.execute("SELECT COUNT(*) FROM hypothetical_fills").fetchone(), (1,))
 
+    def test_legacy_dispatch_rejects_checkpoint_bearing_split_store(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from alphora.broker.manager import PaperOrderManager
+
+        book = OfflineReservations(self.path.with_name("legacy-book.sqlite"),
+                                   session_id=SESSION)
+        ledger = OrderLedger(self.path.with_name("legacy-ledger.sqlite"),
+                             session_id=SESSION)
+        self.addCleanup(book.close)
+        self.addCleanup(ledger.close)
+        adapter = SimpleNamespace(mode="paper", dispatch=Mock())
+        manager = PaperOrderManager(book=book, ledger=ledger, adapter=adapter)
+        manager._require_legacy_dispatch_layout()
+        before = (book._transaction_rows(), ledger._transaction_rows())
+        for db in (book._db, ledger._db):
+            for name in ("session_equity_marks", "book_equity_enrollment"):
+                with self.subTest(name=name):
+                    db.execute(f"CREATE TABLE {name}(dummy INTEGER)")
+                    try:
+                        manager._require_legacy_runtime()
+                        for attempt in (
+                            lambda: manager.execute_entry(None, None, recon=None,
+                                                          now=NOW),
+                            lambda: manager.execute_exit(None, symbol="SPY",
+                                limit_price=D("50"), recon=None, now=NOW),
+                            lambda: manager._send(None, now=NOW),
+                        ):
+                            with self.assertRaisesRegex(
+                                    ValueError, "LEGACY_CHECKPOINT_DISPATCH_UNSUPPORTED"):
+                                attempt()
+                        self.assertEqual((book._transaction_rows(),
+                                          ledger._transaction_rows()), before)
+                        adapter.dispatch.assert_not_called()
+                    finally:
+                        db.execute(f"DROP TABLE {name}")
+
     def test_manager_shared_genesis_fixture_only_checked_owner(self):
         from alphora.broker.manager import PaperOrderManager
 

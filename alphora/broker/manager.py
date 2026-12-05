@@ -142,6 +142,24 @@ class PaperOrderManager:
             raise ValueError("SHARED_GENESIS_LIFECYCLE_UNSUPPORTED")
         self._require_legacy_store_layout(self._book, self._ledger)
 
+    def _require_legacy_dispatch_layout(self):
+        """Contain checkpoint-bearing stores until shared dispatch exists.
+
+        Recovery/inspection are deliberately not routed through this preflight.
+        Catalog absence is not trusted enrollment evidence, and this read is
+        not an atomic dispatch fence for the remaining legacy-only fixtures.
+        """
+        self._require_legacy_runtime()
+        for db in (self._book._db, self._ledger._db):
+            if db.execute(
+                    "SELECT 1 FROM main.sqlite_master "
+                    "WHERE lower(name) GLOB 'session_equity_*' "
+                    "OR lower(tbl_name) GLOB 'session_equity_*' "
+                    "OR lower(name) = 'book_equity_enrollment' "
+                    "OR lower(tbl_name) = 'book_equity_enrollment' LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("LEGACY_CHECKPOINT_DISPATCH_UNSUPPORTED")
+
     def _require_recon_certificate(self, recon, now, max_age_seconds):
         """Shared read-only certificate preflight; not authenticated evidence."""
         if (type(max_age_seconds) is not int
@@ -267,7 +285,7 @@ class PaperOrderManager:
             return self._execute_shared_genesis_entry_fixture(
                 plan, account, recon=recon, fee_budget=fee_budget, now=now,
                 reconciled=reconciled, max_recon_age_seconds=max_recon_age_seconds)
-        self._require_legacy_runtime()
+        self._require_legacy_dispatch_layout()
         if (reconciled is not True or not isinstance(plan, EntryPlan)
                 or plan.permitted is not True or plan.proposal is None
                 or not isinstance(plan.intent_key, str)):
@@ -351,7 +369,7 @@ class PaperOrderManager:
         A daily-loss book halt allows reduce-only exits; a manual file halt
         blocks all orders. The venue reserves shares against overcommit.
         """
-        self._require_legacy_runtime()
+        self._require_legacy_dispatch_layout()
         if (not isinstance(plan, ExitPlan)
                 or plan.action != "PROPOSE_PAPER_SELL"
                 or not isinstance(plan.intent_key, str)
@@ -412,7 +430,7 @@ class PaperOrderManager:
         dispatch. A crash after that claim requires positive reconciliation
         evidence; retry cannot claim an ambiguous SENT a second time.
         """
-        self._require_legacy_runtime()
+        self._require_legacy_dispatch_layout()
         if view.status == "SENT":
             raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
@@ -425,6 +443,7 @@ class PaperOrderManager:
         # The halt file is checked immediately before venue exposure too —
         # it may have appeared between the entry checks and this dispatch.
         self._assert_dispatchable(reduce_only=(view.side == "SELL"))
+        self._require_legacy_dispatch_layout()
         ack = self._adapter.dispatch(
             DispatchRequest(view.symbol, view.side, view.qty,
                             view.limit_price),
