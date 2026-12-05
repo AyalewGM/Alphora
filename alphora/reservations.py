@@ -226,10 +226,16 @@ class OfflineReservations:
         self._guard_state()
         before = self._raw_transaction_rows()
         expected = before[:4] + (((1, state, token),),) + before[5:]
+        # SQLite total_changes includes trigger/FK side effects, unlike
+        # cursor.rowcount. A safety-only update must write exactly one row
+        # across the entire connection, even in another enrolled component.
+        changes_before = self._db.total_changes
         updated = self._db.execute(
             "UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
             (state, token))
-        if (updated.rowcount != 1 or self._guard_state() != (state, token)
+        if (updated.rowcount != 1
+                or self._db.total_changes - changes_before != 1
+                or self._guard_state() != (state, token)
                 or self._raw_transaction_rows() != expected):
             raise ValueError("RECONCILIATION_GUARD_WRITE_MISMATCH")
 
@@ -496,10 +502,18 @@ class OfflineReservations:
         # snapshot().halted also includes CHECKING. It cannot prove that
         # the permanent halt was written before a runner releases its guard.
         guard_before = self._guard_state()
+        before = self._raw_transaction_rows()
+        expected_meta = tuple((key, "1" if key == "halted" else value)
+                              for key, value in before[0])
+        expected = (expected_meta,) + before[1:]
+        changes_before = self._db.total_changes
         updated = self._db.execute(
             "UPDATE book_meta SET value='1' WHERE key='halted'")
-        if (updated.rowcount != 1 or self._meta("halted") != "1"
-                or self._guard_state() != guard_before):
+        if (updated.rowcount != 1
+                or self._db.total_changes - changes_before != 1
+                or self._meta("halted") != "1"
+                or self._guard_state() != guard_before
+                or self._raw_transaction_rows() != expected):
             raise ValueError("PAPER_BOOK_HALT_WRITE_MISMATCH")
 
     def _halt_if_flat_loss(self, state):

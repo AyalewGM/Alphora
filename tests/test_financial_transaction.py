@@ -138,6 +138,45 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertTrue(other.finish_reconciliation(None, fatal=True))
         self.assertEqual(self.book._guard_state(), ("FATAL", None))
 
+    def test_safety_only_writes_reject_sibling_trigger_and_preserve_guard(self):
+        other = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        book_before = self.book._raw_transaction_rows()
+        ledger_before = self.ledger._transaction_rows()
+        cases = (
+            ("AFTER UPDATE OF value ON book_meta WHEN NEW.key='halted' "
+             "BEGIN UPDATE ledger_meta SET value='2026-11-03' "
+             "WHERE key='session_id'; END",
+             other.halt, "PAPER_BOOK_HALT_WRITE_MISMATCH"),
+            ("AFTER UPDATE ON reconciliation_guard WHEN NEW.state='FATAL' "
+             "BEGIN UPDATE orders SET qty=99; END",
+             lambda: other.finish_reconciliation(None, fatal=True),
+             "RECONCILIATION_GUARD_WRITE_MISMATCH"),
+        )
+        for ddl, action, error in cases:
+            with self.subTest(error=error):
+                self.db.execute("CREATE TRIGGER safety_fault " + ddl)
+                try:
+                    with self.assertRaisesRegex(ValueError, error):
+                        action()
+                    self.assertFalse(other._db.in_transaction)
+                    self.assertEqual(self.book._raw_transaction_rows(), book_before)
+                    self.assertEqual(self.ledger._transaction_rows(), ledger_before)
+                    self.assertEqual(self.book._guard_state(), ("CHECKING", token))
+                finally:
+                    self.db.execute("DROP TRIGGER safety_fault")
+        # An already committed quarantine must survive the rejected writes.
+        # Once the fault is removed, independent safety persistence succeeds.
+        other.halt()
+        self.assertTrue(other.finish_reconciliation(None, fatal=True))
+        self.assertTrue(self.book.terminal_halted())
+        self.assertEqual(self.book._guard_state(), ("FATAL", None))
+        self.assertEqual(self.ledger._transaction_rows(), ledger_before)
+
     def test_caught_component_error_poison_and_retry(self):
         self.db.execute("CREATE TRIGGER fault BEFORE INSERT ON order_events "
                         "BEGIN SELECT RAISE(IGNORE); END")
