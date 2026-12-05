@@ -578,7 +578,10 @@ class PaperOrderManager:
                 self._book._db, self._book, self._ledger,
                 self._shared_genesis_replay, None, marks=marks, at=at)
             return (fill,)
-        self._require_legacy_runtime()
+        # Advancing the simulated venue can create new fill receipts. An
+        # enrolled split store cannot safely book those receipts under its
+        # legacy multi-commit path. Existing receipt recovery stays in sync.
+        self._require_legacy_dispatch_layout()
         events = self._adapter.advance(marks, at=at)
         self.sync(now=at)
         return events

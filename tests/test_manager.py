@@ -128,6 +128,46 @@ class ManagerTests(unittest.TestCase):
                               self.venue.account_snapshot(),
                               self.venue.open_orders()), before)
 
+    def test_checkpoint_bearing_legacy_advance_preserves_working_orders(self):
+        from unittest.mock import patch
+
+        order = self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(order.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        for db in (self.book._db, self.ledger._db):
+            for name in ("session_equity_marks", "book_equity_enrollment"):
+                with self.subTest(name=name, book=db is self.book._db):
+                    db.execute(f"CREATE TABLE {name}(dummy INTEGER)")
+                    try:
+                        before = (self.book._raw_transaction_rows(),
+                                  self.ledger._transaction_rows(),
+                                  self.venue.account_snapshot(),
+                                  self.venue.open_orders())
+                        with patch.object(self.venue, "advance",
+                                          wraps=self.venue.advance) as advance:
+                            with self.assertRaisesRegex(
+                                    ValueError, "LEGACY_CHECKPOINT_DISPATCH_UNSUPPORTED"):
+                                self.mgr.advance({"SPY": D("49")}, at=at(1))
+                            advance.assert_not_called()
+                        self.assertEqual((self.book._raw_transaction_rows(),
+                                          self.ledger._transaction_rows(),
+                                          self.venue.account_snapshot(),
+                                          self.venue.open_orders()), before)
+                        self.assertEqual(self.venue.fills(order.broker_order_id), ())
+                        self.assertEqual(self.ledger.get(KEY), order)
+                    finally:
+                        db.execute(f"DROP TABLE {name}")
+
+        # Existing protective cancellation remains possible on a split store
+        # with a checkpoint marker: it must not generate a fresh fill.
+        self.ledger._db.execute("CREATE TABLE book_equity_enrollment(dummy INTEGER)")
+        self.assertEqual(self.mgr.cancel(KEY, now=at(2)).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.venue.fills(order.broker_order_id), ())
+
     def test_entry_end_to_end_book_ledger_venue_consistent(self):
         view = self.mgr.execute_entry(self.entry(), self.account(),
                                       recon=self.recon(), now=at(),
