@@ -43,7 +43,9 @@ def _bind(db, book, ledger, replay, intent):
              book._session == ledger._session == intent.session_id and
              book._policy.fingerprint() == intent.policy_digest and
              replay._enrollment == intent.replay_enrollment and
-             replay._fee == D(0) and replay._guarded_authority is None)
+             replay._fee == D(0) and replay._slippage == D(0) and
+             replay._guarded_authority is None and
+             all(name == "main" for _, name, _ in db.execute("PRAGMA database_list")))
     replay._require_transaction_binding(db)
 
 

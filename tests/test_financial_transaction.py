@@ -376,11 +376,12 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.book._guard_state(), ("CHECKING", TOKEN))
 
-    def bind_replay_fixture(self):
+    def bind_replay_fixture(self, *, slippage_bps="0"):
         # Fresh synthetic shared DB only; existing runtime storage must not
         # be enrolled automatically. Combined venue mutations require the owner.
         replay = BoundedLocalReplay(self.path, account="shared-fixture",
-                                    generation="genesis", max_events=8)
+                                    generation="genesis", max_events=8,
+                                    slippage_bps=slippage_bps)
         with self.assertRaisesRegex(ValueError, "TRANSACTION_BINDING"):
             replay._enroll_locked(self.db)
         other = self.path.with_name("wrong.sqlite")
@@ -657,6 +658,40 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(evidence(), committed)
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.ledger.get(OID).status, "ACKED")
+
+    def test_genesis_owner_rejects_nonzero_enrolled_slippage(self):
+        replay = self.bind_replay_fixture(slippage_bps="1")
+        intent = self.genesis_intent(replay)
+        before = (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                  replay.checkpoint_digest_fixture())
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "GENESIS_ADMISSION_MISMATCH"):
+            _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                       replay, intent, now=NOW)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual((self.book._transaction_rows(), self.ledger._transaction_rows(),
+                          replay.checkpoint_digest_fixture()), before)
+        self.assert_reopened_empty()
+
+    def test_genesis_owner_rejects_attached_database(self):
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        before = (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                  replay.checkpoint_digest_fixture())
+        self.db.execute("ATTACH DATABASE ':memory:' AS unrelated")
+        try:
+            with self.assertRaisesRegex(FinancialTransactionError,
+                                        "GENESIS_ADMISSION_MISMATCH"):
+                _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                           replay, intent, now=NOW)
+            self.assertFalse(self.db.in_transaction)
+        finally:
+            self.db.execute("DETACH DATABASE unrelated")
+        self.assertEqual((self.book._transaction_rows(), self.ledger._transaction_rows(),
+                          replay.checkpoint_digest_fixture()), before)
+        self.assert_reopened_empty()
+        self.assertTrue(_admit_genesis_buy_fixture(
+            self.db, self.book, self.ledger, replay, intent, now=NOW)["accepted"])
 
     def test_genesis_owner_full_retry_and_conflicting_intent(self):
         replay = self.bind_replay_fixture()
