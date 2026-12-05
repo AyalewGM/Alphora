@@ -695,6 +695,35 @@ class SessionRiskBindingTests(unittest.TestCase):
             db.rollback()
         self.assertEqual(db.execute("SELECT value FROM sibling_fixture").fetchone()[0], before)
 
+        # DDL does not increment total_changes. A persistent or TEMP
+        # trigger could otherwise alter subsequent owner writes despite
+        # matching checkpoint and continuous savepoint.
+        for at in (1, 2):
+            for schema, ddl in (
+                    ("main", "CREATE TRIGGER clock_ddl AFTER UPDATE ON sibling_fixture "
+                             "BEGIN INSERT INTO sibling_fixture VALUES (777); END"),
+                    ("temp", "CREATE TEMP TRIGGER clock_ddl AFTER UPDATE ON main.sibling_fixture "
+                             "BEGIN INSERT INTO sibling_fixture VALUES (777); END")):
+                with self.subTest(clock_sample=at, schema=schema):
+                    db.execute("BEGIN IMMEDIATE")
+                    changes = db.total_changes
+                    try:
+                        with self.assertRaisesRegex(ValueError,
+                                                    "SESSION_RISK_ADMISSION_CONTEXT_CHANGED"):
+                            check_callback(lambda: db.execute(ddl), at=at)
+                        self.assertEqual(db.total_changes, changes)
+                        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+                        self.assertEqual(db.execute(
+                            f"SELECT count(*) FROM {schema}.sqlite_schema "
+                            "WHERE name = 'clock_ddl'").fetchone()[0], 1)
+                    finally:
+                        db.rollback()
+                    self.assertEqual(db.execute(
+                        f"SELECT count(*) FROM {schema}.sqlite_schema "
+                        "WHERE name = 'clock_ddl'").fetchone()[0], 0)
+                    self.assertEqual(db.execute("SELECT value FROM sibling_fixture")
+                                     .fetchone()[0], before)
+
         # Preserve a genuine new loss observation even though the old
         # prospective admission comparison is rejected.
         db.execute("BEGIN IMMEDIATE")

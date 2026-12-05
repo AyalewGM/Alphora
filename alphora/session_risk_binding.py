@@ -272,6 +272,25 @@ def derive_paper_round_trip_costs(*, stop_price, fee_per_order, slippage_bps):
         raise ValueError("SESSION_RISK_EXECUTION_COST_POLICY_INVALID") from exc
 
 
+def _clock_schema_snapshot(db):
+    """Diagnostic for main/TEMP DDL invisible to total_changes.
+
+    Includes the connection's database topology, schema versions and catalog
+    contents. This is not a trusted schema pin or a sandbox for callbacks.
+    The financial owner must prohibit connection-capable callbacks in runtime.
+    """
+    catalogs = []
+    for schema in ("main", "temp"):
+        version = db.execute(f"PRAGMA {schema}.schema_version").fetchone()[0]
+        rows = tuple(tuple(row) for row in db.execute(
+            f"SELECT type, name, tbl_name, rootpage, sql "
+            f"FROM {schema}.sqlite_schema ORDER BY type, name"))
+        catalogs.append((schema, version, rows))
+    # Reading the TEMP catalog may initialize it; observe topology afterwards.
+    topology = tuple(tuple(row) for row in db.execute("PRAGMA database_list"))
+    return topology, tuple(catalogs)
+
+
 def _sample_admission_clock(db, read_clock):
     """Detect accidental transaction replacement during a clock callback.
 
@@ -283,7 +302,11 @@ def _sample_admission_clock(db, read_clock):
     if not db.in_transaction:
         raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
     marker = "risk_clock_" + uuid.uuid4().hex
-    db.execute(f"SAVEPOINT {marker}")
+    try:
+        schema_before = _clock_schema_snapshot(db)
+        db.execute(f"SAVEPOINT {marker}")
+    except sqlite3.Error as exc:
+        raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_CHANGED") from exc
     try:
         return read_clock()
     finally:
@@ -291,6 +314,8 @@ def _sample_admission_clock(db, read_clock):
             raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
         try:
             db.execute(f"RELEASE SAVEPOINT {marker}")
+            if _clock_schema_snapshot(db) != schema_before:
+                raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_CHANGED")
         except sqlite3.Error as exc:
             raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_CHANGED") from exc
 
