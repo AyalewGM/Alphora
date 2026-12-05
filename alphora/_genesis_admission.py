@@ -149,6 +149,18 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
             db, **risk_evidence.identity())
     with _financial_write(db, snapshots) as tx:
         _bind(db, book, ledger, replay, intent)
+        # The risk-free seam is only for stores without checkpoint schema.
+        # Once any checkpoint component exists, omitting the synthetic pin
+        # must not bypass persisted risk or halt evidence (including retries).
+        if risk_evidence is None:
+            from .session_equity_history import _TABLES
+            names = tuple(table for table, _ in _TABLES)
+            slots = ",".join("?" for _ in names)
+            if db.execute(
+                    f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
+                    f"({slots}) OR lower(tbl_name) IN ({slots}) LIMIT 1",
+                    names + names).fetchone() is not None:
+                raise FinancialTransactionError("GENESIS_RISK_EVIDENCE_REQUIRED")
         state = book._snapshot()
         account = PaperAccount(state.cash, state.session_open_equity,
                                state.cash, D(0), intent.session_id)

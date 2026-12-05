@@ -1030,6 +1030,11 @@ class SharedFinancialWriteTests(unittest.TestCase):
                     replay.checkpoint_digest_fixture(), read())
 
         before = rows()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "GENESIS_RISK_EVIDENCE_REQUIRED"):
+            admit(None)
+        self.assertEqual(rows(), before)
+        self.assertFalse(self.db.in_transaction)
         stale_pin = canonical_paper_buy_cost_intent_receipt(
             expected=before_mark, proposal=proposal, order_id=key,
             enrollment_digest=enrollment_digest, fee_per_order=replay._fee,
@@ -1061,8 +1066,38 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(replay._risk_enrollment_digest(), enrollment_digest)
         self.assertEqual(admit(evidence), view)
         self.assertEqual(rows(), committed)
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "GENESIS_RISK_EVIDENCE_REQUIRED"):
+            admit(None)
+        self.assertEqual(rows(), committed)
         self.assertEqual([row[1] for row in self.db.execute(
             "PRAGMA database_list")], ["main"])
+
+    def test_checkpoint_halt_cannot_be_bypassed_by_unpinned_genesis(self):
+        replay = self.bind_replay_fixture()
+        store, read = self.bind_checkpoint_fixture()
+        intent = self.genesis_intent(replay)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("98000"), receipt="f" * 64,
+                     expected_revision=0, reconciled=True, marks_verified=True)
+        halted = read()
+        self.assertTrue(halted.state.halted)
+        self.assertFalse(self.book.snapshot().halted)
+        before = (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                  replay.checkpoint_digest_fixture())
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "GENESIS_RISK_EVIDENCE_REQUIRED"):
+            _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                       replay, intent, now=NOW)
+        self.assertEqual((self.book._transaction_rows(), self.ledger._transaction_rows(),
+                          replay.checkpoint_digest_fixture()), before)
+        self.assertFalse(self.db.in_transaction)
+        self.assert_reopened_empty()
+        with sqlite3.connect(self.path) as reader:
+            self.assertEqual(equity_epoch_snapshot(
+                reader, authority_id="d" * 64, account_digest="e" * 64,
+                generation=1), halted)
 
     def test_shared_manager_full_buy_advance_routes_to_owner(self):
         from datetime import timedelta
