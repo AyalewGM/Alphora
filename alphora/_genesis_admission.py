@@ -69,7 +69,7 @@ def _bind(db, book, ledger, replay, intent):
 
 
 def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False,
-                        cancelled=False):
+                        cancelled=False, allow_loss_halt=False):
     """Read-only semantic check in the owner transaction, before commit."""
     _bind(db, book, ledger, replay, intent)
     state = book._snapshot()
@@ -120,7 +120,8 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False,
         available = state.cash - hold
     venue_account = venue.account_snapshot()
     guard, _ = book._guard_state()
-    _require((historical is True or (not state.halted and guard == "CLEAR")) and
+    _require((historical is True or
+              (guard == "CLEAR" and (not state.halted or allow_loss_halt is True))) and
              not state.positions and
              state.cash == state.session_open_equity == venue_account.cash ==
              venue_account.equity == venue_account.session_open_equity and
@@ -322,12 +323,15 @@ def _release_genesis_hold_locked(db, book, order_id):
     return book._snapshot()
 
 
-def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now):
+def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now,
+                                risk_evidence=None):
     """Atomic zero-fill genesis cancellation and read-only exact retry.
 
-    Only the same explicit disconnected fixture is supported. A guard or
-    halt blocks this restricted operation; this is not a protective-exit
-    guarantee. No generic settlement or cancellation authority is implied.
+    Checkpoint-bearing fixtures require a current validated local snapshot;
+    only the identity from the earlier synthetic pin is reused, not its
+    revision or marks as authorization. A confirmed loss halt permits only
+    release of this exact unfilled hold; quarantine still blocks mutation.
+    No generic settlement or operational cancellation authority is implied.
     """
     from datetime import datetime
     _require(isinstance(now, datetime) and now.tzinfo is not None and
@@ -336,7 +340,25 @@ def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now):
     snapshots = {"book": book._transaction_rows,
                  "ledger": ledger._transaction_rows,
                  "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
+    def checkpoint_snapshot():
+        if not _checkpoint_schema_present(db):
+            _require(risk_evidence is None)
+            return None
+        _require(type(risk_evidence) is _GenesisRiskEvidence)
+        from .session_equity_history import equity_epoch_snapshot
+        current = equity_epoch_snapshot(db, **risk_evidence.identity())
+        state = book._snapshot()
+        _require(current.state.session_id == state.session_id and
+                 current.state.opening_equity == state.session_open_equity and
+                 current.state.policy.risk_policy() == book._policy)
+        return current
+
+    # Include the checkpoint in every cross-component write verification,
+    # including the checkpoint-free case (unexpected enrollment is a veto).
+    snapshots["equity"] = checkpoint_snapshot
     with _financial_write(db, snapshots) as tx:
+        checkpoint = checkpoint_snapshot()
+        allow_loss_halt = checkpoint is not None and checkpoint.state.halted
         view = ledger._select_one_locked(order_id)
         _require(view is not None and view.side == "BUY" and
                  view.status in ("ACKED", "CANCELLED") and view.filled == 0 and
@@ -348,7 +370,8 @@ def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now):
         if view.status == "CANCELLED":
             _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True)
             return view
-        _verify_genesis_buy(db, book, ledger, replay, intent)
+        _verify_genesis_buy(db, book, ledger, replay, intent,
+                            allow_loss_halt=allow_loss_halt)
         pending = tx.apply("ledger", ledger._transition, view, "CANCEL_PENDING",
                            now, kind="CANCEL_REQUESTED", detail={})
         receipt = tx.apply("venue", replay._execute_in_transaction, db,
@@ -359,7 +382,8 @@ def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now):
         terminal = tx.apply("ledger", ledger._transition, pending, "CANCELLED",
                             now, kind="CANCELLED", detail={"confirmed_absent": False})
         tx.apply("book", _release_genesis_hold_locked, db, book, order_id)
-        _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True)
+        _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True,
+                            allow_loss_halt=allow_loss_halt)
         return terminal
 
 def _verify_genesis_full_fill(db, book, ledger, replay, intent, *, command, at):

@@ -1190,6 +1190,56 @@ class SharedFinancialWriteTests(unittest.TestCase):
                 reader, authority_id="d" * 64, account_digest="e" * 64,
                 generation=1), halted)
 
+        # Cancel the exact acknowledged, zero-fill hold, not a new trade.
+        # A stale admission revision is deliberately not a fresh risk grant.
+        unpinned = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                     adapter=None, _shared_genesis_replay=replay)
+        with self.assertRaises(FinancialTransactionError):
+            unpinned.cancel(key, now=at)
+        self.assertEqual(rows(), after_halt)
+        original_execute = replay._execute_in_transaction
+
+        def changed_checkpoint(*args, **kwargs):
+            receipt = original_execute(*args, **kwargs)
+            store.observe(session_id=SESSION, equity=D("98000"), receipt="7" * 64,
+                          expected_revision=halted.state.revision,
+                          reconciled=True, marks_verified=True)
+            return receipt
+
+        with patch.object(replay, "_execute_in_transaction",
+                          side_effect=changed_checkpoint):
+            with self.assertRaisesRegex(FinancialTransactionError,
+                                        "FINANCIAL_COMPONENT_WRITE_MISMATCH:equity"):
+                manager.cancel(key, now=at)
+        self.assertEqual(rows(), after_halt)
+        self.assertFalse(self.db.in_transaction)
+        self.book.halt()
+        token = self.book.begin_reconciliation()
+        # A terminal loss halt alone is not an integrity quarantine.
+        # If reconciliation cannot start on the halted book, explicitly
+        # latch FATAL in a separate regression rather than bypassing it.
+        if token is not None:
+            checking = rows()
+            with self.assertRaises(FinancialTransactionError):
+                manager.cancel(key, now=at)
+            self.assertEqual(rows(), checking)
+            self.book.finish_reconciliation(token, fatal=False)
+        cancelled = manager.cancel(key, now=at)
+        self.assertEqual(cancelled.status, "CANCELLED")
+        self.assertEqual(cancelled.filled, 0)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(read(), halted)
+        self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash, D(0))
+        terminal = rows()
+        result = _inspect_genesis_cancel_fixture(self.db, self.book, self.ledger,
+                                                  replay, intent)
+        self.assertEqual(result.order_id, key)
+        self.assertTrue(result.book_halted_at_inspection)
+        self.assertEqual(rows(), terminal)
+        self.assertFalse(self.db.in_transaction)
+
     def test_checkpoint_halt_cannot_be_bypassed_by_unpinned_genesis(self):
         replay = self.bind_replay_fixture()
         store, read = self.bind_checkpoint_fixture()
