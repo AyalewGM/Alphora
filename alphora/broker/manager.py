@@ -490,6 +490,11 @@ class PaperOrderManager:
 
     def cancel(self, client_order_id, *, now):
         """Cancel an order; venue cancel is synchronous in the paper adapter."""
+        if self._shared_genesis_replay is not None:
+            from .._genesis_admission import _cancel_genesis_buy_fixture
+            return _cancel_genesis_buy_fixture(
+                self._book._db, self._book, self._ledger,
+                self._shared_genesis_replay, client_order_id, now=now)
         self._require_legacy_runtime()
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")

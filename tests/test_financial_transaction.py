@@ -721,7 +721,6 @@ class SharedFinancialWriteTests(unittest.TestCase):
         for operation in (
                 lambda: manager.execute_exit(None, symbol="SPY", limit_price=D("48"),
                                              recon=recon, now=NOW),
-                lambda: manager.cancel(key, now=NOW),
                 lambda: manager.advance({"SPY": D("49")}, at=NOW),
                 lambda: manager.expire_session(at=NOW),
                 lambda: manager.sync(now=NOW)):
@@ -734,6 +733,58 @@ class SharedFinancialWriteTests(unittest.TestCase):
         with self.assertRaises(FinancialTransactionError):
             admit()
         self.assertEqual(evidence(), guarded)
+
+    def test_shared_manager_atomic_unfilled_cancellation_fixture(self):
+        from datetime import timedelta
+        from alphora.broker.manager import PaperOrderManager
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                    adapter=None, _shared_genesis_replay=replay)
+        def evidence():
+            return (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+
+        before = evidence()
+        with self.assertRaises(FinancialTransactionError):
+            manager.cancel(OID, now=NOW)
+        self.assertEqual(evidence(), before)
+        PaperOrderManager._admit_shared_genesis_fixture(
+            book=self.book, ledger=self.ledger, replay=replay, intent=intent, now=NOW)
+        committed = evidence()
+        at = NOW + timedelta(seconds=1)
+        for ddl in (
+                "BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END",
+                "BEFORE UPDATE ON orders WHEN NEW.status='CANCELLED' "
+                "BEGIN SELECT RAISE(IGNORE); END",
+                "BEFORE UPDATE ON buy_intents BEGIN SELECT RAISE(IGNORE); END"):
+            with self.subTest(ddl=ddl):
+                self.db.execute("CREATE TRIGGER cancel_fault " + ddl)
+                try:
+                    with self.assertRaises((FinancialTransactionError, ValueError,
+                                            LedgerIntegrityError)):
+                        manager.cancel(OID, now=at)
+                    self.assertEqual(evidence(), committed)
+                    self.assertFalse(self.db.in_transaction)
+                finally:
+                    self.db.execute("DROP TRIGGER cancel_fault")
+        cancelled = manager.cancel(OID, now=at)
+        self.assertEqual(cancelled.status, "CANCELLED")
+        self.assertEqual(cancelled.filled, 0)
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        venue = replay.inspect_fixture()
+        self.assertEqual(venue.account_snapshot().reserved_cash, D(0))
+        self.assertEqual(venue.account_snapshot().cash, D("100000"))
+        self.assertEqual(venue.open_orders(), ())
+        terminal = evidence()
+        self.assertEqual(manager.cancel(OID, now=at), cancelled)
+        self.assertEqual(evidence(), terminal)
+        with self.assertRaises(FinancialTransactionError):
+            PaperOrderManager._admit_shared_genesis_fixture(
+                book=self.book, ledger=self.ledger, replay=replay, intent=intent, now=at)
+        self.assertEqual(evidence(), terminal)
 
     def test_genesis_owner_rejects_nonzero_enrolled_slippage(self):
         replay = self.bind_replay_fixture(slippage_bps="1")

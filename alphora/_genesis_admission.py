@@ -49,7 +49,8 @@ def _bind(db, book, ledger, replay, intent):
     replay._require_transaction_binding(db)
 
 
-def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False):
+def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False,
+                        cancelled=False):
     """Read-only semantic check in the owner transaction, before commit."""
     _bind(db, book, ledger, replay, intent)
     state = book._snapshot()
@@ -61,7 +62,7 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False):
     _require((ident, symbol, qty, D(price), D(stop), D(fee), filled,
               D(paid), status) ==
              (intent.order_id, intent.symbol, intent.qty, intent.price,
-              intent.stop, D(0), 0, D(0), "OPEN"))
+              intent.stop, D(0), 0, D(0), "CANCELLED" if cancelled else "OPEN"))
     order = ledger._select_one_locked(intent.order_id)
     _require(order is not None and db.execute("SELECT COUNT(*) FROM orders")
              .fetchone() == (1,))
@@ -69,24 +70,34 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False):
               order.stop_price, order.session_id, order.mode, order.order_type,
               order.time_in_force, order.status, order.filled) ==
              (intent.symbol, "BUY", intent.qty, intent.price, intent.stop,
-              intent.session_id, "paper", "LIMIT", "DAY", "ACKED", 0))
+              intent.session_id, "paper", "LIMIT", "DAY",
+              "CANCELLED" if cancelled else "ACKED", 0))
     venue, n, _, _ = replay._rebuild_with_capacity(db)
     working = venue.order_by_client(intent.order_id)
-    _require(n == 1 and working is not None and len(venue.open_orders()) == 1)
+    _require(n == (2 if cancelled else 1) and working is not None and
+             len(venue.open_orders()) == (0 if cancelled else 1) and
+             not venue.positions())
     _require((working.symbol, working.side, working.qty, working.limit_price,
               working.status, working.filled, working.broker_order_id) ==
-             (intent.symbol, "BUY", intent.qty, intent.price, "ACCEPTED", 0,
+             (intent.symbol, "BUY", intent.qty, intent.price,
+              "CANCELLED" if cancelled else "ACCEPTED", 0,
               order.broker_order_id))
-    history = db.execute("SELECT operation,command,receipt FROM events").fetchall()
-    _require(len(history) == 1 and history[0][:2] ==
+    history = db.execute("SELECT operation,command,receipt FROM events ORDER BY seq").fetchall()
+    _require(len(history) == (2 if cancelled else 1) and history[0][:2] ==
              (intent.order_id, intent.command()))
     receipt = json.loads(history[0][2])
     _require(receipt.get("accepted") is True and
              receipt.get("broker_order_id") == order.broker_order_id)
+    if cancelled:
+        _require(history[1][:2] == ("cancel:" + intent.order_id,
+                                    _cancel_command(order.broker_order_id)))
+        cancellation = json.loads(history[1][2])
+        _require(cancellation.get("status") == "CANCELLED" and
+                 cancellation.get("broker_order_id") == order.broker_order_id)
     with localcontext() as ctx:
         ctx.prec = 80
         ctx.traps[Inexact] = True
-        hold = intent.qty * intent.price
+        hold = D(0) if cancelled else intent.qty * intent.price
         available = state.cash - hold
     venue_account = venue.account_snapshot()
     guard, _ = book._guard_state()
@@ -96,7 +107,8 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False):
              venue_account.equity == venue_account.session_open_equity and
              state.reserved_cash == venue_account.reserved_cash == hold and
              state.available_cash == venue_account.available_cash == available and
-             state.pending == ((intent.order_id, intent.symbol, intent.qty, hold),))
+             state.pending == (() if cancelled else
+                               ((intent.order_id, intent.symbol, intent.qty, hold),)))
     return receipt
 
 
@@ -192,3 +204,61 @@ def _inspect_genesis_ack_fixture(db, book, ledger, replay, intent):
         # Diagnostic reads have no commit path, even if validation fails.
         if db.in_transaction:
             db.execute("ROLLBACK")
+
+
+def _cancel_command(broker_order_id):
+    return json.dumps(["cancel", broker_order_id], separators=(",", ":"))
+
+
+def _release_genesis_hold_locked(db, book, order_id):
+    """Exact status-only accounting mutation; owner handles rollback."""
+    _require(db.in_transaction and book._db is db)
+    before = book._raw_transaction_rows()
+    _require(len(before[1]) == 1 and before[1][0][0] == order_id and
+             before[1][0][-1] == "OPEN")
+    expected = before[:1] + ((before[1][0][:-1] + ("CANCELLED",),),) + before[2:]
+    written = db.execute("UPDATE buy_intents SET status='CANCELLED' WHERE id=?",
+                         (order_id,))
+    _require(written.rowcount == 1 and book._raw_transaction_rows() == expected)
+    return book._snapshot()
+
+
+def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now):
+    """Atomic zero-fill genesis cancellation and read-only exact retry.
+
+    Only the same explicit disconnected fixture is supported. A guard or
+    halt blocks this restricted operation; this is not a protective-exit
+    guarantee. No generic settlement or cancellation authority is implied.
+    """
+    from datetime import datetime
+    _require(isinstance(now, datetime) and now.tzinfo is not None and
+             now.utcoffset() is not None and type(order_id) is str and
+             book._db is db and ledger._db is db)
+    snapshots = {"book": book._transaction_rows,
+                 "ledger": ledger._transaction_rows,
+                 "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
+    with _financial_write(db, snapshots) as tx:
+        view = ledger._select_one_locked(order_id)
+        _require(view is not None and view.side == "BUY" and
+                 view.status in ("ACKED", "CANCELLED") and view.filled == 0 and
+                 now >= view.updated_at)
+        intent = _GenesisBuyIntent(order_id, book._session,
+                                   book._policy.fingerprint(), replay._enrollment,
+                                   view.symbol, view.qty, view.limit_price,
+                                   view.stop_price)
+        if view.status == "CANCELLED":
+            _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True)
+            return view
+        _verify_genesis_buy(db, book, ledger, replay, intent)
+        pending = tx.apply("ledger", ledger._transition, view, "CANCEL_PENDING",
+                           now, kind="CANCEL_REQUESTED", detail={})
+        receipt = tx.apply("venue", replay._execute_in_transaction, db,
+                           "cancel:" + order_id, _cancel_command(view.broker_order_id),
+                           transition=False)
+        _require(receipt.get("status") == "CANCELLED" and
+                 receipt.get("broker_order_id") == view.broker_order_id)
+        terminal = tx.apply("ledger", ledger._transition, pending, "CANCELLED",
+                            now, kind="CANCELLED", detail={"confirmed_absent": False})
+        tx.apply("book", _release_genesis_hold_locked, db, book, order_id)
+        _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True)
+        return terminal
