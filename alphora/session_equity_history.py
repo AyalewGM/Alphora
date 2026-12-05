@@ -145,3 +145,35 @@ def revalidate_equity_epoch_in_transaction(
     if current != expected:
         raise ValueError("STALE_EQUITY_EPOCH_SNAPSHOT")
     return current
+
+
+def reject_checkpoint_buy_veto(db, book_snapshot, policy):
+    """Additional local veto for the existing serialized reservation writer.
+
+    Never authorizes a BUY, proves enrollment, or substitutes for mandatory
+    OMS dispatch ownership. The caller already owns BEGIN IMMEDIATE; a
+    deferred reader is not sufficient. No checkpoint objects is the legacy
+    compatibility case, not evidence against deletion of an enrolled store.
+    """
+    if not db.in_transaction:
+        raise ValueError("CHECKPOINT_BUY_OWNER_REQUIRED")
+    schema = db.execute(
+        "SELECT type,name FROM main.sqlite_master "
+        "WHERE lower(name) GLOB 'session_equity_*' "
+        "OR lower(tbl_name) GLOB 'session_equity_*'").fetchall()
+    if not schema:
+        return
+    if ([row[1] for row in db.execute("PRAGMA database_list")] != ["main"]
+            or {name for kind, name in schema if kind == "table"}
+            != {table for table, _ in _TABLES}
+            or {name for kind, name in schema if kind == "trigger"} != _TRIGGERS
+            or any(kind not in ("table", "trigger", "index")
+                   for kind, _ in schema)):
+        raise ValueError("CHECKPOINT_BUY_SCHEMA_INVALID")
+    state = SessionEquityCheckpoint(db)._read()
+    if (state.session_id != book_snapshot.session_id
+            or state.opening_equity != book_snapshot.session_open_equity
+            or state.policy.risk_policy() != policy):
+        raise ValueError("CHECKPOINT_BUY_SESSION_POLICY_MISMATCH")
+    if state.halted:
+        raise ValueError("RISK_VETO:CHECKPOINT_BUY_HALTED")

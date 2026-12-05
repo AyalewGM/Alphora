@@ -628,6 +628,10 @@ class OfflineReservations:
             raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
         with self._validated_write(allow_terminal_halt=True,
                                    financial_mutation=True) as snapshot:
+            # Honor a committed checkpoint veto even before separate book
+            # halt propagation. This does not authorize legacy dispatch.
+            from .session_equity_history import reject_checkpoint_buy_veto
+            reject_checkpoint_buy_veto(self._db, snapshot, self._policy)
             result = self._reserve_buy_under_lock(
                 intent_id, account, proposal, fee_budget, snapshot,
                 persist_loss=True)
