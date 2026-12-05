@@ -6,6 +6,8 @@ owner, with independently authenticated fresh marks and effective policy.
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import sqlite3
+import uuid
 from decimal import (Context, Decimal, DecimalException, Inexact,
                      ROUND_CEILING, localcontext)
 from .reservations import PaperBookSnapshot
@@ -270,6 +272,29 @@ def derive_paper_round_trip_costs(*, stop_price, fee_per_order, slippage_bps):
         raise ValueError("SESSION_RISK_EXECUTION_COST_POLICY_INVALID") from exc
 
 
+def _sample_admission_clock(db, read_clock):
+    """Detect accidental transaction replacement during a clock callback.
+
+    A nested savepoint disappears on COMMIT or ROLLBACK, even if the
+    callback starts another transaction. This is a continuity diagnostic,
+    not a security boundary against code with arbitrary connection access.
+    Never rollback a caller's genuine safety observation here.
+    """
+    if not db.in_transaction:
+        raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
+    marker = "risk_clock_" + uuid.uuid4().hex
+    db.execute(f"SAVEPOINT {marker}")
+    try:
+        return read_clock()
+    finally:
+        if not db.in_transaction:
+            raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
+        try:
+            db.execute(f"RELEASE SAVEPOINT {marker}")
+        except sqlite3.Error as exc:
+            raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_CHANGED") from exc
+
+
 def revalidate_admission_marked_buy_inputs(
         db, expected, *, calendar, expected_calendar_sha256, expected_venue_mic,
         read_clock, observed_at, fee_budget, exit_fee_budget,
@@ -296,7 +321,8 @@ def revalidate_admission_marked_buy_inputs(
             session_id=expected.state.session_id, observed_at=observed_at,
             evaluated_at=now)
 
-    first = read_clock()
+    starting_changes = db.total_changes
+    first = _sample_admission_clock(db, read_clock)
     check_window(first)
     # A prospective pending BUY must use the same conservative valuation
     # as existing pending BUYs: at least the current mark or limit notional,
@@ -357,7 +383,7 @@ def revalidate_admission_marked_buy_inputs(
                 raise ValueError("SESSION_RISK_PROSPECTIVE_CASH_EXCEEDED")
     except (DecimalException, TypeError, OverflowError) as exc:
         raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_INVALID") from exc
-    final = read_clock()
+    final = _sample_admission_clock(db, read_clock)
     check_window(final)
     if final.astimezone(timezone.utc) < first.astimezone(timezone.utc):
         raise ValueError("SESSION_RISK_CLOCK_REGRESSION")
@@ -366,9 +392,15 @@ def revalidate_admission_marked_buy_inputs(
     # This is not proof of continuous ownership or actual mutation fencing.
     if not db.in_transaction:
         raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
-    return revalidate_equity_epoch_in_transaction(
+    checked = revalidate_equity_epoch_in_transaction(
         db, current, authority_id=inputs["authority_id"],
         account_digest=inputs["account_digest"], generation=inputs["generation"])
+    # Checkpoint equality does not cover sibling tables. Reject even
+    # rolled-back same-connection DML conservatively; the caller owns
+    # rollback/quarantine. This counter is not a complete write-set proof.
+    if db.total_changes != starting_changes:
+        raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_CHANGED")
+    return checked
 
 
 def _paper_buy_cost_intent(*, expected, order_id, enrollment_digest,

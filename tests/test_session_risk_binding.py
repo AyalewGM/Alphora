@@ -634,10 +634,10 @@ class SessionRiskBindingTests(unittest.TestCase):
 
         # Reentrant callbacks can change state on the same connection even
         # while other financial writers are excluded by BEGIN IMMEDIATE.
-        def check_callback(callback):
+        def check_callback(callback, *, at=2):
             samples = iter((1, 2))
             def clock():
-                if next(samples) == 2:
+                if next(samples) == at:
                     callback()
                 return mark_time
             return revalidate_admission_marked_buy_inputs(
@@ -657,6 +657,43 @@ class SessionRiskBindingTests(unittest.TestCase):
         self.assertNotEqual(equity_epoch_snapshot(db, **self.identity), current)
         db.rollback()
         self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+
+        # A callback can replace the transaction while leaving the equity
+        # checkpoint unchanged. A competing financial writer can commit in
+        # that gap. Exercise both clock samples and both transaction endings.
+        db.execute("CREATE TABLE sibling_fixture (value INTEGER NOT NULL)")
+        db.execute("INSERT INTO sibling_fixture VALUES (0)")
+        def replace_transaction(end):
+            end()
+            contender.execute("UPDATE sibling_fixture SET value = value + 1")
+            db.execute("BEGIN IMMEDIATE")
+
+        for at in (1, 2):
+            for end in (db.commit, db.rollback):
+                with self.subTest(clock_sample=at, end=end.__name__):
+                    before = db.execute("SELECT value FROM sibling_fixture").fetchone()[0]
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        with self.assertRaisesRegex(ValueError,
+                                                    "SESSION_RISK_ADMISSION_CONTEXT_CHANGED"):
+                            check_callback(lambda: replace_transaction(end), at=at)
+                        self.assertTrue(db.in_transaction)
+                        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+                        self.assertEqual(db.execute("SELECT value FROM sibling_fixture")
+                                         .fetchone()[0], before + 1)
+                    finally:
+                        db.rollback()
+
+        # Same-connection sibling DML need not change the checkpoint either.
+        before = db.execute("SELECT value FROM sibling_fixture").fetchone()[0]
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaisesRegex(ValueError, "SESSION_RISK_ADMISSION_CONTEXT_CHANGED"):
+                check_callback(lambda: db.execute("UPDATE sibling_fixture SET value = 99"))
+            self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+        finally:
+            db.rollback()
+        self.assertEqual(db.execute("SELECT value FROM sibling_fixture").fetchone()[0], before)
 
         # Preserve a genuine new loss observation even though the old
         # prospective admission comparison is rejected.
