@@ -12,7 +12,8 @@ from pathlib import Path
 from alphora._financial_transaction import FinancialTransactionError, _financial_write
 from alphora.broker.bounded_local_replay import BoundedLocalReplay
 from alphora._genesis_admission import (_GenesisBuyIntent, _admit_genesis_buy_fixture,
-                                       _verify_genesis_buy, _inspect_genesis_ack_fixture)
+                                       _verify_genesis_buy, _inspect_genesis_ack_fixture,
+                                       _inspect_genesis_cancel_fixture)
 from alphora.orders import LedgerIntegrityError, OrderLedger
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
@@ -785,6 +786,69 @@ class SharedFinancialWriteTests(unittest.TestCase):
             PaperOrderManager._admit_shared_genesis_fixture(
                 book=self.book, ledger=self.ledger, replay=replay, intent=intent, now=at)
         self.assertEqual(evidence(), terminal)
+
+    def test_historical_cancel_inspection_preserves_halt_and_quarantine(self):
+        from datetime import timedelta
+        from alphora.broker.manager import PaperOrderManager
+
+        replay = self.bind_replay_fixture()
+        intent = self.genesis_intent(replay)
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                    adapter=None, _shared_genesis_replay=replay)
+        at = NOW + timedelta(seconds=1)
+
+        def inspect(value=intent):
+            return _inspect_genesis_cancel_fixture(
+                self.db, self.book, self.ledger, replay, value)
+
+        def evidence():
+            return (self.book._raw_transaction_rows(),
+                    self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+
+        before = evidence()
+        with self.assertRaises(FinancialTransactionError):
+            inspect()
+        self.assertEqual(evidence(), before)
+        _admit_genesis_buy_fixture(self.db, self.book, self.ledger,
+                                   replay, intent, now=NOW)
+        before = evidence()
+        with self.assertRaises(FinancialTransactionError):
+            inspect()
+        self.assertEqual(evidence(), before)
+        cancelled = manager.cancel(OID, now=at)
+        result = inspect()
+        self.assertEqual(result.order_id, OID)
+        self.assertEqual(result.broker_order_id, cancelled.broker_order_id)
+        self.assertEqual(result.guard_at_inspection, "CLEAR")
+        self.assertFalse(result.book_halted_at_inspection)
+        self.book.halt()
+        writer = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(writer.close)
+        for guard in ("CLEAR", "CHECKING", "FATAL"):
+            with self.subTest(guard=guard):
+                if guard == "CHECKING":
+                    self.assertIsNotNone(writer.begin_reconciliation())
+                elif guard == "FATAL":
+                    self.assertTrue(writer.finish_reconciliation(None, fatal=True))
+                before = evidence()
+                result = inspect()
+                self.assertEqual(result.order_id, OID)
+                self.assertEqual(result.broker_order_id, cancelled.broker_order_id)
+                self.assertEqual(result.guard_at_inspection, guard)
+                self.assertTrue(result.book_halted_at_inspection)
+                self.assertFalse(hasattr(result, "accepted"))
+                with self.assertRaises(FinancialTransactionError):
+                    inspect(replace(intent, qty=99))
+                with self.assertRaises(FinancialTransactionError):
+                    _inspect_genesis_ack_fixture(
+                        self.db, self.book, self.ledger, replay, intent)
+                with self.assertRaises(FinancialTransactionError):
+                    manager.cancel(OID, now=at)
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(evidence(), before)
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+                self.assertEqual(self.book.snapshot().cash, D("100000"))
 
     def test_genesis_owner_rejects_nonzero_enrolled_slippage(self):
         replay = self.bind_replay_fixture(slippage_bps="1")

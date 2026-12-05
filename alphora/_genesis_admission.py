@@ -183,27 +183,51 @@ class _HistoricalGenesisAck:
     book_halted_at_inspection: bool
 
 
-def _inspect_genesis_ack_fixture(db, book, ledger, replay, intent):
-    """Inspect an exact existing ACK under one read transaction, even on halt.
+@dataclass(frozen=True)
+class _HistoricalGenesisCancellation:
+    """Verified historical cancellation, never permission to mutate.
 
-    No new admission, guard clearing, settlement or recovery mutation. This
-    restricted fixture rejects missing, changed, partial or terminal evidence.
-    It does not authenticate historical storage or authorize later actions.
+    A WAL snapshot may be stale by the time the caller receives it.
     """
+    order_id: str
+    broker_order_id: str
+    guard_at_inspection: str
+    book_halted_at_inspection: bool
+
+
+def _inspect_genesis_fixture(db, book, ledger, replay, intent, *, cancelled):
+    """Read one coherent historical snapshot, without a write or commit path."""
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
     db.execute("BEGIN")
     try:
         receipt = _verify_genesis_buy(db, book, ledger, replay, intent,
-                                      historical=True)
+                                      historical=True, cancelled=cancelled)
         guard, _ = book._guard_state()
         halted = book._snapshot().halted
-        return _HistoricalGenesisAck(intent.order_id, receipt["broker_order_id"],
-                                     guard, halted)
+        evidence_type = (_HistoricalGenesisCancellation if cancelled
+                         else _HistoricalGenesisAck)
+        return evidence_type(intent.order_id, receipt["broker_order_id"],
+                             guard, halted)
     finally:
-        # Diagnostic reads have no commit path, even if validation fails.
         if db.in_transaction:
             db.execute("ROLLBACK")
+
+
+def _inspect_genesis_ack_fixture(db, book, ledger, replay, intent):
+    """Inspect exact existing ACK, even on halt; no permission to mutate."""
+    return _inspect_genesis_fixture(db, book, ledger, replay, intent,
+                                    cancelled=False)
+
+
+def _inspect_genesis_cancel_fixture(db, book, ledger, replay, intent):
+    """Inspect exact committed zero-fill cancellation, even on halt.
+
+    Verify both replay events, terminal ledger and released accounting hold.
+    Does not authorize protective cancellation, admission or settlement.
+    """
+    return _inspect_genesis_fixture(db, book, ledger, replay, intent,
+                                    cancelled=True)
 
 
 def _cancel_command(broker_order_id):
