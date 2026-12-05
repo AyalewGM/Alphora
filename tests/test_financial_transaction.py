@@ -1215,15 +1215,13 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertFalse(self.db.in_transaction)
         self.book.halt()
         token = self.book.begin_reconciliation()
-        # A terminal loss halt alone is not an integrity quarantine.
-        # If reconciliation cannot start on the halted book, explicitly
-        # latch FATAL in a separate regression rather than bypassing it.
-        if token is not None:
-            checking = rows()
-            with self.assertRaises(FinancialTransactionError):
-                manager.cancel(key, now=at)
-            self.assertEqual(rows(), checking)
-            self.book.finish_reconciliation(token, fatal=False)
+        # A loss halt alone does not prevent reconciliation from starting.
+        self.assertIsNotNone(token)
+        checking = rows()
+        with self.assertRaises(FinancialTransactionError):
+            manager.cancel(key, now=at)
+        self.assertEqual(rows(), checking)
+        self.book.finish_reconciliation(token, fatal=False)
         cancelled = manager.cancel(key, now=at)
         self.assertEqual(cancelled.status, "CANCELLED")
         self.assertEqual(cancelled.filled, 0)
@@ -1233,11 +1231,49 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual(read(), halted)
         self.assertEqual(replay.inspect_fixture().account_snapshot().reserved_cash, D(0))
         terminal = rows()
+        # Recover a lost cancellation response on independently reopened
+        # handles, without ever calling the venue mutation again.
+        reopened_book = OfflineReservations(self.path, session_id=SESSION)
+        reopened_ledger = OrderLedger(self.path, session_id=SESSION)
+        self.addCleanup(reopened_ledger.close)
+        reopened_book.close()
+        reopened_book._db = reopened_ledger._db
+        reopened_manager = PaperOrderManager(
+            book=reopened_book, ledger=reopened_ledger, adapter=None,
+            _shared_genesis_replay=reopened, _shared_genesis_risk=evidence)
+        with patch.object(reopened, "_execute_in_transaction") as execute:
+            self.assertEqual(reopened_manager.cancel(key, now=at), cancelled)
+            with self.assertRaises(FinancialTransactionError):
+                reopened_manager.cancel("0" * 64, now=at)
+            # Synthetic authority identity is caller-asserted, not authenticated;
+            # invalid generation is rejected, but a different valid authority
+            # string alone is not proof of a different enrolled account.
+            wrong = PaperOrderManager(
+                book=reopened_book, ledger=reopened_ledger, adapter=None,
+                _shared_genesis_replay=reopened,
+                _shared_genesis_risk=replace(evidence, generation=0))
+            with self.assertRaises((ValueError, FinancialTransactionError)):
+                wrong.cancel(key, now=at)
+            execute.assert_not_called()
+        self.assertFalse(reopened_ledger._db.in_transaction)
+        self.assertEqual(rows(), terminal)
         result = _inspect_genesis_cancel_fixture(self.db, self.book, self.ledger,
                                                   replay, intent)
         self.assertEqual(result.order_id, key)
         self.assertTrue(result.book_halted_at_inspection)
         self.assertEqual(rows(), terminal)
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        for guard in ("CHECKING", "FATAL"):
+            if guard == "FATAL":
+                self.assertTrue(self.book.finish_reconciliation(None, fatal=True))
+            guarded = rows()
+            with patch.object(reopened, "_execute_in_transaction") as execute:
+                with self.assertRaises(FinancialTransactionError):
+                    reopened_manager.cancel(key, now=at)
+                execute.assert_not_called()
+            self.assertEqual(rows(), guarded)
+            self.assertFalse(reopened_ledger._db.in_transaction)
         self.assertFalse(self.db.in_transaction)
 
     def test_checkpoint_halt_cannot_be_bypassed_by_unpinned_genesis(self):

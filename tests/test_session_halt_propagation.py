@@ -169,7 +169,8 @@ os._exit(73)
                 book.close()
 
     def test_book_enrollment_refuses_checkpoint_only_deletion_or_rollback(self):
-        for damage in ("delete", "restore", "witness_delete"):
+        for damage in ("delete", "restore", "witness_delete",
+                       "witness_case_delete", "witness_case", "witness_extra"):
             with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "book.sqlite"
                 book = OfflineReservations(path, session_id=self.session)
@@ -195,6 +196,20 @@ os._exit(73)
                     db.execute("BEGIN IMMEDIATE")
                     if damage == "witness_delete":
                         db.execute("DROP TABLE main.book_equity_enrollment")
+                    elif damage == "witness_extra":
+                        db.execute("CREATE INDEX witness_extra ON book_equity_enrollment(revision)")
+                    elif damage in ("witness_case", "witness_case_delete"):
+                        db.execute("ALTER TABLE book_equity_enrollment RENAME TO witness_intermediate")
+                        db.execute("ALTER TABLE witness_intermediate RENAME TO BOOK_EQUITY_ENROLLMENT")
+                        # SQLite can still resolve the canonical spelling.
+                        self.assertEqual(db.execute(
+                            "SELECT revision,halted FROM book_equity_enrollment"
+                        ).fetchone(), (1, 1))
+                        if damage == "witness_case_delete":
+                            for name, in db.execute(
+                                    "SELECT name FROM main.sqlite_master WHERE type='table' "
+                                    "AND name GLOB 'session_equity_*'").fetchall():
+                                db.execute(f'DROP TABLE "{name}"')
                     elif damage == "delete":
                         for name, in db.execute(
                                 "SELECT name FROM main.sqlite_master WHERE type='table' "
@@ -223,6 +238,9 @@ os._exit(73)
                         "delete": "CHECKPOINT_BUY_ENROLLED_SCHEMA_MISSING",
                         "restore": "BOOK_EQUITY_ENROLLMENT_MISMATCH",
                         "witness_delete": "BOOK_EQUITY_ENROLLMENT_MISSING",
+                        "witness_case_delete": "BOOK_EQUITY_ENROLLMENT_SCHEMA_INVALID",
+                        "witness_case": "BOOK_EQUITY_ENROLLMENT_SCHEMA_INVALID",
+                        "witness_extra": "BOOK_EQUITY_ENROLLMENT_SCHEMA_INVALID",
                     }[damage]
                     # No observer may report an apparently active state or
                     # produce a usable history digest from damaged enrollment.
@@ -233,7 +251,7 @@ os._exit(73)
                     ):
                         with self.assertRaises(ValueError) as failure:
                             read()
-                        if damage != "delete":
+                        if damage not in ("delete", "witness_case_delete"):
                             self.assertIn(expected, str(failure.exception))
                         self.assertFalse(book._db.in_transaction)
                     for intent in ("new", "pending"):

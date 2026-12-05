@@ -368,7 +368,10 @@ def _cancel_genesis_buy_fixture(db, book, ledger, replay, order_id, *, now,
                                    view.symbol, view.qty, view.limit_price,
                                    view.stop_price)
         if view.status == "CANCELLED":
-            _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True)
+            # A terminal retry is read-only, but still requires CLEAR and
+            # the same validated current loss-halt exception as cancellation.
+            _verify_genesis_buy(db, book, ledger, replay, intent, cancelled=True,
+                                allow_loss_halt=allow_loss_halt)
             return view
         _verify_genesis_buy(db, book, ledger, replay, intent,
                             allow_loss_halt=allow_loss_halt)
