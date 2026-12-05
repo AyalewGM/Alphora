@@ -591,6 +591,11 @@ class OfflineReservations:
         with self._validated_write(allow_terminal_halt=True) as snapshot:
             if snapshot.halted:
                 raise ValueError("PAPER_BOOK_HALTED")
+            # An already committed checkpoint veto must be honored even
+            # before its separate propagation commit. This is not authority
+            # to use the legacy reservation path for checkpoint admission.
+            from .session_equity_history import reject_checkpoint_buy_veto
+            reject_checkpoint_buy_veto(self._db, snapshot, self._policy)
             if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
                 raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
             if (account.session_id != snapshot.session_id or

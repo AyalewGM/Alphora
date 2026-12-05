@@ -4,6 +4,8 @@ from decimal import Decimal as D
 import hashlib
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 
 from alphora.reservations import OfflineReservations
@@ -81,3 +83,87 @@ class SessionHaltPropagationTests(unittest.TestCase):
                                  expected)
             finally:
                 reopened.close()
+
+
+    def test_process_death_between_halt_commits_rejects_stale_reservation(self):
+        # Cold child commits the loss and exits without cleanup or propagation.
+        child_code = """
+import os
+import sys
+from decimal import Decimal as D
+from alphora.reservations import OfflineReservations
+from alphora.session_equity import SessionEquityCheckpoint
+book = OfflineReservations(sys.argv[1], session_id=sys.argv[2])
+cp = SessionEquityCheckpoint(book._db)
+state = cp.observe(session_id=sys.argv[2], equity=D(98000),
+                   receipt='d' * 64, expected_revision=cp.snapshot().revision,
+                   reconciled=True, marks_verified=True)
+if not state.halted or book._db.in_transaction or book.terminal_halted():
+    os._exit(74)
+os._exit(73)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "book.sqlite"
+            account = PaperAccount(D(100000), D(100000), D(100000),
+                                   D(0), self.session)
+            proposal = BuyProposal("SPY", D(100), D(40), D(39))
+            book = OfflineReservations(path, session_id=self.session)
+            try:
+                SessionEquityCheckpoint(book._db).bootstrap(
+                    self.session, D(100000), "c" * 64, proven_new_book=True)
+                reserved = book.reserve_buy("pending", account, proposal,
+                                            reconciled=True)
+            finally:
+                book.close()
+            child = subprocess.run(
+                [sys.executable, "-c", child_code, str(path), self.session],
+                capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+            book = OfflineReservations(path, session_id=self.session)
+            try:
+                expected = equity_epoch_snapshot(book._db, **self.identity)
+                self.assertTrue(expected.state.halted)
+                self.assertFalse(book.terminal_halted())
+                self.assertEqual(book.snapshot(), reserved)
+                # Both a new stale BUY and a previously reserved intent retry
+                # must fail before the separate propagation commit.
+                for intent, attempt in (
+                    ("new", BuyProposal("QQQ", D(100), D(40), D(39))),
+                    ("pending", proposal),
+                ):
+                    with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
+                        book.reserve_buy(intent, account, attempt, reconciled=True)
+                    self.assertFalse(book._db.in_transaction)
+                    self.assertEqual(book.snapshot(), reserved)
+                    self.assertEqual(equity_epoch_snapshot(
+                        book._db, **self.identity), expected)
+                propagate_committed_checkpoint_halt(book, **self.identity)
+                self.assertEqual(book.snapshot(), replace(reserved, halted=True))
+            finally:
+                book.close()
+            book = OfflineReservations(path, session_id=self.session)
+            try:
+                self.assertTrue(book.terminal_halted())
+                self.assertEqual(book.snapshot(), replace(reserved, halted=True))
+                self.assertEqual(equity_epoch_snapshot(
+                    book._db, **self.identity), expected)
+            finally:
+                book.close()
+
+    def test_partial_checkpoint_schema_refuses_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = OfflineReservations(Path(tmp) / "book.sqlite",
+                                       session_id=self.session)
+            try:
+                before = book.snapshot()
+                book._db.execute("CREATE TABLE session_equity_marks (id INTEGER)")
+                account = PaperAccount(D(100000), D(100000), D(100000),
+                                       D(0), self.session)
+                with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_SCHEMA_INVALID"):
+                    book.reserve_buy("new", account,
+                                     BuyProposal("SPY", D(100), D(40), D(39)),
+                                     reconciled=True)
+                self.assertEqual(book.snapshot(), before)
+                self.assertFalse(book._db.in_transaction)
+            finally:
+                book.close()
