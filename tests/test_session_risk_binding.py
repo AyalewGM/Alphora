@@ -423,6 +423,102 @@ class SessionRiskBindingTests(unittest.TestCase):
         ).fetchone()[0], 0)
         self.assertIn("temp", [row[1] for row in db.execute("PRAGMA database_list")])
 
+    def test_real_book_pending_exposure_and_checkpoint_share_main_connection(self):
+        """Actual book/checkpoint seam, not a shared OMS authorization test."""
+        from alphora.reservations import OfflineReservations
+        from alphora.research.session_calendar import VenueDay, inspect_session_calendar
+        from alphora.session_risk_binding import (
+            canonical_mark_vector_receipt, revalidate_admission_marked_buy_inputs)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "book.sqlite"
+        session = "2026-11-02"
+        day = date.fromisoformat(session)
+        opening = datetime(2026, 11, 2, 14, 30, tzinfo=timezone.utc)
+        closing = opening + timedelta(hours=6, minutes=30)
+        published = opening - timedelta(days=1)
+        now = opening + timedelta(minutes=30)
+        observed = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        calendar = inspect_session_calendar(
+            (VenueDay(day, "REGULAR", opening, closing, published),),
+            venue_mic="XNYS", start=day, end=day, source="synthetic",
+            revision="v1", license_claim="synthetic", as_of=published)
+        marks = {"SPY": D(50)}
+        source = receipt("real-book-pending-mark-fixture")
+        digest = canonical_mark_vector_receipt(session_id=session,
+            observed_at=observed, source_receipt=source, marks=marks)
+
+        book = OfflineReservations(path, session_id=session)
+        try:
+            db = book._db
+            store = SessionEquityCheckpoint(db)
+            store.bootstrap(session, D(100000), receipt("fresh-book-fixture"),
+                            proven_new_book=True)
+            account = PaperAccount(D(100000), D(100000), D(100000), D(0), session)
+            initial = BuyProposal("SPY", D(100), D(40), D(39))
+            reserved = book.reserve_buy("pending-fixture", account, initial,
+                                        reconciled=True)
+            self.assertEqual(reserved.reserved_cash, D(4000))
+            self.assertEqual(reserved.pending,
+                             (("pending-fixture", "SPY", 100, D(4000)),))
+            store.observe(session_id=session, equity=D(100000), receipt=digest,
+                          expected_revision=store.snapshot().revision,
+                          reconciled=True, marks_verified=True)
+        finally:
+            book.close()
+
+        # Reconstruct actual durable book views after reopening, not a
+        # fabricated PaperBookSnapshot. No additional reservation is made.
+        for _ in range(2):
+            book = OfflineReservations(path, session_id=session)
+            try:
+                db = book._db
+                topology = tuple(db.execute("PRAGMA database_list"))
+                self.assertEqual([row[1] for row in topology], ["main"])
+                for finish in (db.commit, db.rollback):
+                    db.execute("BEGIN IMMEDIATE")
+                    snap = book._snapshot()
+                    self.assertEqual(snap, reserved)
+                    self.assertEqual(snap.available_cash, D(96000))
+                    checkpoint = equity_epoch_snapshot(db, **self.identity)
+                    proposal = BuyProposal("SPY", D(100), D(50), D(49),
+                                           D(5000), D(5000))
+                    args = dict(self.identity, book=snap, account=account,
+                        marks=marks, proposal=proposal, source_receipt=source,
+                        effective_policy=checkpoint.state.policy.risk_policy(),
+                        expected_policy_receipt=checkpoint.state.policy_receipt,
+                        expected_mark_receipt=digest, fee_budget=D(0),
+                        exit_fee_budget=D(0), exit_slippage_per_share=D(0))
+                    def compare(**overrides):
+                        return revalidate_admission_marked_buy_inputs(
+                            db, checkpoint, calendar=calendar,
+                            expected_calendar_sha256=calendar.sha256,
+                            expected_venue_mic="XNYS", read_clock=lambda: now,
+                            observed_at=observed, **(args | overrides))
+                    changes = db.total_changes
+                    self.assertEqual(compare(), checkpoint)
+                    with self.assertRaisesRegex(ValueError,
+                            "SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED"):
+                        compare(fee_budget=D("0.01"))
+                    # Reserved notional is $4k but current marked pending
+                    # exposure is $5k; using reserved cash as exposure fails.
+                    with self.assertRaisesRegex(ValueError,
+                            "SESSION_RISK_PROPOSAL_EXPOSURE_MISMATCH"):
+                        compare(proposal=replace(proposal,
+                            existing_instrument_value=D(4000),
+                            pending_included_value=D(4000)))
+                    self.assertEqual(book._snapshot(), snap)
+                    self.assertEqual(equity_epoch_snapshot(db, **self.identity),
+                                     checkpoint)
+                    self.assertEqual(db.total_changes, changes)
+                    self.assertEqual(tuple(db.execute("PRAGMA database_list")),
+                                     topology)
+                    finish()
+                self.assertEqual(book.snapshot(), reserved)
+            finally:
+                book.close()
+
     def test_admission_window_rechecks_clock_and_pinned_calendar(self):
         from alphora.research.session_calendar import (VenueDay, VenueHalt,
                                                         inspect_session_calendar)
