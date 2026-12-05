@@ -242,6 +242,8 @@ def revalidate_admission_marked_buy_inputs(
     Neither a callable nor in_transaction establishes clock authentication
     or writer ownership. Owner must recheck before final venue mutation.
     The explicit fee budget must be bound to the immutable reservation intent.
+    Planned stop loss and cash funding include fees, but this does not
+    authenticate costs, guarantee stop execution or authorize an order.
     """
     if not db.in_transaction or not callable(read_clock):
         raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
@@ -283,9 +285,24 @@ def revalidate_admission_marked_buy_inputs(
                 raise ValueError("SESSION_RISK_PROSPECTIVE_FEE_INVALID") from exc
             projected = (proposal.existing_instrument_value
                          + quantity * max(price, mark) + fees)
-            ceiling = current.state.last_equity * current.state.policy.risk_policy().max_instrument_fraction
+            policy = current.state.policy.risk_policy()
+            ceiling = current.state.last_equity * policy.max_instrument_fraction
             if projected > ceiling:
                 raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_EXCEEDED")
+            # The reservation is funded at its limit plus fees; risk is
+            # planned stop loss plus the same fee budget. Pending cash is
+            # unavailable even if it remains part of total book cash.
+            try:
+                stop = _amount(proposal.stop_price, positive=True)
+            except ValueError as exc:
+                raise ValueError("SESSION_RISK_PROSPECTIVE_STOP_INVALID") from exc
+            if stop >= price:
+                raise ValueError("SESSION_RISK_PROSPECTIVE_STOP_INVALID")
+            planned_loss = quantity * (price - stop) + fees
+            if planned_loss > current.state.last_equity * policy.risk_per_trade_fraction:
+                raise ValueError("SESSION_RISK_PROSPECTIVE_TRADE_RISK_EXCEEDED")
+            if quantity * price + fees > _amount(inputs["book"].available_cash):
+                raise ValueError("SESSION_RISK_PROSPECTIVE_CASH_EXCEEDED")
     except (DecimalException, TypeError, OverflowError) as exc:
         raise ValueError("SESSION_RISK_PROSPECTIVE_EXPOSURE_INVALID") from exc
     final = read_clock()
