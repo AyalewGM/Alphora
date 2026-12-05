@@ -361,7 +361,14 @@ def revalidate_admission_marked_buy_inputs(
     check_window(final)
     if final.astimezone(timezone.utc) < first.astimezone(timezone.utc):
         raise ValueError("SESSION_RISK_CLOCK_REGRESSION")
-    return current
+    # A clock provider may reenter the same connection despite writer exclusion.
+    # Reject a superseded checkpoint or lost transaction after the last sample.
+    # This is not proof of continuous ownership or actual mutation fencing.
+    if not db.in_transaction:
+        raise ValueError("SESSION_RISK_ADMISSION_CONTEXT_REQUIRED")
+    return revalidate_equity_epoch_in_transaction(
+        db, current, authority_id=inputs["authority_id"],
+        account_digest=inputs["account_digest"], generation=inputs["generation"])
 
 
 def _paper_buy_cost_intent(*, expected, order_id, enrollment_digest,

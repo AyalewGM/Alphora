@@ -632,6 +632,43 @@ class SessionRiskBindingTests(unittest.TestCase):
             contender.rollback()
         self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
 
+        # Reentrant callbacks can change state on the same connection even
+        # while other financial writers are excluded by BEGIN IMMEDIATE.
+        def check_callback(callback):
+            samples = iter((1, 2))
+            def clock():
+                if next(samples) == 2:
+                    callback()
+                return mark_time
+            return revalidate_admission_marked_buy_inputs(
+                db, current, calendar=calendar,
+                expected_calendar_sha256=calendar.sha256, expected_venue_mic="XNYS",
+                read_clock=clock, observed_at=observed, **args)
+
+        db.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(ValueError, "SESSION_RISK_ADMISSION_CONTEXT_REQUIRED"):
+            check_callback(db.commit)
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+
+        db.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH_SNAPSHOT"):
+            check_callback(lambda: self.mark(store, "100000", "reentrant-same-equity"))
+        self.assertNotEqual(equity_epoch_snapshot(db, **self.identity), current)
+        db.rollback()
+        self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+
+        # Preserve a genuine new loss observation even though the old
+        # prospective admission comparison is rejected.
+        db.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH_SNAPSHOT"):
+            check_callback(lambda: self.mark(store, "98000", "reentrant-daily-loss"))
+        self.assertTrue(store.snapshot().halted)
+        db.commit()
+        reopened = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(reopened.close)
+        self.assertTrue(SessionEquityCheckpoint(reopened).snapshot().halted)
+
     def test_admission_comparison_rejects_committed_loss_halt_after_rebound(self):
         from alphora.research.session_calendar import VenueDay, inspect_session_calendar
         from alphora.session_risk_binding import (canonical_mark_vector_receipt,
