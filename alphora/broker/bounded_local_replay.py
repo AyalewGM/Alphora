@@ -194,6 +194,16 @@ class BoundedLocalReplay:
         self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
         self._new_venue()  # validate config even for empty history
 
+    def _risk_enrollment_digest(self):
+        """Stable content commitment to the exact enrolled replay config.
+
+        The financial owner must verify persisted enrollment under its
+        writer lock before use. This is not authenticated authority,
+        a mutable history anchor, or an admission grant.
+        """
+        return _history_digest("alphora-paper-risk-replay-enrollment-v1",
+                               self._enrollment)
+
     def _new_venue(self):
         with localcontext(_replay_context()):
             return PaperBrokerAdapter(starting_cash=self._cash,

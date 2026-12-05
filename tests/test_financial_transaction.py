@@ -996,9 +996,23 @@ class SharedFinancialWriteTests(unittest.TestCase):
         key = entry_intent_key(SESSION, proposal, NOW)
         plan = EntryPlan(True, "SYNTHETIC", proposal, key, NOW)
         recon = Reconciliation("CLEAN", SESSION, NOW, (), D("100000"), D("100000"), 0)
+        enrollment_digest = replay._risk_enrollment_digest()
+        self.assertRegex(enrollment_digest, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(enrollment_digest, replay._genesis)
+        reopened = BoundedLocalReplay(self.path, account="shared-fixture",
+                                      generation="genesis", max_events=8)
+        self.assertEqual(reopened._risk_enrollment_digest(), enrollment_digest)
+        alternate = BoundedLocalReplay(self.path, account="shared-fixture",
+                                       generation="other", max_events=8)
+        self.assertNotEqual(alternate._risk_enrollment_digest(), enrollment_digest)
+        with self.assertRaisesRegex(ValueError, "INVALID_SESSION_RECEIPT"):
+            canonical_paper_buy_cost_intent_receipt(
+                expected=checkpoint, proposal=proposal, order_id=key,
+                enrollment_digest=replay._enrollment, fee_per_order=replay._fee,
+                slippage_bps=replay._slippage)
         pin = canonical_paper_buy_cost_intent_receipt(
             expected=checkpoint, proposal=proposal, order_id=key,
-            enrollment_digest=replay._enrollment, fee_per_order=replay._fee,
+            enrollment_digest=enrollment_digest, fee_per_order=replay._fee,
             slippage_bps=replay._slippage)
         evidence = _GenesisRiskEvidence(
             checkpoint, "d" * 64, "e" * 64, 1, calendar, calendar.sha256,
@@ -1018,9 +1032,14 @@ class SharedFinancialWriteTests(unittest.TestCase):
         before = rows()
         stale_pin = canonical_paper_buy_cost_intent_receipt(
             expected=before_mark, proposal=proposal, order_id=key,
-            enrollment_digest=replay._enrollment, fee_per_order=replay._fee,
+            enrollment_digest=enrollment_digest, fee_per_order=replay._fee,
             slippage_bps=replay._slippage)
+        alternate_pin = canonical_paper_buy_cost_intent_receipt(
+            expected=checkpoint, proposal=proposal, order_id=key,
+            enrollment_digest=alternate._risk_enrollment_digest(),
+            fee_per_order=replay._fee, slippage_bps=replay._slippage)
         for invalid in (replace(evidence, cost_intent_receipt="2" * 64),
+                        replace(evidence, cost_intent_receipt=alternate_pin),
                         replace(evidence, expected=before_mark, cost_intent_receipt=stale_pin),
                         replace(evidence, mark=D("51")),
                         replace(evidence, observed_at="2026-11-02T14:59:59Z")):
@@ -1039,6 +1058,7 @@ class SharedFinancialWriteTests(unittest.TestCase):
                          D("5000"))
         self.assertEqual(read(), checkpoint)
         committed = rows()
+        self.assertEqual(replay._risk_enrollment_digest(), enrollment_digest)
         self.assertEqual(admit(evidence), view)
         self.assertEqual(rows(), committed)
         self.assertEqual([row[1] for row in self.db.execute(
