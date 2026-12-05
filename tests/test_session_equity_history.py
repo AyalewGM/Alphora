@@ -1,0 +1,301 @@
+"""Synthetic checkpoint fingerprint tests; no runtime authority."""
+import sqlite3
+import tempfile
+from pathlib import Path
+import unittest
+from decimal import Decimal as D
+
+from alphora.session_equity import SessionEquityCheckpoint
+from alphora.session_equity_history import (
+    equity_epoch_snapshot, equity_history_digest,
+    revalidate_equity_epoch_in_transaction,
+)
+
+
+class EquityHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(self.db.close)
+        self.store = SessionEquityCheckpoint(self.db)
+        self.store.bootstrap("2026-11-02", D("100000"), "a"*64,
+                             proven_new_book=True)
+
+    def digest(self, db=None, **overrides):
+        context = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+        context.update(overrides)
+        return equity_history_digest(self.db if db is None else db, **context)
+
+    def mark(self, amount, receipt):
+        old = self.store.snapshot()
+        return self.store.observe(session_id=old.session_id, equity=D(amount),
+                                  receipt=receipt*64, expected_revision=old.revision,
+                                  reconciled=True, marks_verified=True)
+
+    def test_loss_halt_and_recovered_mark_bind_history(self):
+        self.mark("105000", "d")
+        self.store.rollover(previous_session="2026-11-02", next_session="2026-11-03",
+                            opening_equity=D("105000"), opening_receipt="e"*64,
+                            expected_revision=1, reconciled=True, zero_pending=True,
+                            verified_calendar=True)
+        self.assertFalse(self.mark("102900.01", "1").halted)
+        before = self.digest()
+        copy = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(copy.close)
+        self.db.backup(copy)
+        self.assertEqual(before, self.digest(copy))
+        self.assertTrue(self.mark("102900.00", "2").halted)
+        self.assertTrue(self.mark("105000", "3").halted)
+        retained = self.digest()
+        self.assertNotEqual(before, retained)
+        self.assertNotEqual(self.digest(copy), retained)
+        self.assertFalse(SessionEquityCheckpoint(copy).snapshot().halted)
+        # Exact historical replay does not alter retained evidence.
+        self.mark("102900.00", "2")
+        self.assertEqual(retained, self.digest())
+
+    def test_manual_halt_and_identity_binding(self):
+        before = self.digest()
+        self.store.halt()
+        halted = self.digest()
+        self.assertNotEqual(before, halted)
+        self.store.halt()
+        self.assertEqual(halted, self.digest())
+        for context in (dict(generation=2), dict(account_digest="d"*64),
+                        dict(authority_id="e"*64)):
+            self.assertNotEqual(halted, self.digest(**context))
+        with self.assertRaises(ValueError):
+            self.digest(generation=True)
+
+    def test_corruption_and_schema_shadow_fail_closed(self):
+        self.store.halt()
+        self.db.execute("CREATE TEMP TABLE session_equity_checkpoint(id INTEGER)")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA"):
+            self.digest()
+        self.db.execute("DROP TABLE temp.session_equity_checkpoint")
+        self.db.execute("DROP TRIGGER session_equity_halts_no_delete")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA"):
+            self.digest()
+        self.db.execute("DELETE FROM session_equity_halt_events")
+        self.db.execute("""CREATE TRIGGER session_equity_halts_no_delete
+                BEFORE DELETE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+            self.digest()
+
+    def test_outer_transaction_digest_is_tentative(self):
+        before = self.digest()
+        self.db.execute("BEGIN IMMEDIATE")
+        self.store.halt()
+        self.assertNotEqual(before, self.digest())
+        self.assertTrue(self.db.in_transaction)
+        self.db.execute("ROLLBACK")
+        self.assertEqual(before, self.digest())
+        self.assertFalse(self.store.snapshot().halted)
+
+    def epoch(self, db=None, **overrides):
+        context = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+        context.update(overrides)
+        return equity_epoch_snapshot(self.db if db is None else db, **context)
+
+    def test_epoch_changes_only_at_opening_not_marks_or_halt(self):
+        initial = self.epoch()
+        self.assertEqual(initial.opening_revision, 0)
+        self.mark("105000", "d")
+        closing = self.epoch()
+        self.assertEqual(initial.epoch_digest, closing.epoch_digest)
+        self.assertNotEqual(initial.history_digest, closing.history_digest)
+        args = dict(previous_session="2026-11-02", next_session="2026-11-03",
+                    opening_equity=D("105000"), opening_receipt="e"*64,
+                    expected_revision=1, reconciled=True, zero_pending=True,
+                    verified_calendar=True)
+        self.store.rollover(**args)
+        opened = self.epoch()
+        self.assertNotEqual(closing.epoch_digest, opened.epoch_digest)
+        self.assertEqual(opened.opening_revision, 2)
+        self.assertEqual(opened.state.opening_equity, D("105000"))
+        self.assertEqual(opened.history_digest, self.digest())
+        self.assertFalse(self.mark("102900.01", "1").halted)
+        self.assertTrue(self.mark("102900.00", "2").halted)
+        self.assertTrue(self.mark("105000", "3").halted)
+        self.store.rollover(**args)  # historical retry cannot clear halt
+        later = self.epoch()
+        self.assertEqual(opened.epoch_digest, later.epoch_digest)
+        self.assertEqual(later.opening_revision, 2)
+        self.assertTrue(later.state.halted)
+        self.assertGreater(later.state.revision, later.opening_revision)
+        self.assertNotEqual(opened.history_digest, later.history_digest)
+        copy = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(copy.close)
+        self.db.backup(copy)
+        self.assertEqual(later, self.epoch(copy))
+        self.assertNotEqual(later.epoch_digest, self.epoch(generation=2).epoch_digest)
+
+    def test_epoch_tentative_rollover_and_schema_refusal(self):
+        self.mark("105000", "d")
+        before = self.epoch()
+        self.db.execute("BEGIN IMMEDIATE")
+        self.store.rollover(previous_session="2026-11-02", next_session="2026-11-03",
+                            opening_equity=D("105000"), opening_receipt="e"*64,
+                            expected_revision=1, reconciled=True, zero_pending=True,
+                            verified_calendar=True)
+        self.assertNotEqual(before.epoch_digest, self.epoch().epoch_digest)
+        self.assertTrue(self.db.in_transaction)
+        self.db.execute("ROLLBACK")
+        self.assertEqual(before, self.epoch())
+        self.db.execute("CREATE TEMP TABLE session_equity_rollovers(revision INTEGER)")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA"):
+            self.epoch()
+
+
+    def test_epoch_revalidation_rejects_same_epoch_stale_marks_and_halt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "equity.sqlite"
+            writer = sqlite3.connect(path, isolation_level=None, timeout=0)
+            other = sqlite3.connect(path, isolation_level=None, timeout=0)
+            try:
+                store = SessionEquityCheckpoint(writer)
+                competing = SessionEquityCheckpoint(other)
+                store.bootstrap("2026-11-02", D("100000"), "a"*64,
+                                proven_new_book=True)
+                store.observe(session_id="2026-11-02", equity=D("105000"),
+                              receipt="d"*64, expected_revision=0,
+                              reconciled=True, marks_verified=True)
+                store.rollover(previous_session="2026-11-02",
+                               next_session="2026-11-03",
+                               opening_equity=D("105000"), opening_receipt="e"*64,
+                               expected_revision=1, reconciled=True,
+                               zero_pending=True, verified_calendar=True)
+                identity = dict(authority_id="b"*64, account_digest="c"*64,
+                                generation=1)
+                prior = equity_epoch_snapshot(writer, **identity)
+                with self.assertRaisesRegex(ValueError, "OWNER_TRANSACTION_REQUIRED"):
+                    revalidate_equity_epoch_in_transaction(writer, prior, **identity)
+                for amount, receipt, halted in (
+                        ("102900.01", "1", False),
+                        ("102900.00", "2", True),
+                        ("105000.00", "3", True)):
+                    competing.observe(session_id="2026-11-03", equity=D(amount),
+                                      receipt=receipt*64,
+                                      expected_revision=prior.state.revision,
+                                      reconciled=True, marks_verified=True)
+                    writer.execute("BEGIN IMMEDIATE")
+                    try:
+                        current = equity_epoch_snapshot(writer, **identity)
+                        self.assertEqual(current.epoch_digest, prior.epoch_digest)
+                        self.assertIs(current.state.halted, halted)
+                        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                            revalidate_equity_epoch_in_transaction(writer, prior, **identity)
+                        self.assertEqual(
+                            revalidate_equity_epoch_in_transaction(writer, current, **identity),
+                            current)
+                        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                            revalidate_equity_epoch_in_transaction(
+                                writer, current, **dict(identity, generation=2))
+                        # Actual BEGIN IMMEDIATE, not the helper, excludes
+                        # a competing writer until the outer transaction ends.
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                            other.execute("BEGIN IMMEDIATE")
+                        self.assertTrue(writer.in_transaction)
+                    finally:
+                        writer.execute("ROLLBACK")
+                    prior = current
+                self.assertTrue(equity_epoch_snapshot(other, **identity).state.halted)
+            finally:
+                writer.close()
+                other.close()
+
+    def test_sibling_write_requires_owner_rollback(self):
+        """Actual checkpoint seam, synthetic sibling, NOT the operational OMS owner.
+
+        A later component can corrupt a checkpoint after its own postcondition
+        passes. The final comparison detects this; only the outer owner can
+        ensure the whole transaction aborts, including unrelated writes.
+        """
+        identity = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+        for unsafe_commit in (False, True):
+            with self.subTest(unsafe_commit=unsafe_commit):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "shared.sqlite"
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        db.execute("PRAGMA journal_mode=WAL")
+                        db.execute("PRAGMA synchronous=FULL")
+                        store = SessionEquityCheckpoint(db)
+                        store.bootstrap("2026-11-02", D("100000"), "a"*64,
+                                        proven_new_book=True)
+                        store.observe(session_id="2026-11-02", equity=D("101000"),
+                                      receipt="d"*64, expected_revision=0,
+                                      reconciled=True, marks_verified=True)
+                        store.observe(session_id="2026-11-02", equity=D("105000"),
+                                      receipt="e"*64, expected_revision=1,
+                                      reconciled=True, marks_verified=True)
+                        # Privileged fault fixture: retain the trigger name but
+                        # replace its body BEFORE capturing the baseline. This
+                        # is not a claim that a normal writer can alter schema.
+                        db.execute("DROP TRIGGER session_equity_marks_no_update")
+                        db.execute("""CREATE TRIGGER session_equity_marks_no_update
+                            BEFORE UPDATE ON session_equity_marks BEGIN SELECT 1; END""")
+                        db.execute("CREATE TABLE sibling_receipt(id INTEGER PRIMARY KEY)")
+                        db.execute("""CREATE TRIGGER injected_sibling_fault
+                            AFTER INSERT ON sibling_receipt BEGIN
+                              UPDATE session_equity_marks SET equity='101001'
+                              WHERE session_id='2026-11-02' AND observation_number=1;
+                            END""")
+                        before = equity_epoch_snapshot(db, **identity)
+                        args = dict(previous_session="2026-11-02",
+                                    next_session="2026-11-03",
+                                    opening_equity=D("105000"), opening_receipt="f"*64,
+                                    expected_revision=before.state.revision,
+                                    reconciled=True, zero_pending=True, verified_calendar=True)
+                        db.execute("BEGIN IMMEDIATE")
+                        store.rollover(**args)
+                        tentative = equity_epoch_snapshot(db, **identity)
+                        self.assertEqual(revalidate_equity_epoch_in_transaction(
+                            db, tentative, **identity), tentative)
+                        db.execute("INSERT INTO sibling_receipt VALUES(1)")
+                        altered = equity_epoch_snapshot(db, **identity)
+                        self.assertEqual(altered.state, tentative.state)
+                        self.assertEqual(altered.epoch_digest, tentative.epoch_digest)
+                        self.assertNotEqual(altered.history_digest, tentative.history_digest)
+                        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                            revalidate_equity_epoch_in_transaction(db, tentative, **identity)
+                        # The inert read helper does not own the outer write.
+                        # Deliberately demonstrate the unsafe catch-and-commit
+                        # control, separately from the required rollback path.
+                        self.assertTrue(db.in_transaction)
+                        db.execute("COMMIT" if unsafe_commit else "ROLLBACK")
+                    finally:
+                        db.close()
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        reopened = equity_epoch_snapshot(db, **identity)
+                        receipts = db.execute("SELECT id FROM sibling_receipt").fetchall()
+                        if unsafe_commit:
+                            self.assertEqual(reopened, altered)
+                            self.assertEqual(receipts, [(1,)])
+                            continue  # known misuse, never operational acceptance
+                        self.assertEqual(reopened, before)
+                        self.assertEqual(receipts, [])
+                        # Remove the injected sibling fault and retry the entire
+                        # original transition exactly once under the owner.
+                        db.execute("DROP TRIGGER injected_sibling_fault")
+                        store = SessionEquityCheckpoint(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        store.rollover(**args)
+                        valid = equity_epoch_snapshot(db, **identity)
+                        db.execute("INSERT INTO sibling_receipt VALUES(1)")
+                        self.assertEqual(revalidate_equity_epoch_in_transaction(
+                            db, valid, **identity), valid)
+                        db.execute("COMMIT")
+                        self.assertEqual(store.rollover(**args), valid.state)
+                        self.assertEqual(equity_epoch_snapshot(db, **identity), valid)
+                        stopped = store.observe(
+                            session_id="2026-11-03", equity=D("102900.00"),
+                            receipt="1"*64, expected_revision=valid.state.revision,
+                            reconciled=True, marks_verified=True)
+                        self.assertTrue(stopped.halted)
+                        self.assertTrue(store.rollover(**args).halted)
+                        self.assertEqual(db.execute(
+                            "SELECT COUNT(*) FROM sibling_receipt").fetchone(), (1,))
+                    finally:
+                        db.close()

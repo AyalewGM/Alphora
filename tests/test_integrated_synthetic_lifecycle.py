@@ -6,6 +6,7 @@ connect to any broker.
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
 
@@ -104,7 +105,9 @@ class IntegratedSyntheticLifecycleTests(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("UPDATE hypothetical_sells SET qty=10 WHERE id='s'")
         self.book = OfflineReservations(self.path, session_id=SESSION)
-        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertIsNone(self.book.begin_reconciliation())
 
     def test_forced_sqlite_sell_cash_update_failure_rolls_back_receipt(self):
         bought = self.buy()
