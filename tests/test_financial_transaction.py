@@ -1073,6 +1073,42 @@ class SharedFinancialWriteTests(unittest.TestCase):
         self.assertEqual([row[1] for row in self.db.execute(
             "PRAGMA database_list")], ["main"])
 
+        # The admission pin is not a fresh fill authorization. Preserve
+        # the acknowledged order and its hold until the owner supports the
+        # checkpoint-bearing settlement lifecycle.
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                    adapter=None, _shared_genesis_replay=replay,
+                                    _shared_genesis_risk=evidence)
+        at = NOW + timedelta(seconds=1)
+        def refuse_advance():
+            with patch.object(replay, "_execute_in_transaction") as execute:
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "GENESIS_FILL_CHECKPOINT_UNSUPPORTED"):
+                    manager.advance({"SPY": D("49")}, at=at)
+                execute.assert_not_called()
+            self.assertFalse(self.db.in_transaction)
+
+        refuse_advance()
+        self.assertEqual(rows(), committed)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("98000"), receipt="9" * 64,
+                     expected_revision=checkpoint.state.revision,
+                     reconciled=True, marks_verified=True)
+        halted = read()
+        self.assertTrue(halted.state.halted)
+        self.assertFalse(self.book.snapshot().halted)
+        after_halt = rows()
+        self.assertEqual(after_halt[:3], committed[:3])
+        refuse_advance()
+        self.assertEqual(rows(), after_halt)
+        self.assertEqual(self.ledger.get(key).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with sqlite3.connect(self.path) as reader:
+            self.assertEqual(equity_epoch_snapshot(
+                reader, authority_id="d" * 64, account_digest="e" * 64,
+                generation=1), halted)
+
     def test_checkpoint_halt_cannot_be_bypassed_by_unpinned_genesis(self):
         replay = self.bind_replay_fixture()
         store, read = self.bind_checkpoint_fixture()
@@ -1118,6 +1154,16 @@ class SharedFinancialWriteTests(unittest.TestCase):
         PaperOrderManager._admit_shared_genesis_fixture(
             book=self.book, ledger=self.ledger, replay=replay, intent=intent, now=NOW)
         acknowledged = evidence()
+        # A partial checkpoint schema is not a checkpoint-free fixture.
+        self.db.execute("CREATE TABLE session_equity_marks(dummy INTEGER)")
+        try:
+            with self.assertRaisesRegex(FinancialTransactionError,
+                                        "GENESIS_FILL_CHECKPOINT_UNSUPPORTED"):
+                manager.advance({"SPY": D("49")}, at=at)
+            self.assertEqual(evidence(), acknowledged)
+            self.assertFalse(self.db.in_transaction)
+        finally:
+            self.db.execute("DROP TABLE session_equity_marks")
         for marks in ({}, {"QQQ": D("49")}, {"SPY": D("49"), "QQQ": D("49")},
                       {"SPY": D("51")}, {"SPY": D("48")}, {"SPY": D("NaN")}):
             with self.assertRaises(FinancialTransactionError):

@@ -131,6 +131,17 @@ def _verify_genesis_buy(db, book, ledger, replay, intent, *, historical=False,
     return receipt
 
 
+def _checkpoint_schema_present(db):
+    """Detect even a partial checkpoint enrollment without initializing TEMP."""
+    from .session_equity_history import _TABLES
+    names = tuple(table for table, _ in _TABLES)
+    slots = ",".join("?" for _ in names)
+    return db.execute(
+        f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
+        f"({slots}) OR lower(tbl_name) IN ({slots}) LIMIT 1",
+        names + names).fetchone() is not None
+
+
 def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
                                expected_account=None, expected_reconciliation=None,
                                risk_evidence=None):
@@ -152,15 +163,8 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
         # The risk-free seam is only for stores without checkpoint schema.
         # Once any checkpoint component exists, omitting the synthetic pin
         # must not bypass persisted risk or halt evidence (including retries).
-        if risk_evidence is None:
-            from .session_equity_history import _TABLES
-            names = tuple(table for table, _ in _TABLES)
-            slots = ",".join("?" for _ in names)
-            if db.execute(
-                    f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
-                    f"({slots}) OR lower(tbl_name) IN ({slots}) LIMIT 1",
-                    names + names).fetchone() is not None:
-                raise FinancialTransactionError("GENESIS_RISK_EVIDENCE_REQUIRED")
+        if risk_evidence is None and _checkpoint_schema_present(db):
+            raise FinancialTransactionError("GENESIS_RISK_EVIDENCE_REQUIRED")
         state = book._snapshot()
         account = PaperAccount(state.cash, state.session_open_equity,
                                state.cash, D(0), intent.session_id)
@@ -481,6 +485,13 @@ def _settle_genesis_full_buy_fixture(db, book, ledger, replay, intent, *,
             return _verify_genesis_full_fill(
                 db, book, ledger, replay, intent, command=command, at=at)
         _require(order.status == "ACKED" and at >= order.updated_at)
+        # A pinned admission is not authority to generate a later fill.
+        # This fixture lacks a fresh checkpoint/mark settlement contract.
+        # Refuse all new generation on checkpoint-bearing stores, including
+        # malformed or partial enrollment, before any venue or book mutation.
+        # The historical FILLED retry above does not generate a new receipt.
+        if _checkpoint_schema_present(db):
+            raise FinancialTransactionError("GENESIS_FILL_CHECKPOINT_UNSUPPORTED")
         _verify_genesis_buy(db, book, ledger, replay, intent)
         receipt = tx.apply("venue", replay._execute_in_transaction, db,
                            "fill:" + intent.order_id, command, transition=False)
