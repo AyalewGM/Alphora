@@ -207,15 +207,68 @@ class SharedFinancialWriteTests(unittest.TestCase):
         for ddl, component, actions in fixtures:
             with self.subTest(component=component):
                 self.db.execute("CREATE TRIGGER fault " + ddl)
-                with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
-                    with _financial_write(self.db, self.snapshots) as tx:
-                        for action in actions[:-1]:
-                            action(tx)
-                        with self.assertRaisesRegex(FinancialTransactionError,
-                                                    "MISMATCH:" + component):
-                            actions[-1](tx)
-                self.assert_reopened_empty()
-                self.db.execute("DROP TRIGGER fault")
+                before = (self.book._raw_transaction_rows(),
+                          self.ledger._transaction_rows())
+                try:
+                    with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+                        with _financial_write(self.db, self.snapshots) as tx:
+                            for action in actions[:-1]:
+                                action(tx)
+                            # The guard primitive detects trigger side effects
+                            # before the owner can compare the sibling ledger.
+                            if component == "ledger":
+                                with self.assertRaisesRegex(
+                                        ValueError, "^RECONCILIATION_GUARD_WRITE_MISMATCH$"):
+                                    actions[-1](tx)
+                            else:
+                                with self.assertRaisesRegex(
+                                        FinancialTransactionError, "MISMATCH:" + component):
+                                    actions[-1](tx)
+                            with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+                                self.guard(tx)
+                    self.assertFalse(self.db.in_transaction)
+                    self.assert_reopened_empty()
+                    self.assertEqual((self.book._raw_transaction_rows(),
+                                      self.ledger._transaction_rows()), before)
+                finally:
+                    self.db.execute("DROP TRIGGER fault")
+
+    def test_initial_guard_failure_does_not_claim_durable_quarantine(self):
+        other = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(other.close)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+        before = (self.book._raw_transaction_rows(),
+                  self.ledger._transaction_rows())
+        self.assertEqual(other._guard_state(), ("CLEAR", None))
+        self.db.execute("CREATE TRIGGER initial_guard_fault "
+                        "AFTER UPDATE ON reconciliation_guard "
+                        "WHEN NEW.state='CHECKING' "
+                        "BEGIN UPDATE orders SET qty=99; END")
+        try:
+            with self.assertRaisesRegex(ValueError,
+                                        "^RECONCILIATION_GUARD_WRITE_MISMATCH$"):
+                other.begin_reconciliation()
+            self.assertFalse(other._db.in_transaction)
+            # No guard was committed. A dispatcher must treat the exception
+            # as a veto, not infer safety from the still-CLEAR persisted state.
+            self.assertEqual(other._guard_state(), ("CLEAR", None))
+            reader = sqlite3.connect(self.path)
+            try:
+                self.assertEqual(reader.execute(
+                    "SELECT state,token FROM reconciliation_guard").fetchone(),
+                    ("CLEAR", None))
+                self.assertEqual(reader.execute(
+                    "SELECT qty FROM orders").fetchall(), [(100,)])
+            finally:
+                reader.close()
+            self.assertEqual((other._raw_transaction_rows(),
+                              self.ledger._transaction_rows()), before)
+        finally:
+            self.db.execute("DROP TRIGGER initial_guard_fault")
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        self.assertEqual(self.book._guard_state(), ("CHECKING", token))
 
     def test_final_check_rejects_late_write_and_nested_owner(self):
         with self.assertRaisesRegex(FinancialTransactionError, "MISMATCH:book"):
