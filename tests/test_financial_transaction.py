@@ -997,6 +997,59 @@ class SharedFinancialWriteTests(unittest.TestCase):
             admit()
         self.assertEqual(evidence(), guarded)
 
+    def test_shared_manager_stale_clean_certificate_cannot_outrun_guard(self):
+        """Guard commits after manager validation, before owner acquires writer."""
+        from alphora.broker.manager import PaperOrderManager
+        from alphora.decision import EntryPlan, entry_intent_key
+        from alphora.reconcile import Reconciliation
+
+        replay = self.bind_replay_fixture()
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                    adapter=None, _shared_genesis_replay=replay)
+        writer = OfflineReservations(self.path, session_id=SESSION)
+        self.addCleanup(writer.close)
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), SESSION)
+        proposal = BuyProposal("SPY", D(100), D("50"), D("48"))
+        key = entry_intent_key(SESSION, proposal, NOW)
+        plan = EntryPlan(True, "SYNTHETIC", proposal, key, NOW)
+        recon = Reconciliation("CLEAN", SESSION, NOW, (), D("100000"),
+                               D("100000"), 0)
+        owner = manager._admit_shared_genesis_fixture
+
+        def evidence():
+            return (self.book._raw_transaction_rows(),
+                    self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture())
+
+        for guard in ("CHECKING", "FATAL"):
+            with self.subTest(guard=guard):
+                before = []
+
+                def commit_guard_then_admit(**kwargs):
+                    self.assertFalse(self.db.in_transaction)
+                    if guard == "CHECKING":
+                        self.assertIsNotNone(writer.begin_reconciliation())
+                    else:
+                        self.assertTrue(writer.finish_reconciliation(None, fatal=True))
+                    self.assertEqual(self.book._guard_state()[0], guard)
+                    before.append(evidence())
+                    return owner(**kwargs)
+
+                with patch.object(manager, "_admit_shared_genesis_fixture",
+                                  side_effect=commit_guard_then_admit) as route:
+                    with self.assertRaises((ValueError, FinancialTransactionError)):
+                        manager.execute_entry(plan, account, recon=recon,
+                                              now=NOW, reconciled=True)
+                route.assert_called_once()
+                self.assertEqual(len(before), 1)
+                self.assertEqual(evidence(), before[0])
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(self.book._guard_state()[0], guard)
+                self.assertIsNone(self.ledger.get(key))
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+                self.assertEqual(replay.inspect_fixture().open_orders(), ())
+
     def test_shared_manager_risk_pin_and_actual_venue_admission(self):
         from datetime import timedelta
         from alphora._genesis_admission import _GenesisRiskEvidence
