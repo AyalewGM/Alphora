@@ -1,0 +1,113 @@
+"""Opt-in SQL write-set fence for trusted local financial callbacks.
+
+Not a sandbox: exclusively owned connection, trusted Python, UDFs and schema.
+No authorizer replacement, connection escape, external I/O or other connections.
+The existing transaction seam is unchanged; this is not runtime authorization.
+"""
+from contextlib import contextmanager
+import sqlite3
+
+from ._financial_transaction import FinancialTransactionError, _financial_write
+
+_READ = frozenset((sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT,
+                   sqlite3.SQLITE_RECURSIVE))
+_DML = frozenset((sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE,
+                  sqlite3.SQLITE_DELETE))
+
+
+class _SqlScope:
+    def __init__(self, db):
+        self.db = db
+        self.allowed = frozenset()
+        self.owner = True
+        self.denied = False
+
+    def authorize(self, action, arg1, arg2, database, source):
+        if action in _READ:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION and arg2 != "load_extension":
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA and arg2 is None and arg1 in (
+                "database_list", "user_version"):
+            return sqlite3.SQLITE_OK
+        if (action == sqlite3.SQLITE_TRANSACTION and self.owner
+                and arg1 in ("BEGIN", "COMMIT", "ROLLBACK")):
+            return sqlite3.SQLITE_OK
+        if (action in _DML and database == "main" and source is None
+                and arg1 in self.allowed):
+            return sqlite3.SQLITE_OK
+        self.denied = True
+        return sqlite3.SQLITE_DENY
+
+    def require_clean(self):
+        if self.denied:
+            raise FinancialTransactionError("FINANCIAL_SQL_SCOPE_VIOLATION")
+
+    @contextmanager
+    def scope(self, tables=()):
+        previous = self.owner, self.allowed
+        self.owner = False
+        self.allowed = frozenset(tables)
+        # Reauthorize cached prepared statements at every scope boundary.
+        self.db.set_authorizer(self.authorize)
+        try:
+            self.require_clean()
+            yield
+            self.require_clean()
+        finally:
+            self.owner, self.allowed = previous
+            self.db.set_authorizer(self.authorize)
+
+    def call(self, tables, fn, *args, **kwargs):
+        with self.scope(tables):
+            return fn(*args, **kwargs)
+
+
+class _ScopedFinancialWrite:
+    def __init__(self, tx, guard, tables):
+        self._tx, self._guard, self._tables = tx, guard, tables
+
+    def check(self, operation, *args, **kwargs):
+        return self._tx.check(self._guard.call, (), operation, *args, **kwargs)
+
+    def apply(self, component, operation, *args, **kwargs):
+        return self._tx.apply(component, self._guard.call,
+                              self._tables.get(component, ()),
+                              operation, *args, **kwargs)
+
+
+@contextmanager
+def _scoped_financial_write(db, snapshots, write_tables):
+    """Allow only explicitly registered main-table DML per component.
+
+    Snapshots, comparisons and the caller between apply operations are
+    read-only. DDL, PRAGMA writes, savepoints, transaction-control callbacks,
+    attached-db writes, trigger writes and unregistered writes are denied.
+    A caught denial poisons the transaction. The connection must not have
+    a preexisting authorizer. Schema and callback trust remain mandatory.
+    """
+    if db.in_transaction:
+        raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
+    if set(snapshots) != set(write_tables) or not snapshots:
+        raise ValueError("FINANCIAL_WRITE_TABLES_REQUIRED")
+    tables = {}
+    seen = set()
+    for component, names in write_tables.items():
+        if isinstance(names, str):
+            raise ValueError("INVALID_FINANCIAL_WRITE_TABLES")
+        names = frozenset(names)
+        if (any(type(name) is not str or not name or name.lower().startswith("sqlite_")
+                for name in names) or seen.intersection(n.lower() for n in names)):
+            raise ValueError("INVALID_FINANCIAL_WRITE_TABLES")
+        seen.update(n.lower() for n in names)
+        tables[component] = names
+    guard = _SqlScope(db)
+    wrapped = {name: (lambda read=read: guard.call((), read))
+               for name, read in snapshots.items()}
+    db.set_authorizer(guard.authorize)
+    try:
+        with _financial_write(db, wrapped) as tx:
+            with guard.scope():
+                yield _ScopedFinancialWrite(tx, guard, tables)
+    finally:
+        db.set_authorizer(None)
