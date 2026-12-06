@@ -447,6 +447,10 @@ class SessionEquityCheckpoint:
                             or len(prior_equity_text) > 64):
                         raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     _receipt(prior_receipt)
+                    # Once a source-aware epoch exists, marks in that
+                    # epoch cannot reuse any earlier financial identity.
+                    if known_source and prior_receipt in retained_identities:
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     prior_equity = _amount(D(prior_equity_text))
                     # No previously breached session may have rolled over.
                     if prior_equity <= previous_floor:
@@ -479,6 +483,8 @@ class SessionEquityCheckpoint:
                 chain_session, chain_opening, chain_receipt = (
                     following, next_equity, next_receipt)
                 prior_revision = transition_revision
+            if known_source and any(mark[0] in retained_identities for mark in history):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             # An append-only mark for a non-chain exchange session must not
             # remain invisible to integrity checks. A foreign/future mark
             # otherwise survives restart and can pollute eventual rollover.
@@ -652,6 +658,17 @@ class SessionEquityCheckpoint:
                 floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
                 halted = old.halted or equity <= floor
             genesis, marks, rollovers, halts = self._immutable_history()
+            # Legacy synthetic histories retain their original replay contract.
+            # Once a source-aware rollover exists, every new mark must be
+            # distinct from retained boundary and prior-session identities.
+            # The exact active-session retry above remains a no-op.
+            if any(row[-1] is not None for row in rollovers):
+                retained = {genesis[0][3]}
+                retained.update(row[1] for row in marks if row[0] != session_id)
+                for row in rollovers:
+                    retained.update((row[4], row[-1]))
+                if receipt in retained:
+                    raise ValueError("HISTORICAL_SESSION_MARK_RECEIPT")
             mark = (session_id, receipt, str(equity), old.observations + 1,
                     old.revision + 1)
             marks += (mark,)

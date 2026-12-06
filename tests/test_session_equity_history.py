@@ -614,6 +614,50 @@ class OpeningSourcePersistenceTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_direct_observation_rejects_retained_provenance_after_restart(self):
+        identity = dict(authority_id="a"*64, account_digest="b"*64, generation=1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "direct.sqlite"
+            db = sqlite3.connect(path, isolation_level=None)
+            try:
+                store = SessionEquityCheckpoint(db)
+                store.bootstrap("2026-11-02", D("100000"), "1"*64,
+                                proven_new_book=True)
+                store.observe(session_id="2026-11-02", equity=D("105000"),
+                              receipt="2"*64, expected_revision=0,
+                              reconciled=True, marks_verified=True)
+                store.rollover(previous_session="2026-11-02", next_session="2026-11-03",
+                               opening_equity=D("105000"), opening_receipt="3"*64,
+                               opening_source_receipt="4"*64, expected_revision=1,
+                               reconciled=True, zero_pending=True, verified_calendar=True)
+                db.close()
+                db = sqlite3.connect(path, isolation_level=None)
+                store = SessionEquityCheckpoint(db)
+                before = equity_epoch_snapshot(db, **identity)
+                changes = db.total_changes
+                dump = tuple(db.iterdump())
+                args = dict(session_id="2026-11-03", equity=D("105000"),
+                            expected_revision=2, reconciled=True, marks_verified=True)
+                for receipt in ("1"*64, "2"*64, "3"*64, "4"*64):
+                    with self.subTest(receipt=receipt):
+                        with self.assertRaisesRegex(ValueError, "HISTORICAL_SESSION_MARK_RECEIPT"):
+                            store.observe(**args, receipt=receipt)
+                        self.assertEqual(equity_epoch_snapshot(db, **identity), before)
+                        self.assertEqual(db.total_changes, changes)
+                        self.assertEqual(tuple(db.iterdump()), dump)
+                        self.assertFalse(db.in_transaction)
+                fresh = dict(args, equity=D("102900"), receipt="5"*64)
+                state = store.observe(**fresh)
+                self.assertTrue(state.halted)
+                changes = db.total_changes
+                self.assertEqual(store.observe(**fresh), state)
+                self.assertEqual(db.total_changes, changes)
+                with self.assertRaisesRegex(ValueError, "CONFLICTING_SESSION_MARK_REPLAY"):
+                    store.observe(**dict(fresh, equity=D("105000")))
+                self.assertEqual(store.snapshot(), state)
+            finally:
+                db.close()
+
     def test_unknown_prior_source_cannot_be_promoted(self):
         db = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(db.close)
