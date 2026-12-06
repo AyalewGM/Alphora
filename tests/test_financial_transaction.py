@@ -1167,27 +1167,60 @@ class SharedFinancialWriteTests(unittest.TestCase):
 
         before = rows()
         if old_schema:
-            # Reproduce the pre-provenance physical schema; leave all other
-            # checkpoint, book, ledger and replay evidence intact. A stale
-            # pinned candidate must not authorize a write or implicit upgrade.
-            self.db.execute(
-                "ALTER TABLE session_equity_rollovers DROP COLUMN opening_source_receipt")
-            dump = tuple(self.db.iterdump())
-            changes = self.db.total_changes
-            with patch.object(replay, "_execute_in_transaction") as execute:
-                with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
-                    admit(evidence)
-                execute.assert_not_called()
-            self.assertFalse(self.db.in_transaction)
-            self.assertEqual(tuple(self.db.iterdump()), dump)
-            self.assertEqual(self.db.total_changes, changes)
-            self.assertEqual((self.book._transaction_rows(), self.ledger._transaction_rows(),
-                              replay.checkpoint_digest_fixture()), before[:3])
-            with sqlite3.connect(self.path) as reader:
+            # DDL can initialize a connection-local TEMP schema even when
+            # no temporary objects exist. Corrupt the physical schema from
+            # a separate writer so the owner reaches the checkpoint check,
+            # not the earlier main-only topology fence.
+            ddl = sqlite3.connect(self.path, isolation_level=None)
+            try:
+                ddl.execute(
+                    "ALTER TABLE session_equity_rollovers DROP COLUMN opening_source_receipt")
+            finally:
+                ddl.close()
+
+            def assert_refusal(book, ledger, venue):
+                db = ledger._db
+                self.assertIs(book._db, db)
+                self.assertEqual([row[1] for row in db.execute(
+                    "PRAGMA database_list")], ["main"])
+                self.assertNotIn("opening_source_receipt", [
+                    row[1] for row in db.execute(
+                        "PRAGMA main.table_info(session_equity_rollovers)")])
+                dump = tuple(db.iterdump())
+                changes = db.total_changes
+                manager = PaperOrderManager(
+                    book=book, ledger=ledger, adapter=None,
+                    _shared_genesis_replay=venue, _shared_genesis_risk=evidence)
+                with patch.object(venue, "_execute_in_transaction") as execute:
+                    with self.assertRaisesRegex(ValueError, "^SESSION_CHECKPOINT_CORRUPT$"):
+                        manager.execute_entry(plan, account, recon=recon,
+                                              now=NOW, reconciled=True)
+                    execute.assert_not_called()
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(tuple(db.iterdump()), dump)
+                self.assertEqual(db.total_changes, changes)
+                self.assertEqual((book._transaction_rows(), ledger._transaction_rows(),
+                                  venue.checkpoint_digest_fixture()), before[:3])
+                return dump
+
+            dump = assert_refusal(self.book, self.ledger, replay)
+            # Reconstruct the fixture owner and venue from durable storage;
+            # no checkpoint bootstrap or schema migration is permitted.
+            cold_book = OfflineReservations(self.path, session_id=SESSION)
+            cold_ledger = OrderLedger(self.path, session_id=SESSION)
+            self.addCleanup(cold_ledger.close)
+            cold_book.close()
+            cold_book._db = cold_ledger._db
+            self.assertEqual(tuple(cold_ledger._db.iterdump()), dump)
+            self.assertEqual(assert_refusal(cold_book, cold_ledger, reopened), dump)
+            reader = sqlite3.connect(self.path)
+            try:
                 self.assertEqual(tuple(reader.iterdump()), dump)
-                with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+                with self.assertRaisesRegex(ValueError, "^SESSION_CHECKPOINT_CORRUPT$"):
                     equity_epoch_snapshot(reader, **evidence.identity())
                 self.assertFalse(reader.in_transaction)
+            finally:
+                reader.close()
             return
         if halt_before_admission:
             # Deliberately synthetic loss observation: not a loss derived

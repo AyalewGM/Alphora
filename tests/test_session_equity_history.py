@@ -658,6 +658,97 @@ class OpeningSourcePersistenceTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_source_aware_history_rejects_multi_transition_corruption(self):
+        identity = dict(authority_id="a"*64, account_digest="b"*64, generation=1)
+        # Change only a receipt or provenance flag; preserve the financial
+        # amounts, ordinal and revision chain and restore the real trigger.
+        # This models local record corruption, not protection against a
+        # complete database replacement or an authenticated source forgery.
+        mutations = (
+            ("prior raw source reused", "rollovers",
+             "UPDATE session_equity_rollovers SET opening_source_receipt=? WHERE ordinal=2", ("4"*64,)),
+            ("prior derived receipt reused", "rollovers",
+             "UPDATE session_equity_rollovers SET opening_source_receipt=? WHERE ordinal=2", ("3"*64,)),
+            ("prior mark reused as source", "rollovers",
+             "UPDATE session_equity_rollovers SET opening_source_receipt=? WHERE ordinal=2", ("5"*64,)),
+            ("known source downgrade", "rollovers",
+             "UPDATE session_equity_rollovers SET opening_source_receipt=NULL WHERE ordinal=2", ()),
+            ("unknown source promotion", "rollovers",
+             "UPDATE session_equity_rollovers SET opening_source_receipt=NULL WHERE ordinal=1", ()),
+            ("historical non-final mark collision", "marks",
+             "UPDATE session_equity_marks SET receipt=? WHERE session_id=? AND observation_number=1",
+             ("4"*64, "2026-11-03")),
+            ("active non-final mark collision", "marks",
+             "UPDATE session_equity_marks SET receipt=? WHERE session_id=? AND observation_number=1",
+             ("4"*64, "2026-11-04")),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = sqlite3.connect(":memory:", isolation_level=None)
+            try:
+                store = SessionEquityCheckpoint(baseline)
+                store.bootstrap("2026-11-02", D("100000"), "1"*64,
+                                proven_new_book=True)
+
+                def mark(amount, receipt):
+                    state = store.snapshot()
+                    return store.observe(
+                        session_id=state.session_id, equity=D(amount),
+                        receipt=receipt*64, expected_revision=state.revision,
+                        reconciled=True, marks_verified=True)
+
+                def roll(next_session, amount, derived, source):
+                    state = store.snapshot()
+                    return store.rollover(
+                        previous_session=state.session_id, next_session=next_session,
+                        opening_equity=D(amount), opening_receipt=derived*64,
+                        opening_source_receipt=source*64,
+                        expected_revision=state.revision, reconciled=True,
+                        zero_pending=True, verified_calendar=True)
+
+                mark("105000", "2")
+                roll("2026-11-03", "105000", "3", "4")
+                mark("105500", "5")
+                mark("106000", "6")
+                roll("2026-11-04", "106000", "7", "8")
+                mark("105500", "9")
+                mark("105000", "a")
+                healthy = equity_epoch_snapshot(baseline, **identity)
+                self.assertEqual(healthy.state.revision, 7)
+                self.assertEqual(healthy.state.opening_equity, D("106000"))
+                self.assertFalse(healthy.state.halted)
+                for index, (label, table, sql, params) in enumerate(mutations):
+                    with self.subTest(corruption=label):
+                        path = Path(directory) / f"corrupt-{index}.sqlite"
+                        with sqlite3.connect(path, isolation_level=None) as writer:
+                            baseline.backup(writer)
+                            self.assertEqual(equity_epoch_snapshot(writer, **identity), healthy)
+                            trigger = f"session_equity_{table}_no_update"
+                            trigger_sql = writer.execute(
+                                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                                (trigger,)).fetchone()[0]
+                            writer.execute("BEGIN IMMEDIATE")
+                            writer.execute(f"DROP TRIGGER {trigger}")
+                            self.assertEqual(writer.execute(sql, params).rowcount, 1)
+                            writer.execute(trigger_sql)
+                            writer.execute("COMMIT")
+                        writer.close()
+                        reopened = sqlite3.connect(path, isolation_level=None)
+                        try:
+                            changes = reopened.total_changes
+                            dump = tuple(reopened.iterdump())
+                            with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+                                SessionEquityCheckpoint(reopened).snapshot()
+                            with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+                                equity_epoch_snapshot(reopened, **identity)
+                            self.assertEqual(reopened.total_changes, changes)
+                            self.assertEqual(tuple(reopened.iterdump()), dump)
+                            self.assertFalse(reopened.in_transaction)
+                        finally:
+                            reopened.close()
+                self.assertEqual(equity_epoch_snapshot(baseline, **identity), healthy)
+            finally:
+                baseline.close()
+
     def test_unknown_prior_source_cannot_be_promoted(self):
         db = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(db.close)
