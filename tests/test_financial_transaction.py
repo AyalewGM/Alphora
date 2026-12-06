@@ -1270,14 +1270,14 @@ class SharedFinancialWriteTests(unittest.TestCase):
         try:
             corrupt_rows = tuple(self.db.iterdump())
             with patch.object(replay, "_execute_in_transaction") as execute:
-                for operation, error in (
-                        (lambda: manager.cancel(key, now=at),
+                for operation, error_type, error in (
+                        (lambda: manager.cancel(key, now=at), ValueError,
                          "BOOK_EQUITY_METADATA_SCHEMA_INVALID"),
                         (lambda: manager.advance({"SPY": D("49")}, at=at),
-                         "GENESIS_FILL_CHECKPOINT_UNSUPPORTED")):
+                         FinancialTransactionError, "GENESIS_FILL_CHECKPOINT_UNSUPPORTED")):
                     # Advance is independently forbidden for all enrolled
                     # stores; it is not a test of the metadata validator.
-                    with self.assertRaisesRegex(ValueError, "^" + error + "$"):
+                    with self.assertRaisesRegex(error_type, "^" + error + "$"):
                         operation()
                     self.assertFalse(self.db.in_transaction)
                     self.assertEqual(tuple(self.db.iterdump()), corrupt_rows)
