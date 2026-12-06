@@ -198,6 +198,41 @@ class SharedFinancialWriteTests(unittest.TestCase):
         with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
             self.guard(tx)
 
+    def test_owner_read_only_check_cannot_refresh_or_commit_mutations(self):
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.assertEqual(tx.check(self.book._guard_state), ("CLEAR", None))
+        for kind in ("book", "ledger", "net_zero", "exception", "nested"):
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+                    with _financial_write(self.db, self.snapshots) as tx:
+                        self.create(tx)
+
+                        def compare():
+                            if kind == "book":
+                                self.db.execute(
+                                    "UPDATE reconciliation_guard SET state='FATAL',token=NULL")
+                            elif kind == "ledger":
+                                self.db.execute("UPDATE orders SET qty=99")
+                            elif kind == "net_zero":
+                                self.db.execute("UPDATE orders SET qty=qty")
+                            elif kind == "exception":
+                                raise ValueError("comparison failed")
+                            else:
+                                tx.check(self.book._guard_state)
+
+                        with self.assertRaises((FinancialTransactionError, ValueError)):
+                            tx.check(compare)
+                        with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+                            self.guard(tx)
+                self.assertFalse(self.db.in_transaction)
+                self.assert_reopened_empty()
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.create(tx)
+            self.assertEqual(tx.check(self.ledger._select_one_locked, OID).qty, 100)
+        self.assertEqual(self.ledger.get(OID).qty, 100)
+        with self.assertRaisesRegex(FinancialTransactionError, "UNUSABLE"):
+            tx.check(self.book._guard_state)
+
     def test_actual_sibling_mutation_in_both_directions(self):
         fixtures = (
             ("AFTER INSERT ON orders BEGIN UPDATE reconciliation_guard "
@@ -1179,6 +1214,23 @@ class SharedFinancialWriteTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "venue fault"):
                 admit(evidence)
         self.assertEqual(rows(), before)
+        from alphora.session_risk_binding import revalidate_locked_book_enrolled_buy_inputs
+
+        def unexpected_write(*args, **kwargs):
+            result = revalidate_locked_book_enrolled_buy_inputs(*args, **kwargs)
+            self.db.execute("UPDATE book_meta SET value=value WHERE key='cash'")
+            return result
+
+        with patch("alphora.session_risk_binding.revalidate_locked_book_enrolled_buy_inputs",
+                   side_effect=unexpected_write) as compare:
+            with patch.object(replay, "_execute_in_transaction") as execute:
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "^FINANCIAL_READ_ONLY_WRITE$"):
+                    admit(evidence)
+                compare.assert_called_once()
+                execute.assert_not_called()
+        self.assertEqual(rows(), before)
+        self.assertFalse(self.db.in_transaction)
         view = admit(evidence)
         self.assertEqual(view.status, "ACKED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))

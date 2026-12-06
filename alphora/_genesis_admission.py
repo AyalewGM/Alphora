@@ -218,7 +218,7 @@ def _admit_genesis_buy_fixture(db, book, ledger, replay, intent, *, now,
             mark_receipt = canonical_mark_vector_receipt(
                 session_id=intent.session_id, observed_at=ev.observed_at,
                 source_receipt=ev.source_receipt, marks=marks)
-            revalidate_locked_book_enrolled_buy_inputs(
+            tx.check(revalidate_locked_book_enrolled_buy_inputs,
                 db, ev.expected, **ev.identity(), reservation_book=book,
                 account=account, proposal=proposal, marks=marks,
                 source_receipt=ev.source_receipt, observed_at=ev.observed_at,

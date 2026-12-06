@@ -39,6 +39,34 @@ class _FinancialWrite:
             if actual != self._expected[name]:
                 raise FinancialTransactionError("FINANCIAL_COMPONENT_WRITE_MISMATCH:" + name)
 
+    def check(self, operation, *args, **kwargs):
+        """Run a trusted read-only comparison without refreshing any snapshot.
+
+        Reject net changes to any registered component and any counted DML,
+        even if the callback restores the old rows. A caught failure still
+        poisons the owner. This is not a sandbox for arbitrary SQL or DDL.
+        """
+        entered = False
+        try:
+            self._require_active()
+            if self._applying:
+                raise FinancialTransactionError("INVALID_FINANCIAL_OPERATION")
+            self._applying = True
+            entered = True
+            self._verify()
+            changes = self._db.total_changes
+            result = operation(*args, **kwargs)
+            self._verify()
+            if self._db.total_changes != changes:
+                raise FinancialTransactionError("FINANCIAL_READ_ONLY_WRITE")
+            return result
+        except BaseException:
+            self._poisoned = True
+            raise
+        finally:
+            if entered:
+                self._applying = False
+
     def apply(self, component, operation, *args, **kwargs):
         """Run one component primitive; its locally checked result is provisional.
 
