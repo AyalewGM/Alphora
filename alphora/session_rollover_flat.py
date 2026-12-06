@@ -356,6 +356,19 @@ def _recheck_flat_opening_locked(
     )
     if candidate != expected_candidate:
         raise ValueError("FLAT_ROLLOVER_CANDIDATE_MISMATCH")
+    # An asserted next-open timestamp and matching caller pin do not make
+    # a retained checkpoint receipt new evidence. Check under the same
+    # serialized book lock, including non-final marks and earlier openings.
+    # The candidate digest is also a potential persisted opening receipt.
+    for receipt in (opening.source_receipt, candidate.receipt):
+        if book._db.execute(
+                "SELECT 1 FROM main.session_equity_marks WHERE receipt=? "
+                "UNION ALL SELECT 1 FROM main.session_equity_genesis "
+                "WHERE opening_receipt=? "
+                "UNION ALL SELECT 1 FROM main.session_equity_rollovers "
+                "WHERE opening_receipt=? LIMIT 1",
+                (receipt, receipt, receipt)).fetchone() is not None:
+            raise ValueError("FLAT_ROLLOVER_RETAINED_OPENING_RECEIPT")
     if ledger is not None:
         _verify_flat_ledger_locked(book, ledger, state.session_id, closing.as_of)
     return candidate

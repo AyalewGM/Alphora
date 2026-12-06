@@ -2145,11 +2145,6 @@ os._exit(72)
         initial = read()
         identity = dict(authority_id="d" * 64, account_digest="e" * 64, generation=1)
         mark = "f" * 64
-        with _financial_write(self.db, self.snapshots) as tx:
-            tx.apply("equity", store.observe, session_id=SESSION,
-                     equity=D("100000"), receipt=mark, expected_revision=0,
-                     reconciled=True, marks_verified=True)
-        epoch = read()
         first_open = NOW.replace(hour=14, minute=30)
         first_close = NOW.replace(hour=21, minute=0)
         next_open = first_open + timedelta(days=1)
@@ -2169,7 +2164,24 @@ os._exit(72)
         pins = dict(calendar=calendar, expected_calendar_sha256=calendar.sha256,
                     expected_venue_mic="XNYS", next_session=next_open.date().isoformat(),
                     expected_final_mark_receipt=mark, expected_opening_receipt="a" * 64,
-                    expected_policy_receipt=epoch.state.policy_receipt)
+                    expected_policy_receipt=initial.state.policy_receipt)
+        # Predict the final checkpoint to retain a derived candidate digest
+        # as a non-final mark; the final mark then reaches that exact state.
+        target = replace(initial.state, last_equity=D("100000"),
+                         last_mark_receipt=mark, revision=2, observations=2)
+        collision_source = "9" * 64
+        collision_view = replace(opening, source_receipt=collision_source)
+        collision_pins = dict(pins, expected_opening_receipt=collision_source)
+        collision = preflight_flat_opening(target, close, collision_view, **collision_pins)
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("100000"), receipt=collision.receipt, expected_revision=0,
+                     reconciled=True, marks_verified=True)
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("100000"), receipt=mark, expected_revision=1,
+                     reconciled=True, marks_verified=True)
+        epoch = read()
+        self.assertEqual(epoch.state, target)
         candidate = preflight_flat_opening(epoch.state, close, opening, **pins)
         manager = PaperOrderManager(book=self.book, ledger=self.ledger, adapter=None,
                                     _shared_genesis_replay=replay)
@@ -2184,6 +2196,22 @@ os._exit(72)
                     replay.checkpoint_digest_fixture(), read())
 
         before = evidence()
+        before_dump = tuple(self.db.iterdump())
+        before_changes = self.db.total_changes
+        for source in ("c" * 64, collision.receipt, collision_source):
+            with self.subTest(retained_opening=source):
+                view = replace(opening, source_receipt=source)
+                view_pins = dict(pins, expected_opening_receipt=source)
+                proposal = preflight_flat_opening(epoch.state, close, view, **view_pins)
+                with self.assertRaisesRegex(
+                        ValueError, "FLAT_ROLLOVER_RETAINED_OPENING_RECEIPT"):
+                    manager._recheck_shared_flat_opening_fixture(
+                        close, view, expected_epoch=epoch,
+                        expected_candidate=proposal, **view_pins, **identity)
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(evidence(), before)
+                self.assertEqual(tuple(self.db.iterdump()), before_dump)
+                self.assertEqual(self.db.total_changes, before_changes)
         contender = sqlite3.connect(self.path, timeout=0, isolation_level=None)
         self.addCleanup(contender.close)
 
