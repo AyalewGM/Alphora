@@ -11,6 +11,7 @@ Determinism: identical call sequences produce identical results, including
 broker order ids. Time is caller-supplied (`at`); nothing reads a wall clock.
 """
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal as D, ROUND_HALF_EVEN, Inexact, localcontext, DecimalException
@@ -391,6 +392,33 @@ class PaperBrokerAdapter:
         clean_marks = {symbol: _cents(price) for symbol, price in marks.items()}
         if any(price <= 0 for price in clean_marks.values()):
             raise ValueError("INVALID_MARKS")
+        # The direct adapter is synchronous and single-owner. Stage every
+        # mutable field touched by matching, including marks and receipts,
+        # before publishing any financial effects. An exception in a later
+        # order must not leave earlier fills applied without a batch receipt.
+        # Immutable configuration, dispatch identities and order sequence
+        # are read-only during this operation and can safely be shared.
+        staged = copy(self)
+        staged._positions = {sym: list(pos) for sym, pos in self._positions.items()}
+        staged._reserved_shares = self._reserved_shares.copy()
+        staged._orders = {ident: copy(order) for ident, order in self._orders.items()}
+        staged._marks = self._marks.copy()
+        staged._mark_times = self._mark_times.copy()
+        staged._events = {ident: list(events) for ident, events in self._events.items()}
+        events = staged._apply_advance(clean_marks, at=at)
+        # No financial calculation or receipt construction remains here.
+        # This is all-or-none for a synchronous call, not a concurrent or
+        # durable transaction protocol.
+        (self._cash, self._reserved, self._positions, self._reserved_shares,
+         self._orders, self._marks, self._mark_times, self._latest_advance_at,
+         self._events) = (
+            staged._cash, staged._reserved, staged._positions,
+            staged._reserved_shares, staged._orders, staged._marks,
+            staged._mark_times, staged._latest_advance_at, staged._events)
+        return events
+
+    def _apply_advance(self, clean_marks, *, at):
+        """Apply validated marks to disposable staged state only."""
         self._latest_advance_at = at
         self._marks.update(clean_marks)
         self._mark_times.update({symbol: at for symbol in clean_marks})
