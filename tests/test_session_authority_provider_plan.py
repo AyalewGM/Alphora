@@ -755,6 +755,44 @@ raise AssertionError("fault hook did not terminate child")
         self.assertEqual(self.snapshot(), quarantined)
 
 
+    def test_issuance_rejects_false_success_and_rolls_back_clock(self):
+        from unittest.mock import patch
+        module = "alphora.session_authority_provider_issuance"
+        before = self.snapshot()
+        faults = (
+            ("UPDATE", "clock_floor", "UPDATE enrollment SET quarantine=1;"),
+            ("INSERT", "challenge", "DELETE FROM challenge WHERE challenge=NEW.challenge;"),
+            ("INSERT", "challenge", "UPDATE challenge SET expiry=NEW.expiry+1 "
+             "WHERE challenge=NEW.challenge;"),
+            ("INSERT", "challenge", "UPDATE enrollment SET quarantine=1;"),
+            ("INSERT", "challenge", "UPDATE clock_floor SET observed=0;"),
+            ("INSERT", "challenge", "DELETE FROM challenge WHERE challenge<>NEW.challenge;"),
+        )
+        for event, table, action in faults:
+            with self.subTest(action=action):
+                with sqlite3.connect(self.path) as db:
+                    db.execute(f"CREATE TRIGGER false_issuance AFTER {event} ON {table} "
+                               f"BEGIN {action} END")
+                try:
+                    with patch(module + ".secrets.token_hex", return_value="4" * 64):
+                        with self.assertRaisesRegex(
+                                ValueError, "AUTHORITY_PROVIDER_WRITE_MISMATCH"):
+                            self.issue()
+                    self.assertEqual(self.snapshot(), before)
+                    with sqlite3.connect(self.path) as db:
+                        self.assertEqual(db.execute(
+                            "SELECT observed FROM clock_floor").fetchone(), (0,))
+                finally:
+                    with sqlite3.connect(self.path) as db:
+                        db.execute("DROP TRIGGER false_issuance")
+        # The same proposal is still issuable after each failed transaction.
+        with patch(module + ".secrets.token_hex", return_value="4" * 64):
+            challenge = self.issue()
+        request = replace(self.f.request, challenge=challenge.challenge)
+        result = self.commit(request, now=100)
+        self.assertIs(type(result), CommittedOnly)
+        self.assertEqual(self.commit(request, now=200), HistoricalOnly(result.record))
+
     def test_issuance_capacity_is_serialized_and_expiry_releases_active_only(self):
         from unittest.mock import patch
         module = "alphora.session_authority_provider_issuance"

@@ -82,6 +82,11 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
         if tx.operation(enrollment_digest, proposal.operation_id) is not None:
             raise ValueError("AUTHORITY_ISSUANCE_OPERATION_EXISTS")
         now = _observe_provider_time(tx)
+        # A clock write must not change the locked enrollment or create an
+        # operation for this proposal. Check even on capacity denial.
+        if (tx.enrollment(enrollment_digest) != e
+                or tx.operation(enrollment_digest, proposal.operation_id) is not None):
+            raise ValueError("AUTHORITY_PROVIDER_WRITE_MISMATCH")
         expires = now + _CHALLENGE_TTL
         _provider_time(expires)
         counts = tx.challenge_counts(enrollment_digest, now)
@@ -104,6 +109,19 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
                                        authenticated_principal_digest,
                                        e.generation, digest, expires, False)
             _one_row(tx.insert_challenge(result))
+            # An affected row count is not a durable receipt. A faulty
+            # trigger or adapter can alter/delete the issued challenge or
+            # disturb the predecessor, clock or retained row counts.
+            persisted_floor = tx.clock_floor()
+            persisted_counts = tx.challenge_counts(enrollment_digest, now)
+            if (tx.challenge(enrollment_digest, nonce) != result
+                    or tx.enrollment(enrollment_digest) != e
+                    or tx.operation(enrollment_digest, proposal.operation_id) is not None
+                    or type(persisted_floor) is not int or persisted_floor != now
+                    or type(persisted_counts) is not tuple
+                    or any(type(n) is not int for n in persisted_counts)
+                    or persisted_counts != (active + 1, retained + 1, total + 1)):
+                raise ValueError("AUTHORITY_PROVIDER_WRITE_MISMATCH")
     if capacity_rejected:
         raise ValueError("AUTHORITY_ISSUANCE_CAPACITY")
     if result is None:
