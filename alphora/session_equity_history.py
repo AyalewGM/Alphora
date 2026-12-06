@@ -191,14 +191,23 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
 
 def commit_session_loss_observation(
         db, expected, *, authority_id, account_digest, generation,
-        equity, receipt, reconciled=False, marks_verified=False):
+        equity, receipt, reconciled=False, marks_verified=False,
+        require_new_receipt=False):
     """Commit local checkpoint evidence before speculative admission.
 
     Internal paper-only seam. A trusted owner must authenticate fresh marks,
     actual financial state, clock and enrollment; this is not admission or
     runtime authority. Never join an outer transaction. On ambiguous commit
     recover by reading the current epoch; an exception is not proof of commit.
+
+    The admission preparation path must request require_new_receipt=True:
+    a retained receipt is recovery evidence only, never a new observation.
+    This does not authenticate a previously unseen receipt or its timestamp.
+    The owner must still verify provenance and freshness, then revalidate
+    the committed epoch and all financial inputs before any admission.
     """
+    if type(require_new_receipt) is not bool:
+        raise ValueError("LOSS_OBSERVATION_RECEIPT_MODE_INVALID")
     if (not isinstance(db, sqlite3.Connection) or db.in_transaction
             or getattr(db, "autocommit", None) is False):
         raise ValueError("LOSS_OBSERVATION_SEPARATE_TRANSACTION_REQUIRED")
@@ -220,6 +229,8 @@ def commit_session_loss_observation(
             session_id=current.state.session_id, equity=equity, receipt=receipt,
             expected_revision=current.state.revision, reconciled=reconciled,
             marks_verified=marks_verified)
+        if require_new_receipt and state == current.state:
+            raise ValueError("LOSS_OBSERVATION_NEW_RECEIPT_REQUIRED")
         # A retained replay does no DML; otherwise mark, checkpoint, optional
         # first halt event and optional enrollment witness must be written.
         count = 0 if state == current.state else (
