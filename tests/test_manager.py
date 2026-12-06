@@ -355,10 +355,12 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((rejected.status, rejected.terminal_reason),
                          ("REJECTED", "RISK_VETO"))
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
-        with self.assertRaisesRegex(ValueError, "INVALID_TRANSITION"):
+        settled = self.book.snapshot()
+        with self.assertRaisesRegex(ValueError, "^DISPATCH_STATE_CHANGED$"):
             self.mgr._send(created, now=at(2))
         self.assertEqual(self.venue.open_orders(), ())
         self.assertEqual(self.ledger.get(KEY), rejected)
+        self.assertEqual(self.book.snapshot(), settled)
 
     def test_local_reject_recovers_hold_after_commit_before_release(self):
         from unittest.mock import patch
