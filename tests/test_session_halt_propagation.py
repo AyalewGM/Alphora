@@ -11,7 +11,9 @@ import unittest
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
-from alphora.session_equity_history import equity_epoch_snapshot, equity_history_digest
+from alphora.session_equity_history import (
+    equity_epoch_snapshot, equity_history_digest, commit_session_loss_observation,
+)
 from alphora.session_halt_propagation import propagate_committed_checkpoint_halt
 
 
@@ -47,8 +49,12 @@ class SessionHaltPropagationTests(unittest.TestCase):
                     propagate_committed_checkpoint_halt(book, **self.identity)
                 db.rollback()
                 self.assertFalse(checkpoint.snapshot().halted)
-                checkpoint.observe(**args)
-                expected = equity_epoch_snapshot(db, **self.identity)
+                before = equity_epoch_snapshot(db, **self.identity)
+                expected = commit_session_loss_observation(
+                    db, before, equity=args["equity"], receipt=args["receipt"],
+                    reconciled=True, marks_verified=True, **self.identity)
+                self.assertTrue(expected.state.halted)
+                self.assertEqual(expected, equity_epoch_snapshot(db, **self.identity))
                 self.assertFalse(book.terminal_halted())
                 # Unauthorized trigger write rolls back propagation, while
                 # the earlier checkpoint veto remains durable.
