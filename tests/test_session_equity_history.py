@@ -385,6 +385,59 @@ class CommittedLossObservationTests(unittest.TestCase):
                     reopened.close()
 
 
+    def test_strict_observation_rejects_prior_session_and_opening_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checkpoint.sqlite"
+            db = sqlite3.connect(path, isolation_level=None)
+            try:
+                db.execute("PRAGMA synchronous=FULL")
+                cp = SessionEquityCheckpoint(db)
+                cp.bootstrap("2026-11-02", D("100000"), "a"*64,
+                             proven_new_book=True)
+                first = cp.observe(
+                    session_id="2026-11-02", equity=D("104000"), receipt="d"*64,
+                    expected_revision=0, reconciled=True, marks_verified=True)
+                final = cp.observe(
+                    session_id="2026-11-02", equity=D("105000"), receipt="e"*64,
+                    expected_revision=first.revision, reconciled=True,
+                    marks_verified=True)
+                cp.rollover(previous_session="2026-11-02",
+                            next_session="2026-11-03",
+                            opening_equity=D("105000"), opening_receipt="f"*64,
+                            expected_revision=final.revision, reconciled=True,
+                            zero_pending=True, verified_calendar=True)
+            finally:
+                db.close()
+            db = sqlite3.connect(path, isolation_level=None)
+            try:
+                db.execute("PRAGMA synchronous=FULL")
+                current = equity_epoch_snapshot(db, **self.identity)
+                self.assertEqual(current.state.opening_equity, D("105000"))
+                self.assertFalse(current.state.halted)
+                changes = db.total_changes
+                for receipt in ("a", "d", "e", "f"):
+                    with self.subTest(receipt=receipt):
+                        with self.assertRaisesRegex(ValueError, "NEW_RECEIPT_REQUIRED"):
+                            commit_session_loss_observation(
+                                db, current, equity=D("105000"), receipt=receipt*64,
+                                reconciled=True, marks_verified=True,
+                                require_new_receipt=True, **self.identity)
+                        self.assertEqual(db.total_changes, changes)
+                        self.assertEqual(equity_epoch_snapshot(db, **self.identity),
+                                         current)
+                        self.assertFalse(db.in_transaction)
+                args = dict(equity=D("102900"), receipt="1"*64,
+                            reconciled=True, marks_verified=True, **self.identity)
+                stopped = commit_session_loss_observation(
+                    db, current, require_new_receipt=True, **args)
+                self.assertTrue(stopped.state.halted)
+                changes = db.total_changes
+                self.assertEqual(commit_session_loss_observation(db, stopped, **args),
+                                 stopped)
+                self.assertEqual(db.total_changes, changes)
+            finally:
+                db.close()
+
     def test_loss_commit_process_death_before_and_after_commit(self):
         # Exercise the real checkpoint seam in a fresh interpreter. Simulate
         # loss of the caller before COMMIT or after COMMIT but before ACK.
