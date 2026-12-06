@@ -432,6 +432,9 @@ raise AssertionError("expected hard process death at COMMIT")
                         "2026-11-02", D("100000"), "a"*64,
                         proven_new_book=True)
                     before = equity_epoch_snapshot(db, **self.identity)
+                    before = commit_session_loss_observation(
+                        db, before, equity=D("100000"), receipt="e"*64,
+                        reconciled=True, marks_verified=True, **self.identity)
                 finally:
                     db.close()
                 proc = subprocess.run(
@@ -449,7 +452,18 @@ raise AssertionError("expected hard process death at COMMIT")
                     if phase == "before":
                         self.assertEqual(recovered, before)
                         self.assertFalse(recovered.state.halted)
-                        stopped = commit_session_loss_observation(db, before, **args)
+                        # Recovery of the old unhalted state must not turn a
+                        # retained high mark into a new admission observation.
+                        changes = db.total_changes
+                        with self.assertRaisesRegex(ValueError, "NEW_RECEIPT_REQUIRED"):
+                            commit_session_loss_observation(
+                                db, recovered, equity=D("100000"), receipt="e"*64,
+                                reconciled=True, marks_verified=True,
+                                require_new_receipt=True, **self.identity)
+                        self.assertEqual(db.total_changes, changes)
+                        self.assertEqual(equity_epoch_snapshot(db, **self.identity), recovered)
+                        stopped = commit_session_loss_observation(
+                            db, recovered, require_new_receipt=True, **args)
                     else:
                         self.assertTrue(recovered.state.halted)
                         self.assertEqual(recovered.state.revision,
@@ -462,6 +476,16 @@ raise AssertionError("expected hard process death at COMMIT")
                     self.assertEqual(
                         commit_session_loss_observation(db, stopped, **args),
                         stopped)
+                    self.assertEqual(db.total_changes, changes)
+                    for amount, receipt in (("98000", "d"), ("100000", "e")):
+                        with self.assertRaisesRegex(ValueError, "NEW_RECEIPT_REQUIRED"):
+                            commit_session_loss_observation(
+                                db, stopped, equity=D(amount), receipt=receipt*64,
+                                reconciled=True, marks_verified=True,
+                                require_new_receipt=True, **self.identity)
+                    with self.assertRaisesRegex(ValueError, "RECEIPT_MODE_INVALID"):
+                        commit_session_loss_observation(
+                            db, stopped, require_new_receipt=1, **args)
                     self.assertEqual(db.total_changes, changes)
                     self.assertEqual(equity_epoch_snapshot(db, **self.identity),
                                      stopped)

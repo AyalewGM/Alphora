@@ -1167,13 +1167,25 @@ class SharedFinancialWriteTests(unittest.TestCase):
             from alphora.session_equity_history import commit_session_loss_observation
 
             self.db.execute("PRAGMA main.synchronous=FULL")
+            # A retained high-equity receipt is recovery evidence, not a
+            # fresh observation for admission preparation.
+            changes = self.db.total_changes
+            with self.assertRaisesRegex(ValueError, "NEW_RECEIPT_REQUIRED"):
+                commit_session_loss_observation(
+                    self.db, checkpoint, equity=D("100000"), receipt=digest,
+                    reconciled=True, marks_verified=True,
+                    require_new_receipt=True, **evidence.identity())
+            self.assertEqual(self.db.total_changes, changes)
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(rows(), before)
             loss_source = "7" * 64
             loss_receipt = canonical_mark_vector_receipt(
                 session_id=SESSION, observed_at=observed, source_receipt=loss_source,
                 marks={"SPY": mark})
             stopped = commit_session_loss_observation(
                 self.db, checkpoint, equity=D("98000"), receipt=loss_receipt,
-                reconciled=True, marks_verified=True, **evidence.identity())
+                reconciled=True, marks_verified=True,
+                require_new_receipt=True, **evidence.identity())
             self.assertTrue(stopped.state.halted)
             self.assertFalse(self.db.in_transaction)
             halted_rows = rows()
