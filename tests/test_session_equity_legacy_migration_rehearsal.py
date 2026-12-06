@@ -12,6 +12,7 @@ from decimal import Decimal as D
 from pathlib import Path
 
 from alphora.reservations import OfflineReservations
+from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
 
 
@@ -138,6 +139,18 @@ class LegacyMigrationRehearsalTests(unittest.TestCase):
             path = Path(directory) / "book.sqlite"
             book = OfflineReservations(path, session_id="2026-11-02")
             try:
+                # Preserve an actual partial synthetic fill and a live reservation,
+                # rather than merely checking empty financial tables.
+                account = PaperAccount(D("100000"), D("100000"),
+                                       book.snapshot().cash, D("0"), "2026-11-02")
+                proposal = BuyProposal("SPY", D("20"), D("50"), D("49"), D("0"))
+                book.reserve_buy("legacy-partial", account, proposal, reconciled=True)
+                book.record_hypothetical_fill("legacy-partial", "legacy-fill", 5, D("50"))
+                funded = book.snapshot()
+                self.assertEqual(funded.positions, (("SPY", 5, D("250")),))
+                self.assertEqual(funded.pending, (("legacy-partial", "SPY", 15, D("750")),))
+                self.assertEqual(funded.cash, D("99750"))
+                self.assertEqual(funded.reserved_cash, D("750"))
                 book.halt()
                 book.begin_reconciliation()
                 original_book = book.snapshot()
@@ -194,3 +207,57 @@ class LegacyMigrationRehearsalTests(unittest.TestCase):
                 self.assertTrue(book.reconciliation_guarded())
             finally:
                 book.close()
+
+    def test_uncommitted_destructive_ddl_cannot_erase_known_source_after_death(self):
+        # Negative rehearsal, not an authorization mechanism: a source-aware
+        # database is NOT a legacy database. Never commit this destructive DDL.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.sqlite"
+            db = _connect(path)
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=FULL")
+                store = SessionEquityCheckpoint(db)
+                store.bootstrap("2026-11-02", D("100000"), "1"*64,
+                                proven_new_book=True)
+                store.observe(session_id="2026-11-02", equity=D("105000"),
+                              receipt="2"*64, expected_revision=0,
+                              reconciled=True, marks_verified=True)
+                store.rollover(previous_session="2026-11-02",
+                               next_session="2026-11-03",
+                               opening_equity=D("105000"), opening_receipt="3"*64,
+                               opening_source_receipt="4"*64, expected_revision=1,
+                               reconciled=True, zero_pending=True, verified_calendar=True)
+                expected = store.observe(session_id="2026-11-03", equity=D("102900"),
+                                         receipt="5"*64, expected_revision=2,
+                                         reconciled=True, marks_verified=True)
+                self.assertTrue(expected.halted)
+                original = tuple(db.iterdump())
+                receipts = db.execute(
+                    "SELECT opening_receipt,opening_source_receipt "
+                    "FROM main.session_equity_rollovers ORDER BY ordinal").fetchall()
+                self.assertEqual(receipts, [("3"*64, "4"*64)])
+            finally:
+                db.close()
+            child = subprocess.run(
+                [sys.executable, "-c",
+                 "import os,sqlite3,sys;"
+                 "db=sqlite3.connect(sys.argv[1],isolation_level=None);"
+                 "db.execute('PRAGMA synchronous=FULL');"
+                 "db.execute('BEGIN IMMEDIATE');"
+                 "db.execute(sys.argv[2]);os._exit(73)",
+                 str(path), _DROP], timeout=20, capture_output=True)
+            self.assertEqual(child.returncode, 73, child.stderr)
+            db = _connect(path)
+            try:
+                store = SessionEquityCheckpoint(db)
+                self.assertEqual(store.snapshot(), expected)
+                self.assertEqual(tuple(db.iterdump()), original)
+                self.assertEqual(db.execute(
+                    "SELECT opening_receipt,opening_source_receipt "
+                    "FROM main.session_equity_rollovers ORDER BY ordinal").fetchall(),
+                    receipts)
+                self.assertEqual(store.halt(), expected)
+                self.assertFalse(db.in_transaction)
+            finally:
+                db.close()
