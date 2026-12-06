@@ -1086,6 +1086,12 @@ class SharedFinancialWriteTests(unittest.TestCase):
                 self.assertEqual(replay.inspect_fixture().open_orders(), ())
 
     def test_shared_manager_risk_pin_and_actual_venue_admission(self):
+        self._exercise_shared_manager_risk_pin(halt_before_admission=False)
+
+    def test_committed_checkpoint_halt_survives_rejected_shared_manager_entry(self):
+        self._exercise_shared_manager_risk_pin(halt_before_admission=True)
+
+    def _exercise_shared_manager_risk_pin(self, *, halt_before_admission):
         from datetime import timedelta
         from alphora._genesis_admission import _GenesisRiskEvidence
         from alphora.broker.manager import PaperOrderManager
@@ -1155,6 +1161,45 @@ class SharedFinancialWriteTests(unittest.TestCase):
                     replay.checkpoint_digest_fixture(), read())
 
         before = rows()
+        if halt_before_admission:
+            # Deliberately synthetic loss observation: not a loss derived
+            # from the flat fixture's actual cash or authenticated marks.
+            from alphora.session_equity_history import commit_session_loss_observation
+
+            self.db.execute("PRAGMA main.synchronous=FULL")
+            loss_source = "7" * 64
+            loss_receipt = canonical_mark_vector_receipt(
+                session_id=SESSION, observed_at=observed, source_receipt=loss_source,
+                marks={"SPY": mark})
+            stopped = commit_session_loss_observation(
+                self.db, checkpoint, equity=D("98000"), receipt=loss_receipt,
+                reconciled=True, marks_verified=True, **evidence.identity())
+            self.assertTrue(stopped.state.halted)
+            self.assertFalse(self.db.in_transaction)
+            halted_rows = rows()
+            self.assertEqual(halted_rows[:3], before[:3])
+            self.assertEqual(halted_rows[3], stopped)
+            new_pin = canonical_paper_buy_cost_intent_receipt(
+                expected=stopped, proposal=proposal, order_id=key,
+                enrollment_digest=enrollment_digest, fee_per_order=replay._fee,
+                slippage_bps=replay._slippage)
+            stopped_evidence = replace(evidence, expected=stopped,
+                                       source_receipt=loss_source,
+                                       cost_intent_receipt=new_pin)
+            with patch.object(replay, "_execute_in_transaction") as execute:
+                for ev, error in ((evidence, "STALE_EQUITY_EPOCH_SNAPSHOT"),
+                                  (stopped_evidence, "SESSION_RISK_HALT_MISMATCH")):
+                    with self.subTest(error=error):
+                        with self.assertRaisesRegex(ValueError, "^" + error + "$"):
+                            admit(ev)
+                        self.assertFalse(self.db.in_transaction)
+                        self.assertEqual(rows(), halted_rows)
+                execute.assert_not_called()
+            self.assert_reopened_empty()
+            with sqlite3.connect(self.path) as reader:
+                self.assertEqual(equity_epoch_snapshot(reader, **evidence.identity()),
+                                 stopped)
+            return
         with self.assertRaisesRegex(FinancialTransactionError,
                                     "GENESIS_RISK_EVIDENCE_REQUIRED"):
             admit(None)

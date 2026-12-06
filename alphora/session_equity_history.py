@@ -3,7 +3,7 @@
 This covers the five existing checkpoint tables only, NOT the actual OMS,
 cash/positions, venue, fees, pending orders or effective runtime policy.
 The identity arguments must come from a future trusted enrollment adapter.
-No signature, retention, admission, recovery, activation or state mutation.
+No signature, retention, admission, recovery, activation or runtime activation.
 """
 from dataclasses import dataclass
 import hashlib
@@ -187,3 +187,47 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
         raise ValueError("CHECKPOINT_BUY_SESSION_POLICY_MISMATCH")
     if state.halted:
         raise ValueError("RISK_VETO:CHECKPOINT_BUY_HALTED")
+
+
+def commit_session_loss_observation(
+        db, expected, *, authority_id, account_digest, generation,
+        equity, receipt, reconciled=False, marks_verified=False):
+    """Commit local checkpoint evidence before speculative admission.
+
+    Internal paper-only seam. A trusted owner must authenticate fresh marks,
+    actual financial state, clock and enrollment; this is not admission or
+    runtime authority. Never join an outer transaction. On ambiguous commit
+    recover by reading the current epoch; an exception is not proof of commit.
+    """
+    if (not isinstance(db, sqlite3.Connection) or db.in_transaction
+            or getattr(db, "autocommit", None) is False):
+        raise ValueError("LOSS_OBSERVATION_SEPARATE_TRANSACTION_REQUIRED")
+    identity = dict(authority_id=authority_id, account_digest=account_digest,
+                    generation=generation)
+    checkpoint = SessionEquityCheckpoint(db)
+    with checkpoint._atomic():
+        databases = db.execute("PRAGMA database_list").fetchall()
+        if (len(databases) != 1 or databases[0][1] != "main"
+                or not databases[0][2]
+                or db.execute("PRAGMA main.journal_mode").fetchone()
+                not in (("delete",), ("truncate",), ("persist",), ("wal",))
+                or db.execute("PRAGMA main.synchronous").fetchone() not in ((2,), (3,))):
+            raise ValueError("LOSS_OBSERVATION_UNSAFE_DURABILITY")
+        current = revalidate_equity_epoch_in_transaction(db, expected, **identity)
+        enrolled = _book_enrollment_present(db)
+        changes = db.total_changes
+        state = checkpoint.observe(
+            session_id=current.state.session_id, equity=equity, receipt=receipt,
+            expected_revision=current.state.revision, reconciled=reconciled,
+            marks_verified=marks_verified)
+        # A retained replay does no DML; otherwise mark, checkpoint, optional
+        # first halt event and optional enrollment witness must be written.
+        count = 0 if state == current.state else (
+            2 + int(state.halted and not current.state.halted) + int(enrolled))
+        result = equity_epoch_snapshot(db, **identity)
+        if (result.state != state or result.epoch_digest != current.epoch_digest
+                or db.total_changes - changes != count):
+            raise ValueError("LOSS_OBSERVATION_WRITE_MISMATCH")
+    if db.in_transaction:
+        raise ValueError("LOSS_OBSERVATION_UNCOMMITTED")
+    return result

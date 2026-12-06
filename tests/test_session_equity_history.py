@@ -8,7 +8,7 @@ from decimal import Decimal as D
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_equity_history import (
     equity_epoch_snapshot, equity_history_digest,
-    revalidate_equity_epoch_in_transaction,
+    revalidate_equity_epoch_in_transaction, commit_session_loss_observation,
 )
 
 
@@ -299,3 +299,87 @@ class EquityHistoryTests(unittest.TestCase):
                             "SELECT COUNT(*) FROM sibling_receipt").fetchone(), (1,))
                     finally:
                         db.close()
+
+
+class CommittedLossObservationTests(unittest.TestCase):
+    identity = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+
+    def test_separate_commit_exact_boundaries_and_restart(self):
+        for openings, above, boundary, lower in (
+                (("105000",), "102900.01", "102900.00", "102000.00"),
+                (("98500", "97050", "95600", "95000"),
+                 "93100.01", "93100.00", "93099.99")):
+            with self.subTest(opening=openings[-1]), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "checkpoint.sqlite"
+                db = sqlite3.connect(path, isolation_level=None)
+                try:
+                    db.execute("PRAGMA synchronous=FULL")
+                    cp = SessionEquityCheckpoint(db)
+                    session = "2026-11-02"
+                    cp.bootstrap(session, D("100000"), "a"*64,
+                                 proven_new_book=True)
+                    # Establish the lower opening without clearing an earlier halt.
+                    for i, opening in enumerate(openings):
+                        next_session = f"2026-11-{i+3:02}"
+                        state = cp.observe(
+                            session_id=session, equity=D(opening),
+                            receipt=f"{i+10:064x}", expected_revision=cp.snapshot().revision,
+                            reconciled=True, marks_verified=True)
+                        self.assertFalse(state.halted)
+                        cp.rollover(previous_session=session,
+                                    next_session=next_session, opening_equity=D(opening),
+                                    opening_receipt=f"{i+20:064x}",
+                                    expected_revision=state.revision, reconciled=True,
+                                    zero_pending=True, verified_calendar=True)
+                        session = next_session
+                    current = equity_epoch_snapshot(db, **self.identity)
+                    self.assertEqual(current.state.opening_equity, D(openings[-1]))
+
+                    def observe(expected, amount, receipt, **flags):
+                        options = dict(reconciled=True, marks_verified=True)
+                        options.update(flags)
+                        return commit_session_loss_observation(
+                            db, expected, equity=D(amount), receipt=receipt*64,
+                            **self.identity, **options)
+
+                    db.execute("BEGIN IMMEDIATE")
+                    with self.assertRaisesRegex(ValueError, "SEPARATE_TRANSACTION"):
+                        observe(current, boundary, "1")
+                    self.assertTrue(db.in_transaction)
+                    db.execute("ROLLBACK")
+                    db.execute("PRAGMA synchronous=OFF")
+                    with self.assertRaisesRegex(ValueError, "UNSAFE_DURABILITY"):
+                        observe(current, boundary, "1")
+                    db.execute("PRAGMA synchronous=FULL")
+                    with self.assertRaisesRegex(ValueError, "UNVERIFIED_SESSION_MARK"):
+                        observe(current, boundary, "1", marks_verified=False)
+                    self.assertEqual(equity_epoch_snapshot(db, **self.identity), current)
+                    before = observe(current, above, "1")
+                    self.assertFalse(before.state.halted)
+                    with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                        observe(current, boundary, "2")
+                    stopped = observe(before, boundary, "2")
+                    self.assertTrue(stopped.state.halted)
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(observe(stopped, boundary, "2"), stopped)
+                    with self.assertRaisesRegex(ValueError, "CONFLICTING_SESSION_MARK_REPLAY"):
+                        observe(stopped, lower, "2")
+                    later = observe(stopped, lower, "3")
+                    self.assertTrue(later.state.halted)
+                    recovered = observe(later, openings[-1], "4")
+                    self.assertTrue(recovered.state.halted)
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("CREATE TABLE provisional_order(id INTEGER)")
+                    db.execute("ROLLBACK")
+                finally:
+                    db.close()
+                reopened = sqlite3.connect(path, isolation_level=None)
+                try:
+                    self.assertEqual(equity_epoch_snapshot(reopened, **self.identity),
+                                     recovered)
+                    self.assertTrue(SessionEquityCheckpoint(reopened).snapshot().halted)
+                    self.assertIsNone(reopened.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='provisional_order'"
+                    ).fetchone())
+                finally:
+                    reopened.close()
