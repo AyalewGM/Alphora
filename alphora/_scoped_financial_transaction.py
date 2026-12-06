@@ -1,7 +1,8 @@
 """Opt-in SQL write-set fence for trusted local financial callbacks.
 
 Not a sandbox: exclusively owned connection, trusted Python, UDFs and schema.
-No authorizer replacement, connection escape, external I/O or other connections.
+No authorizer/progress-handler replacement, connection escape, external I/O
+or other connections.
 The existing transaction seam is unchanged; this is not runtime authorization.
 """
 from contextlib import contextmanager
@@ -34,12 +35,24 @@ class _SqlScope:
                 and arg1 in ("BEGIN", "COMMIT", "ROLLBACK")):
             return sqlite3.SQLITE_OK
         if (action in _DML and database == "main" and source is None
-                and arg1 in self.allowed):
+                and arg1 in self.allowed and not self.denied
+                and self.db.in_transaction):
             return sqlite3.SQLITE_OK
         self.denied = True
         return sqlite3.SQLITE_DENY
 
+    def progress(self):
+        # An ON CONFLICT ROLLBACK can end the transaction without an
+        # authorizer event. Check at each VM instruction, including cached
+        # DML that no longer goes through prepare-time authorization.
+        if not self.owner and (self.denied or not self.db.in_transaction):
+            self.denied = True
+            return 1
+        return 0
+
     def require_clean(self):
+        if not self.db.in_transaction:
+            self.denied = True
         if self.denied:
             raise FinancialTransactionError("FINANCIAL_SQL_SCOPE_VIOLATION")
 
@@ -83,8 +96,10 @@ def _scoped_financial_write(db, snapshots, write_tables):
     Snapshots, comparisons and the caller between apply operations are
     read-only. DDL, PRAGMA writes, savepoints, transaction-control callbacks,
     attached-db writes, trigger writes and unregistered writes are denied.
-    A caught denial poisons the transaction. The connection must not have
-    a preexisting authorizer. Schema and callback trust remain mandatory.
+    A caught denial or implicit rollback poisons the transaction. The
+    connection must not have a preexisting authorizer or progress handler.
+    The per-instruction progress fence is intentionally conservative and
+    may be expensive; schema and callback trust remain mandatory.
     """
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
@@ -106,8 +121,10 @@ def _scoped_financial_write(db, snapshots, write_tables):
                for name, read in snapshots.items()}
     db.set_authorizer(guard.authorize)
     try:
+        db.set_progress_handler(guard.progress, 1)
         with _financial_write(db, wrapped) as tx:
             with guard.scope():
                 yield _ScopedFinancialWrite(tx, guard, tables)
     finally:
+        db.set_progress_handler(None, 0)
         db.set_authorizer(None)

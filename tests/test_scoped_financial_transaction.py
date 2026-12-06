@@ -115,3 +115,68 @@ class ScopedFinancialTests(unittest.TestCase):
                 self.assertFalse(db.in_transaction)
             finally:
                 db.close()
+
+    def test_implicit_rollback_denies_cached_and_fresh_dml_after_restart(self):
+        # A constraint rollback can bypass the SQL transaction authorizer.
+        # Test all three component scopes, both journal modes and both
+        # statement-level and schema-level rollback conflict policies.
+        for journal in ("DELETE", "WAL"):
+            for schema_rollback in (False, True):
+                for component in ("book", "ledger", "venue"):
+                    with self.subTest(journal=journal, schema=schema_rollback,
+                                      component=component):
+                        self._assert_implicit_rollback(journal, schema_rollback,
+                                                       component)
+
+    def _assert_implicit_rollback(self, journal, schema_rollback, component):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "rollback.db"
+            db = sqlite3.connect(path, isolation_level=None)
+            try:
+                self.assertEqual(db.execute(
+                    "PRAGMA journal_mode=" + journal).fetchone()[0], journal.lower())
+                names = ("book", "ledger", "venue")
+                for name in names:
+                    constraint = " UNIQUE ON CONFLICT ROLLBACK" if schema_rollback else " UNIQUE"
+                    db.execute("CREATE TABLE " + name +
+                               " (identity INTEGER" + constraint + ", value INTEGER)")
+                    db.execute("INSERT INTO " + name + " VALUES(0,0)")
+                before = tuple(db.iterdump())
+                snapshots = {name: (lambda name=name: tuple(db.execute(
+                    "SELECT * FROM " + name))) for name in names}
+                tables = {name: (name,) for name in names}
+                cached = "UPDATE " + component + " SET value=? WHERE identity=0"
+                fresh = "UPDATE " + component + " SET value=99"
+                conflict = ("INSERT INTO " if schema_rollback else
+                            "INSERT OR ROLLBACK INTO ") + component + " VALUES(0,0)"
+
+                def operation():
+                    db.execute(cached, (1,))
+                    self.assertTrue(db.in_transaction)
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute(conflict)
+                    self.assertFalse(db.in_transaction)
+                    # Cached statement first: prepare-time checks alone are
+                    # insufficient here. Both attempts must fail closed.
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute(cached, (9,))
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute(fresh)
+
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(db, snapshots, tables) as tx:
+                        tx.apply(component, operation)
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(tuple(db.iterdump()), before)
+                # The fence belongs only to the owner; connection can be
+                # reused for a new clean transaction after failure.
+                with _scoped_financial_write(db, snapshots, tables) as tx:
+                    tx.apply(component, db.execute, cached, (0,))
+                self.assertEqual(tuple(db.iterdump()), before)
+            finally:
+                db.close()
+            reopened = sqlite3.connect(path)
+            try:
+                self.assertEqual(tuple(reopened.iterdump()), before)
+            finally:
+                reopened.close()
