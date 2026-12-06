@@ -11,7 +11,7 @@ import sqlite3
 
 from .session_authority_contract import _canonical, valid_authority_generation
 from .session_equity import (
-    SessionEquityCheckpoint, SessionEquityState, _book_enrollment_present,
+    SessionEquityCheckpoint, SessionEquityState, _book_enrollment_present, _receipt,
 )
 from .session_writer_fence import _digest
 
@@ -202,6 +202,8 @@ def commit_session_loss_observation(
 
     The admission preparation path must request require_new_receipt=True:
     a retained receipt is recovery evidence only, never a new observation.
+    Reject prior-session mark receipts and any retained opening receipt too;
+    a new epoch/revision cannot make historical evidence fresh.
     This does not authenticate a previously unseen receipt or its timestamp.
     The owner must still verify provenance and freshness, then revalidate
     the committed epoch and all financial inputs before any admission.
@@ -223,6 +225,21 @@ def commit_session_loss_observation(
                 or db.execute("PRAGMA main.synchronous").fetchone() not in ((2,), (3,))):
             raise ValueError("LOSS_OBSERVATION_UNSAFE_DURABILITY")
         current = revalidate_equity_epoch_in_transaction(db, expected, **identity)
+        if require_new_receipt:
+            _receipt(receipt)
+            # The checkpoint's ordinary replay key is session-local. A new
+            # admission observation must not reuse any retained boundary or
+            # prior-session mark, even with the current revision.
+            retained = db.execute(
+                "SELECT 1 FROM main.session_equity_marks "
+                "WHERE receipt=? AND session_id<>? "
+                "UNION ALL SELECT 1 FROM main.session_equity_genesis "
+                "WHERE opening_receipt=? "
+                "UNION ALL SELECT 1 FROM main.session_equity_rollovers "
+                "WHERE opening_receipt=? LIMIT 1",
+                (receipt, current.state.session_id, receipt, receipt)).fetchone()
+            if retained is not None:
+                raise ValueError("LOSS_OBSERVATION_NEW_RECEIPT_REQUIRED")
         enrolled = _book_enrollment_present(db)
         changes = db.total_changes
         state = checkpoint.observe(
