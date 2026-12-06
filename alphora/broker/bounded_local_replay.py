@@ -1,0 +1,325 @@
+"""Bounded local replay research store, deliberately NOT a BrokerAdapter.
+
+Reuses the offline simulator; never use these local receipts as an independent
+authority or to release OMS reservations. No runtime wiring, remote I/O,
+market-data source, risk authorization, partial fills or rollover. A coordinated
+restore of the store and its metadata is not detectable here.
+"""
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
+from decimal import (Context, Decimal as D, DivisionByZero, InvalidOperation,
+                     Overflow, ROUND_HALF_EVEN, localcontext)
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+from .base import DispatchRequest
+from .paper import PaperBrokerAdapter
+
+_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+_MONEY = re.compile(r"[0-9]{1,16}(?:\.[0-9]{1,8})?\Z")
+MAX_EVENTS = 256
+MAX_COMMAND = 4096
+MAX_RECEIPT = 65536
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False, default=str)
+
+
+def _history_digest(*parts):
+    # Local corruption detection only. The database owner can rewrite the
+    # entire chain and anchor; this is not an authenticated authority.
+    return sha256(_encode(list(parts)).encode("ascii")).hexdigest()
+
+
+def _ident(value):
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise ValueError("INVALID_REPLAY_ID")
+    return value
+
+
+def _decimal(value):
+    if not isinstance(value, str) or not _MONEY.fullmatch(value):
+        raise ValueError("INVALID_REPLAY_DECIMAL")
+    return D(value)
+
+
+def _utc(value):
+    if not isinstance(value, str) or len(value) > 32:
+        raise ValueError("INVALID_REPLAY_TIME")
+    at = datetime.fromisoformat(value)
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError("INVALID_REPLAY_TIME")
+    at = at.astimezone(timezone.utc)
+    if at.isoformat() != value:
+        raise ValueError("NONCANONICAL_REPLAY_TIME")
+    return at
+
+
+def _replay_context():
+    # Do not inherit either the caller context or mutable DefaultContext.
+    # Intentional price rounding remains permitted; the venue retains its
+    # stricter exact accounting checks inside this deterministic boundary.
+    return Context(prec=50, rounding=ROUND_HALF_EVEN, Emin=-999999,
+                   Emax=999999, capitals=1, clamp=0, flags=[],
+                   traps=[InvalidOperation, DivisionByZero, Overflow])
+
+
+def _apply(venue, command):
+    with localcontext(_replay_context()):
+        return _apply_pinned(venue, command)
+
+
+def _apply_pinned(venue, command):
+    if type(command) is not list or not command:
+        raise ValueError("INVALID_REPLAY_COMMAND")
+    if command[0] == "dispatch" and len(command) == 6:
+        _, client, symbol, side, qty, price = command
+        return asdict(venue.dispatch(
+            DispatchRequest(symbol, side, qty, _decimal(price)),
+            client_order_id=_ident(client)))
+    if command[0] == "cancel" and len(command) == 2:
+        return asdict(venue.cancel(_ident(command[1])))
+    if command[0] == "advance" and len(command) == 3:
+        marks = command[1]
+        if type(marks) is not dict or len(marks) > 32:
+            raise ValueError("INVALID_REPLAY_MARKS")
+        return [asdict(event) for event in venue.advance(
+            {symbol: _decimal(price) for symbol, price in marks.items()},
+            at=_utc(command[2]))]
+    raise ValueError("INVALID_REPLAY_COMMAND")
+
+
+class BoundedLocalReplay:
+    """One explicitly enrolled local account/generation, bounded replay only.
+
+    Every working simulated order reserves one future event slot for cancel.
+    At capacity, exact operation retries still return their original receipt.
+    Optional explicitly enrolled segment seals are committed atomically with
+    the boundary event. Full replay and the global event cap remain unchanged;
+    no segment compaction, independently authenticated seal or extra capacity.
+    The cap bounds retained logical rows and their encoded payload, not disk
+    allocation, SQLite WAL size, or elapsed time. Never evict a receipt.
+    Optional enrolled BUY admission budgets one liquidation attempt per
+    potential holding; it does not reserve disk space or prevent exhaustion
+    by unrelated events, failed exits, or repeated partial liquidation.
+    """
+
+    def __init__(self, path, *, account, generation, max_events=MAX_EVENTS,
+                 starting_cash="100000.00", fee="0.00", slippage_bps="0",
+                 segment_events=None, reserve_exit_capacity=False):
+        self.path = Path(path).resolve()
+        if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
+            raise ValueError("INVALID_REPLAY_CAP")
+        self._cap = max_events
+        if segment_events is not None and (type(segment_events) is not int
+                or not 1 <= segment_events <= max_events):
+            raise ValueError("INVALID_REPLAY_SEGMENT_SIZE")
+        self._segment_events = segment_events
+        if type(reserve_exit_capacity) is not bool:
+            raise ValueError("INVALID_REPLAY_EXIT_CAPACITY_POLICY")
+        self._reserve_exit_capacity = reserve_exit_capacity
+        self._cash = _decimal(starting_cash)
+        self._fee = _decimal(fee)
+        self._slippage = _decimal(slippage_bps)
+        self._enrollment = _encode(["alphora-local-replay-v2", _ident(account),
+                                    _ident(generation), max_events,
+                                    starting_cash, fee, slippage_bps])
+        if segment_events is not None:
+            self._enrollment = _encode(["alphora-sealed-fixture-v1",
+                                        self._enrollment, segment_events])
+        if reserve_exit_capacity:
+            self._enrollment = _encode(["alphora-buy-capacity-fixture-v1",
+                                        self._enrollment])
+        self._genesis = _history_digest("alphora-replay-genesis-v2", self._enrollment)
+        self._new_venue()  # validate config even for empty history
+
+    def _new_venue(self):
+        with localcontext(_replay_context()):
+            return PaperBrokerAdapter(starting_cash=self._cash,
+                                      fee_per_order=self._fee,
+                                      slippage_bps=self._slippage)
+
+    @contextmanager
+    def _transaction(self):
+        # mode=rw prevents accidental fresh databases on restart.
+        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True,
+                             isolation_level=None, timeout=10)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
+
+    def enroll_new(self):
+        """Explicit exclusive creation; never overwrite or repair a store.
+
+        Failed initialization leaves a file that must be investigated, not
+        silently re-enrolled. Callers must retain enrollment independently.
+        """
+        with self.path.open("xb"):
+            pass
+        with self._transaction() as db:
+            db.execute("CREATE TABLE enrollment (id INTEGER PRIMARY KEY "
+                       "CHECK(id=1), config TEXT NOT NULL, n INTEGER NOT NULL, "
+                       "anchor TEXT NOT NULL)")
+            db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, "
+                       "operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, "
+                       "receipt TEXT NOT NULL, digest TEXT NOT NULL)")
+            if self._segment_events is not None:
+                db.execute("CREATE TABLE segment_seals (segment INTEGER PRIMARY KEY, "
+                           "end_seq INTEGER UNIQUE NOT NULL, anchor TEXT NOT NULL, "
+                           "state_digest TEXT NOT NULL)")
+            db.execute("INSERT INTO enrollment VALUES (1, ?, 0, ?)",
+                       (self._enrollment, self._genesis))
+
+    def _segment_seal(self, venue, seq, anchor):
+        # Import lazily: the witness itself uses this module\'s encoder.
+        from .replay_state_witness import replay_state_witness
+        with localcontext(_replay_context()):
+            state_digest = _history_digest("alphora-segment-state-v1",
+                                           self._enrollment, seq, anchor,
+                                           replay_state_witness(venue))
+        return (seq // self._segment_events, seq, anchor, state_digest)
+
+    def _check_buy_capacity(self, venue, command, retained_events):
+        # This opt-in fixture gate protects BUY admission only. Never use
+        # the conservative plan to veto SELL or cancellation. Other events
+        # can still exhaust storage; it is not an operational exit guarantee.
+        if not self._reserve_exit_capacity or command[:1] != ["dispatch"] or command[3] != "BUY":
+            return
+        from .replay_capacity import plan_segment_capacity
+        with localcontext(_replay_context()):
+            plan = plan_segment_capacity(
+                retained_events=retained_events, event_capacity=self._cap,
+                held_symbols=tuple(p.symbol for p in venue.positions()),
+                working_orders=tuple((o.side, o.symbol) for o in venue.open_orders()))
+        if not plan.projected_discretionary_state_fits:
+            raise ValueError("REPLAY_BUY_EXIT_CAPACITY")
+
+    def _rebuild(self, db):
+        meta = db.execute("SELECT config, n FROM enrollment WHERE id=1").fetchone()
+        if (meta is None or meta[0] != self._enrollment
+                or type(meta[1]) is not int or not 0 <= meta[1] <= self._cap):
+            raise ValueError("REPLAY_ENROLLMENT_MISMATCH")
+        n = meta[1]
+        # v1 stores have incompatible enrollment and must not be migrated
+        # automatically or silently enrolled as new accounts.
+        anchor = db.execute("SELECT anchor FROM enrollment WHERE id=1 "
+                            "AND length(CAST(anchor AS BLOB))=64").fetchone()
+        if anchor is None:
+            raise ValueError("REPLAY_HISTORY_ANCHOR")
+        predecessor = self._genesis
+        # Inspect bounded lengths before materializing stored payloads.
+        rows = db.execute(
+            "SELECT seq, length(CAST(operation AS BLOB)), "
+             "length(CAST(command AS BLOB)), length(CAST(receipt AS BLOB)), "
+            "length(CAST(digest AS BLOB)) "
+            "FROM events ORDER BY seq LIMIT ?", (self._cap + 1,)).fetchall()
+        if len(rows) != n:
+            raise ValueError("REPLAY_HISTORY_COUNT")
+        seals = []
+        if self._segment_events is not None:
+            # Keep all historical operation IDs and receipts. Seals validate
+            # boundaries, not compacted restoration or extra total capacity.
+            seal_count = n // self._segment_events
+            sizes = db.execute("SELECT length(CAST(anchor AS BLOB)), "
+                               "length(CAST(state_digest AS BLOB)) "
+                               "FROM segment_seals ORDER BY segment LIMIT ?",
+                               (seal_count + 1,)).fetchall()
+            if len(sizes) != seal_count or any(row != (64, 64) for row in sizes):
+                raise ValueError("REPLAY_SEGMENT_SEAL_BOUNDS")
+            seals = db.execute("SELECT segment, end_seq, anchor, state_digest "
+                               "FROM segment_seals ORDER BY segment LIMIT ?",
+                               (seal_count + 1,)).fetchall()
+        venue = self._new_venue()
+        for expected, row in enumerate(rows, 1):
+            seq, key_len, command_len, receipt_len, digest_len = row
+            if (seq != expected or not 1 <= key_len <= 128
+                    or not 1 <= command_len <= MAX_COMMAND
+                    or not 1 <= receipt_len <= MAX_RECEIPT or digest_len != 64):
+                raise ValueError("REPLAY_HISTORY_BOUNDS")
+            key, raw, receipt, digest = db.execute(
+                "SELECT operation, command, receipt, digest FROM events WHERE seq=?",
+                (seq,)).fetchone()
+            _ident(key)
+            expected_digest = _history_digest("alphora-replay-event-v2",
+                                              self._enrollment, predecessor,
+                                              seq, key, raw, receipt)
+            if digest != expected_digest:
+                raise ValueError("REPLAY_HISTORY_DIGEST")
+            predecessor = expected_digest
+            command = json.loads(raw)
+            if _encode(command) != raw or _encode(_apply(venue, command)) != receipt:
+                raise ValueError("REPLAY_HISTORY_MISMATCH")
+            if seq + len(venue.open_orders()) > self._cap:
+                raise ValueError("REPLAY_HISTORY_CAPACITY")
+            self._check_buy_capacity(venue, command, seq)
+            if self._segment_events is not None and seq % self._segment_events == 0:
+                seal = self._segment_seal(venue, seq, predecessor)
+                if seals[seal[0] - 1] != seal:
+                    raise ValueError("REPLAY_SEGMENT_SEAL_MISMATCH")
+        if anchor[0] != predecessor:
+            raise ValueError("REPLAY_HISTORY_ANCHOR")
+        return venue, n, predecessor
+
+    def execute_fixture(self, operation, command_json):
+        """Apply one bounded synthetic command or replay its exact receipt.
+
+        Caller supplies canonical JSON text, not arbitrary Python objects.
+        This API is not exposed to a runner, OMS, web handler or broker.
+        """
+        _ident(operation)
+        if (not isinstance(command_json, str) or not command_json.isascii()
+                or not 1 <= len(command_json) <= MAX_COMMAND):
+            raise ValueError("REPLAY_COMMAND_BOUNDS")
+        command = json.loads(command_json)
+        if _encode(command) != command_json:
+            raise ValueError("NONCANONICAL_REPLAY_COMMAND")
+        with self._transaction() as db:
+            venue, n, predecessor = self._rebuild(db)
+            previous = db.execute("SELECT command, receipt FROM events "
+                                  "WHERE operation=?", (operation,)).fetchone()
+            if previous is not None:
+                if previous[0] != command_json:
+                    raise ValueError("REPLAY_OPERATION_CONFLICT")
+                return json.loads(previous[1])
+            if n >= self._cap:
+                raise ValueError("REPLAY_CAPACITY")
+            result = _encode(_apply(venue, command))
+            if len(result) > MAX_RECEIPT:
+                raise ValueError("REPLAY_RECEIPT_BOUNDS")
+            if n + 1 + len(venue.open_orders()) > self._cap:
+                raise ValueError("REPLAY_CAPACITY")
+            self._check_buy_capacity(venue, command, n + 1)
+            digest = _history_digest("alphora-replay-event-v2", self._enrollment,
+                                     predecessor, n + 1, operation, command_json, result)
+            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                       (n + 1, operation, command_json, result, digest))
+            if self._segment_events is not None and (n + 1) % self._segment_events == 0:
+                db.execute("INSERT INTO segment_seals VALUES (?, ?, ?, ?)",
+                           self._segment_seal(venue, n + 1, digest))
+            db.execute("UPDATE enrollment SET n=?, anchor=? WHERE id=1",
+                       (n + 1, digest))
+            return json.loads(result)
+
+    def inspect_fixture(self):
+        """Rebuild only; return a detached simulator for local inspection.
+
+        Mutations to the returned instance cannot alter persisted state.
+        This is not authenticated settlement or permission to release funds.
+        """
+        with self._transaction() as db:
+            venue, _, _ = self._rebuild(db)
+            return venue
