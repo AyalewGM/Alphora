@@ -469,6 +469,57 @@ os._exit(73)
                         self.assertIs(next_state.halted, halted)
 
 
+    def test_locked_opening_recheck_rejects_retained_evidence_after_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "book.db"
+            older = "d" * 64
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                store = SessionEquityCheckpoint(book._db)
+                initial = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                intermediate = store.observe(
+                    session_id=PRIOR, equity=D("100000"), receipt=older,
+                    expected_revision=initial.revision,
+                    reconciled=True, marks_verified=True)
+                state = store.observe(
+                    session_id=PRIOR, equity=D("100000"), receipt=B,
+                    expected_revision=intermediate.revision,
+                    reconciled=True, marks_verified=True)
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as book:
+                store = SessionEquityCheckpoint(book._db)
+                self.assertEqual(store.snapshot(), state)
+                close, opening = self.views(state)
+                before = tuple(book._db.iterdump())
+                changes = book._db.total_changes
+
+                def recheck(receipt):
+                    view = replace(opening, source_receipt=receipt)
+                    # The pure comparison has no access to retained receipts.
+                    candidate = self.check(
+                        state=state, closing=close, opening=view,
+                        expected_opening_receipt=receipt)
+                    actual = recheck_flat_opening_on_book(
+                        book, close, view, expected_candidate=candidate,
+                        calendar=self.calendar,
+                        expected_calendar_sha256=self.calendar.sha256,
+                        expected_venue_mic="XNYS", next_session=NEXT,
+                        expected_final_mark_receipt=B,
+                        expected_opening_receipt=receipt,
+                        expected_policy_receipt=state.policy_receipt)
+                    self.assertEqual(actual, candidate)
+
+                for retained in (A, older):
+                    with self.subTest(receipt=retained):
+                        with self.assertRaisesRegex(
+                                ValueError, "FLAT_ROLLOVER_RETAINED_OPENING_RECEIPT"):
+                            recheck(retained)
+                        self.assertFalse(book._db.in_transaction)
+                        self.assertEqual(book._db.total_changes, changes)
+                        self.assertEqual(tuple(book._db.iterdump()), before)
+                recheck(E)
+                self.assertEqual(book._db.total_changes, changes)
+                self.assertEqual(tuple(book._db.iterdump()), before)
+                self.assertEqual(store.snapshot(), state)
+
     def test_same_store_recheck_locks_book_and_rejects_stale_guard(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "book.db"
