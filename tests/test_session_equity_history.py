@@ -383,3 +383,87 @@ class CommittedLossObservationTests(unittest.TestCase):
                     ).fetchone())
                 finally:
                     reopened.close()
+
+
+    def test_loss_commit_process_death_before_and_after_commit(self):
+        # Exercise the real checkpoint seam in a fresh interpreter. Simulate
+        # loss of the caller before COMMIT or after COMMIT but before ACK.
+        # No production fault hooks or simulated broker are involved.
+        import subprocess
+        import sys
+
+        child = r"""
+import os
+import sqlite3
+import sys
+from decimal import Decimal
+from alphora.session_equity_history import (
+    equity_epoch_snapshot, commit_session_loss_observation,
+)
+
+class CrashConnection(sqlite3.Connection):
+    armed = False
+
+    def execute(self, sql, *args, **kwargs):
+        if self.armed and sql.strip().upper() == "COMMIT":
+            if sys.argv[2] == "before":
+                os._exit(71)
+            super().execute(sql, *args, **kwargs)
+            os._exit(72)
+        return super().execute(sql, *args, **kwargs)
+
+identity = dict(authority_id="b"*64, account_digest="c"*64, generation=1)
+db = sqlite3.connect(sys.argv[1], isolation_level=None, factory=CrashConnection)
+db.execute("PRAGMA synchronous=FULL")
+expected = equity_epoch_snapshot(db, **identity)
+db.armed = True
+commit_session_loss_observation(
+    db, expected, equity=Decimal("98000"), receipt="d"*64,
+    reconciled=True, marks_verified=True, **identity)
+raise AssertionError("expected hard process death at COMMIT")
+"""
+        for phase, exit_code in (("before", 71), ("after", 72)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "checkpoint.sqlite"
+                db = sqlite3.connect(path, isolation_level=None)
+                try:
+                    db.execute("PRAGMA synchronous=FULL")
+                    SessionEquityCheckpoint(db).bootstrap(
+                        "2026-11-02", D("100000"), "a"*64,
+                        proven_new_book=True)
+                    before = equity_epoch_snapshot(db, **self.identity)
+                finally:
+                    db.close()
+                proc = subprocess.run(
+                    [sys.executable, "-c", child, str(path), phase],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, exit_code,
+                                 proc.stdout + proc.stderr)
+                db = sqlite3.connect(path, isolation_level=None)
+                try:
+                    db.execute("PRAGMA synchronous=FULL")
+                    recovered = equity_epoch_snapshot(db, **self.identity)
+                    args = dict(equity=D("98000"), receipt="d"*64,
+                                reconciled=True, marks_verified=True,
+                                **self.identity)
+                    if phase == "before":
+                        self.assertEqual(recovered, before)
+                        self.assertFalse(recovered.state.halted)
+                        stopped = commit_session_loss_observation(db, before, **args)
+                    else:
+                        self.assertTrue(recovered.state.halted)
+                        self.assertEqual(recovered.state.revision,
+                                         before.state.revision + 1)
+                        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+                            commit_session_loss_observation(db, before, **args)
+                        stopped = recovered
+                    self.assertTrue(stopped.state.halted)
+                    changes = db.total_changes
+                    self.assertEqual(
+                        commit_session_loss_observation(db, stopped, **args),
+                        stopped)
+                    self.assertEqual(db.total_changes, changes)
+                    self.assertEqual(equity_epoch_snapshot(db, **self.identity),
+                                     stopped)
+                finally:
+                    db.close()
