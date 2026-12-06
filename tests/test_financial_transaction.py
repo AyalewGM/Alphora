@@ -2225,7 +2225,17 @@ os._exit(72)
             self.assertEqual(recheck(), candidate)
         check.assert_called_once()
         self.assertEqual(candidate.opening_equity, D("100000"))
+        self.assertEqual(candidate.opening_source_receipt, opening.source_receipt)
+        # Preserve the raw identity independently of the derived digest. A
+        # caller cannot substitute just the raw source on a pinned candidate.
+        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_CANDIDATE_MISMATCH"):
+            manager._recheck_shared_flat_opening_fixture(
+                close, opening, expected_epoch=epoch,
+                expected_candidate=replace(candidate, opening_source_receipt="8" * 64),
+                **pins, **identity)
         self.assertEqual(evidence(), before)
+        self.assertEqual(tuple(self.db.iterdump()), before_dump)
+        self.assertEqual(self.db.total_changes, before_changes)
         self.assertFalse(self.db.in_transaction)
         contender.execute("BEGIN IMMEDIATE")
         contender.execute("ROLLBACK")
