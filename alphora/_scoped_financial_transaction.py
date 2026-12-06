@@ -67,6 +67,11 @@ class _SqlScope:
             self.require_clean()
             yield
             self.require_clean()
+        except sqlite3.DatabaseError:
+            # Normalize a guard-caused interrupt to the existing owner error.
+            # Preserve ordinary SQLite exceptions when the guard is clean.
+            self.require_clean()
+            raise
         finally:
             self.owner, self.allowed = previous
             self.db.set_authorizer(self.authorize)
