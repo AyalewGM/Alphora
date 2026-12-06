@@ -1,10 +1,14 @@
 """Offline comparison-contract regression only; no authority or runtime admission."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
+from threading import Barrier
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -213,6 +217,115 @@ class AuthorityComparisonTests(unittest.TestCase):
                                 identity, account_digest=digest("wrong account")))):
                     with self.assertRaises(ValueError):
                         combine(**{domain: bad})
+
+
+    def test_competing_claims_same_witness_commit_exactly_one(self):
+        with closing(self.connect(self.journal_path)) as journal:
+            other_work, other_receipt = digest("other work"), digest("other receipt")
+            other = PendingIntent(
+                self.genesis, self.fence(journal).propose_anchored_append(
+                    self.genesis, action="CLAIM", work_id=other_work,
+                    receipt=other_receipt),
+                "CLAIM", other_work, other_receipt)
+        before = self.snapshot(self.journal_path)
+        barrier = Barrier(2)
+
+        def publish(intent):
+            with closing(self.connect(self.journal_path)) as journal, closing(
+                    self.connect(self.authority_path)) as store:
+                barrier.wait(timeout=10)
+                try:
+                    result = OfflineIntentAuthority(store).publish_claim(
+                        self.witness, intent, journal)
+                except ValueError as exc:
+                    result = str(exc)
+                self.assertFalse(store.in_transaction)
+                self.assertFalse(journal.in_transaction)
+                return result
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(publish, intent) for intent in (self.intent, other)]
+            results = [task.result(timeout=20) for task in tasks]
+        self.assertEqual(results.count("AUTHORITY_WITNESS_MISMATCH"), 1)
+        winner = next(result for result in results if isinstance(result, tuple))
+        self.assertEqual(results.count(winner), 1)
+        witness, intent = winner
+        self.assertIn(intent, (self.intent, other))
+        loser = other if intent == self.intent else self.intent
+        self.assertEqual(self.snapshot(self.journal_path), before)
+        authority_before = self.snapshot(self.authority_path)
+        with closing(self.connect(self.journal_path)) as journal, closing(
+                self.connect(self.authority_path)) as store:
+            authority = OfflineIntentAuthority(store)
+            self.assertEqual(authority.recover_published_claim(self.genesis, intent),
+                             winner)
+            with self.assertRaisesRegex(ValueError, "AUTHORITY_OPERATION_NOT_FOUND"):
+                authority.recover_published_claim(self.genesis, loser)
+            self.assertEqual(authority.reconcile_local(witness, journal),
+                             intent.successor)
+            self.assertEqual(authority.reconcile_local(witness, journal),
+                             intent.successor)
+            self.assertEqual(self.fence(journal).snapshot().pending,
+                             (intent.work_id,))
+        self.assertEqual(self.snapshot(self.authority_path), authority_before)
+
+    def test_hard_process_death_before_and_after_journal_commit(self):
+        with closing(self.connect(self.journal_path)) as journal, closing(
+                self.connect(self.authority_path)) as store:
+            witness, _ = OfflineIntentAuthority(store).publish_claim(
+                self.witness, self.intent, journal)
+        before = self.snapshot(self.journal_path)
+        authority_before = self.snapshot(self.authority_path)
+        # Separate interpreter exits without Python exception unwinding.
+        child = """
+import os
+import sqlite3
+import sys
+from alphora.session_authority import OfflineIntentAuthority
+from alphora.session_writer_fence import SessionWriterFence
+
+journal = sqlite3.connect(sys.argv[1], isolation_level=None)
+store = sqlite3.connect(sys.argv[2], isolation_level=None)
+for db in (journal, store):
+    db.execute("PRAGMA synchronous=FULL")
+mode = sys.argv[4]
+method = "_append" if mode == "before" else "reconcile_anchored_append"
+original = getattr(SessionWriterFence, method)
+def die(fence, *args, **kwargs):
+    original(fence, *args, **kwargs)
+    os._exit(71 if mode == "before" else 72)
+setattr(SessionWriterFence, method, die)
+OfflineIntentAuthority(store).reconcile_local(sys.argv[3], journal)
+raise AssertionError("crash cutpoint not reached")
+"""
+        for mode, status, expected in (
+                ("before", 71, self.genesis),
+                ("after", 72, self.intent.successor)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-c", child, str(self.journal_path),
+                     str(self.authority_path), witness, mode],
+                    capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.snapshot(self.authority_path), authority_before)
+                with closing(self.connect(self.journal_path)) as journal, closing(
+                        self.connect(self.authority_path)) as store:
+                    self.assertEqual(self.fence(journal).candidate_anchor(), expected)
+                    self.assertEqual(OfflineIntentAuthority(store).recover_published_claim(
+                        self.genesis, self.intent), (witness, self.intent))
+                if mode == "before":
+                    self.assertEqual(self.snapshot(self.journal_path), before)
+        committed = self.snapshot(self.journal_path)
+        with closing(self.connect(self.journal_path)) as journal, closing(
+                self.connect(self.authority_path)) as store:
+            authority = OfflineIntentAuthority(store)
+            self.assertEqual(authority.reconcile_local(witness, journal),
+                             self.intent.successor)
+            self.assertEqual(self.fence(journal).snapshot().pending, (self.work,))
+            self.assertFalse(journal.in_transaction)
+            self.assertFalse(store.in_transaction)
+        self.assertEqual(self.snapshot(self.journal_path), committed)
+        self.assertEqual(self.snapshot(self.authority_path), authority_before)
 
 
 if __name__ == "__main__":
