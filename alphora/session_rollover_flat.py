@@ -315,31 +315,93 @@ def recheck_flat_opening_on_book(
         locks.enter_context(book._write())
         if ledger is not None:
             locks.enter_context(ledger._write())
-        state = SessionEquityCheckpoint(book._db).snapshot()
-        if (state.revision != expected_candidate.expected_revision
-                or state.session_id != expected_candidate.previous_session):
-            raise ValueError("STALE_SESSION_REVISION")
-        actual = book._snapshot()
-        if book._guard_state()[0] != "CLEAR" or actual.halted:
-            raise ValueError("FLAT_ROLLOVER_UNSAFE_STATE")
-        if (book._meta("risk_policy") != state.policy.risk_policy().fingerprint()
-                or _cents(D(book._meta("starting_cash"))) !=
-                _cents(state.policy.starting_equity_usd)):
-            raise ValueError("FLAT_ROLLOVER_BOOK_POLICY_MISMATCH")
-        if _cents(actual.session_open_equity) != _cents(state.opening_equity):
-            raise ValueError("FLAT_ROLLOVER_BOOK_OPENING_EQUITY_MISMATCH")
-        if actual != opening.book or actual != closing.book:
-            raise ValueError("FLAT_ROLLOVER_BOOK_SNAPSHOT_MISMATCH")
-        candidate = preflight_flat_opening(
-            state, closing, opening, calendar=calendar,
+        return _recheck_flat_opening_locked(
+            book, closing, opening, state=SessionEquityCheckpoint(book._db).snapshot(),
+            expected_candidate=expected_candidate, calendar=calendar,
             expected_calendar_sha256=expected_calendar_sha256,
             expected_venue_mic=expected_venue_mic, next_session=next_session,
             expected_final_mark_receipt=expected_final_mark_receipt,
             expected_opening_receipt=expected_opening_receipt,
-            expected_policy_receipt=expected_policy_receipt,
+            expected_policy_receipt=expected_policy_receipt, ledger=ledger,
         )
-        if candidate != expected_candidate:
-            raise ValueError("FLAT_ROLLOVER_CANDIDATE_MISMATCH")
-        if ledger is not None:
-            _verify_flat_ledger_locked(book, ledger, state.session_id, closing.as_of)
-        return candidate
+
+
+def _recheck_flat_opening_locked(
+        book, closing, opening, *, state, expected_candidate, calendar,
+        expected_calendar_sha256, expected_venue_mic, next_session,
+        expected_final_mark_receipt, expected_opening_receipt,
+        expected_policy_receipt, ledger):
+    """Read-only common validation; the caller holds the required locks."""
+    if (state.revision != expected_candidate.expected_revision
+            or state.session_id != expected_candidate.previous_session):
+        raise ValueError("STALE_SESSION_REVISION")
+    actual = book._snapshot()
+    if book._guard_state()[0] != "CLEAR" or actual.halted:
+        raise ValueError("FLAT_ROLLOVER_UNSAFE_STATE")
+    if (book._meta("risk_policy") != state.policy.risk_policy().fingerprint()
+            or _cents(D(book._meta("starting_cash"))) !=
+            _cents(state.policy.starting_equity_usd)):
+        raise ValueError("FLAT_ROLLOVER_BOOK_POLICY_MISMATCH")
+    if _cents(actual.session_open_equity) != _cents(state.opening_equity):
+        raise ValueError("FLAT_ROLLOVER_BOOK_OPENING_EQUITY_MISMATCH")
+    if actual != opening.book or actual != closing.book:
+        raise ValueError("FLAT_ROLLOVER_BOOK_SNAPSHOT_MISMATCH")
+    candidate = preflight_flat_opening(
+        state, closing, opening, calendar=calendar,
+        expected_calendar_sha256=expected_calendar_sha256,
+        expected_venue_mic=expected_venue_mic, next_session=next_session,
+        expected_final_mark_receipt=expected_final_mark_receipt,
+        expected_opening_receipt=expected_opening_receipt,
+        expected_policy_receipt=expected_policy_receipt,
+    )
+    if candidate != expected_candidate:
+        raise ValueError("FLAT_ROLLOVER_CANDIDATE_MISMATCH")
+    if ledger is not None:
+        _verify_flat_ledger_locked(book, ledger, state.session_id, closing.as_of)
+    return candidate
+
+
+def recheck_flat_opening_in_owner_transaction(
+        db, book, ledger, closing, opening, *, expected_epoch,
+        authority_id, account_digest, generation, expected_candidate,
+        calendar, expected_calendar_sha256, expected_venue_mic, next_session,
+        expected_final_mark_receipt, expected_opening_receipt,
+        expected_policy_receipt):
+    """Join a common financial owner's existing serialized write transaction.
+
+    Unlike the legacy two-store comparison, both actual handles must use the
+    exact owner connection, and ledger verification cannot be omitted.
+    The owner must acquire BEGIN IMMEDIATE, authenticate all evidence, check
+    the actual venue and unresolved work, and poison its transaction on any
+    failure. in_transaction is only a misuse check, not a writer capability.
+    This function does not start or commit a financial transaction, mutate the
+    active epoch, permit admission, or establish independent restore safety.
+    """
+    from .session_equity_history import revalidate_equity_epoch_in_transaction
+
+    if (type(book) is not OfflineReservations or type(ledger) is not OrderLedger
+            or book._db is not db or ledger._db is not db
+            or not db.in_transaction):
+        raise ValueError("FLAT_ROLLOVER_COMMON_OWNER_REQUIRED")
+    topology = tuple(db.execute("PRAGMA database_list"))
+    if (len(topology) != 1 or topology[0][1] != "main"
+            or not topology[0][2]):
+        raise ValueError("FLAT_ROLLOVER_COMMON_OWNER_REQUIRED")
+    if type(expected_candidate) is not FlatOpeningCandidate:
+        raise ValueError("FLAT_ROLLOVER_BOOK_EVIDENCE_REQUIRED")
+    if type(closing) is not FlatBoundaryView or type(opening) is not FlatBoundaryView:
+        raise ValueError("FLAT_ROLLOVER_BOUNDARY_MISMATCH")
+    identity = dict(authority_id=authority_id, account_digest=account_digest,
+                    generation=generation)
+    current = revalidate_equity_epoch_in_transaction(db, expected_epoch, **identity)
+    candidate = _recheck_flat_opening_locked(
+        book, closing, opening, state=current.state,
+        expected_candidate=expected_candidate, calendar=calendar,
+        expected_calendar_sha256=expected_calendar_sha256,
+        expected_venue_mic=expected_venue_mic, next_session=next_session,
+        expected_final_mark_receipt=expected_final_mark_receipt,
+        expected_opening_receipt=expected_opening_receipt,
+        expected_policy_receipt=expected_policy_receipt, ledger=ledger,
+    )
+    revalidate_equity_epoch_in_transaction(db, current, **identity)
+    return candidate

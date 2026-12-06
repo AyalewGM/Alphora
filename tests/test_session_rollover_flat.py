@@ -22,6 +22,7 @@ from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_rollover_flat import (
     FlatBoundaryView, preflight_flat_opening, recheck_flat_opening_on_book,
+    recheck_flat_opening_in_owner_transaction,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -566,6 +567,93 @@ os._exit(73)
                     recheck(state, close, opening)
                 self.assertEqual(store.snapshot(), state)
 
+
+    def test_common_owner_flat_candidate_uses_settled_cash_and_epoch(self):
+        # Actual book and ledger accounting on one file, using a test-only
+        # connection binding. The operational shared constructor and venue
+        # reconciliation remain the Lead's integration, not this fixture.
+        from alphora.session_equity_history import equity_epoch_snapshot
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "common.db"
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as book, closing_db(
+                    OrderLedger(path, session_id=PRIOR)) as ledger:
+                db = book._db
+                store = SessionEquityCheckpoint(db)
+                genesis = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                now = at(27, 10)
+                buy_id, sell_id = "a" * 64, "b" * 64
+                book.reserve_buy(buy_id, PaperAccount(
+                    D("100000"), D("100000"), D("100000"), D(0), PRIOR),
+                    BuyProposal("SPY", D(50), D("100"), D("99")),
+                    fee_budget=D("1"), reconciled=True)
+                ledger.create(buy_id, symbol="SPY", side="BUY", qty=50,
+                              limit_price=D("100"), stop_price=D("99"), now=now)
+                ledger.mark_sent(buy_id, now=now)
+                ledger.mark_acked(buy_id, "venue-buy", now=now)
+                ledger.record_fill(buy_id, "buy-fill", 50, D("100"), fee=D("1"),
+                                   occurred_at=now, now=now)
+                book.record_hypothetical_fill(buy_id, "buy-fill", 50, D("100"), fee=D("1"))
+                ledger.create(sell_id, symbol="SPY", side="SELL", qty=50,
+                              limit_price=D("200.04"), now=now)
+                ledger.mark_sent(sell_id, now=now)
+                ledger.mark_acked(sell_id, "venue-sell", now=now)
+                ledger.record_fill(sell_id, "sell-fill", 50, D("200.04"), fee=D("1"),
+                                   occurred_at=now, now=now)
+                book.record_hypothetical_sell("sell-fill", "SPY", 50, D("200.04"), fee=D("1"))
+                self.assertEqual(book.snapshot().cash, D("105000"))
+                self.assertEqual(book.snapshot().session_open_equity, D("100000"))
+                state = store.observe(session_id=PRIOR, equity=D("105000"), receipt=B,
+                                      expected_revision=genesis.revision,
+                                      reconciled=True, marks_verified=True)
+                close, opening = self.views(state)
+                candidate = self.check(state=state, closing=close, opening=opening)
+                identity = dict(authority_id="c" * 64, account_digest="d" * 64,
+                                generation=1)
+                epoch = equity_epoch_snapshot(db, **identity)
+                args = dict(expected_epoch=epoch, expected_candidate=candidate,
+                            calendar=self.calendar,
+                            expected_calendar_sha256=self.calendar.sha256,
+                            expected_venue_mic="XNYS", next_session=NEXT,
+                            expected_final_mark_receipt=B, expected_opening_receipt=E,
+                            expected_policy_receipt=state.policy_receipt, **identity)
+
+                def recheck():
+                    return recheck_flat_opening_in_owner_transaction(
+                        db, book, ledger, close, opening, **args)
+
+                db.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_COMMON_OWNER_REQUIRED"):
+                    recheck()  # Same file but different connections is not ownership.
+                db.execute("ROLLBACK")
+                with patch.object(ledger, "_db", db):
+                    with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_COMMON_OWNER_REQUIRED"):
+                        recheck()
+                    db.execute("BEGIN IMMEDIATE")
+                    with closing_db(sqlite3.connect(path, timeout=0,
+                                                   isolation_level=None)) as contender:
+                        self.assertEqual(recheck(), candidate)
+                        self.assertTrue(db.in_transaction)
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                            contender.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(candidate.opening_equity, D("105000"))
+                    self.assertEqual(book._meta("starting_cash"), "100000")
+                    db.execute("UPDATE reconciliation_guard SET state='FATAL' WHERE id=1")
+                    with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_UNSAFE_STATE"):
+                        recheck()
+                    self.assertTrue(db.in_transaction)
+                    db.execute("ROLLBACK")
+                    db.execute("BEGIN IMMEDIATE")
+                    store.observe(session_id=PRIOR, equity=D("105000"), receipt="f" * 64,
+                                  expected_revision=state.revision,
+                                  reconciled=True, marks_verified=True)
+                    with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH_SNAPSHOT"):
+                        recheck()
+                    self.assertTrue(db.in_transaction)
+                    db.execute("ROLLBACK")
+                self.assertEqual(book.snapshot(), close.book)
+                self.assertEqual(store.snapshot(), state)
+                self.assertEqual(ledger.open_orders(), ())
 
     def test_two_store_recheck_rejects_unsettled_terminal_fills(self):
         # Ledger-only offsetting BUY/SELL fills can leave the same apparent
