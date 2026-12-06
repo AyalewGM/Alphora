@@ -282,6 +282,17 @@ class _FixtureTransaction:
             "THEN 1 END), COUNT(CASE WHEN scope=? THEN 1 END), COUNT(*) "
             "FROM challenge", (scope, observed, scope)).fetchone()
 
+    def retained_history_digest(self, *, exclude_challenge=None):
+        from hashlib import sha256
+        # Fixture-specific canonical representation of ordered SQLite scalar
+        # tuples, including full request/receipt bytes and all row fields.
+        challenges = tuple(row for row in self.db.execute(
+            "SELECT * FROM challenge ORDER BY scope,challenge")
+            if (row[1], row[0]) != exclude_challenge)
+        operations = tuple(self.db.execute(
+            "SELECT * FROM operation ORDER BY scope,op"))
+        return sha256(repr((challenges, operations)).encode("utf-8")).hexdigest()
+
     def insert_challenge(self, c):
         return self._effect("issue",
             "INSERT INTO challenge VALUES (?,?,?,?,?,?,0)",
@@ -792,6 +803,59 @@ raise AssertionError("fault hook did not terminate child")
         result = self.commit(request, now=100)
         self.assertIs(type(result), CommittedOnly)
         self.assertEqual(self.commit(request, now=200), HistoricalOnly(result.record))
+
+    def test_issuance_preserves_retained_history_across_clock_and_insert(self):
+        from unittest.mock import patch
+        module = "alphora.session_authority_provider_issuance"
+        other = "8" * 64
+        self.add_challenge(replace(self.f.challenge, enrollment_digest=other))
+        record = self.f.plan().record
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO operation VALUES (?,?,?,?,?)",
+                       (other, self.f.request.proposal.operation_id,
+                        self.f.challenge.challenge,
+                        record.request_bytes, record.receipt_bytes))
+        before = self.snapshot()
+        faults = (
+            ("UPDATE", "clock_floor", "DELETE FROM challenge;"),
+            ("UPDATE", "clock_floor", "UPDATE challenge SET expiry=expiry+1;"),
+            ("UPDATE", "clock_floor", "DELETE FROM operation;"),
+            ("UPDATE", "clock_floor", "UPDATE operation SET receipt=X'00';"),
+            ("INSERT", "challenge", "UPDATE challenge SET expiry=expiry+1 "
+             "WHERE challenge<>NEW.challenge;"),
+            ("INSERT", "challenge", "UPDATE operation SET receipt=X'00';"),
+        )
+        for event, table, action in faults:
+            # Check capacity denial as well as ordinary issuance on clock
+            # writes; an insert trigger cannot run on a denied request.
+            for limit in ((1, 4096) if table == "clock_floor" else (4096,)):
+                with self.subTest(action=action, limit=limit):
+                    with sqlite3.connect(self.path) as db:
+                        db.execute(f"CREATE TRIGGER retained_fault AFTER {event} "
+                                   f"ON {table} BEGIN {action} END")
+                    try:
+                        with patch(module + "._MAX_RETAINED_PER_ENROLLMENT", limit), \
+                                patch(module + ".secrets.token_hex", return_value="4" * 64):
+                            with self.assertRaisesRegex(
+                                    ValueError, "AUTHORITY_PROVIDER_WRITE_MISMATCH"):
+                                self.issue()
+                        self.assertEqual(self.snapshot(), before)
+                        with sqlite3.connect(self.path) as db:
+                            self.assertEqual(db.execute(
+                                "SELECT observed FROM clock_floor").fetchone(), (0,))
+                    finally:
+                        with sqlite3.connect(self.path) as db:
+                            db.execute("DROP TRIGGER retained_fault")
+        with patch(module + "._MAX_RETAINED_PER_ENROLLMENT", 1):
+            with self.assertRaisesRegex(ValueError, "CAPACITY"):
+                self.issue()
+        self.assertEqual(self.snapshot(), before)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute(
+                "SELECT observed FROM clock_floor").fetchone(), (99,))
+        issued = self.issue()
+        self.assertIs(type(issued), ProviderChallenge)
+        self.assertEqual(self.snapshot()[2], before[2])
 
     def test_issuance_capacity_is_serialized_and_expiry_releases_active_only(self):
         from unittest.mock import patch

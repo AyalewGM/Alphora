@@ -37,6 +37,17 @@ class ChallengeIssuanceTransaction(LockedAuthorityTransaction, Protocol):
         retained counts include expired and consumed rows. Never truncate.
         """
         ...
+    def retained_history_digest(self, *, exclude_challenge: tuple[str, str] | None = None) -> str:
+        """Digest all retained challenge and operation rows, all fields.
+
+        Use deterministic, unambiguous serialization and a collision-resistant
+        digest. Read under the singleton clock lock without acquiring any
+        cross-enrollment locks. Exclude only the exact newly issued scoped
+        challenge when verifying insertion; never exclude operation rows.
+        All provider writers must honor the clock lock. This is an integrity
+        postcondition, not protection against a dishonest adapter or restore.
+        """
+        ...
     def insert_challenge(self, challenge: ProviderChallenge) -> int: ...
 
 
@@ -81,7 +92,14 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
             raise ValueError("AUTHORITY_ISSUANCE_SCOPE_OR_STATE_MISMATCH")
         if tx.operation(enrollment_digest, proposal.operation_id) is not None:
             raise ValueError("AUTHORITY_ISSUANCE_OPERATION_EXISTS")
+        # Acquire the existing clock lock before taking the baseline, in
+        # the documented enrollment -> scope -> clock order. Expiry may
+        # change active counts, but cannot change any retained row.
+        _provider_time(tx.clock_floor())
+        history = _digest(tx.retained_history_digest())
         now = _observe_provider_time(tx)
+        if _digest(tx.retained_history_digest()) != history:
+            raise ValueError("AUTHORITY_PROVIDER_WRITE_MISMATCH")
         # A clock write must not change the locked enrollment or create an
         # operation for this proposal. Check even on capacity denial.
         if (tx.enrollment(enrollment_digest) != e
@@ -120,7 +138,9 @@ def issue_provider_challenge(store: ChallengeIssuanceStore, *, authority_id,
                     or type(persisted_floor) is not int or persisted_floor != now
                     or type(persisted_counts) is not tuple
                     or any(type(n) is not int for n in persisted_counts)
-                    or persisted_counts != (active + 1, retained + 1, total + 1)):
+                    or persisted_counts != (active + 1, retained + 1, total + 1)
+                    or _digest(tx.retained_history_digest(
+                        exclude_challenge=(enrollment_digest, nonce))) != history):
                 raise ValueError("AUTHORITY_PROVIDER_WRITE_MISMATCH")
     if capacity_rejected:
         raise ValueError("AUTHORITY_ISSUANCE_CAPACITY")
