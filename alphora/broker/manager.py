@@ -285,10 +285,32 @@ class PaperOrderManager:
                                        ack.broker_order_id, now=now)
 
     def _settle_local_reject(self, view, reason, now):
-        """Terminal-reject an unsent order and release its reservation."""
-        if view.status == "CREATED":
-            self._ledger.mark_rejected(view.client_order_id, reason, now=now)
-        self._release_reservation(view)
+        """Release only after committing an unsent local rejection."""
+        if view.status != "CREATED":
+            raise ValueError("REJECT_STATE_CHANGED")
+        rejected = self._ledger.mark_rejected(
+            view.client_order_id, reason, now=now, require_created=True)
+        if (rejected.status != "REJECTED" or rejected.broker_order_id is not None
+                or rejected.filled != 0):
+            raise RuntimeError("LOCAL_REJECTION_DIVERGENCE")
+        if rejected.side == "BUY":
+            self._release_proven_local_rejection(rejected)
+        else:
+            self._release_reservation(rejected)
+
+    def _release_proven_local_rejection(self, view):
+        receipt = self._ledger.local_rejection_receipt(view.client_order_id)
+        if receipt != view or self._adapter.order_by_client(view.client_order_id) is not None:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("LOCAL_REJECTION_DIVERGENCE")
+        try:
+            self._book.cancel_remaining(
+                view.client_order_id,
+                expected_unfilled_order=(view.symbol, view.qty,
+                                         view.limit_price, view.stop_price))
+        except ValueError:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
 
     def _release_reservation(self, view):
         if view.side == "BUY":
@@ -354,6 +376,7 @@ class PaperOrderManager:
             raise ValueError("INVALID_TIMESTAMP")
         actions = []
         self._recover_terminal_buy_fills()
+        self._recover_local_rejection_holds()
         for view in self._ledger.open_orders():
             venue = (self._adapter.order_status(view.broker_order_id)
                      if view.broker_order_id else
@@ -399,6 +422,19 @@ class PaperOrderManager:
                 self._release_reservation(view)
                 actions.append(f"EXPIRED:{view.client_order_id}")
         return tuple(actions)
+
+    def _recover_local_rejection_holds(self):
+        """Heal a crash after a marked local veto, not ambiguous venue absence."""
+        pending = {ident for ident, _sym, _qty, _value
+                   in self._book.snapshot().pending}
+        if not pending:
+            return
+        for view in self._ledger.orders():
+            if (view.client_order_id in pending and view.side == "BUY"
+                    and view.status == "REJECTED"
+                    and self._ledger.local_rejection_receipt(view.client_order_id)
+                        is not None):
+                self._release_proven_local_rejection(view)
 
     def _recover_terminal_buy_fills(self):
         """Replay only ledger-terminal BUYs with outstanding book holds.
