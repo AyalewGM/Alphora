@@ -369,8 +369,8 @@ def _recheck_flat_opening_locked(
                 "UNION ALL SELECT 1 FROM main.session_equity_genesis "
                 "WHERE opening_receipt=? "
                 "UNION ALL SELECT 1 FROM main.session_equity_rollovers "
-                "WHERE opening_receipt=? LIMIT 1",
-                (receipt, receipt, receipt)).fetchone() is not None:
+                "WHERE opening_receipt=? OR opening_source_receipt=? LIMIT 1",
+                (receipt, receipt, receipt, receipt)).fetchone() is not None:
             raise ValueError("FLAT_ROLLOVER_RETAINED_OPENING_RECEIPT")
     if ledger is not None:
         _verify_flat_ledger_locked(book, ledger, state.session_id, closing.as_of)

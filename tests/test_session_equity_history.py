@@ -544,3 +544,94 @@ raise AssertionError("expected hard process death at COMMIT")
                                      stopped)
                 finally:
                     db.close()
+
+
+class OpeningSourcePersistenceTests(unittest.TestCase):
+    """Inert file-backed provenance transition; no operational activation."""
+
+    def test_source_persistence_rollback_retry_and_cross_session_replay(self):
+        identity = dict(authority_id="a"*64, account_digest="b"*64, generation=1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sqlite"
+            db = sqlite3.connect(path, isolation_level=None)
+            try:
+                store = SessionEquityCheckpoint(db)
+                store.bootstrap("2026-11-02", D("100000"), "1"*64,
+                                proven_new_book=True)
+                store.observe(session_id="2026-11-02", equity=D("105000"),
+                              receipt="2"*64, expected_revision=0,
+                              reconciled=True, marks_verified=True)
+                before = equity_epoch_snapshot(db, **identity)
+                args = dict(previous_session="2026-11-02", next_session="2026-11-03",
+                            opening_equity=D("105000"), opening_receipt="3"*64,
+                            opening_source_receipt="4"*64, expected_revision=1,
+                            reconciled=True, zero_pending=True, verified_calendar=True)
+                db.execute("BEGIN IMMEDIATE")
+                store.rollover(**args)
+                tentative = equity_epoch_snapshot(db, **identity)
+                self.assertNotEqual(tentative, before)
+                db.execute("ROLLBACK")
+                self.assertEqual(equity_epoch_snapshot(db, **identity), before)
+                store.rollover(**args)
+                opened = equity_epoch_snapshot(db, **identity)
+                self.assertEqual(opened, tentative)
+                db.close()
+                db = sqlite3.connect(path, isolation_level=None)
+                store = SessionEquityCheckpoint(db)
+                self.assertEqual(equity_epoch_snapshot(db, **identity), opened)
+                self.assertEqual(db.execute(
+                    "SELECT opening_receipt,opening_source_receipt "
+                    "FROM session_equity_rollovers").fetchone(), ("3"*64, "4"*64))
+                changes = db.total_changes
+                self.assertEqual(store.rollover(**args), opened.state)
+                for source in (None, "5"*64):
+                    with self.assertRaisesRegex(ValueError, "CONFLICTING_SESSION_REPLAY"):
+                        store.rollover(**dict(args, opening_source_receipt=source))
+                self.assertEqual(db.total_changes, changes)
+                db.execute("PRAGMA synchronous=FULL")
+                with self.assertRaisesRegex(ValueError, "LOSS_OBSERVATION_NEW_RECEIPT_REQUIRED"):
+                    commit_session_loss_observation(
+                        db, opened, **identity, equity=D("105000"), receipt="4"*64,
+                        reconciled=True, marks_verified=True, require_new_receipt=True)
+                store.observe(session_id="2026-11-03", equity=D("105000"),
+                              receipt="6"*64, expected_revision=2,
+                              reconciled=True, marks_verified=True)
+                second = dict(args, previous_session="2026-11-03",
+                              next_session="2026-11-04", expected_revision=3,
+                              opening_receipt="7"*64)
+                before_second = equity_epoch_snapshot(db, **identity)
+                for source, error in (("4"*64, "ROLLOVER_SOURCE_RECEIPT_REUSED"),
+                                      (None, "ROLLOVER_SOURCE_REQUIRED")):
+                    with self.assertRaisesRegex(ValueError, error):
+                        store.rollover(**dict(second, opening_source_receipt=source))
+                self.assertEqual(equity_epoch_snapshot(db, **identity), before_second)
+                next_state = store.rollover(**dict(second, opening_source_receipt="8"*64))
+                self.assertEqual(next_state.opening_equity, D("105000"))
+                self.assertTrue(store.observe(
+                    session_id=next_state.session_id, equity=D("102900"),
+                    receipt="9"*64, expected_revision=next_state.revision,
+                    reconciled=True, marks_verified=True).halted)
+            finally:
+                db.close()
+
+    def test_unknown_prior_source_cannot_be_promoted(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        store = SessionEquityCheckpoint(db)
+        store.bootstrap("2026-11-02", D("100000"), "1"*64, proven_new_book=True)
+        store.observe(session_id="2026-11-02", equity=D("105000"),
+                      receipt="2"*64, expected_revision=0,
+                      reconciled=True, marks_verified=True)
+        store.rollover(previous_session="2026-11-02", next_session="2026-11-03",
+                       opening_equity=D("105000"), opening_receipt="3"*64,
+                       expected_revision=1, reconciled=True, zero_pending=True,
+                       verified_calendar=True)
+        prior = store.observe(session_id="2026-11-03", equity=D("105000"),
+                              receipt="4"*64, expected_revision=2,
+                              reconciled=True, marks_verified=True)
+        with self.assertRaisesRegex(ValueError, "ROLLOVER_SOURCE_HISTORY_UNKNOWN"):
+            store.rollover(previous_session="2026-11-03", next_session="2026-11-04",
+                           opening_equity=D("105000"), opening_receipt="5"*64,
+                           opening_source_receipt="6"*64, expected_revision=3,
+                           reconciled=True, zero_pending=True, verified_calendar=True)
+        self.assertEqual(store.snapshot(), prior)
