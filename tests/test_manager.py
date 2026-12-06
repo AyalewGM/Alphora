@@ -455,16 +455,107 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((view.status, view.broker_order_id),
                          ("ACKED", "paper-00000001"))
 
-    def test_never_sent_order_confirmed_absent_and_released(self):
-        # Crash between mark_sent and dispatch: venue never saw it.
+    def test_missing_sent_order_retains_hold_and_blocks_cancel(self):
+        # Crash or dispatch in flight: absence is not a terminal receipt.
         proposal = BuyProposal("SPY", D("100"), D("50"), D("48"))
         self.book.reserve_buy(KEY, self.account(), proposal, reconciled=True)
         self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
                            limit_price=D("50"), stop_price=D("48"), now=at())
         self.ledger.mark_sent(KEY, now=at(1))
         actions = self.mgr.sync(now=at(2))
-        self.assertIn(f"ABSENT:{KEY}", actions)
-        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}", actions)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+            self.mgr.cancel(KEY, now=at(3))
+        self.reopen()
+        self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}", self.mgr.sync(now=at(4)))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIn("LOST_ACK", [d.kind for d in self.recon(at(4)).diffs])
+
+    def test_cached_clean_cannot_bypass_persisted_sent(self):
+        cached = self.recon()
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("48"), now=at())
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}", self.mgr.sync(now=at(2)))
+        self.reopen()
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders())
+        for candidate in (plan, self.entry("d" * 64, symbol="QQQ")):
+            with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                self.mgr.execute_entry(candidate, self.account(),
+                                       recon=cached, now=at(3), reconciled=True)
+            self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                              self.venue.open_orders()), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        # A positive matching acknowledgment clears this SENT slot.
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        self.mgr.sync(now=at(4))
+        clean = self.recon(at(4))
+        self.assertEqual(clean.status, "CLEAN")
+        result = self.mgr.execute_entry(self.entry("d" * 64, symbol="QQQ"),
+                                        self.account(), recon=clean,
+                                        now=at(5), reconciled=True)
+        self.assertEqual(result.status, "ACKED")
+
+    def test_dispatch_slot_checks_other_connection_after_precheck(self):
+        from unittest.mock import patch
+
+        other = OrderLedger(Path(self.tmp.name) / "orders.sqlite",
+                            session_id="2026-11-02")
+        original = self.ledger.mark_sent
+        key2 = "d" * 64
+
+        def interleave(key, **kwargs):
+            # A second writer claims SENT after the early certificate check
+            # and first manager's reservation/CREATED commit.
+            other.create(key2, symbol="QQQ", side="SELL", qty=1,
+                         limit_price=D("50"), now=at())
+            other.mark_sent(key2, now=at(), require_dispatch_slot=True)
+            return original(key, **kwargs)
+
+        try:
+            with patch.object(self.ledger, "mark_sent", side_effect=interleave):
+                with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                    self.mgr.execute_entry(self.entry(), self.account(),
+                                           recon=self.recon(), now=at(),
+                                           reconciled=True)
+            self.assertEqual(other.get(key2).status, "SENT")
+            self.assertEqual(self.ledger.get(KEY).status, "CREATED")
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            self.assertEqual(self.venue.open_orders(), ())
+            with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                other.mark_sent(key2, now=at(1), require_dispatch_slot=True)
+        finally:
+            other.close()
+
+    def test_sync_during_dispatch_does_not_release_hold(self):
+        from unittest.mock import patch
+
+        dispatch = self.venue.dispatch
+
+        def sync_before_venue_commit(request, *, client_order_id):
+            self.assertEqual(self.ledger.get(KEY).status, "SENT")
+            self.assertIn(f"UNRESOLVED_DISPATCH:{KEY}",
+                          self.mgr.sync(now=at(1)))
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            return dispatch(request, client_order_id=client_order_id)
+
+        with patch.object(self.venue, "dispatch",
+                          side_effect=sync_before_venue_commit):
+            result = self.mgr.execute_entry(
+                self.entry(), self.account(), recon=self.recon(),
+                now=at(), reconciled=True)
+        self.assertEqual(result.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(len(self.venue.open_orders()), 1)
+        self.assertEqual(self.recon(at(2)).status, "CLEAN")
+        self.assertEqual(self.mgr.cancel(KEY, now=at(3)).status, "CANCELLED")
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
     def test_terminal_fill_recovers_after_book_write_failure(self):
