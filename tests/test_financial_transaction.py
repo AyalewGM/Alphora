@@ -1091,7 +1091,12 @@ class SharedFinancialWriteTests(unittest.TestCase):
     def test_committed_checkpoint_halt_survives_rejected_shared_manager_entry(self):
         self._exercise_shared_manager_risk_pin(halt_before_admission=True)
 
-    def _exercise_shared_manager_risk_pin(self, *, halt_before_admission):
+    def test_shared_manager_refuses_pre_source_schema_without_upgrade(self):
+        self._exercise_shared_manager_risk_pin(halt_before_admission=False,
+                                               old_schema=True)
+
+    def _exercise_shared_manager_risk_pin(self, *, halt_before_admission,
+                                          old_schema=False):
         from datetime import timedelta
         from alphora._genesis_admission import _GenesisRiskEvidence
         from alphora.broker.manager import PaperOrderManager
@@ -1161,6 +1166,29 @@ class SharedFinancialWriteTests(unittest.TestCase):
                     replay.checkpoint_digest_fixture(), read())
 
         before = rows()
+        if old_schema:
+            # Reproduce the pre-provenance physical schema; leave all other
+            # checkpoint, book, ledger and replay evidence intact. A stale
+            # pinned candidate must not authorize a write or implicit upgrade.
+            self.db.execute(
+                "ALTER TABLE session_equity_rollovers DROP COLUMN opening_source_receipt")
+            dump = tuple(self.db.iterdump())
+            changes = self.db.total_changes
+            with patch.object(replay, "_execute_in_transaction") as execute:
+                with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+                    admit(evidence)
+                execute.assert_not_called()
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(tuple(self.db.iterdump()), dump)
+            self.assertEqual(self.db.total_changes, changes)
+            self.assertEqual((self.book._transaction_rows(), self.ledger._transaction_rows(),
+                              replay.checkpoint_digest_fixture()), before[:3])
+            with sqlite3.connect(self.path) as reader:
+                self.assertEqual(tuple(reader.iterdump()), dump)
+                with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+                    equity_epoch_snapshot(reader, **evidence.identity())
+                self.assertFalse(reader.in_transaction)
+            return
         if halt_before_admission:
             # Deliberately synthetic loss observation: not a loss derived
             # from the flat fixture's actual cash or authenticated marks.

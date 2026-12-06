@@ -280,7 +280,8 @@ class SessionEquityCheckpoint:
                 ordinal INTEGER PRIMARY KEY CHECK(ordinal >= 1),
                 previous_session TEXT NOT NULL, next_session TEXT NOT NULL UNIQUE,
                 previous_mark_receipt TEXT NOT NULL, opening_receipt TEXT NOT NULL,
-                opening_equity TEXT NOT NULL, revision INTEGER NOT NULL
+                opening_equity TEXT NOT NULL, revision INTEGER NOT NULL,
+                opening_source_receipt TEXT
             )""")
             self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_update
                 BEFORE UPDATE ON session_equity_rollovers
@@ -402,12 +403,16 @@ class SessionEquityCheckpoint:
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             transitions = self._db.execute(
                 "SELECT ordinal,previous_session,next_session,"
-                "previous_mark_receipt,opening_receipt,opening_equity,revision "
-                "FROM session_equity_rollovers ORDER BY ordinal").fetchall()
+                "previous_mark_receipt,opening_receipt,opening_equity,revision,"
+                "opening_source_receipt FROM session_equity_rollovers ORDER BY ordinal").fetchall()
             historical_observations = 0
             prior_revision = -1
+            retained_identities = {chain_receipt}
+            unknown_source = False
+            known_source = False
             for index, (ordinal, previous, following, final_receipt,
-                        next_receipt, next_equity_text, transition_revision) in enumerate(
+                        next_receipt, next_equity_text, transition_revision,
+                        source_receipt) in enumerate(
                             transitions, start=1):
                 if (type(ordinal) is not int or ordinal != index
                         or previous != chain_session
@@ -442,6 +447,10 @@ class SessionEquityCheckpoint:
                             or len(prior_equity_text) > 64):
                         raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     _receipt(prior_receipt)
+                    # Once a source-aware epoch exists, marks in that
+                    # epoch cannot reuse any earlier financial identity.
+                    if known_source and prior_receipt in retained_identities:
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     prior_equity = _amount(D(prior_equity_text))
                     # No previously breached session may have rolled over.
                     if prior_equity <= previous_floor:
@@ -449,6 +458,22 @@ class SessionEquityCheckpoint:
                 if (prior_marks[-1][0] != final_receipt
                         or prior_equity != next_equity):
                     raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                retained_identities.update(mark[0] for mark in prior_marks)
+                if source_receipt is None:
+                    # Legacy synthetic transitions cannot enter a
+                    # provenance-complete chain or downgrade one.
+                    if known_source:
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    unknown_source = True
+                else:
+                    _receipt(source_receipt)
+                    if (unknown_source or source_receipt == next_receipt
+                            or source_receipt in retained_identities
+                            or next_receipt in retained_identities):
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    known_source = True
+                    retained_identities.add(source_receipt)
+                retained_identities.add(next_receipt)
                 historical_observations += len(prior_marks)
                 # Every historic mark advances the revision once, and each
                 # rollover advances it once. Reject invented/out-of-order
@@ -458,6 +483,8 @@ class SessionEquityCheckpoint:
                 chain_session, chain_opening, chain_receipt = (
                     following, next_equity, next_receipt)
                 prior_revision = transition_revision
+            if known_source and any(mark[0] in retained_identities for mark in history):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             # An append-only mark for a non-chain exchange session must not
             # remain invisible to integrity checks. A foreign/future mark
             # otherwise survives restart and can pollute eventual rollover.
@@ -544,7 +571,7 @@ class SessionEquityCheckpoint:
             "SELECT session_id,receipt,equity,observation_number,revision "
             "FROM session_equity_marks ORDER BY revision",
             "SELECT ordinal,previous_session,next_session,previous_mark_receipt,"
-            "opening_receipt,opening_equity,revision "
+            "opening_receipt,opening_equity,revision,opening_source_receipt "
             "FROM session_equity_rollovers ORDER BY ordinal",
             "SELECT session_id,reason,revision,mark_receipt "
             "FROM session_equity_halt_events ORDER BY session_id"))
@@ -631,6 +658,17 @@ class SessionEquityCheckpoint:
                 floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
                 halted = old.halted or equity <= floor
             genesis, marks, rollovers, halts = self._immutable_history()
+            # Legacy synthetic histories retain their original replay contract.
+            # Once a source-aware rollover exists, every new mark must be
+            # distinct from retained boundary and prior-session identities.
+            # The exact active-session retry above remains a no-op.
+            if any(row[-1] is not None for row in rollovers):
+                retained = {genesis[0][3]}
+                retained.update(row[1] for row in marks if row[0] != session_id)
+                for row in rollovers:
+                    retained.update((row[4], row[-1]))
+                if receipt in retained:
+                    raise ValueError("HISTORICAL_SESSION_MARK_RECEIPT")
             mark = (session_id, receipt, str(equity), old.observations + 1,
                     old.revision + 1)
             marks += (mark,)
@@ -659,16 +697,23 @@ class SessionEquityCheckpoint:
 
     def rollover(self, *, previous_session, next_session, opening_equity,
                  opening_receipt, expected_revision, reconciled=False,
-                 zero_pending=False, verified_calendar=False):
+                 zero_pending=False, verified_calendar=False,
+                 opening_source_receipt=None):
         """Durable idempotent transition, NOT integrated OMS rollover.
 
         The next opening equity must exactly match the previous final verified
         mark; external cash flows/corporate actions remain unsupported.
+        Explicit source identity enables the draft provenance-aware path.
+        Legacy synthetic calls remain inert; unknown historical sources
+        cannot be promoted into a provenance-complete chain. No migration
+        or operational activation is supplied by this checkpoint.
         """
         _session(previous_session)
         _session(next_session)
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
+        if opening_source_receipt is not None:
+            _receipt(opening_source_receipt)
         with self._atomic():
             old = self._read()
             book_enrolled = self._book_enrollment(old)
@@ -677,7 +722,7 @@ class SessionEquityCheckpoint:
                 # transition. Matching the active opening alone mistakenly
                 # treats genesis (or a forged predecessor) as a rollover.
                 prior = self._db.execute(
-                    "SELECT previous_session,revision FROM session_equity_rollovers "
+                    "SELECT previous_session,revision,opening_source_receipt FROM session_equity_rollovers "
                     "WHERE next_session=?", (next_session,)).fetchone()
                 # An exact retry must carry the *original* pre-transition
                 # revision and the same trusted reconciliation/calendar
@@ -687,6 +732,7 @@ class SessionEquityCheckpoint:
                 if (prior is not None and prior[0] == previous_session
                         and type(expected_revision) is int
                         and expected_revision == prior[1] - 1
+                        and prior[2] == opening_source_receipt
                         and reconciled is True and zero_pending is True
                         and verified_calendar is True
                         and old.opening_equity == opening_equity
@@ -706,17 +752,31 @@ class SessionEquityCheckpoint:
             if opening_equity != old.last_equity:
                 raise ValueError("OPENING_EQUITY_MISMATCH")
             genesis, marks, rollovers, halts = self._immutable_history()
+            if opening_source_receipt is not None:
+                if any(row[-1] is None for row in rollovers):
+                    raise ValueError("ROLLOVER_SOURCE_HISTORY_UNKNOWN")
+                retained = {genesis[0][3]}
+                retained.update(row[1] for row in marks)
+                for row in rollovers:
+                    retained.update((row[4], row[-1]))
+                if (opening_source_receipt == opening_receipt
+                        or opening_source_receipt in retained
+                        or opening_receipt in retained):
+                    raise ValueError("ROLLOVER_SOURCE_RECEIPT_REUSED")
+            elif any(row[-1] is not None for row in rollovers):
+                raise ValueError("ROLLOVER_SOURCE_REQUIRED")
             rollovers += ((len(rollovers) + 1, previous_session, next_session,
                            old.last_mark_receipt, opening_receipt,
-                           str(opening_equity), old.revision + 1),)
+                           str(opening_equity), old.revision + 1, opening_source_receipt),)
             self._db.execute(
                 "INSERT INTO session_equity_rollovers "
                 "(ordinal,previous_session,next_session,previous_mark_receipt,"
-                "opening_receipt,opening_equity,revision) "
+                "opening_receipt,opening_equity,revision,opening_source_receipt) "
                 "VALUES ((SELECT COALESCE(MAX(ordinal),0)+1 FROM "
-                "session_equity_rollovers),?,?,?,?,?,?)",
+                "session_equity_rollovers),?,?,?,?,?,?,?)",
                 (previous_session, next_session, old.last_mark_receipt,
-                 opening_receipt, str(opening_equity), old.revision + 1))
+                 opening_receipt, str(opening_equity), old.revision + 1,
+                 opening_source_receipt))
             self._db.execute("UPDATE session_equity_checkpoint SET "
                              "session_id=?,opening_equity=?,last_equity=?,"
                              "opening_receipt=?,last_mark_receipt=NULL,"

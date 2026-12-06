@@ -85,14 +85,18 @@ def _equity_snapshot(db, *, authority_id, account_digest, generation):
             # _read validates the complete linked rollover history, including
             # the active opening and all global revisions. The transition
             # revision stays stable across subsequent marks and halts.
-            row = db.execute("SELECT revision FROM main.session_equity_rollovers "
+            row = db.execute("SELECT revision,opening_source_receipt FROM main.session_equity_rollovers "
                              "WHERE next_session=?", (state.session_id,)).fetchone()
             opening_revision = 0 if row is None else row[0]
-            epoch = hashlib.sha256(_canonical([
+            epoch_payload = [
                 "alphora.session-opening-epoch.v1", authority_id, account_digest,
                 generation, state.session_id, opening_revision,
                 state.opening_receipt, format(state.opening_equity, 'f'), state.policy_receipt,
-            ])).hexdigest()
+            ]
+            if row is not None and row[1] is not None:
+                epoch_payload[0] = "alphora.session-opening-epoch.v2"
+                epoch_payload.append(row[1])
+            epoch = hashlib.sha256(_canonical(epoch_payload)).hexdigest()
             return EquityEpochSnapshot(epoch, opening_revision, state, history)
     except (sqlite3.Error, TypeError, ArithmeticError) as exc:
         raise ValueError("EQUITY_HISTORY_INVALID") from exc
@@ -236,8 +240,8 @@ def commit_session_loss_observation(
                 "UNION ALL SELECT 1 FROM main.session_equity_genesis "
                 "WHERE opening_receipt=? "
                 "UNION ALL SELECT 1 FROM main.session_equity_rollovers "
-                "WHERE opening_receipt=? LIMIT 1",
-                (receipt, current.state.session_id, receipt, receipt)).fetchone()
+                "WHERE opening_receipt=? OR opening_source_receipt=? LIMIT 1",
+                (receipt, current.state.session_id, receipt, receipt, receipt)).fetchone()
             if retained is not None:
                 raise ValueError("LOSS_OBSERVATION_NEW_RECEIPT_REQUIRED")
         enrolled = _book_enrollment_present(db)
