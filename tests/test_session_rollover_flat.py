@@ -85,6 +85,7 @@ class FlatOpeningTests(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.opening_equity, D("105000.00"))
         self.assertEqual(result.expected_revision, self.state.revision)
+        self.assertEqual(result.opening_source_receipt, E)
         self.assertEqual(self.store.snapshot(), self.state)
         with localcontext() as ctx:
             ctx.prec = 3
@@ -705,6 +706,70 @@ os._exit(73)
                 self.assertEqual(book.snapshot(), close.book)
                 self.assertEqual(store.snapshot(), state)
                 self.assertEqual(ledger.open_orders(), ())
+
+    def test_common_owner_rejects_raw_and_derived_retained_opening_receipts(self):
+        from alphora.session_equity_history import equity_epoch_snapshot
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "common.db"
+            with closing_db(OfflineReservations(path, session_id=PRIOR)) as book, closing_db(
+                    OrderLedger(path, session_id=PRIOR)) as ledger:
+                db = book._db
+                store = SessionEquityCheckpoint(db)
+                genesis = store.bootstrap(PRIOR, D("100000"), A, proven_new_book=True)
+                # Predict the final state, then retain its derived candidate
+                # digest as a non-final mark. The subsequent final mark has
+                # the exact revision/observation count bound by that digest.
+                target = replace(genesis, last_equity=D("100000"),
+                                 last_mark_receipt=B, revision=2, observations=2)
+                collision = self.check(state=target, closing=self.views(target)[0],
+                                       opening=self.views(target)[1])
+                first = store.observe(session_id=PRIOR, equity=D("100000"),
+                                      receipt=collision.receipt,
+                                      expected_revision=genesis.revision,
+                                      reconciled=True, marks_verified=True)
+                state = store.observe(session_id=PRIOR, equity=D("100000"), receipt=B,
+                                      expected_revision=first.revision,
+                                      reconciled=True, marks_verified=True)
+                self.assertEqual(state, target)
+                close, opening = self.views(state)
+                identity = dict(authority_id="c" * 64, account_digest="d" * 64,
+                                generation=1)
+                epoch = equity_epoch_snapshot(db, **identity)
+                with patch.object(ledger, "_db", db):
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        before = tuple(db.iterdump())
+                        changes = db.total_changes
+                        for source in (A, E, "f" * 64):
+                            view = replace(opening, source_receipt=source)
+                            candidate = self.check(state=state, closing=close,
+                                                   opening=view,
+                                                   expected_opening_receipt=source)
+                            self.assertEqual(candidate.opening_source_receipt, source)
+                            def recheck():
+                                return recheck_flat_opening_in_owner_transaction(
+                                    db, book, ledger, close, view,
+                                    expected_epoch=epoch, expected_candidate=candidate,
+                                    calendar=self.calendar,
+                                    expected_calendar_sha256=self.calendar.sha256,
+                                    expected_venue_mic="XNYS", next_session=NEXT,
+                                    expected_final_mark_receipt=B,
+                                    expected_opening_receipt=source,
+                                    expected_policy_receipt=state.policy_receipt,
+                                    **identity)
+                            if source in (A, E):
+                                with self.assertRaisesRegex(
+                                        ValueError, "FLAT_ROLLOVER_RETAINED_OPENING_RECEIPT"):
+                                    recheck()
+                            else:
+                                self.assertEqual(recheck(), candidate)
+                            self.assertEqual(tuple(db.iterdump()), before)
+                            self.assertEqual(db.total_changes, changes)
+                            self.assertTrue(db.in_transaction)
+                    finally:
+                        db.execute("ROLLBACK")
+                self.assertEqual(store.snapshot(), state)
 
     def test_two_store_recheck_rejects_unsettled_terminal_fills(self):
         # Ledger-only offsetting BUY/SELL fills can leave the same apparent

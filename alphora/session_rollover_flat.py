@@ -43,6 +43,9 @@ class FlatOpeningCandidate:
     opening_equity: D
     expected_revision: int
     receipt: str
+    # Preserve the original source identity alongside the derived digest.
+    # The future atomic owner must durably retain both, not just receipt.
+    opening_source_receipt: str
 
 
 def _hash(value):
@@ -190,7 +193,7 @@ def preflight_flat_opening(
     receipt = hashlib.sha256(json.dumps(
         payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
     return FlatOpeningCandidate(state.session_id, next_session, cash,
-                                state.revision, receipt)
+                                state.revision, receipt, opening.source_receipt)
 
 
 def _verify_flat_ledger_locked(book, ledger, session_id, previous_close):

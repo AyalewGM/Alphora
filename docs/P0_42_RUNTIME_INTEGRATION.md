@@ -44,3 +44,22 @@ A verified equity observation is a safety event, not a contingent side effect of
 
 `test_committed_loss_observation_survives_rejected_speculative_admission` exercises the actual checkpoint and risk gate at both exact loss floors with a synthetic sibling table and synthetic account/source evidence. The deliberately unsafe negative control rolls back a valid breach by joining the admission transaction; the required ordering commits the observation independently, then rolls back a separate rejected attempt. Reopen, exact receipt replay and rebound must preserve the halt and leave no speculative row. This is a transaction-ordering regression, not proof that the operational owner updates the actual book and checkpoint atomically, authenticates marks, or excludes legacy writers. #127 must implement and verify those requirements and guard-first concurrency at the actual manager boundary.
 
+
+
+### Opening source provenance (proposed persistence contract, not activation)
+
+`FlatOpeningCandidate` exposes `opening_source_receipt` separately from the
+versioned derived `receipt`. The future common owner must bind both identities
+in its authenticated transition, retain both in the same durable commit as the
+active epoch, and bind the complete provenance record into the independently
+retained history digest. Reject collisions of either identity against all
+retained marks and opening source/derived identities under the owner lock.
+Exact retries must match both original identities, predecessor, revision and
+financial evidence; conflicting retries must not mutate state. A missing source
+for an existing derived rollover is unknown provenance, not a fresh receipt;
+no inferred/backfilled source or multi-session admission until reconciled.
+Do not deploy a schema migration or activate rollover until the shared owner,
+venue reconciliation and independent authority contracts are accepted. Test
+rollback, process death before/after commit, restart, conflicting retry and
+reuse of a prior raw source under a new derived digest. Candidate comparison
+alone is not durable retention or authentication.
