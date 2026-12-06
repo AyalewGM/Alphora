@@ -343,11 +343,21 @@ class PaperOrderManager:
                     or cancelled.broker_order_id is not None
                     or cancelled.filled != 0):
                 raise RuntimeError("UNCONFIRMED_LOCAL_CANCEL")
-            self._release_reservation(cancelled)
+            if cancelled.side == "BUY":
+                self._release_proven_local_cancellation(cancelled)
+            else:
+                self._release_reservation(cancelled)
         elif view.status in ("ACKED", "PARTIALLY_FILLED"):
             self._ledger.request_cancel(client_order_id, now=now)
             self._adapter.cancel(view.broker_order_id)
             self.sync(now=now)
+        elif (view.status == "CANCELLED" and view.side == "BUY"
+                and any(ident == client_order_id for ident, *_rest
+                        in self._book.snapshot().pending)):
+            # An interrupted local cancellation can leave a terminal ledger
+            # row with a live hold. A direct retry must use the same receipt
+            # guard as sync, never infer release from terminal status alone.
+            self._recover_local_cancellation_hold(view)
         return self._ledger.get(client_order_id)
 
     # ---- venue events / recovery ---------------------------------------------
@@ -377,6 +387,7 @@ class PaperOrderManager:
         actions = []
         self._recover_terminal_buy_fills()
         self._recover_local_rejection_holds()
+        self._recover_local_cancellation_holds()
         for view in self._ledger.open_orders():
             venue = (self._adapter.order_status(view.broker_order_id)
                      if view.broker_order_id else
@@ -435,6 +446,42 @@ class PaperOrderManager:
                     and self._ledger.local_rejection_receipt(view.client_order_id)
                         is not None):
                 self._release_proven_local_rejection(view)
+
+    def _release_proven_local_cancellation(self, view):
+        # A terminal ledger receipt is necessary, but contradictory venue
+        # or book evidence still forbids release.
+        try:
+            receipt = self._ledger.local_cancellation_receipt(view.client_order_id)
+            if (receipt != view
+                    or self._adapter.order_by_client(view.client_order_id) is not None):
+                raise RuntimeError("LOCAL_CANCEL_DIVERGENCE")
+            self._book.cancel_remaining(
+                view.client_order_id,
+                expected_unfilled_order=(view.symbol, view.qty,
+                                         view.limit_price, view.stop_price))
+        except (ValueError, RuntimeError):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
+
+    def _recover_local_cancellation_holds(self):
+        """Recover only proven unsent local cancellations after a crash."""
+        pending = {ident for ident, _sym, _qty, _value
+                   in self._book.snapshot().pending}
+        if not pending:
+            return
+        for view in self._ledger.orders():
+            if (view.client_order_id in pending and view.side == "BUY"
+                    and view.status == "CANCELLED"):
+                self._recover_local_cancellation_hold(view)
+
+    def _recover_local_cancellation_hold(self, view):
+        try:
+            receipt = self._ledger.local_cancellation_receipt(view.client_order_id)
+        except (ValueError, RuntimeError):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
+        if receipt is not None:
+            self._release_proven_local_cancellation(view)
 
     def _recover_terminal_buy_fills(self):
         """Replay only ledger-terminal BUYs with outstanding book holds.
