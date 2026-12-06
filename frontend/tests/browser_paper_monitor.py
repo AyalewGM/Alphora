@@ -27,7 +27,7 @@ CAPS = {
 }
 
 
-def exercise(browser, origin, width, offline):
+def exercise(browser, origin, width, reference):
     context = browser.new_context(
         viewport={"width": width, "height": 900}, service_workers="block"
     )
@@ -42,9 +42,25 @@ def exercise(browser, origin, width, offline):
             route.abort()
         elif parts.path in (POLICY_PATH, CAPS_PATH):
             api_reads.append(parts.path)
-            if offline:
+            # One bad reference is sufficient to reject the pair; the other
+            # endpoint still returns the approved fixture for the mixed cases.
+            if reference == "unavailable":
                 route.fulfill(status=503, content_type="application/json",
                               body='{"detail":"fixture unavailable"}')
+            elif reference == "looser-policy" and parts.path == POLICY_PATH:
+                route.fulfill(status=200, json={
+                    **POLICY, "max_planned_trade_risk_fraction": "0.0050000000000000001",
+                })
+            elif reference == "unexpected-revision" and parts.path == POLICY_PATH:
+                route.fulfill(status=200, json={**POLICY, "effective_policy_revision": "old-fixture"})
+            elif reference == "live-enabled" and parts.path == CAPS_PATH:
+                route.fulfill(status=200, json={**CAPS, "live_orders_enabled": True})
+            elif reference == "partial-json" and parts.path == CAPS_PATH:
+                route.fulfill(status=206, json=CAPS)
+            elif reference == "wrong-media-type" and parts.path == POLICY_PATH:
+                route.fulfill(status=200, content_type="text/html", body="<html>fixture</html>")
+            elif reference == "malformed-json" and parts.path == CAPS_PATH:
+                route.fulfill(status=200, content_type="application/json", body="{")
             else:
                 route.fulfill(status=200, json=(
                     POLICY if parts.path == POLICY_PATH else CAPS
@@ -62,7 +78,7 @@ def exercise(browser, origin, width, offline):
         status = page.locator(".top-right [role=status]")
         expect(status).to_have_text(
             "Offline preview — reference GET endpoints unavailable or unverified"
-            if offline else "Reference GET checks passed — portfolio unverified"
+            if reference != "verified" else "Reference GET checks passed — portfolio unverified"
         )
         expect(page.get_by_role("heading", name="Unattended paper execution BLOCKED — P0 #42")).to_be_visible()
         expect(page.locator(".top-center").get_by_text("PAPER ONLY", exact=True)).to_be_visible()
@@ -72,6 +88,15 @@ def exercise(browser, origin, width, offline):
         expect(page.get_by_text("UNKNOWN — not attested", exact=True)).to_be_visible()
         expect(page.get_by_text("UNAVAILABLE — NOT ZERO POSITIONS.", exact=True)).to_be_visible()
         expect(page.get_by_text("NOT VERIFIED — NOT AN EMPTY JOURNAL.", exact=True)).to_be_visible()
+        # Even rejected reference values cannot become the displayed policy.
+        expect(page.locator(".metrics .metric strong")).to_have_text(
+            ["$100,000", "0.5%", "10.0%", "2.0%"]
+        )
+        safety = page.locator(".monitor-safety")
+        expect(safety.locator("dd")).to_have_text([
+            "UNKNOWN — not attested", "NOT VERIFIED", "NOT AVAILABLE",
+            "NOT AVAILABLE", "NOT VERIFIED", "NOT AVAILABLE",
+        ])
 
         # Native keyboard traversal, not programmatic focusing of the regions.
         page.keyboard.press("Tab")
@@ -141,7 +166,7 @@ def exercise(browser, origin, width, offline):
                 assert box and box["x"] >= -1 and box["x"] + box["width"] <= width + 1, box
         assert sorted(api_reads) == sorted([POLICY_PATH, CAPS_PATH]), api_reads
         assert not prohibited, prohibited
-        print(f"PASS: width={width}, reference={'unavailable' if offline else 'fixture verified'}")
+        print(f"PASS: width={width}, reference={reference}")
     finally:
         context.close()
 
@@ -158,9 +183,15 @@ def main():
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
                 try:
+                    origin = f"http://127.0.0.1:{server.server_port}"
                     for width in (320, 1280):
-                        for offline in (False, True):
-                            exercise(browser, f"http://127.0.0.1:{server.server_port}", width, offline)
+                        for reference in ("verified", "unavailable"):
+                            exercise(browser, origin, width, reference)
+                    for reference in (
+                        "looser-policy", "unexpected-revision", "live-enabled",
+                        "partial-json", "wrong-media-type", "malformed-json",
+                    ):
+                        exercise(browser, origin, 320, reference)
                 finally:
                     browser.close()
         finally:
