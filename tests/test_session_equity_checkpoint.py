@@ -63,6 +63,55 @@ class SessionEquityCheckpointTests(unittest.TestCase):
                                    reconciled=True, zero_pending=True,
                                    verified_calendar=True)
 
+    def test_checkpoint_shadow_cannot_mask_durable_halt(self):
+        self.initial()
+        tables = ("session_equity_checkpoint", "session_equity_genesis",
+                  "session_equity_marks", "session_equity_rollovers",
+                  "session_equity_halt_events")
+        # Capture a complete, shape-valid pre-loss snapshot.
+        before = {name: self.conn.execute(
+            f"SELECT * FROM main.{name}").fetchall() for name in tables}
+        halted = self.mark("98000")
+        self.assertTrue(halted.halted)
+        for name in tables:
+            self.conn.execute(f"CREATE TEMP TABLE {name} AS "
+                              f"SELECT * FROM main.{name} WHERE 0")
+            for row in before[name]:
+                marks = ",".join("?" for _ in row)
+                self.conn.execute(f"INSERT INTO temp.{name} VALUES ({marks})", row)
+        # SQLite resolves an unqualified read to the stale unhalted TEMP row.
+        self.assertEqual(self.conn.execute(
+            "SELECT halted FROM session_equity_checkpoint").fetchone(), (0,))
+        self.assertEqual(self.conn.execute(
+            "SELECT halted FROM main.session_equity_checkpoint").fetchone(), (1,))
+        for operation in (
+            self.store.snapshot, self.store.halt, self.initial,
+            lambda: self.store.observe(session_id=halted.session_id,
+                                       equity=D("100000"), receipt=C,
+                                       expected_revision=0, reconciled=True,
+                                       marks_verified=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA:TEMP_SHADOW"):
+                operation()
+            self.assertFalse(self.conn.in_transaction)
+        for name in tables:
+            self.conn.execute(f"DROP TABLE temp.{name}")
+        self.assertEqual(self.store.snapshot(), halted)
+        # Refuse shadowing inside the outer owner's transaction as well.
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.conn.execute("CREATE TEMP TABLE BOOK_EQUITY_ENROLLMENT(id INTEGER)")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA:TEMP_SHADOW"):
+            self.store.snapshot()
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.store.snapshot(), halted)
+        self.conn.execute("ATTACH DATABASE ':memory:' AS shadow")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA:ATTACHED_DATABASE"):
+            self.store.snapshot()
+        self.assertFalse(self.conn.in_transaction)
+        self.conn.execute("DETACH DATABASE shadow")
+        self.assertEqual(self.store.snapshot(), halted)
+
     def test_pristine_only_and_deleted_row_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "FRESH_BOOK_EVIDENCE_REQUIRED"):
             self.store.bootstrap("2026-11-02", D("100000"), A)

@@ -1197,6 +1197,40 @@ class SharedFinancialWriteTests(unittest.TestCase):
         with self.assertRaises(FinancialTransactionError):
             unpinned.cancel(key, now=at)
         self.assertEqual(rows(), after_halt)
+        # Topology is connection-local: exercise a separately reopened
+        # owner so TEMP initialization does not contaminate the valid owner.
+        shadow_book = OfflineReservations(self.path, session_id=SESSION)
+        shadow_ledger = OrderLedger(self.path, session_id=SESSION)
+        self.addCleanup(shadow_ledger.close)
+        shadow_book.close()
+        shadow_book._db = shadow_ledger._db
+        shadow_db = shadow_ledger._db
+        shadow_store = SessionEquityCheckpoint(shadow_db)
+        shadow_manager = PaperOrderManager(
+            book=shadow_book, ledger=shadow_ledger, adapter=None,
+            _shared_genesis_replay=reopened, _shared_genesis_risk=evidence)
+        shadow_db.execute("ATTACH DATABASE ':memory:' AS shadow")
+        for topology in ("ATTACHED_DATABASE", "TEMP_SHADOW"):
+            if topology == "TEMP_SHADOW":
+                shadow_db.execute("DETACH DATABASE shadow")
+                shadow_db.execute(
+                    "CREATE TEMP TABLE session_equity_checkpoint AS "
+                    "SELECT * FROM main.session_equity_checkpoint")
+                shadow_db.execute(
+                    "UPDATE temp.session_equity_checkpoint SET halted=0")
+                self.assertEqual(shadow_db.execute(
+                    "SELECT halted FROM session_equity_checkpoint").fetchone(), (0,))
+            with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA:" + topology):
+                shadow_store.snapshot()
+            with patch.object(reopened, "_execute_in_transaction") as execute:
+                with self.assertRaises((ValueError, FinancialTransactionError)):
+                    shadow_manager.cancel(key, now=at)
+                execute.assert_not_called()
+            self.assertFalse(shadow_db.in_transaction)
+            self.assertEqual(rows(), after_halt)
+        shadow_db.execute("DROP TABLE temp.session_equity_checkpoint")
+        self.assertTrue(shadow_store.snapshot().halted)
+        self.assertEqual(rows(), after_halt)
         original_execute = replay._execute_in_transaction
 
         def changed_checkpoint(*args, **kwargs):
