@@ -305,6 +305,28 @@ class ManagerTests(unittest.TestCase):
             mgr.execute_entry(plan, self.account(), recon=self.recon(at(1)),
                               now=at(1), reconciled=True)
 
+    def test_dispatch_refusal_witness_precedes_release_and_survives_interruption(self):
+        from unittest.mock import patch
+        refusal = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=refusal), \
+                patch.object(self.book, "cancel_remaining",
+                             side_effect=RuntimeError("interrupted release")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted release"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        rejected = self.ledger.get(KEY)
+        self.assertEqual(rejected.status, "REJECTED")
+        self.assertEqual(self.ledger.dispatch_refusal_receipt(KEY), rejected)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertEqual(self.ledger.dispatch_refusal_receipt(KEY), rejected)
+        # Asserted local refusal is not yet authoritative recovery evidence.
+        self.mgr.sync(now=at(1))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.venue.open_orders(), ())
+
     def _created_for_local_rejection(self):
         plan = self.entry()
         self.book.reserve_buy(KEY, self.account(), plan.proposal,
@@ -547,6 +569,112 @@ class ManagerTests(unittest.TestCase):
                                    recon=self.recon(), now=at(),
                                    reconciled=True)
         self.assertIsNone(self.ledger.get(KEY))
+
+    def test_foreign_dispatch_ack_preserves_sent_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck("b" * 64, "paper-00000001", True, "ACCEPTED")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id), ("SENT", None))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_foreign_dispatch_rejection_preserves_sent_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck("b" * 64, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id), ("SENT", None))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_same_key_negative_ack_with_live_order_preserves_hold(self):
+        from unittest.mock import patch
+        dispatch = self.venue.dispatch
+
+        def accept_then_reject(req, *, client_order_id):
+            dispatch(req, client_order_id=client_order_id)
+            return DispatchAck(client_order_id, None, False,
+                               "INSUFFICIENT_CASH")
+
+        with patch.object(self.venue, "dispatch", side_effect=accept_then_reject):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_REJECTION_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertIsNone(self.ledger.get(KEY).broker_order_id)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIsNotNone(self.venue.order_by_client(KEY))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_ambiguous_negative_ack_without_lookup_preserves_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck(KEY, None, False, "CLIENT_ORDER_ID_CONFLICT")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_REJECTION_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_malformed_lost_ack_view_latches_guard(self):
+        from unittest.mock import patch
+        self.book.reserve_buy(KEY, self.account(), self.entry().proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("48"), now=at())
+        self.ledger.mark_sent(KEY, now=at(1))
+        before = self.ledger.get(KEY)
+        with patch.object(self.venue, "order_by_client", return_value=object()):
+            with self.assertRaisesRegex(RuntimeError,
+                                        "VENUE_ORDER_IDENTITY_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_lost_ack_rejects_conflicting_order_terms_without_fills(self):
+        from unittest.mock import patch
+        self.book.reserve_buy(KEY, self.account(), self.entry().proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("48"), now=at())
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        genuine = self.venue.order_by_client(KEY)
+        self.assertEqual(self.venue.fills(genuine.broker_order_id), ())
+        before = self.ledger.get(KEY)
+        for change in ({"client_order_id": "b" * 64}, {"symbol": "QQQ"},
+                       {"side": "SELL"}, {"qty": 99}, {"limit_price": D("51")},
+                       {"broker_order_id": "other-order"}):
+            with self.subTest(change=change):
+                with patch.object(self.venue, "order_by_client",
+                                  return_value=replace(genuine, **change)):
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "VENUE_ORDER_IDENTITY_DIVERGENCE"):
+                        self.mgr.sync(now=at(2))
+                self.assertEqual(self.ledger.get(KEY), before)
+                self.assertEqual(self.ledger.fills(KEY), ())
+                self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
 
     def test_lost_ack_recovers_via_client_key(self):
         # Simulate a crash after dispatch: venue has the order, ledger is SENT.
@@ -816,6 +944,180 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(book.positions, (("SPY", 40, D("1960")),))
         venue_pos = self.venue.positions()
         self.assertEqual(venue_pos[0].qty, 40)
+        self.reopen()
+        self.assertEqual(self.mgr.sync(now=at(5)), ())
+        self.assertEqual(self.book.snapshot(), book)
+        self.assertFalse(self.book.reconciliation_guarded())
+
+    def test_sync_preflights_sell_fee_before_any_batch_write(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        key = "b" * 64
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        key, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        receipt, = self.venue.advance({"SPY": D("50")}, at=at(3))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-sell", qty=60,
+                         fee=D("3000.01"))
+        before = self.book.snapshot()
+        with patch.object(self.venue, "fills", return_value=(first, second)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_BOOK_DIVERGENCE"):
+                self.mgr.sync(now=at(4))
+        self.assertEqual(self.ledger.fills(key), ())
+        self.assertEqual(self.ledger.get(key).status, "ACKED")
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_sell_book_preflight_rolls_back_and_allows_exact_replay(self):
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        "b" * 64, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        receipt, = self.venue.advance({"SPY": D("50")}, at=at(3))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-sell", qty=60, fee=D("1"))
+        before = self.book.snapshot()
+        self.book.preflight_sell_fill_batch((first, second))
+        self.assertEqual(self.book.snapshot(), before)
+        self.book.record_hypothetical_sell(first.fill_id, first.symbol,
+                                           first.qty, first.price, fee=first.fee)
+        partial = self.book.snapshot()
+        self.book.preflight_sell_fill_batch((first, second))
+        self.assertEqual(self.book.snapshot(), partial)
+        self.reopen()
+        self.assertEqual(self.book.snapshot(), partial)
+        self.book.record_hypothetical_sell(second.fill_id, second.symbol,
+                                           second.qty, second.price, fee=second.fee)
+        self.assertEqual(self.book.snapshot().cash, D("100099"))
+        self.assertEqual(self.book.snapshot().positions, ())
+
+    def _interrupt_terminal_sell_book_write(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        key = "b" * 64
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        key, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        cached = self.recon(at(2))
+        self.assertEqual(cached.status, "CLEAN")
+        before = self.book.snapshot()
+        receipt, = self.venue.advance({"SPY": D("50")}, at=at(3))
+        with patch.object(self.book, "record_hypothetical_sell",
+                          side_effect=RuntimeError("INJECTED_BOOK_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_FAILURE"):
+                self.mgr.sync(now=at(3))
+        self.assertEqual(self.ledger.get(key).status, "FILLED")
+        self.assertEqual(self.book.snapshot(), before)
+        self.reopen()
+        return receipt, before, cached
+
+    def test_terminal_sell_missing_receipt_quarantines_sync_after_reopen(self):
+        _receipt, before, _cached = self._interrupt_terminal_sell_book_write()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError,
+                                        "TERMINAL_SELL_BOOK_DIVERGENCE"):
+                self.mgr.sync(now=at(4))
+            self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_terminal_sell_missing_receipt_vetoes_cached_clean_exit(self):
+        _receipt, before, cached = self._interrupt_terminal_sell_book_write()
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("10"),
+                        "c" * 64, "SPY")
+        orders = self.ledger.orders()
+        with self.assertRaisesRegex(RuntimeError,
+                                    "TERMINAL_SELL_BOOK_DIVERGENCE"):
+            self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                                  recon=cached, now=at(4))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_terminal_sell_conflicting_book_receipt_is_not_replayed(self):
+        receipt, _before, _cached = self._interrupt_terminal_sell_book_write()
+        self.book.record_hypothetical_sell(
+            receipt.fill_id, receipt.symbol, receipt.qty, receipt.price,
+            fee=receipt.fee + D("1"))
+        before = self.book.snapshot()
+        with self.assertRaisesRegex(RuntimeError,
+                                    "TERMINAL_SELL_BOOK_DIVERGENCE"):
+            self.mgr.sync(now=at(4))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def _synthetic_partial_sell_ledger_ahead(self, *, cancel_pending=False,
+                                             booked=False):
+        # The current local venue does not generate partial fills. Model a
+        # prospective partial receipt directly in the ledger, with a CLEAN
+        # certificate predating that receipt. No venue fill is manufactured.
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        key = "b" * 64
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("100"),
+                        key, "SPY")
+        self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                              recon=self.recon(at(2)), now=at(2))
+        cached = self.recon(at(2))
+        self.assertEqual(cached.status, "CLEAN")
+        self.ledger.record_fill(key, "synthetic-partial-sell", 40, D("50"),
+                                fee=D("1"), occurred_at=at(3), now=at(3))
+        if booked:
+            self.book.record_hypothetical_sell("synthetic-partial-sell",
+                                                "SPY", 40, D("50"), fee=D("1"))
+        if cancel_pending:
+            self.ledger.request_cancel(key, now=at(3))
+        self.assertEqual(self.ledger.get(key).status,
+                         "CANCEL_PENDING" if cancel_pending else "PARTIALLY_FILLED")
+        before = self.book.snapshot()
+        self.reopen()
+        return cached, before
+
+    def test_partial_sell_missing_receipt_vetoes_cached_clean_exit(self):
+        cached, before = self._synthetic_partial_sell_ledger_ahead()
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("40"),
+                        "c" * 64, "SPY")
+        orders = self.ledger.orders()
+        with self.assertRaisesRegex(RuntimeError, "OPEN_SELL_BOOK_DIVERGENCE"):
+            self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                                  recon=cached, now=at(4))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_cancel_pending_sell_missing_receipt_quarantines_sync(self):
+        _cached, before = self._synthetic_partial_sell_ledger_ahead(
+            cancel_pending=True)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "OPEN_SELL_BOOK_DIVERGENCE"):
+                self.mgr.sync(now=at(4))
+            self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_exact_partial_sell_receipt_passes_receipt_gate(self):
+        cached, before = self._synthetic_partial_sell_ledger_ahead(booked=True)
+        # This tests the receipt gate only, not venue reconciliation or
+        # authorization to dispatch against synthetic venue history.
+        self.mgr._require_clean_recon(cached, at(4), 120)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertFalse(self.book.reconciliation_guarded())
 
     def test_direct_exit_rejects_subcent_limit_before_ledger_write(self):
         self.mgr.execute_entry(self.entry(), self.account(),
@@ -1224,6 +1526,131 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertTrue(self.book.snapshot().halted)
+
+    def _assert_foreign_fill_batch_rejected(self, field=None, value=None):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        before = self.book.snapshot()
+        # A correct receipt first must not be written if a later receipt
+        # belongs to another order or duplicates an ID in the same batch.
+        invalid = receipt if field is None else replace(
+            receipt, fill_id="other-fill", **{field: value})
+        with patch.object(self.venue, "fills", return_value=(receipt, invalid)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_IDENTITY_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_sync_rejects_foreign_fill_client_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("client_order_id", "b" * 64)
+
+    def test_sync_rejects_foreign_fill_venue_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("broker_order_id", "paper-other")
+
+    def test_sync_rejects_foreign_fill_symbol_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("symbol", "QQQ")
+
+    def test_sync_rejects_foreign_fill_side_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected("side", "SELL")
+
+    def test_sync_rejects_duplicate_fill_id_before_any_batch_write(self):
+        self._assert_foreign_fill_batch_rejected()
+
+    def _assert_invalid_fill_economics_rejected(
+            self, *, reason="VENUE_FILL_LEDGER_DIVERGENCE", **changes):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-fill", qty=60, fee=D(0))
+        second = replace(second, **changes)
+        before = self.book.snapshot()
+        with patch.object(self.venue, "fills", return_value=(first, second)):
+            with self.assertRaisesRegex(RuntimeError, reason):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_sync_preflights_aggregate_fill_quantity(self):
+        self._assert_invalid_fill_economics_rejected(qty=70)
+
+    def test_sync_preflights_fill_limit_price(self):
+        self._assert_invalid_fill_economics_rejected(price=D("51"))
+
+    def test_sync_preflights_invalid_fill_fee(self):
+        self._assert_invalid_fill_economics_rejected(fee=D("-1"))
+
+    def test_sync_preflights_cumulative_buy_fee_budget(self):
+        self._assert_invalid_fill_economics_rejected(
+            reason="VENUE_FILL_BOOK_DIVERGENCE", fee=D("0.01"))
+
+    def test_sync_preflights_buy_stop_boundary(self):
+        self._assert_invalid_fill_economics_rejected(
+            reason="VENUE_FILL_BOOK_DIVERGENCE", price=D("48"))
+
+    def test_buy_book_preflight_rolls_back_success_and_replay(self):
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        first = replace(receipt, qty=40, fee=D(0))
+        second = replace(receipt, fill_id="second-fill", qty=60, fee=D(0))
+        order = ("SPY", 100, D("50"), D("48"))
+        before = self.book.snapshot()
+        self.book.preflight_buy_fill_batch(KEY, (first, second),
+                                           expected_order=order)
+        self.assertEqual(self.book.snapshot(), before)
+        self.book.record_hypothetical_fill(KEY, first.fill_id, first.qty,
+                                           first.price, fee=first.fee)
+        partial = self.book.snapshot()
+        self.book.preflight_buy_fill_batch(KEY, (first, second),
+                                           expected_order=order)
+        self.assertEqual(self.book.snapshot(), partial)
+        self.reopen()
+        self.assertEqual(self.book.snapshot(), partial)
+        self.book.record_hypothetical_fill(KEY, second.fill_id, second.qty,
+                                           second.price, fee=second.fee)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+
+    def test_sync_preflights_conflicting_persisted_fill(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        old = replace(receipt, qty=10, fee=D(0))
+        self.ledger.record_fill(KEY, old.fill_id, old.qty, old.price,
+                                fee=old.fee, occurred_at=old.occurred_at, now=at(1))
+        self.book.record_hypothetical_fill(KEY, old.fill_id, old.qty, old.price,
+                                           fee=old.fee)
+        new = replace(receipt, fill_id="new-fill", qty=40, fee=D(0))
+        before = self.book.snapshot()
+        prior = self.ledger.fills(KEY)
+        # Exact replay plus new quantity is admissible in the ledger snapshot.
+        self.ledger.preflight_fill_batch(KEY, (new, old))
+        self.assertEqual(self.ledger.fills(KEY), prior)
+        conflict = replace(old, price=D("48"))
+        with patch.object(self.venue, "fills", return_value=(new, conflict)):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_FILL_LEDGER_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.fills(KEY), prior)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
 
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),

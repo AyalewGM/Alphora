@@ -609,76 +609,128 @@ class OfflineReservations:
         Validate it under the same write lock as the receipt, even on replay.
         This additional check never bypasses the halt or other book vetoes.
         """
+        with self._write():
+            return self._record_buy_fill_locked(
+                intent_id, fill_id, qty, price, fee=fee,
+                expected_order=expected_order)
+
+    def preflight_buy_fill_batch(self, intent_id, fills, *, expected_order):
+        """Exercise the same BUY settlement checks in a rollback-only savepoint.
+
+        No receipts or cash changes commit. This holds the book write lock
+        only during preflight; it does not fence the later separate ledger
+        and book writes, attest venue truth, or bypass the daily-loss halt.
+        """
+        if not fills:
+            return
+        with self._write():
+            self._db.execute("SAVEPOINT buy_fill_preflight")
+            try:
+                for fill in fills:
+                    self._record_buy_fill_locked(
+                        intent_id, fill.fill_id, fill.qty, fill.price,
+                        fee=fill.fee, expected_order=expected_order)
+            finally:
+                self._db.execute("ROLLBACK TO buy_fill_preflight")
+                self._db.execute("RELEASE buy_fill_preflight")
+
+    def _record_buy_fill_locked(self, intent_id, fill_id, qty, price, *,
+                                fee, expected_order):
+        """Shared settlement implementation; caller owns the write lock."""
         if (not isinstance(intent_id, str) or not _ID.fullmatch(intent_id)
                 or not isinstance(fill_id, str) or not _ID.fullmatch(fill_id)
                 or not _integer_shares(qty) or not _money(price, positive=True)
                 or not _money(fee)):
             raise ValueError("INVALID_SYNTHETIC_FILL")
-        with self._write():
-            if expected_order is not None:
-                identity = self._db.execute(
-                    "SELECT symbol,qty,limit_price,stop_price FROM buy_intents WHERE id=?",
-                    (intent_id,),
-                ).fetchone()
-                if (identity is None or
-                        (identity[0], identity[1], _decimal(identity[2]),
-                         _decimal(identity[3])) != expected_order):
-                    raise ValueError("TERMINAL_BUY_RESERVATION_DIVERGENCE")
-            existing = self._db.execute(
-                "SELECT intent_id,qty,price,fee FROM hypothetical_fills WHERE id=?",
-                (fill_id,),
+        if expected_order is not None:
+            identity = self._db.execute(
+                "SELECT symbol,qty,limit_price,stop_price FROM buy_intents WHERE id=?",
+                (intent_id,),
             ).fetchone()
-            if existing:
-                if existing != (intent_id, qty, str(price), str(fee)):
-                    # Values with numerically equal but different decimal spelling
-                    # count as the same semantic fill receipt.
-                    if (existing[0] != intent_id or existing[1] != qty or
-                            D(existing[2]) != price or D(existing[3]) != fee):
-                        raise ValueError("CONFLICTING_FILL_ID")
-                return self._snapshot()
-            if self._meta("halted") == "1":
-                raise ValueError("PAPER_BOOK_HALTED")
-            if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
-                raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
-            row = self._db.execute(
-                "SELECT qty,filled,limit_price,stop_price,fee_budget,fees_paid,status "
-                "FROM buy_intents WHERE id=?", (intent_id,),
-            ).fetchone()
-            if row is None or row[6] != "OPEN":
-                raise ValueError("NO_OPEN_INTENT")
-            total, filled, limit, stop, fee_budget, fees_paid, _ = row
-            # Every synthetic receipt must preserve its full cash and fee
-            # liability. A subcent fee may otherwise round out of cost,
-            # reporting more virtual cash than is truly available.
-            try:
-                with localcontext() as context:
-                    context.traps[Inexact] = True
-                    updated_fees = D(fees_paid) + fee
-                    cost = qty * price + fee
-                    cash_before = D(self._meta("cash"))
-                    cash_after = cash_before - cost
-            except DecimalException as exc:
-                raise ValueError("UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
-            if (filled + qty > total or price > D(limit) or
-                    price <= D(stop) or updated_fees > D(fee_budget)):
-                raise ValueError("FILL_EXCEEDS_LIMITS")
-            if cost > cash_before:
-                raise ValueError("INSUFFICIENT_CASH_AT_FILL")
-            self._db.execute(
-                "INSERT INTO hypothetical_fills(id,intent_id,qty,price,fee) VALUES(?,?,?,?,?)",
-                (fill_id, intent_id, qty, str(price), str(fee)),
-            )
-            self._db.execute(
-                "UPDATE book_meta SET value=? WHERE key='cash'",
-                (str(cash_after),),
-            )
-            self._db.execute(
-                "UPDATE buy_intents SET filled=?, fees_paid=?, status=? WHERE id=?",
-                (filled + qty, str(updated_fees),
-                 "FILLED" if filled + qty == total else "OPEN", intent_id),
-            )
+            if (identity is None or
+                    (identity[0], identity[1], _decimal(identity[2]),
+                     _decimal(identity[3])) != expected_order):
+                raise ValueError("TERMINAL_BUY_RESERVATION_DIVERGENCE")
+        existing = self._db.execute(
+            "SELECT intent_id,qty,price,fee FROM hypothetical_fills WHERE id=?",
+            (fill_id,),
+        ).fetchone()
+        if existing:
+            if existing != (intent_id, qty, str(price), str(fee)):
+                # Values with numerically equal but different decimal spelling
+                # count as the same semantic fill receipt.
+                if (existing[0] != intent_id or existing[1] != qty or
+                        D(existing[2]) != price or D(existing[3]) != fee):
+                    raise ValueError("CONFLICTING_FILL_ID")
             return self._snapshot()
+        if self._meta("halted") == "1":
+            raise ValueError("PAPER_BOOK_HALTED")
+        if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
+            raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
+        row = self._db.execute(
+            "SELECT qty,filled,limit_price,stop_price,fee_budget,fees_paid,status "
+            "FROM buy_intents WHERE id=?", (intent_id,),
+        ).fetchone()
+        if row is None or row[6] != "OPEN":
+            raise ValueError("NO_OPEN_INTENT")
+        total, filled, limit, stop, fee_budget, fees_paid, _ = row
+        # Every synthetic receipt must preserve its full cash and fee
+        # liability. A subcent fee may otherwise round out of cost,
+        # reporting more virtual cash than is truly available.
+        try:
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                updated_fees = D(fees_paid) + fee
+                cost = qty * price + fee
+                cash_before = D(self._meta("cash"))
+                cash_after = cash_before - cost
+        except DecimalException as exc:
+            raise ValueError("UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
+        if (filled + qty > total or price > D(limit) or
+                price <= D(stop) or updated_fees > D(fee_budget)):
+            raise ValueError("FILL_EXCEEDS_LIMITS")
+        if cost > cash_before:
+            raise ValueError("INSUFFICIENT_CASH_AT_FILL")
+        self._db.execute(
+            "INSERT INTO hypothetical_fills(id,intent_id,qty,price,fee) VALUES(?,?,?,?,?)",
+            (fill_id, intent_id, qty, str(price), str(fee)),
+        )
+        self._db.execute(
+            "UPDATE book_meta SET value=? WHERE key='cash'",
+            (str(cash_after),),
+        )
+        self._db.execute(
+            "UPDATE buy_intents SET filled=?, fees_paid=?, status=? WHERE id=?",
+            (filled + qty, str(updated_fees),
+             "FILLED" if filled + qty == total else "OPEN", intent_id),
+        )
+        return self._snapshot()
 
+
+    def has_exact_sell_receipts(self, symbol, fills):
+        """Read-only comparison of immutable local ledger SELL receipts.
+
+        A missing receipt is not authorization to replay an old sale:
+        intervening sales may change the cost-basis retirement sequence.
+        This snapshot is not a cross-store lock or venue attestation.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._snapshot()
+            for fill in fills:
+                row = self._db.execute(
+                    "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
+                    (fill.fill_id,)).fetchone()
+                if (row is None or row[0] != symbol or row[1] != fill.qty
+                        or _decimal(row[2]) != fill.price
+                        or _decimal(row[3]) != fill.fee):
+                    self._db.execute("COMMIT")
+                    return False
+            self._db.execute("COMMIT")
+            return True
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
 
     def record_hypothetical_sell(self, fill_id: str, symbol: str,
                                  qty: int, price: D, *, fee: D = D(0),
@@ -695,6 +747,32 @@ class OfflineReservations:
         must never be bypassed by this bookkeeping option. Default denies it.
 
         """
+        with self._write():
+            return self._record_sell_fill_locked(
+                fill_id, symbol, qty, price, fee=fee, allow_halted=allow_halted)
+
+    def preflight_sell_fill_batch(self, fills, *, allow_halted=False):
+        """Validate settlement and exact replay in a rollback-only savepoint.
+
+        No cash or receipts commit. Like BUY preflight, this does not fence
+        subsequent cross-store writes or establish venue history completeness.
+        """
+        if not fills:
+            return
+        with self._write():
+            self._db.execute("SAVEPOINT sell_fill_preflight")
+            try:
+                for fill in fills:
+                    self._record_sell_fill_locked(
+                        fill.fill_id, fill.symbol, fill.qty, fill.price,
+                        fee=fill.fee, allow_halted=allow_halted)
+            finally:
+                self._db.execute("ROLLBACK TO sell_fill_preflight")
+                self._db.execute("RELEASE sell_fill_preflight")
+
+    def _record_sell_fill_locked(self, fill_id, symbol, qty, price, *,
+                                 fee, allow_halted):
+        """Shared SELL accounting; caller owns the book write lock."""
         if (not isinstance(fill_id, str) or not _ID.fullmatch(fill_id)
                 or not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
                 or not _integer_shares(qty)
@@ -702,56 +780,55 @@ class OfflineReservations:
                 or type(fee) is not D or not _money(fee)
                 or type(allow_halted) is not bool):
             raise ValueError("INVALID_SYNTHETIC_SELL")
-        with self._write():
-            state = self._snapshot()
-            existing = self._db.execute(
-                "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
-                (fill_id,)).fetchone()
-            if existing:
-                if (existing[0] != symbol or existing[1] != qty
-                        or _decimal(existing[2]) != price
-                        or _decimal(existing[3]) != fee):
-                    raise ValueError("CONFLICTING_SELL_FILL_ID")
-                return state
-            if state.halted and not allow_halted:
-                raise ValueError("PAPER_BOOK_HALTED")
-            if state.pending:
-                raise ValueError("PENDING_BUY_RECONCILIATION")
-            found = next(((held, basis) for name, held, basis in state.positions
-                          if name == symbol), None)
-            if found is None or qty > found[0]:
-                raise ValueError("SYNTHETIC_OVERSELL")
-            held, basis = found
-            try:
-                with localcontext() as context:
-                    context.prec = 50
-                    gross = price * qty
-                    if fee > gross:
-                        raise ValueError("SELL_FEE_EXCEEDS_PROCEEDS")
-                    retired = (basis if qty == held else
-                               (basis * qty / held).quantize(
-                                   D("0.01"), rounding=ROUND_HALF_EVEN))
-                    proceeds = gross - fee
-                    new_cash = state.cash + proceeds
-                    # No fractional-cent cash or corrupted basis.
-                    if (not new_cash.is_finite() or new_cash < 0
-                            or retired <= 0
-                            or new_cash != new_cash.quantize(D("0.01"))):
-                        raise ValueError("INVALID_SELL_ACCOUNTING")
-                next_sequence = self._db.execute(
-                    "SELECT COUNT(*) FROM hypothetical_sells").fetchone()[0] + 1
-            except DecimalException as exc:
-                raise ValueError("INVALID_SELL_ACCOUNTING") from exc
-            self._db.execute(
-                "INSERT INTO hypothetical_sells"
-                "(id,sequence,symbol,qty,price,fee,basis_retired) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (fill_id, next_sequence, symbol, qty, str(price),
-                 str(fee), str(retired)))
-            self._db.execute(
-                "UPDATE book_meta SET value=? WHERE key='cash'",
-                (str(new_cash),))
-            return self._snapshot()
+        state = self._snapshot()
+        existing = self._db.execute(
+            "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
+            (fill_id,)).fetchone()
+        if existing:
+            if (existing[0] != symbol or existing[1] != qty
+                    or _decimal(existing[2]) != price
+                    or _decimal(existing[3]) != fee):
+                raise ValueError("CONFLICTING_SELL_FILL_ID")
+            return state
+        if state.halted and not allow_halted:
+            raise ValueError("PAPER_BOOK_HALTED")
+        if state.pending:
+            raise ValueError("PENDING_BUY_RECONCILIATION")
+        found = next(((held, basis) for name, held, basis in state.positions
+                      if name == symbol), None)
+        if found is None or qty > found[0]:
+            raise ValueError("SYNTHETIC_OVERSELL")
+        held, basis = found
+        try:
+            with localcontext() as context:
+                context.prec = 50
+                gross = price * qty
+                if fee > gross:
+                    raise ValueError("SELL_FEE_EXCEEDS_PROCEEDS")
+                retired = (basis if qty == held else
+                           (basis * qty / held).quantize(
+                               D("0.01"), rounding=ROUND_HALF_EVEN))
+                proceeds = gross - fee
+                new_cash = state.cash + proceeds
+                # No fractional-cent cash or corrupted basis.
+                if (not new_cash.is_finite() or new_cash < 0
+                        or retired <= 0
+                        or new_cash != new_cash.quantize(D("0.01"))):
+                    raise ValueError("INVALID_SELL_ACCOUNTING")
+            next_sequence = self._db.execute(
+                "SELECT COUNT(*) FROM hypothetical_sells").fetchone()[0] + 1
+        except DecimalException as exc:
+            raise ValueError("INVALID_SELL_ACCOUNTING") from exc
+        self._db.execute(
+            "INSERT INTO hypothetical_sells"
+            "(id,sequence,symbol,qty,price,fee,basis_retired) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (fill_id, next_sequence, symbol, qty, str(price),
+             str(fee), str(retired)))
+        self._db.execute(
+            "UPDATE book_meta SET value=? WHERE key='cash'",
+            (str(new_cash),))
+        return self._snapshot()
 
     def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None):
         """Release a hold; local rejection recovery supplies immutable identity.
