@@ -1,9 +1,7 @@
 name: frontend
 on:
+  # Keep the PR check present even when only backend or documentation changes.
   pull_request:
-    paths:
-      - "frontend/**"
-      - ".github/workflows/frontend.yml"
   push:
     paths:
       - "frontend/**"
