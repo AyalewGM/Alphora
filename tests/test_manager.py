@@ -699,6 +699,74 @@ class ManagerTests(unittest.TestCase):
                                   recon=self.recon(), now=at())
         self.assertIsNone(self.ledger.get("b" * 64))
 
+    def test_created_cancel_racing_dispatch_retains_reserved_cash(self):
+        """Reuse the #102 interleaving on current main, without its stack."""
+        from unittest.mock import patch
+
+        plan = self.entry(qty="50", stop="40")
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        request_cancel = self.ledger.request_cancel
+
+        def dispatch_then_cancel(client_order_id, *, now, **kwargs):
+            ack = self.mgr.execute_entry(
+                plan, self.account(), recon=self.recon(at(1)),
+                now=at(1), reconciled=True)
+            self.assertEqual(ack.status, "ACKED")
+            return request_cancel(client_order_id, now=now, **kwargs)
+
+        with patch.object(self.ledger, "request_cancel",
+                          side_effect=dispatch_then_cancel):
+            with self.assertRaisesRegex(ValueError, "CANCEL_STATE_CHANGED"):
+                self.mgr.cancel(KEY, now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(len(self.venue.open_orders()), 1)
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+        self.assertEqual(self.mgr.cancel(KEY, now=at(3)).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.venue.open_orders(), ())
+
+    def test_created_cancel_racing_sent_retains_reserved_cash(self):
+        from unittest.mock import patch
+
+        plan = self.entry(qty="50", stop="40")
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        request_cancel = self.ledger.request_cancel
+
+        def sent_then_cancel(client_order_id, *, now, **kwargs):
+            self.ledger.mark_sent(KEY, now=at(1))
+            return request_cancel(client_order_id, now=now, **kwargs)
+
+        with patch.object(self.ledger, "request_cancel",
+                          side_effect=sent_then_cancel):
+            with self.assertRaisesRegex(ValueError, "CANCEL_STATE_CHANGED"):
+                self.mgr.cancel(KEY, now=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("2500"))
+
+    def test_created_cancel_releases_only_after_local_terminal_commit(self):
+        plan = self.entry(qty="50", stop="40")
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=50,
+                           limit_price=D("50"), stop_price=D("40"), now=at())
+        result = self.mgr.cancel(KEY, now=at(1))
+        self.assertEqual(result.status, "CANCELLED")
+        self.assertIsNone(result.broker_order_id)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertIsNone(self.venue.order_by_client(KEY))
+        self.assertEqual(self.mgr.cancel(KEY, now=at(2)), result)
+
     def test_cancel_order_venue_path_releases_reservation(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),

@@ -304,8 +304,15 @@ class PaperOrderManager:
             if view.status == "SENT":
                 raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
-            self._ledger.request_cancel(client_order_id, now=now)
-            self._release_reservation(view)
+            # The prior read is not a cancellation receipt. If dispatch won
+            # before the ledger write lock, fail closed and retain exposure.
+            cancelled = self._ledger.request_cancel(
+                client_order_id, now=now, require_created=True)
+            if (cancelled.status != "CANCELLED"
+                    or cancelled.broker_order_id is not None
+                    or cancelled.filled != 0):
+                raise RuntimeError("UNCONFIRMED_LOCAL_CANCEL")
+            self._release_reservation(cancelled)
         elif view.status in ("ACKED", "PARTIALLY_FILLED"):
             self._ledger.request_cancel(client_order_id, now=now)
             self._adapter.cancel(view.broker_order_id)
