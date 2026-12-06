@@ -40,6 +40,24 @@ def _book_enrollment_present(db):
     return True
 
 
+def _book_metadata_present(db):
+    """Distinguish a canonical book from a malformed case-insensitive marker.
+
+    SQLite resolves BOOK_META as book_meta, even though catalog string
+    comparisons are case-sensitive. Such a marker is not a standalone
+    checkpoint database. Associated autoindexes are normal for book_meta.
+    """
+    rows = db.execute(
+        "SELECT type,name,tbl_name FROM main.sqlite_master "
+        "WHERE lower(name)='book_meta'"
+    ).fetchall()
+    if not rows:
+        return False
+    if rows != [("table", "book_meta", "book_meta")]:
+        raise ValueError("BOOK_EQUITY_METADATA_SCHEMA_INVALID")
+    return True
+
+
 def _session(value):
     if type(value) is not str or len(value) != 10:
         raise ValueError("INVALID_EXCHANGE_SESSION")
@@ -202,9 +220,7 @@ class SessionEquityCheckpoint:
             # trusted external enrollment, and cannot detect whole-file restore.
             if _book_enrollment_present(self._db):
                 raise ValueError("BOOK_EQUITY_ENROLLMENT_EXISTS")
-            book_backed = self._db.execute(
-                "SELECT 1 FROM main.sqlite_master WHERE type='table' "
-                "AND name='book_meta'").fetchone() is not None
+            book_backed = _book_metadata_present(self._db)
             if book_backed:
                 self._db.execute("""CREATE TABLE book_equity_enrollment (
                     id INTEGER PRIMARY KEY CHECK(id=1),
@@ -535,12 +551,13 @@ class SessionEquityCheckpoint:
 
     def _book_enrollment(self, state):
         """Validate the local witness before observing or mutating a book-backed checkpoint."""
+        book_backed = _book_metadata_present(self._db)
         if not _book_enrollment_present(self._db):
-            if self._db.execute(
-                    "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='book_meta'"
-            ).fetchone():
+            if book_backed:
                 raise ValueError("BOOK_EQUITY_ENROLLMENT_MISSING")
             return False
+        if not book_backed:
+            raise ValueError("BOOK_EQUITY_METADATA_SCHEMA_INVALID")
         genesis = self._db.execute(
             "SELECT opening_receipt FROM main.session_equity_genesis WHERE id=1"
         ).fetchone()

@@ -1089,6 +1089,25 @@ class SharedFinancialWriteTests(unittest.TestCase):
                 admit(invalid)
             self.assertEqual(rows(), before)
             self.assertFalse(self.db.in_transaction)
+        # A SQL-resolvable but noncanonical book marker must not permit
+        # a fresh manager entry. Compare the actual stored rows even while
+        # the high-level checkpoint observer is intentionally unavailable.
+        self.db.execute("ALTER TABLE book_meta RENAME TO meta_intermediate")
+        self.db.execute("ALTER TABLE meta_intermediate RENAME TO BOOK_META")
+        try:
+            corrupt_rows = tuple(self.db.iterdump())
+            with self.assertRaisesRegex(ValueError, "BOOK_EQUITY_METADATA_SCHEMA_INVALID"):
+                store.snapshot()
+            with patch.object(replay, "_execute_in_transaction") as execute:
+                with self.assertRaises((ValueError, FinancialTransactionError)):
+                    admit(evidence)
+                execute.assert_not_called()
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(tuple(self.db.iterdump()), corrupt_rows)
+        finally:
+            self.db.execute("ALTER TABLE BOOK_META RENAME TO meta_intermediate")
+            self.db.execute("ALTER TABLE meta_intermediate RENAME TO book_meta")
+        self.assertEqual(rows(), before)
         with patch.object(replay, "_execute_in_transaction", side_effect=RuntimeError("venue fault")):
             with self.assertRaisesRegex(RuntimeError, "venue fault"):
                 admit(evidence)
@@ -1230,6 +1249,24 @@ class SharedFinancialWriteTests(unittest.TestCase):
             self.assertEqual(rows(), after_halt)
         shadow_db.execute("DROP TABLE temp.session_equity_checkpoint")
         self.assertTrue(shadow_store.snapshot().halted)
+        self.assertEqual(rows(), after_halt)
+        # Exercise the actual halted-order cancellation and fill routes
+        # against the same noncanonical durable metadata marker.
+        self.db.execute("ALTER TABLE book_meta RENAME TO meta_intermediate")
+        self.db.execute("ALTER TABLE meta_intermediate RENAME TO BOOK_META")
+        try:
+            corrupt_rows = tuple(self.db.iterdump())
+            with patch.object(replay, "_execute_in_transaction") as execute:
+                for operation in (lambda: manager.cancel(key, now=at),
+                                  lambda: manager.advance({"SPY": D("49")}, at=at)):
+                    with self.assertRaises((ValueError, FinancialTransactionError)):
+                        operation()
+                    self.assertFalse(self.db.in_transaction)
+                    self.assertEqual(tuple(self.db.iterdump()), corrupt_rows)
+                execute.assert_not_called()
+        finally:
+            self.db.execute("ALTER TABLE BOOK_META RENAME TO meta_intermediate")
+            self.db.execute("ALTER TABLE meta_intermediate RENAME TO book_meta")
         self.assertEqual(rows(), after_halt)
         original_execute = replay._execute_in_transaction
 
