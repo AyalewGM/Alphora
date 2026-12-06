@@ -2074,3 +2074,110 @@ os._exit(72)
         self.assertEqual((self.book._raw_transaction_rows(),
                           self.ledger._transaction_rows(),
                           replay.checkpoint_digest_fixture()), before)
+
+    def test_shared_manager_flat_opening_is_read_only_and_never_activates(self):
+        from datetime import timedelta
+        from alphora.broker.manager import PaperOrderManager
+        from alphora.research.session_calendar import VenueDay, inspect_session_calendar
+        from alphora.session_rollover_flat import (
+            FlatBoundaryView, preflight_flat_opening,
+            recheck_flat_opening_in_owner_transaction)
+
+        replay = self.bind_replay_fixture()
+        store, read = self.bind_checkpoint_fixture()
+        initial = read()
+        identity = dict(authority_id="d" * 64, account_digest="e" * 64, generation=1)
+        mark = "f" * 64
+        with _financial_write(self.db, self.snapshots) as tx:
+            tx.apply("equity", store.observe, session_id=SESSION,
+                     equity=D("100000"), receipt=mark, expected_revision=0,
+                     reconciled=True, marks_verified=True)
+        epoch = read()
+        first_open = NOW.replace(hour=14, minute=30)
+        first_close = NOW.replace(hour=21, minute=0)
+        next_open = first_open + timedelta(days=1)
+        published = first_open - timedelta(days=1)
+        days = (
+            VenueDay(first_open.date(), "REGULAR", first_open, first_close, published),
+            VenueDay(next_open.date(), "REGULAR", next_open,
+                     first_close + timedelta(days=1), published),
+        )
+        calendar = inspect_session_calendar(
+            days, venue_mic="XNYS", start=days[0].day, end=days[1].day,
+            source="synthetic", revision="1", license_claim="synthetic", as_of=published)
+        book = self.book.snapshot()
+        venue = replay.inspect_fixture().account_snapshot()
+        close = FlatBoundaryView(first_close, book, venue, (), (), (), mark)
+        opening = FlatBoundaryView(next_open, book, venue, (), (), (), "a" * 64)
+        pins = dict(calendar=calendar, expected_calendar_sha256=calendar.sha256,
+                    expected_venue_mic="XNYS", next_session=next_open.date().isoformat(),
+                    expected_final_mark_receipt=mark, expected_opening_receipt="a" * 64,
+                    expected_policy_receipt=epoch.state.policy_receipt)
+        candidate = preflight_flat_opening(epoch.state, close, opening, **pins)
+        manager = PaperOrderManager(book=self.book, ledger=self.ledger, adapter=None,
+                                    _shared_genesis_replay=replay)
+
+        def recheck(expected=epoch):
+            return manager._recheck_shared_flat_opening_fixture(
+                close, opening, expected_epoch=expected,
+                expected_candidate=candidate, **pins, **identity)
+
+        def evidence():
+            return (self.book._transaction_rows(), self.ledger._transaction_rows(),
+                    replay.checkpoint_digest_fixture(), read())
+
+        before = evidence()
+        contender = sqlite3.connect(self.path, timeout=0, isolation_level=None)
+        self.addCleanup(contender.close)
+
+        def locked(*args, **kwargs):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                contender.execute("BEGIN IMMEDIATE")
+            return recheck_flat_opening_in_owner_transaction(*args, **kwargs)
+
+        with patch("alphora.session_rollover_flat.recheck_flat_opening_in_owner_transaction",
+                   side_effect=locked) as check:
+            self.assertEqual(recheck(), candidate)
+        check.assert_called_once()
+        self.assertEqual(candidate.opening_equity, D("100000"))
+        self.assertEqual(evidence(), before)
+        self.assertFalse(self.db.in_transaction)
+        contender.execute("BEGIN IMMEDIATE")
+        contender.execute("ROLLBACK")
+        with self.assertRaisesRegex(ValueError, "STALE_EQUITY_EPOCH"):
+            recheck(initial)
+        self.assertEqual(evidence(), before)
+        self.db.execute("BEGIN")
+        try:
+            with self.assertRaisesRegex(FinancialTransactionError, "NESTED"):
+                recheck()
+            self.assertTrue(self.db.in_transaction)
+        finally:
+            self.db.execute("ROLLBACK")
+
+        def unexpected_write(*args, **kwargs):
+            self.db.execute("UPDATE book_meta SET value=value WHERE key='cash'")
+            return recheck_flat_opening_in_owner_transaction(*args, **kwargs)
+
+        with patch("alphora.session_rollover_flat.recheck_flat_opening_in_owner_transaction",
+                   side_effect=unexpected_write):
+            with self.assertRaisesRegex(FinancialTransactionError, "FINANCIAL_READ_ONLY_WRITE"):
+                recheck()
+        self.assertEqual(evidence(), before)
+        # A live local venue event with no corresponding accounting history
+        # cannot be substituted for the never-used flat replay evidence.
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.dispatch_fixture(tx, replay)
+        after_dispatch = evidence()
+        with self.assertRaisesRegex(FinancialTransactionError, "VENUE_HISTORY_UNSUPPORTED"):
+            recheck()
+        self.assertEqual(evidence(), after_dispatch)
+        with _financial_write(self.db, self.snapshots) as tx:
+            self.guard(tx)
+        guarded = evidence()
+        with self.assertRaisesRegex(ValueError, "FLAT_ROLLOVER_UNSAFE_STATE"):
+            recheck()
+        self.assertEqual(evidence(), guarded)
+        self.assertEqual(store.snapshot(), epoch.state)
+        self.assertEqual(self.book._meta("starting_cash"), "100000")
+        self.assertFalse(self.db.in_transaction)

@@ -120,6 +120,58 @@ class PaperOrderManager:
                                           expected_reconciliation=expected_reconciliation,
                                           risk_evidence=risk_evidence)
 
+    def _recheck_shared_flat_opening_fixture(
+            self, closing, opening, *, expected_epoch, authority_id,
+            account_digest, generation, expected_candidate, calendar,
+            expected_calendar_sha256, expected_venue_mic, next_session,
+            expected_final_mark_receipt, expected_opening_receipt,
+            expected_policy_receipt):
+        """Inert flat-opening comparison under the actual shared owner.
+
+        Only a never-used, disconnected local replay is supported here.
+        Historical venue timing and full settlement are not yet bound to the
+        close/open evidence. A returned candidate cannot authorize rollover,
+        reset a halt, advance the epoch or permit dispatch.
+        """
+        from .._financial_transaction import FinancialTransactionError, _financial_write
+        from ..session_equity_history import equity_epoch_snapshot
+        from ..session_rollover_flat import recheck_flat_opening_in_owner_transaction
+
+        replay = self._shared_genesis_replay
+        if (replay is None or self._adapter is not None or self._switch is not None
+                or self._book._db is not self._ledger._db
+                or replay._guarded_authority is not None):
+            raise ValueError("SHARED_FLAT_OPENING_FIXTURE_REQUIRED")
+        db = self._book._db
+        identity = dict(authority_id=authority_id, account_digest=account_digest,
+                        generation=generation)
+        snapshots = {
+            "book": self._book._transaction_rows,
+            "ledger": self._ledger._transaction_rows,
+            "venue": lambda: replay._checkpoint_digest_in_transaction(db),
+            "equity": lambda: equity_epoch_snapshot(db, **identity),
+        }
+
+        def compare():
+            candidate = recheck_flat_opening_in_owner_transaction(
+                db, self._book, self._ledger, closing, opening,
+                expected_epoch=expected_epoch, expected_candidate=expected_candidate,
+                calendar=calendar, expected_calendar_sha256=expected_calendar_sha256,
+                expected_venue_mic=expected_venue_mic, next_session=next_session,
+                expected_final_mark_receipt=expected_final_mark_receipt,
+                expected_opening_receipt=expected_opening_receipt,
+                expected_policy_receipt=expected_policy_receipt, **identity)
+            venue, count, _, _ = replay._rebuild_with_capacity(db)
+            if count != 0 or venue.positions() or venue.open_orders():
+                raise FinancialTransactionError("SHARED_FLAT_OPENING_VENUE_HISTORY_UNSUPPORTED")
+            actual = venue.account_snapshot()
+            if actual != closing.venue or actual != opening.venue:
+                raise FinancialTransactionError("SHARED_FLAT_OPENING_VENUE_MISMATCH")
+            return candidate
+
+        with _financial_write(db, snapshots) as tx:
+            return tx.check(compare)
+
     @staticmethod
     def _require_legacy_store_layout(book, ledger):
         """Do not attach the legacy multi-commit manager to a combined store.
