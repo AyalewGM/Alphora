@@ -9,7 +9,7 @@ OfflineReservations book's responsibility; atomic coupling of cash and order
 state is a later manager milestone. See docs/BROKER_ADAPTER.md.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
 from hashlib import sha256
@@ -206,7 +206,7 @@ class OrderLedger:
             self._db.execute("PRAGMA foreign_keys=ON")
             _configure_wal(self._db)
             self._db.execute("PRAGMA synchronous=FULL")
-            with self._write():
+            with self._write(schema_initialization=True):
                 self._db.execute(
                     "CREATE TABLE IF NOT EXISTS ledger_meta "
                     "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -253,9 +253,18 @@ class OrderLedger:
             raise
 
     @contextmanager
-    def _write(self):
+    def _write(self, *, schema_initialization=False):
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            # Check under the same write lock as the mutation. A handle
+            # opened before component enrollment must also fail closed.
+            # Schema initialization remains a fixture/bootstrap exception;
+            # read helpers and owner-managed private primitives are separate.
+            if not schema_initialization and self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master "
+                    "WHERE lower(name) IN ('book_meta', 'enrollment') LIMIT 1"
+                    ).fetchone() is not None:
+                raise LedgerIntegrityError("COMBINED_LEDGER_OWNER_REQUIRED")
             yield
             self._db.execute("COMMIT")
         except BaseException:
@@ -274,7 +283,8 @@ class OrderLedger:
     def _verify(self):
         """Fail closed on any structurally invalid persisted state."""
         meta = dict(self._db.execute("SELECT key,value FROM ledger_meta"))
-        if set(meta) != {"session_id"} or not _session_date(meta["session_id"]):
+        if (set(meta) != {"session_id"} or not _session_date(meta["session_id"])
+                or meta["session_id"] != self._session):
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         orders = {}
         for row in self._db.execute(
@@ -395,17 +405,62 @@ class OrderLedger:
             raise ValueError("UNKNOWN_ORDER")
         return self._row_view(row)
 
+    def _capture_unchanged_rows(self, client_order_id):
+        """Exact ledger rows outside the intended order mutation.
+
+        Capture under the existing writer transaction, before the first
+        mutation. This is a local permitted-write-set check, not authenticated
+        history or an authorization capability. Full-history scans are O(n).
+        """
+        return (
+            self._db.execute(
+                "SELECT * FROM orders WHERE client_order_id<>? "
+                "ORDER BY client_order_id", (client_order_id,)).fetchall(),
+            self._db.execute("SELECT * FROM order_fills ORDER BY fill_id").fetchall(),
+            self._db.execute("SELECT * FROM ledger_meta ORDER BY key").fetchall(),
+            self._db.execute(
+                "SELECT sequence,event_id,client_order_id,canonical,previous_hash,"
+                "record_hash FROM order_events ORDER BY sequence").fetchall(),
+        )
+
+    def _transaction_rows(self):
+        """Read-only exact component state for the shared transaction seam."""
+        self._verify()
+        return (tuple(tuple(rows) for rows in self._capture_unchanged_rows("")),
+                self._db.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='order_events'").fetchone())
+
+    def _verify_unchanged_rows(self, client_order_id, before, kind, detail, now):
+        orders, fills, meta, history = before
+        canonical, event_id = _canonical_event(client_order_id, kind, detail, now)
+        sequence, previous = (history[-1][0], history[-1][-1]) if history else (0, _GENESIS)
+        appended = (sequence + 1, event_id, client_order_id, canonical, previous,
+                    _digest(previous, canonical))
+        if self._capture_unchanged_rows(client_order_id) != (
+                orders, fills, meta, history + [appended]):
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        checkpoint = self._db.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='order_events'").fetchone()
+        if checkpoint != (sequence + 1,):
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+
     def _append_event(self, client_order_id, kind, detail, occurred_at):
         canonical, event_id = _canonical_event(client_order_id, kind, detail, occurred_at)
         tail = self._db.execute(
-            "SELECT record_hash FROM order_events ORDER BY sequence DESC LIMIT 1"
+            "SELECT sequence,record_hash FROM order_events ORDER BY sequence DESC LIMIT 1"
         ).fetchone()
-        previous = tail[0] if tail else _GENESIS
-        self._db.execute(
+        sequence, previous = tail if tail else (0, _GENESIS)
+        expected = (event_id, client_order_id, canonical, previous,
+                    _digest(previous, canonical))
+        written = self._db.execute(
             "INSERT INTO order_events(event_id,client_order_id,canonical,"
-            "previous_hash,record_hash) VALUES(?,?,?,?,?)",
-            (event_id, client_order_id, canonical, previous,
-             _digest(previous, canonical)))
+            "previous_hash,record_hash) VALUES(?,?,?,?,?)", expected)
+        actual = self._db.execute(
+            "SELECT sequence,event_id,client_order_id,canonical,previous_hash,"
+            "record_hash FROM order_events ORDER BY sequence DESC LIMIT 1"
+        ).fetchone()
+        if written.rowcount != 1 or actual != (sequence + 1, *expected):
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
 
     def _transition(self, view, target, now, *, kind, detail,
                     broker_order_id=None, terminal_reason=None, filled=None,
@@ -423,17 +478,40 @@ class OrderLedger:
             fields.append("filled=?")
             values.append(filled)
         values.append(view.client_order_id)
-        self._db.execute(
+        before = self._capture_unchanged_rows(view.client_order_id)
+        written = self._db.execute(
             f"UPDATE orders SET {', '.join(fields)} WHERE client_order_id=?",
             tuple(values))
+        if written.rowcount != 1:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
         self._append_event(view.client_order_id, kind, detail, now)
-        return self._order_row(view.client_order_id)
+        expected = replace(
+            view, status=target, updated_at=now.astimezone(timezone.utc),
+            broker_order_id=broker_order_id if set_broker else view.broker_order_id,
+            terminal_reason=terminal_reason if set_reason else view.terminal_reason,
+            filled=filled if filled is not None else view.filled)
+        actual = self._order_row(view.client_order_id)
+        if actual != expected:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        self._verify_unchanged_rows(view.client_order_id, before, kind, detail, now)
+        return actual
 
     # ---- mutations -----------------------------------------------------
 
     def create(self, client_order_id, *, symbol, side, qty, limit_price,
                stop_price=None, time_in_force="DAY", now, mode="paper"):
         """Insert a CREATED paper order record; never a venue instruction."""
+        self._validate_create(client_order_id, symbol, side, qty, limit_price,
+                              stop_price, time_in_force, now, mode)
+        with self._write():
+            return self._create_locked(
+                client_order_id, symbol=symbol, side=side, qty=qty,
+                limit_price=limit_price, stop_price=stop_price,
+                time_in_force=time_in_force, now=now, mode=mode)
+
+    @staticmethod
+    def _validate_create(client_order_id, symbol, side, qty, limit_price,
+                         stop_price, time_in_force, now, mode):
         if (not isinstance(client_order_id, str)
                 or not _ORDER_ID.fullmatch(client_order_id)):
             raise ValueError("INVALID_ORDER_ID")
@@ -448,33 +526,52 @@ class OrderLedger:
             raise ValueError("INVALID_TIMESTAMP")
         if mode != "paper":
             raise ValueError("REAL_TRADING_DISABLED")
-        with self._write():
-            self._verify()
-            row = self._db.execute(
-                "SELECT symbol,side,qty,order_type,limit_price,stop_price,"
-                "time_in_force FROM orders WHERE client_order_id=?",
-                (client_order_id,)).fetchone()
-            if row is not None:
-                existing = (row[0], row[1], row[2], row[3], _decimal(row[4]),
-                            _decimal(row[5]) if row[5] is not None else None, row[6])
-                if existing == (symbol, side, qty, "LIMIT", limit_price,
-                                stop_price, time_in_force):
-                    return self._order_row(client_order_id)
-                raise ValueError("CONFLICTING_ORDER_ID")
-            self._db.execute(
-                "INSERT INTO orders(client_order_id,symbol,side,qty,order_type,"
-                "limit_price,stop_price,time_in_force,status,session_id,mode,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (client_order_id, symbol, side, qty, "LIMIT", str(limit_price),
-                 str(stop_price) if stop_price is not None else None,
-                 time_in_force, "CREATED", self._session, "paper",
-                 _iso(now), _iso(now)))
-            self._append_event(client_order_id, "CREATED", {
-                "symbol": symbol, "side": side, "qty": qty,
-                "limit_price": str(limit_price),
-                "stop_price": str(stop_price) if stop_price is not None else None,
-                "time_in_force": time_in_force}, now)
-            return self._order_row(client_order_id)
+
+    def _create_locked(self, client_order_id, *, symbol, side, qty, limit_price,
+                       stop_price=None, time_in_force="DAY", now, mode="paper"):
+        """Provisional ledger creation, not financial admission or authorization."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        self._validate_create(client_order_id, symbol, side, qty, limit_price,
+                              stop_price, time_in_force, now, mode)
+        self._verify()
+        row = self._db.execute(
+            "SELECT symbol,side,qty,order_type,limit_price,stop_price,"
+            "time_in_force FROM orders WHERE client_order_id=?",
+            (client_order_id,)).fetchone()
+        if row is not None:
+            existing = (row[0], row[1], row[2], row[3], _decimal(row[4]),
+                        _decimal(row[5]) if row[5] is not None else None, row[6])
+            if existing == (symbol, side, qty, "LIMIT", limit_price,
+                            stop_price, time_in_force):
+                return self._order_row(client_order_id)
+            raise ValueError("CONFLICTING_ORDER_ID")
+        before = self._capture_unchanged_rows(client_order_id)
+        written = self._db.execute(
+            "INSERT INTO orders(client_order_id,symbol,side,qty,order_type,"
+            "limit_price,stop_price,time_in_force,status,session_id,mode,"
+            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (client_order_id, symbol, side, qty, "LIMIT", str(limit_price),
+             str(stop_price) if stop_price is not None else None,
+             time_in_force, "CREATED", self._session, "paper",
+             _iso(now), _iso(now)))
+        if written.rowcount != 1:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        detail = {
+            "symbol": symbol, "side": side, "qty": qty,
+            "limit_price": str(limit_price),
+            "stop_price": str(stop_price) if stop_price is not None else None,
+            "time_in_force": time_in_force}
+        self._append_event(client_order_id, "CREATED", detail, now)
+        stamp = now.astimezone(timezone.utc)
+        expected = OrderView(client_order_id, symbol, side, qty, "LIMIT",
+                             limit_price, stop_price, time_in_force, "CREATED",
+                             0, None, None, self._session, "paper", stamp, stamp)
+        actual = self._order_row(client_order_id)
+        if actual != expected:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        self._verify_unchanged_rows(client_order_id, before, "CREATED", detail, now)
+        return actual
 
     def mark_sent(self, client_order_id, *, now, require_dispatch_slot=False):
         """Assert handoff; manager claims an exclusive unresolved dispatch slot.
@@ -488,18 +585,35 @@ class OrderLedger:
         if type(require_dispatch_slot) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
         with self._write():
-            self._verify()
-            view = self._order_row(client_order_id)
-            if require_dispatch_slot:
-                if self._db.execute(
-                        "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
-                ).fetchone():
-                    raise ValueError("UNRESOLVED_DISPATCH")
-                if view.status != "CREATED":
-                    raise ValueError("DISPATCH_STATE_CHANGED")
-            if view.status == "SENT":
-                return view
-            return self._transition(view, "SENT", now, kind="SENT", detail={})
+            return self._mark_sent_locked(
+                client_order_id, now=now,
+                require_dispatch_slot=require_dispatch_slot)
+
+    def _mark_sent_locked(self, client_order_id, *, now, require_dispatch_slot):
+        """Internal transition within an existing caller-owned write transaction.
+
+        This is a ledger operation only, not venue admission or a financial
+        writer capability. The transaction owner must establish authorization,
+        use a write lock, and commit or roll back the full operation.
+        """
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        if type(require_dispatch_slot) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
+        self._verify()
+        view = self._order_row(client_order_id)
+        if require_dispatch_slot:
+            if self._db.execute(
+                    "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
+            ).fetchone():
+                raise ValueError("UNRESOLVED_DISPATCH")
+            if view.status != "CREATED":
+                raise ValueError("DISPATCH_STATE_CHANGED")
+        if view.status == "SENT":
+            return view
+        return self._transition(view, "SENT", now, kind="SENT", detail={})
 
     def mark_acked(self, client_order_id, broker_order_id, *, now):
         """Record a caller-asserted venue acknowledgment and its order id."""
@@ -509,16 +623,27 @@ class OrderLedger:
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         with self._write():
-            self._verify()
-            view = self._order_row(client_order_id)
-            if view.status == "ACKED":
-                if view.broker_order_id != broker_order_id:
-                    raise ValueError("CONFLICTING_BROKER_ACK")
-                return view
-            return self._transition(
-                view, "ACKED", now, kind="ACKED",
-                detail={"broker_order_id": broker_order_id},
-                broker_order_id=broker_order_id, set_broker=True)
+            return self._mark_acked_locked(client_order_id, broker_order_id, now=now)
+
+    def _mark_acked_locked(self, client_order_id, broker_order_id, *, now):
+        """Internal provisional acknowledgement; no independent commit."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        if (not isinstance(broker_order_id, str)
+                or not _ID.fullmatch(broker_order_id)):
+            raise ValueError("INVALID_BROKER_ORDER_ID")
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        self._verify()
+        view = self._order_row(client_order_id)
+        if view.status == "ACKED":
+            if view.broker_order_id != broker_order_id:
+                raise ValueError("CONFLICTING_BROKER_ACK")
+            return view
+        return self._transition(
+            view, "ACKED", now, kind="ACKED",
+            detail={"broker_order_id": broker_order_id},
+            broker_order_id=broker_order_id, set_broker=True)
 
     def preflight_fill_batch(self, client_order_id, fills):
         """Read-only ledger validation of a batch before any individual write.
@@ -569,53 +694,81 @@ class OrderLedger:
     def record_fill(self, client_order_id, fill_id, qty, price, *,
                     fee=D(0), occurred_at, now):
         """Record a caller-asserted fill; price must respect the side's limit."""
+        with self._write():
+            return self._record_fill_locked(
+                client_order_id, fill_id, qty, price, fee=fee,
+                occurred_at=occurred_at, now=now)
+
+    def _record_fill_locked(self, client_order_id, fill_id, qty, price, *,
+                            fee=D(0), occurred_at, now):
+        """Provisional fill; caller owns rollback and financial authorization."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
         if (not isinstance(fill_id, str) or not _ID.fullmatch(fill_id)
                 or not _shares(qty) or not _money(price)
                 or not _money(fee, positive=False)):
             raise ValueError("INVALID_FILL")
         if not (_aware(occurred_at) and _aware(now)):
             raise ValueError("INVALID_TIMESTAMP")
-        with self._write():
-            self._verify()
-            view = self._order_row(client_order_id)
-            existing = self._db.execute(
-                "SELECT client_order_id,qty,price,fee,occurred_at "
-                "FROM order_fills WHERE fill_id=?", (fill_id,)).fetchone()
-            if existing is not None:
-                same = (existing[0] == client_order_id and existing[1] == qty
-                        and _decimal(existing[2]) == price
-                        and _decimal(existing[3]) == fee
-                        and _parse_dt(existing[4])
-                            == occurred_at.astimezone(timezone.utc))
-                if not same:
-                    raise ValueError("CONFLICTING_FILL_ID")
-                return self._order_row(client_order_id)
-            if view.status not in _FILLABLE:
-                raise ValueError("INVALID_TRANSITION")
-            if (view.filled + qty > view.qty
-                    or (view.side == "BUY" and price > view.limit_price)
-                    or (view.side == "SELL" and price < view.limit_price)):
-                raise ValueError("FILL_EXCEEDS_LIMITS")
-            self._db.execute(
-                "INSERT INTO order_fills(fill_id,client_order_id,qty,price,fee,"
-                "occurred_at) VALUES(?,?,?,?,?,?)",
-                (fill_id, client_order_id, qty, str(price), str(fee),
-                 _iso(occurred_at)))
-            detail = {"fill_id": fill_id, "qty": qty, "price": str(price),
-                      "fee": str(fee), "occurred_at": _iso(occurred_at)}
-            filled = view.filled + qty
-            if filled == view.qty:
-                return self._transition(view, "FILLED", now, kind="FILL",
-                                        detail=detail, filled=filled)
-            if view.status == "CANCEL_PENDING":
-                # A partial fill racing an in-flight cancel stays pending.
-                self._db.execute(
-                    "UPDATE orders SET filled=?,updated_at=? "
-                    "WHERE client_order_id=?", (filled, _iso(now), client_order_id))
-                self._append_event(client_order_id, "FILL", detail, now)
-                return self._order_row(client_order_id)
-            return self._transition(view, "PARTIALLY_FILLED", now, kind="FILL",
-                                    detail=detail, filled=filled)
+        self._verify()
+        view = self._order_row(client_order_id)
+        existing = self._db.execute(
+            "SELECT client_order_id,qty,price,fee,occurred_at "
+            "FROM order_fills WHERE fill_id=?", (fill_id,)).fetchone()
+        if existing is not None:
+            same = (existing[0] == client_order_id and existing[1] == qty
+                    and _decimal(existing[2]) == price
+                    and _decimal(existing[3]) == fee
+                    and _parse_dt(existing[4])
+                        == occurred_at.astimezone(timezone.utc))
+            if not same:
+                raise ValueError("CONFLICTING_FILL_ID")
+            return self._order_row(client_order_id)
+        if view.status not in _FILLABLE:
+            raise ValueError("INVALID_TRANSITION")
+        if (view.filled + qty > view.qty
+                or (view.side == "BUY" and price > view.limit_price)
+                or (view.side == "SELL" and price < view.limit_price)):
+            raise ValueError("FILL_EXCEEDS_LIMITS")
+        before = self._capture_unchanged_rows(client_order_id)
+        expected_fill = (fill_id, client_order_id, qty, str(price), str(fee),
+                         _iso(occurred_at))
+        written = self._db.execute(
+            "INSERT INTO order_fills(fill_id,client_order_id,qty,price,fee,"
+            "occurred_at) VALUES(?,?,?,?,?,?)", expected_fill)
+        if written.rowcount != 1:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        detail = {"fill_id": fill_id, "qty": qty, "price": str(price),
+                  "fee": str(fee), "occurred_at": _iso(occurred_at)}
+        filled = view.filled + qty
+        if filled == view.qty:
+            actual = self._transition(view, "FILLED", now, kind="FILL",
+                                      detail=detail, filled=filled)
+        elif view.status == "CANCEL_PENDING":
+            # A partial fill racing an in-flight cancel stays pending.
+            written = self._db.execute(
+                "UPDATE orders SET filled=?,updated_at=? "
+                "WHERE client_order_id=?", (filled, _iso(now), client_order_id))
+            if written.rowcount != 1:
+                raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+            self._append_event(client_order_id, "FILL", detail, now)
+            actual = self._order_row(client_order_id)
+        else:
+            actual = self._transition(view, "PARTIALLY_FILLED", now, kind="FILL",
+                                      detail=detail, filled=filled)
+        target = ("FILLED" if filled == view.qty else
+                  "CANCEL_PENDING" if view.status == "CANCEL_PENDING" else
+                  "PARTIALLY_FILLED")
+        expected = replace(view, status=target, filled=filled,
+                           updated_at=now.astimezone(timezone.utc))
+        if actual != expected:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        orders, fills, meta, history = before
+        expected_fills = sorted(fills + [expected_fill], key=lambda row: row[0])
+        self._verify_unchanged_rows(client_order_id,
+                                    (orders, expected_fills, meta, history),
+                                    "FILL", detail, now)
+        return actual
 
     def request_cancel(self, client_order_id, *, now, require_created=False):
         """Cancel locally or request venue cancellation under the write lock.
@@ -692,19 +845,27 @@ class OrderLedger:
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         with self._write():
-            self._verify()
-            view = self._order_row(client_order_id)
-            expected = ("INSUFFICIENT_CASH" if view.side == "BUY"
-                        else "INSUFFICIENT_SHARES")
-            if type(reason) is not str or reason != expected:
-                raise ValueError("INVALID_DISPATCH_REFUSAL")
-            if (view.status != "SENT" or view.broker_order_id is not None
-                    or view.filled != 0 or now < view.updated_at):
-                raise ValueError("DISPATCH_REFUSAL_STATE_CHANGED")
-            return self._transition(
-                view, "REJECTED", now, kind="REJECTED",
-                detail={"reason": reason, "local_dispatch_refusal": True},
-                terminal_reason=reason, set_reason=True)
+            return self._mark_dispatch_refused_locked(client_order_id, reason, now=now)
+
+    def _mark_dispatch_refused_locked(self, client_order_id, reason, *, now):
+        """Provisional refusal; caller must own the financial transaction."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        self._verify()
+        view = self._order_row(client_order_id)
+        expected = ("INSUFFICIENT_CASH" if view.side == "BUY"
+                    else "INSUFFICIENT_SHARES")
+        if type(reason) is not str or reason != expected:
+            raise ValueError("INVALID_DISPATCH_REFUSAL")
+        if (view.status != "SENT" or view.broker_order_id is not None
+                or view.filled != 0 or now < view.updated_at):
+            raise ValueError("DISPATCH_REFUSAL_STATE_CHANGED")
+        return self._transition(
+            view, "REJECTED", now, kind="REJECTED",
+            detail={"reason": reason, "local_dispatch_refusal": True},
+            terminal_reason=reason, set_reason=True)
 
     def mark_expired(self, client_order_id, *, now):
         """Terminal session expiry for orders that reached the venue."""
@@ -770,41 +931,48 @@ class OrderLedger:
         """
         self._db.execute("BEGIN")
         try:
-            self._verify()
-            view = self._order_row(client_order_id)
-            events = [json.loads(row[0]) for row in self._db.execute(
-                "SELECT canonical FROM order_events WHERE client_order_id=? "
-                "ORDER BY sequence", (client_order_id,))]
-            receipt = None
-            if (view.status == "REJECTED" and view.filled == 0
-                    and view.broker_order_id is None and len(events) == 3
-                    and [event["kind"] for event in events]
-                        == ["CREATED", "SENT", "REJECTED"]
-                    and events[2]["detail"].get("local_dispatch_refusal") is True):
-                expected = ("INSUFFICIENT_CASH" if view.side == "BUY"
-                            else "INSUFFICIENT_SHARES")
-                created = {
-                    "symbol": view.symbol, "side": view.side, "qty": view.qty,
-                    "limit_price": str(view.limit_price),
-                    "stop_price": str(view.stop_price) if view.stop_price is not None else None,
-                    "time_in_force": view.time_in_force,
-                }
-                if (events[0]["detail"] != created
-                        or events[1]["detail"] != {}
-                        or events[2]["detail"] != {
-                            "reason": expected, "local_dispatch_refusal": True}
-                        or view.terminal_reason != expected
-                        or events[0]["occurred_at"] != _iso(view.created_at)
-                        or events[2]["occurred_at"] != _iso(view.updated_at)
-                        or not view.created_at <= _parse_dt(events[1]["occurred_at"])
-                            <= view.updated_at):
-                    raise LedgerIntegrityError("DISPATCH_REFUSAL_DIVERGENCE")
-                receipt = view
+            receipt = self._dispatch_refusal_receipt_locked(client_order_id)
             self._db.execute("COMMIT")
             return receipt
         except BaseException:
             self._db.execute("ROLLBACK")
             raise
+
+    def _dispatch_refusal_receipt_locked(self, client_order_id):
+        """Read provisional evidence in the caller's existing transaction."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        self._verify()
+        view = self._order_row(client_order_id)
+        events = [json.loads(row[0]) for row in self._db.execute(
+            "SELECT canonical FROM order_events WHERE client_order_id=? "
+            "ORDER BY sequence", (client_order_id,))]
+        receipt = None
+        if (view.status == "REJECTED" and view.filled == 0
+                and view.broker_order_id is None and len(events) == 3
+                and [event["kind"] for event in events]
+                    == ["CREATED", "SENT", "REJECTED"]
+                and events[2]["detail"].get("local_dispatch_refusal") is True):
+            expected = ("INSUFFICIENT_CASH" if view.side == "BUY"
+                        else "INSUFFICIENT_SHARES")
+            created = {
+                "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                "limit_price": str(view.limit_price),
+                "stop_price": str(view.stop_price) if view.stop_price is not None else None,
+                "time_in_force": view.time_in_force,
+            }
+            if (events[0]["detail"] != created
+                    or events[1]["detail"] != {}
+                    or events[2]["detail"] != {
+                        "reason": expected, "local_dispatch_refusal": True}
+                    or view.terminal_reason != expected
+                    or events[0]["occurred_at"] != _iso(view.created_at)
+                    or events[2]["occurred_at"] != _iso(view.updated_at)
+                    or not view.created_at <= _parse_dt(events[1]["occurred_at"])
+                        <= view.updated_at):
+                raise LedgerIntegrityError("DISPATCH_REFUSAL_DIVERGENCE")
+            receipt = view
+        return receipt
 
     def local_cancellation_receipt(self, client_order_id):
         """Return only a never-dispatched, unfilled local BUY cancellation.
@@ -853,16 +1021,23 @@ class OrderLedger:
     def _select_one(self, client_order_id):
         self._db.execute("BEGIN")
         try:
-            self._verify()
-            row = self._db.execute(
-                "SELECT client_order_id FROM orders WHERE client_order_id=?",
-                (client_order_id,)).fetchone()
-            view = self._order_row(client_order_id) if row else None
+            view = self._select_one_locked(client_order_id)
             self._db.execute("COMMIT")
             return view
         except BaseException:
             self._db.execute("ROLLBACK")
             raise
+
+    def _select_one_locked(self, client_order_id):
+        """Validate and read a provisional order without starting a transaction."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        self._verify()
+        row = self._db.execute(
+            "SELECT client_order_id FROM orders WHERE client_order_id=?",
+            (client_order_id,)).fetchone()
+        view = self._order_row(client_order_id) if row else None
+        return view
 
     def _select(self, statuses):
         self._db.execute("BEGIN")
