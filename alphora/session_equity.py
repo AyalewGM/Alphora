@@ -593,6 +593,27 @@ class SessionEquityCheckpoint:
         ).fetchall()
         if genesis is None or witness != [(1, genesis[0], state.revision, int(state.halted))]:
             raise ValueError("BOOK_EQUITY_ENROLLMENT_MISMATCH")
+        # The present reservation book is single-session: the checkpoint
+        # may not enroll or advance independently of its pinned identity.
+        # Matching a local witness is not independent proof of enrollment.
+        rows = self._db.execute(
+            "SELECT key,value FROM main.book_meta "
+            "WHERE key IN ('session_id','starting_cash','risk_policy')"
+        ).fetchall()
+        meta = dict(rows)
+        try:
+            cash = meta.get("starting_cash")
+            if type(cash) is not str or len(cash) > 64:
+                raise ValueError("INVALID_SESSION_EQUITY")
+            opening = _amount(D(cash), positive=True)
+        except (DecimalException, ValueError) as exc:
+            raise ValueError("BOOK_EQUITY_SESSION_POLICY_MISMATCH") from exc
+        if (len(rows) != 3 or len(meta) != 3
+                or meta.get("session_id") != state.session_id
+                or opening != state.opening_equity
+                or opening != state.policy.starting_equity_usd
+                or meta.get("risk_policy") != state.policy.risk_policy().fingerprint()):
+            raise ValueError("BOOK_EQUITY_SESSION_POLICY_MISMATCH")
         return True
 
     def _require_written_state(self, expected, history, *, book_enrolled=False):
