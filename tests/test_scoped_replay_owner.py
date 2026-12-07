@@ -174,3 +174,60 @@ class ScopedReplayOwnerTests(unittest.TestCase):
                 tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
                          now=self.now, require_dispatch_slot=True)
         self.assertEqual(self.dump(), after)
+
+    def test_scoped_terminal_refusal_is_read_only_and_exact(self):
+        # Deliberate venue/book divergence in a synthetic fixture. A local
+        # refusal does not reconcile the divergence or authorize release.
+        i = self.intent
+        occupied = json.dumps(["dispatch", "occupied", "SPY", "BUY",
+                               1000, "99"], separators=(",", ":"))
+        before = self.dump()
+
+        def attempt(tx):
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            accepted = tx.apply("venue", self.replay._execute_in_transaction,
+                                self.db, "occupied-op", occupied, transition=False)
+            self.assertTrue(accepted["accepted"])
+            receipt = self.dispatch(tx)
+            self.assertEqual(receipt, {"accepted": False,
+                                      "broker_order_id": None,
+                                      "client_order_id": i.order_id,
+                                      "reason": "INSUFFICIENT_CASH"})
+            self.assertEqual(tx.check(
+                self.replay._read_terminal_dispatch_refusal_locked,
+                self.db, "dispatch-fixture", self.command), receipt)
+            return receipt
+
+        with self.assertRaisesRegex(RuntimeError, "abort refusal"):
+            with self.owner() as tx:
+                attempt(tx)
+                raise RuntimeError("abort refusal")
+        self.assertEqual(self.dump(), before)
+        with self.assertRaisesRegex(ValueError, "MISSING_DISPATCH_REFUSAL"):
+            with self.owner() as tx:
+                tx.check(self.replay._read_terminal_dispatch_refusal_locked,
+                         self.db, "dispatch-fixture", self.command)
+        with self.owner() as tx:
+            receipt = attempt(tx)
+        committed = self.dump()
+        restarted = self.venue()
+        with self.owner() as tx:
+            self.assertEqual(tx.check(
+                restarted._read_terminal_dispatch_refusal_locked,
+                self.db, "dispatch-fixture", self.command), receipt)
+        for operation, command, error in (
+            ("missing-op", self.command, "MISSING_DISPATCH_REFUSAL"),
+            ("occupied-op", occupied, "NOT_TERMINAL_DISPATCH_REFUSAL"),
+            ("dispatch-fixture", self.command.replace('"50"', '"51"'),
+             "REPLAY_OPERATION_CONFLICT"),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                with self.owner() as tx:
+                    tx.check(restarted._read_terminal_dispatch_refusal_locked,
+                             self.db, operation, command)
+            self.assertEqual(self.dump(), committed)
+        self.assertEqual(self.ledger.get(i.order_id).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.dump(), committed)

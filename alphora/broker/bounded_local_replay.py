@@ -651,6 +651,43 @@ class BoundedLocalReplay:
             return self._execute_in_transaction(db, operation, command_json,
                                                 transition=transition)
 
+    def _read_terminal_dispatch_refusal_locked(self, db, operation, command_json):
+        """Read exact local replay evidence; never authorize a financial release.
+
+        The caller must own the serialized transaction and independently bind
+        command_json to immutable ledger terms. Missing history, an accepted
+        order, or a client identity conflict is not terminal refusal evidence.
+        This local history is not independently authenticated storage.
+        """
+        self._require_transaction_binding(db)
+        _ident(operation)
+        if (type(command_json) is not str or not command_json.isascii()
+                or not 1 <= len(command_json) <= MAX_COMMAND):
+            raise ValueError("REPLAY_COMMAND_BOUNDS")
+        command = json.loads(command_json)
+        if (_encode(command) != command_json or type(command) is not list
+                or len(command) != 6 or command[0] != "dispatch"
+                or command[3] not in ("BUY", "SELL")):
+            raise ValueError("INVALID_REFUSAL_COMMAND")
+        self._rebuild_with_capacity(db)
+        previous = db.execute(
+            "SELECT command, receipt FROM " + self._history_table()
+            + " WHERE operation=?", (operation,)).fetchone()
+        if previous is None:
+            raise ValueError("MISSING_DISPATCH_REFUSAL")
+        if previous[0] != command_json:
+            raise ValueError("REPLAY_OPERATION_CONFLICT")
+        receipt = json.loads(previous[1])
+        reasons = (("INSUFFICIENT_CASH",) if command[3] == "BUY" else
+                   ("INSUFFICIENT_SHARES", "SELL_FEE_EXCEEDS_PROCEEDS"))
+        if (type(receipt) is not dict
+                or receipt.get("client_order_id") != command[1]
+                or receipt.get("broker_order_id") is not None
+                or receipt.get("accepted") is not False
+                or receipt.get("reason") not in reasons):
+            raise ValueError("NOT_TERMINAL_DISPATCH_REFUSAL")
+        return receipt
+
     def _execute_in_transaction(self, db, operation, command_json, *, transition,
                                 report_capacity_refusal=False):
         self._require_transaction_binding(db)
