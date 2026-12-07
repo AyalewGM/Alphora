@@ -231,3 +231,53 @@ class BookRolloverContainmentTests(unittest.TestCase):
                         self.assertEqual(cp.snapshot(), valid)
             finally:
                 book.close()
+
+    def test_fresh_enrollment_rejects_prior_book_activity_after_restart(self):
+        session = "2026-11-02"
+        for prior in ("pending", "cancelled", "partial_fill", "halted", "checking", "fatal"):
+            with self.subTest(prior=prior), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "book.sqlite"
+                book = OfflineReservations(path, session_id=session)
+                try:
+                    if prior in ("pending", "cancelled", "partial_fill"):
+                        account = PaperAccount(D(100000), D(100000), D(100000),
+                                               D(0), session)
+                        book.reserve_buy("previous", account,
+                                         BuyProposal("SPY", D(100), D(40), D(39)),
+                                         reconciled=True)
+                        if prior == "cancelled":
+                            book.cancel_remaining("previous")
+                            self.assertEqual(book.snapshot().reserved_cash, D(0))
+                        elif prior == "partial_fill":
+                            book.record_hypothetical_fill("previous", "fill", 5, D(40))
+                    elif prior == "halted":
+                        book.halt()
+                    else:
+                        token = book.begin_reconciliation()
+                        if prior == "fatal":
+                            book.finish_reconciliation(token, fatal=True)
+                    original = book.snapshot()
+                finally:
+                    book.close()
+                reopened = OfflineReservations(path, session_id=session)
+                try:
+                    self.assertEqual(reopened.snapshot(), original)
+                    before = tuple(reopened._db.iterdump())
+                    cp = SessionEquityCheckpoint(reopened._db)
+                    for outer in (False, True):
+                        if outer:
+                            with reopened._write():
+                                with self.assertRaisesRegex(ValueError,
+                                                            "^FRESH_BOOK_EVIDENCE_REQUIRED$"):
+                                    cp.bootstrap(session, D(100000), "a" * 64,
+                                                 proven_new_book=True)
+                        else:
+                            with self.assertRaisesRegex(ValueError,
+                                                        "^FRESH_BOOK_EVIDENCE_REQUIRED$"):
+                                cp.bootstrap(session, D(100000), "a" * 64,
+                                             proven_new_book=True)
+                        self.assertFalse(reopened._db.in_transaction)
+                        self.assertEqual(tuple(reopened._db.iterdump()), before)
+                        self.assertEqual(reopened.snapshot(), original)
+                finally:
+                    reopened.close()
