@@ -192,6 +192,41 @@ class SessionEquityCheckpoint:
                 self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
             raise
 
+    def _require_locally_pristine_book(self):
+        """Negative evidence only: a locally unused book is not authenticated."""
+        try:
+            tables = ("buy_intents", "hypothetical_fills", "hypothetical_sells",
+                      "reconciliation_guard")
+            for table in tables:
+                rows = self._db.execute(
+                    "SELECT type,name,tbl_name FROM main.sqlite_master "
+                    "WHERE lower(name)=?", (table,)).fetchall()
+                if rows != [("table", table, table)]:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+            for table in tables[:3]:
+                # Names are fixed internal constants, never caller input.
+                if self._db.execute(
+                        f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() is not None:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+            meta_rows = self._db.execute(
+                "SELECT key,value FROM main.book_meta").fetchall()
+            meta = dict(meta_rows)
+            if (len(meta_rows) != 5 or set(meta) !=
+                    {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+                    or meta["halted"] != "0"
+                    or type(meta["cash"]) is not str or len(meta["cash"]) > 64
+                    or type(meta["starting_cash"]) is not str
+                    or len(meta["starting_cash"]) > 64
+                    or _amount(D(meta["cash"]), positive=True)
+                    != _amount(D(meta["starting_cash"]), positive=True)
+                    or self._db.execute("PRAGMA main.user_version").fetchone() != (1,)
+                    or self._db.execute(
+                        "SELECT id,state,token FROM main.reconciliation_guard"
+                    ).fetchall() != [(1, "CLEAR", None)]):
+                raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+        except (sqlite3.Error, DecimalException, ValueError) as exc:
+            raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED") from exc
+
     def bootstrap(self, session_id, opening_equity, opening_receipt, *,
                   proven_new_book=False, policy=None):
         """Only the book constructor may provide a proven fresh-book gate.
@@ -222,6 +257,7 @@ class SessionEquityCheckpoint:
                 raise ValueError("BOOK_EQUITY_ENROLLMENT_EXISTS")
             book_backed = _book_metadata_present(self._db)
             if book_backed:
+                self._require_locally_pristine_book()
                 self._db.execute("""CREATE TABLE book_equity_enrollment (
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     genesis_receipt TEXT NOT NULL, revision INTEGER NOT NULL,
