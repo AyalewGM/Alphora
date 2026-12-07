@@ -379,3 +379,36 @@ class ProofBoundDurableRecoveryTests(unittest.TestCase):
         self.assertEqual(self.digest(), committed)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT halted FROM state").fetchall(), [(1,)])
+
+    def test_competing_cold_client_blocked_in_commit_confirmation_gap(self):
+        # Deterministic interleaving, not a thread stress test. The competing
+        # client has no shared in-memory gate or provider transaction.
+        case = self
+        observed = []
+
+        class InterleavedTransport(DurableProofTransport):
+            def confirm(self, identity, challenge, claim, successor):
+                # The provider has committed, but authority is still PENDING.
+                pending = case.state()
+                case.assertEqual(pending[:2], (0, case.initial))
+                case.assertEqual(pending[2], claim.ticket)
+                case.assertEqual(case.digest(), successor)
+                case.assertNotEqual(successor, case.initial)
+                with case.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+                    with case.reopen().transaction():
+                        case.fail("competing client entered ambiguous state")
+                case.assertEqual(case.state(), pending)
+                case.assertEqual(case.digest(), successor)
+                observed.append(successor)
+                return super().confirm(identity, challenge, claim, successor)
+
+        with self.reopen(transport_class=InterleavedTransport).transaction() as tx:
+            tx.execute("UPDATE state SET halted=1 WHERE id=1")
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(self.state(), (1, observed[0], None))
+        # A separately reopened client is admitted only after confirmation;
+        # the committed halt remains present, not reset on fresh admission.
+        with self.reopen().transaction() as tx:
+            self.assertEqual(tx.execute("SELECT halted FROM state"), ((1,),))
+        self.assertEqual(self.state(), (2, observed[0], None))
+        self.assertEqual(self.digest(), observed[0])
