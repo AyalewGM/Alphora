@@ -723,63 +723,75 @@ class SessionEquityCheckpoint:
         if reconciled is not True or marks_verified is not True:
             raise ValueError("UNVERIFIED_SESSION_MARK")
         with self._atomic():
-            old = self._read()
-            book_enrolled = self._book_enrollment(old)
-            if old.session_id != session_id:
-                raise ValueError("SESSION_MISMATCH")
-            # Non-adjacent replay is idempotent, not a new observation.
-            # Compare every previous receipt in this exchange session.
-            prior = self._db.execute(
-                "SELECT equity FROM session_equity_marks WHERE session_id=? AND receipt=?",
-                (session_id, receipt)).fetchone()
-            if prior is not None:
-                if _amount(D(prior[0])) != equity:
-                    raise ValueError("CONFLICTING_SESSION_MARK_REPLAY")
-                return old
-            if type(expected_revision) is not int or expected_revision != old.revision:
-                raise ValueError("STALE_SESSION_REVISION")
-            with localcontext() as ctx:
-                ctx.prec = 80
-                ctx.traps[Inexact] = True
-                floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
-                halted = old.halted or equity <= floor
-            genesis, marks, rollovers, halts = self._immutable_history()
-            # Legacy synthetic histories retain their original replay contract.
-            # Once a source-aware rollover exists, every new mark must be
-            # distinct from retained boundary and prior-session identities.
-            # The exact active-session retry above remains a no-op.
-            if any(row[-1] is not None for row in rollovers):
-                retained = {genesis[0][3]}
-                retained.update(row[1] for row in marks if row[0] != session_id)
-                for row in rollovers:
-                    retained.update((row[4], row[-1]))
-                if receipt in retained:
-                    raise ValueError("HISTORICAL_SESSION_MARK_RECEIPT")
-            mark = (session_id, receipt, str(equity), old.observations + 1,
-                    old.revision + 1)
-            marks += (mark,)
+            return self._observe_locked(session_id=session_id, equity=equity,
+                                        receipt=receipt, expected_revision=expected_revision)
+
+    def _observe_locked(self, *, session_id, equity, receipt, expected_revision):
+        """Internal noncommitting step; caller owns validation and rollback.
+
+        Not an admission API. Only use under a serialized transaction owner
+        that rolls back the entire transaction on failure. The public method
+        retains its original atomic/savepoint behavior.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("SESSION_CHECKPOINT_TRANSACTION_REQUIRED")
+        old = self._read()
+        book_enrolled = self._book_enrollment(old)
+        if old.session_id != session_id:
+            raise ValueError("SESSION_MISMATCH")
+        # Non-adjacent replay is idempotent, not a new observation.
+        # Compare every previous receipt in this exchange session.
+        prior = self._db.execute(
+            "SELECT equity FROM session_equity_marks WHERE session_id=? AND receipt=?",
+            (session_id, receipt)).fetchone()
+        if prior is not None:
+            if _amount(D(prior[0])) != equity:
+                raise ValueError("CONFLICTING_SESSION_MARK_REPLAY")
+            return old
+        if type(expected_revision) is not int or expected_revision != old.revision:
+            raise ValueError("STALE_SESSION_REVISION")
+        with localcontext() as ctx:
+            ctx.prec = 80
+            ctx.traps[Inexact] = True
+            floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
+            halted = old.halted or equity <= floor
+        genesis, marks, rollovers, halts = self._immutable_history()
+        # Legacy synthetic histories retain their original replay contract.
+        # Once a source-aware rollover exists, every new mark must be
+        # distinct from retained boundary and prior-session identities.
+        # The exact active-session retry above remains a no-op.
+        if any(row[-1] is not None for row in rollovers):
+            retained = {genesis[0][3]}
+            retained.update(row[1] for row in marks if row[0] != session_id)
+            for row in rollovers:
+                retained.update((row[4], row[-1]))
+            if receipt in retained:
+                raise ValueError("HISTORICAL_SESSION_MARK_RECEIPT")
+        mark = (session_id, receipt, str(equity), old.observations + 1,
+                old.revision + 1)
+        marks += (mark,)
+        self._db.execute(
+            "INSERT INTO session_equity_marks "
+            "(session_id,receipt,equity,observation_number,revision) "
+            "VALUES (?,?,?,?,?)",
+            (session_id, receipt, str(equity), old.observations + 1,
+             old.revision + 1))
+        if halted and not old.halted:
+            halts += ((session_id, "LOSS", old.revision + 1, receipt),)
             self._db.execute(
-                "INSERT INTO session_equity_marks "
-                "(session_id,receipt,equity,observation_number,revision) "
-                "VALUES (?,?,?,?,?)",
-                (session_id, receipt, str(equity), old.observations + 1,
-                 old.revision + 1))
-            if halted and not old.halted:
-                halts += ((session_id, "LOSS", old.revision + 1, receipt),)
-                self._db.execute(
-                    "INSERT INTO session_equity_halt_events "
-                    "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)",
-                    (session_id, "LOSS", old.revision + 1, receipt))
-            self._db.execute("UPDATE session_equity_checkpoint SET "
-                             "last_equity=?,last_mark_receipt=?,revision=?,"
-                             "observations=?,halted=? WHERE id=1",
-                             (str(equity), receipt, old.revision + 1,
-                              old.observations + 1, int(halted)))
-            return self._require_written_state(replace(
-                old, last_equity=equity, last_mark_receipt=receipt,
-                revision=old.revision + 1, observations=old.observations + 1,
-                halted=halted), (genesis, marks, rollovers, halts),
-                book_enrolled=book_enrolled)
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)",
+                (session_id, "LOSS", old.revision + 1, receipt))
+        self._db.execute("UPDATE session_equity_checkpoint SET "
+                         "last_equity=?,last_mark_receipt=?,revision=?,"
+                         "observations=?,halted=? WHERE id=1",
+                         (str(equity), receipt, old.revision + 1,
+                          old.observations + 1, int(halted)))
+        return self._require_written_state(replace(
+            old, last_equity=equity, last_mark_receipt=receipt,
+            revision=old.revision + 1, observations=old.observations + 1,
+            halted=halted), (genesis, marks, rollovers, halts),
+            book_enrolled=book_enrolled)
 
     def rollover(self, *, previous_session, next_session, opening_equity,
                  opening_receipt, expected_revision, reconciled=False,
@@ -886,20 +898,26 @@ class SessionEquityCheckpoint:
     def halt(self):
         """Manual/FATAL permanent veto; no clear method exists."""
         with self._atomic():
-            old = self._read()
-            book_enrolled = self._book_enrollment(old)
-            if not old.halted:
-                genesis, marks, rollovers, halts = self._immutable_history()
-                halts += ((old.session_id, "MANUAL", old.revision + 1, None),)
-                self._db.execute(
-                    "INSERT INTO session_equity_halt_events "
-                    "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
-                    (old.session_id, "MANUAL", old.revision + 1))
-                self._db.execute("UPDATE session_equity_checkpoint "
-                                 "SET halted=1,revision=? WHERE id=1",
-                                 (old.revision + 1,))
-                return self._require_written_state(replace(
-                    old, halted=True, revision=old.revision + 1),
-                    (genesis, marks, rollovers, halts),
-                book_enrolled=book_enrolled)
-            return old
+            return self._halt_locked()
+
+    def _halt_locked(self):
+        """Internal noncommitting halt; caller must roll back on any failure."""
+        if not self._db.in_transaction:
+            raise ValueError("SESSION_CHECKPOINT_TRANSACTION_REQUIRED")
+        old = self._read()
+        book_enrolled = self._book_enrollment(old)
+        if not old.halted:
+            genesis, marks, rollovers, halts = self._immutable_history()
+            halts += ((old.session_id, "MANUAL", old.revision + 1, None),)
+            self._db.execute(
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
+                (old.session_id, "MANUAL", old.revision + 1))
+            self._db.execute("UPDATE session_equity_checkpoint "
+                             "SET halted=1,revision=? WHERE id=1",
+                             (old.revision + 1,))
+            return self._require_written_state(replace(
+                old, halted=True, revision=old.revision + 1),
+                (genesis, marks, rollovers, halts),
+            book_enrolled=book_enrolled)
+        return old
