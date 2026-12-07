@@ -88,7 +88,9 @@ class PaperBrokerAdapter:
 
     Cash accounting: dispatching a BUY reserves qty*limit + fee; a fill debits
     the actual qty*price + fee; cancel/expiry releases the reservation. A SELL
-    reserves shares (long-only: no naked short); a fill credits qty*price - fee
+    reserves shares (long-only: no naked short); its limit notional must cover
+    the fee, matching the durable book's nonnegative-proceeds contract. A fill
+    credits qty*price - fee
     and reduces cost basis at average cost. Equity is available only if every held position has a mark from the
     latest advance. Missing/stale marks fail closed, never fall back to cost.
     """
@@ -114,6 +116,7 @@ class PaperBrokerAdapter:
         self._reserved_shares = {}  # symbol -> reserved qty for open sells
         self._orders = {}           # broker_order_id -> _Order
         self._by_client = {}        # client_order_id -> broker_order_id
+        self._refused = {}          # client_order_id -> (immutable terms, refusal)
         self._sequence = []         # broker_order_ids in dispatch order
         self._marks = {}            # symbol -> last supplied mark
         self._mark_times = {}       # symbol -> time at which mark was supplied
@@ -232,6 +235,16 @@ class PaperBrokerAdapter:
                 or not isinstance(client_order_id, str)
                 or not _ID.fullmatch(client_order_id)):
             raise ValueError("INVALID_DISPATCH")
+        # Resource-based refusals are terminal for this client identity in
+        # this sequential simulator instance, not durable settlement evidence.
+        terms = (req.symbol, req.side, req.qty, req.limit_price, req.time_in_force)
+        previous = self._refused.get(client_order_id)
+        if previous is not None:
+            original_terms, ack = previous
+            if original_terms == terms:
+                return ack
+            return DispatchAck(client_order_id, None, False,
+                               "CLIENT_ORDER_ID_CONFLICT")
         existing_id = self._by_client.get(client_order_id)
         if existing_id is not None:
             order = self._orders[existing_id]
@@ -255,13 +268,32 @@ class PaperBrokerAdapter:
             except DecimalException as exc:
                 raise ValueError("INEXACT_PAPER_RESERVATION") from exc
             if hold > available:
-                return DispatchAck(client_order_id, None, False,
-                                   "INSUFFICIENT_CASH")
+                ack = DispatchAck(client_order_id, None, False,
+                                  "INSUFFICIENT_CASH")
+                self._refused[client_order_id] = (terms, ack)
+                return ack
         else:
             held_qty, _ = self._position(req.symbol)
             if req.qty > held_qty - self._reserved_shares.get(req.symbol, 0):
-                return DispatchAck(client_order_id, None, False,
-                                   "INSUFFICIENT_SHARES")
+                ack = DispatchAck(client_order_id, None, False,
+                                  "INSUFFICIENT_SHARES")
+                self._refused[client_order_id] = (terms, ack)
+                return ack
+            # The durable book rejects negative net SELL proceeds. Until a
+            # common fee-funding contract exists, refuse an intent whose worst
+            # permitted execution cannot cover its fee, even with spare cash.
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    ctx.traps[Inexact] = True
+                    gross_floor = req.qty * req.limit_price
+            except DecimalException as exc:
+                raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+            if gross_floor < self._fee:
+                ack = DispatchAck(client_order_id, None, False,
+                                  "SELL_FEE_EXCEEDS_PROCEEDS")
+                self._refused[client_order_id] = (terms, ack)
+                return ack
         broker_id = f"paper-{len(self._sequence) + 1:08d}"
         order = _Order(broker_id, client_order_id, req.symbol, req.side,
                        req.qty, req.limit_price)
@@ -415,7 +447,12 @@ class PaperBrokerAdapter:
                     self._positions[order.symbol] = [held + qty,
                                                      cost + qty * price + fee]
                 else:
-                    self._cash += qty * price - fee
+                    proceeds = qty * price - fee
+                    # Defensive check for any inconsistent staged state. A
+                    # failure discards the complete staged matching batch.
+                    if proceeds < 0:
+                        raise ValueError("SELL_FEE_EXCEEDS_PROCEEDS")
+                    self._cash += proceeds
                     held, cost = self._position(order.symbol)
                     with localcontext() as ctx:
                         ctx.prec = 50
