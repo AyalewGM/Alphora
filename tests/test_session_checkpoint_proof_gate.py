@@ -102,6 +102,28 @@ class ProofBoundCheckpointGateTests(unittest.TestCase):
         self.assertEqual(self.transport.claim.revision, 2)
         self.assertEqual(self.transport.claim.expected_digest, "6"*64)
 
+    def test_fresh_authenticated_contradiction_after_confirmation_is_blocked(self):
+        for revision, digest in ((0, "2"*64), (1, "2"*64), (2, "5"*64)):
+            with self.subTest(revision=revision, digest=digest):
+                transport = Transport(self.oracle, self.identity)
+                gate, store = self.gate(transport), Store()
+                with self.guarded(gate, store).transaction() as tx:
+                    tx.digest = "5"*64
+                self.assertEqual(store.entries, 1)
+                # A restored or conflicting authority can produce a valid
+                # proof for the *new* challenge. A matching restored local
+                # provider would pass the digest comparison without continuity.
+                transport.claim = CheckpointTicket("7"*64, revision, digest)
+                store.digest = digest
+                with self.assertRaisesRegex(ValueError, "^CHECKPOINT_PROOF_CONTINUITY_MISMATCH$"):
+                    with self.guarded(gate, store).transaction():
+                        self.fail("provider body entered")
+                self.assertEqual(store.entries, 1)
+                self.assertTrue(transport.pending)
+                self.assertEqual(transport.confirm_calls, 1)
+                with self.assertRaisesRegex(ValueError, "UNRESOLVED"):
+                    gate.begin_checkpoint(self.identity.authority_id)
+
     def test_replacement_gate_rejected_before_provider_entry(self):
         foreign = replace(self.identity, gate_identity_digest="e"*64)
         for substitute in (Transport(self.oracle, foreign),
