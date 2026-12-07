@@ -123,7 +123,8 @@ class BoundedLocalReplay:
                  archive_sealed_fixture=False, reserve_archive_exit_fixture=False,
                  reserve_one_replacement_fixture=False,
                  allow_repeat_replacement_fixture=False,
-                 preserve_idle_mark_exit_fixture=False):
+                 preserve_idle_mark_exit_fixture=False,
+                 preserve_working_buy_mark_exit_fixture=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -139,6 +140,10 @@ class BoundedLocalReplay:
                 (preserve_idle_mark_exit_fixture and not reserve_exit_capacity)):
             raise ValueError("INVALID_REPLAY_IDLE_MARK_EXIT_POLICY")
         self._preserve_idle_mark_exit = preserve_idle_mark_exit_fixture
+        if (type(preserve_working_buy_mark_exit_fixture) is not bool or
+                (preserve_working_buy_mark_exit_fixture and not self._preserve_idle_mark_exit)):
+            raise ValueError("INVALID_REPLAY_WORKING_BUY_MARK_EXIT_POLICY")
+        self._preserve_working_buy_mark_exit = preserve_working_buy_mark_exit_fixture
         if type(capacity_transitions) is not bool:
             raise ValueError("INVALID_REPLAY_TRANSITION_POLICY")
         self._capacity_transitions = capacity_transitions
@@ -180,6 +185,9 @@ class BoundedLocalReplay:
                                         self._enrollment])
         if self._preserve_idle_mark_exit:
             self._enrollment = _encode(["alphora-idle-mark-exit-fixture-v1",
+                                        self._enrollment])
+        if self._preserve_working_buy_mark_exit:
+            self._enrollment = _encode(["alphora-working-buy-mark-exit-fixture-v1",
                                         self._enrollment])
         if capacity_transitions:
             self._enrollment = _encode(["alphora-capacity-transition-fixture-v1",
@@ -307,22 +315,28 @@ class BoundedLocalReplay:
             raise ValueError("REPLAY_BUY_EXIT_CAPACITY")
 
     def _check_idle_mark_capacity(self, venue, command, value, retained_events, cap):
-        """Protect a finite liquidation budget from idle marks only.
+        """Protect a finite liquidation budget from discretionary no-fill marks.
 
-        This separately enrolled fixture never vetoes a fill or cancellation
-        and does not solve failed exits, partial exits or physical storage.
+        Separate enrollment extends idle-only protection to working BUYs.
+        Never veto a fill or cancellation here. Failed exits, partial exits
+        and physical storage are outside this fixture's guarantee.
         """
         if (not self._preserve_idle_mark_exit or command[:1] != ["advance"]
-                or value != [] or venue.open_orders()):
+                or value != []):
+            return
+        orders = tuple((o.side, o.symbol) for o in venue.open_orders())
+        if orders and (not self._preserve_working_buy_mark_exit or
+                       not any(side == "BUY" for side, _ in orders)):
             return
         from .replay_capacity import plan_segment_capacity
         with localcontext(_replay_context()):
             plan = plan_segment_capacity(
                 retained_events=retained_events, event_capacity=cap,
                 held_symbols=tuple(p.symbol for p in venue.positions()),
-                working_orders=())
+                working_orders=orders)
         if not plan.projected_discretionary_state_fits:
-            raise ValueError("REPLAY_IDLE_MARK_EXIT_CAPACITY")
+            raise ValueError("REPLAY_WORKING_BUY_MARK_EXIT_CAPACITY" if orders else
+                             "REPLAY_IDLE_MARK_EXIT_CAPACITY")
 
     def _archive_exit_fits(self, venue, seq, replacement_used=False):
         """Reserve a finite full-fill path, not arbitrary retry/cancel capacity.
