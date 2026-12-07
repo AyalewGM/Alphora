@@ -122,7 +122,6 @@ class SessionHaltPropagationCurrentBookTests(unittest.TestCase):
                 account = PaperAccount(D(100000), D(100000), D(100000),
                                        D(0), self.session)
                 proposal = BuyProposal("SPY", D(100), D(40), D(39))
-                book.reserve_buy("pending", account, proposal, reconciled=True)
                 with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_OWNER_REQUIRED"):
                     reject_current_book_checkpoint_buy_veto(book)
                 with book._write():
@@ -132,6 +131,7 @@ class SessionHaltPropagationCurrentBookTests(unittest.TestCase):
                              proven_new_book=True)
                 with book._write():
                     reject_current_book_checkpoint_buy_veto(book)  # enrolled
+                book.reserve_buy("pending", account, proposal, reconciled=True)
                 before = book.snapshot()
             finally:
                 book.close()
@@ -159,12 +159,10 @@ os._exit(73)
                 self.assertTrue(SessionEquityCheckpoint(reopened._db).snapshot().halted)
                 # Exercise the exact read-only gate that the common owner must
                 # call before either a new intent or an idempotent retry.
-                for intent in ("pending", "new"):
-                    with self.subTest(intent=intent):
-                        with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
-                            with reopened._write():
-                                reject_current_book_checkpoint_buy_veto(reopened)
-                                self.fail("owner continued past checkpoint veto")
+                with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
+                    with reopened._write():
+                        reject_current_book_checkpoint_buy_veto(reopened)
+                        self.fail("owner continued past checkpoint veto")
                 self.assertEqual(reopened.snapshot(), before)
                 self.assertEqual(reopened._meta("halted"), "0")
                 propagate_committed_checkpoint_halt(reopened, **self.identity)
