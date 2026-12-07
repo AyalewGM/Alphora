@@ -148,3 +148,39 @@ class GenesisPairAdmissionTests(unittest.TestCase):
         with self.assertRaises(FinancialTransactionError):
             self.admit()
         self.assertEqual(self.dump(), before)
+
+    def test_tampered_fee_even_with_matching_caller_rejected_after_restart(self):
+        self.admit()
+        for fee in (D(2), D(301)):
+            with self.subTest(fee=fee):
+                self.book._db.execute("UPDATE buy_intents SET fee_budget=?", (str(fee),))
+                before = self.dump()
+                book, ledger = self.handles()
+                try:
+                    with self.assertRaises(FinancialTransactionError):
+                        self.admit(replace(self.intent, fee_budget=fee), book, ledger)
+                finally:
+                    book.close()
+                self.assertEqual(self.dump(), before)
+        self.book._db.execute("UPDATE buy_intents SET fee_budget='1'")
+        self.assertEqual(self.admit()[0].reserved_cash, D(5001))
+
+    def test_open_handles_reject_persisted_policy_change_on_retry(self):
+        self.admit()
+        self.book._db.execute(
+            "UPDATE book_meta SET value='0.004|0.1' WHERE key='risk_policy'")
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            self.admit()
+        self.assertEqual(self.dump(), before)
+        self.book._db.execute("UPDATE book_meta SET value=? WHERE key='risk_policy'",
+                              (self.intent.policy_digest,))
+        self.assertEqual(self.admit()[0].reserved_cash, D(5001))
+
+    def test_matching_legacy_pair_without_creation_witness_rejected(self):
+        self.reserve_only()
+        self.order_only()
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            self.admit()
+        self.assertEqual(self.dump(), before)
