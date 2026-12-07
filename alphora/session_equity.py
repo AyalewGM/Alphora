@@ -717,6 +717,13 @@ class SessionEquityCheckpoint:
         with self._atomic():
             old = self._read()
             book_enrolled = self._book_enrollment(old)
+            # A checkpoint-only transition would advance the durable risk
+            # epoch while the single-session book, ledger and venue remain
+            # pinned to the predecessor. Caller booleans cannot establish
+            # common ownership or verified settlement. Until the integrated
+            # owner exists, even an apparent replay cannot authorize this.
+            if book_enrolled:
+                raise ValueError("BOOK_ROLLOVER_REQUIRES_COMMON_OWNER")
             if old.session_id == next_session:
                 # A retry is valid only for the exact, previously committed
                 # transition. Matching the active opening alone mistakenly

@@ -1,0 +1,65 @@
+"""Actual single-session book containment; no operational rollover authority."""
+from decimal import Decimal as D
+from pathlib import Path
+import tempfile
+import unittest
+
+from alphora.reservations import OfflineReservations
+from alphora.risk import BuyProposal, PaperAccount
+from alphora.session_equity import SessionEquityCheckpoint
+
+
+class BookRolloverContainmentTests(unittest.TestCase):
+    def test_book_checkpoint_cannot_advance_in_isolation(self):
+        session = "2026-11-02"
+        for pending in (False, True):
+            with self.subTest(pending=pending), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "book.sqlite"
+                book = OfflineReservations(path, session_id=session)
+                try:
+                    db = book._db
+                    cp = SessionEquityCheckpoint(db)
+                    cp.bootstrap(session, D("100000"), "a" * 64,
+                                 proven_new_book=True)
+                    if pending:
+                        account = PaperAccount(D("100000"), D("100000"),
+                                               D("100000"), D("0"), session)
+                        book.reserve_buy("pending", account,
+                                         BuyProposal("SPY", D(100), D(40), D(39)),
+                                         reconciled=True)
+                    marked = cp.observe(session_id=session, equity=D("100000"),
+                                        receipt="b" * 64, expected_revision=0,
+                                        reconciled=True, marks_verified=True)
+                    before = book.snapshot()
+                    self.assertEqual(before.reserved_cash,
+                                     D(4000) if pending else D(0))
+                    dump = tuple(db.iterdump())
+                    request = dict(previous_session=session, next_session="2026-11-03",
+                                   opening_equity=D("100000"), opening_receipt="c" * 64,
+                                   opening_source_receipt="d" * 64,
+                                   expected_revision=marked.revision, reconciled=True,
+                                   zero_pending=True, verified_calendar=True)
+                    # Even an otherwise locally valid transition, with all
+                    # asserted flags, cannot advance only the checkpoint.
+                    with self.assertRaisesRegex(ValueError,
+                                                "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"):
+                        cp.rollover(**request)
+                    # Catching the rejection under an outer book transaction
+                    # must not leak any partial writes into its commit.
+                    with book._write():
+                        with self.assertRaisesRegex(ValueError,
+                                                    "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"):
+                            cp.rollover(**request)
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(tuple(db.iterdump()), dump)
+                    self.assertEqual(book.snapshot(), before)
+                    self.assertEqual(cp.snapshot(), marked)
+                finally:
+                    book.close()
+                reopened = OfflineReservations(path, session_id=session)
+                try:
+                    self.assertEqual(reopened.snapshot(), before)
+                    self.assertEqual(SessionEquityCheckpoint(reopened._db).snapshot(), marked)
+                    self.assertEqual(tuple(reopened._db.iterdump()), dump)
+                finally:
+                    reopened.close()
