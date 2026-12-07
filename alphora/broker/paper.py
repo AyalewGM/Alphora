@@ -88,7 +88,9 @@ class PaperBrokerAdapter:
 
     Cash accounting: dispatching a BUY reserves qty*limit + fee; a fill debits
     the actual qty*price + fee; cancel/expiry releases the reservation. A SELL
-    reserves shares (long-only: no naked short); a fill credits qty*price - fee
+    reserves shares (long-only: no naked short); its limit notional must cover
+    the fee, matching the durable book's nonnegative-proceeds contract. A fill
+    credits qty*price - fee
     and reduces cost basis at average cost. Equity is available only if every held position has a mark from the
     latest advance. Missing/stale marks fail closed, never fall back to cost.
     """
@@ -277,6 +279,21 @@ class PaperBrokerAdapter:
                                   "INSUFFICIENT_SHARES")
                 self._refused[client_order_id] = (terms, ack)
                 return ack
+            # The durable book rejects negative net SELL proceeds. Until a
+            # common fee-funding contract exists, refuse an intent whose worst
+            # permitted execution cannot cover its fee, even with spare cash.
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    ctx.traps[Inexact] = True
+                    gross_floor = req.qty * req.limit_price
+            except DecimalException as exc:
+                raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+            if gross_floor < self._fee:
+                ack = DispatchAck(client_order_id, None, False,
+                                  "SELL_FEE_EXCEEDS_PROCEEDS")
+                self._refused[client_order_id] = (terms, ack)
+                return ack
         broker_id = f"paper-{len(self._sequence) + 1:08d}"
         order = _Order(broker_id, client_order_id, req.symbol, req.side,
                        req.qty, req.limit_price)
@@ -430,7 +447,12 @@ class PaperBrokerAdapter:
                     self._positions[order.symbol] = [held + qty,
                                                      cost + qty * price + fee]
                 else:
-                    self._cash += qty * price - fee
+                    proceeds = qty * price - fee
+                    # Defensive check for any inconsistent staged state. A
+                    # failure discards the complete staged matching batch.
+                    if proceeds < 0:
+                        raise ValueError("SELL_FEE_EXCEEDS_PROCEEDS")
+                    self._cash += proceeds
                     held, cost = self._position(order.symbol)
                     with localcontext() as ctx:
                         ctx.prec = 50
