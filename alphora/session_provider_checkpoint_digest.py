@@ -47,6 +47,50 @@ def _require_connection_policy(db):
             raise ValueError("PROVIDER_CHECKPOINT_CONNECTION_POLICY:" + key)
 
 
+# Exact bootstrap witness definitions, pinned in code independently of the
+# candidate database. No general-purpose trigger SQL parser or name-only trust.
+def _equity_witness_definitions():
+    rows = []
+    for prefix, table, reason in (
+        ("marks", "session_equity_marks", "MARK"),
+        ("genesis", "session_equity_genesis", "GENESIS"),
+        ("rollovers", "session_equity_rollovers", "ROLLOVER"),
+        ("halts", "session_equity_halt_events", "HALT"),
+    ):
+        for operation in ("UPDATE", "DELETE"):
+            name = "session_equity_" + prefix + "_no_" + operation.lower()
+            sql = ("CREATE TRIGGER " + name + "\n"
+                   "                BEFORE " + operation + " ON " + table + "\n"
+                   "                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_"
+                   + reason + "'); END")
+            rows.append(("trigger", name, table, sql))
+    rows.append(("trigger", "session_equity_policy_no_update",
+                 "session_equity_checkpoint",
+                 "CREATE TRIGGER session_equity_policy_no_update\n"
+                 "                BEFORE UPDATE OF policy_json,policy_receipt\n"
+                 "                ON session_equity_checkpoint\n"
+                 "                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_POLICY'); END"))
+    return frozenset(rows)
+
+
+_EQUITY_WITNESS_DEFINITIONS = _equity_witness_definitions()
+
+
+def equity_witness_checkpoint_digest(db, *, expected_schema):
+    """Opt-in digest characterization, NOT operational provider admission.
+
+    Only the complete, exact bootstrap abort-only witness family is eligible.
+    The independent schema pin and all v1 checks still apply. Recursive
+    triggers must be enabled so REPLACE cannot silently bypass delete
+    witnesses. This checks point-in-time policy, not exclusive writer control.
+    No SQL callback or existing provider transaction owner is authorized to
+    execute against this schema by this function. A future owner must enforce
+    scoped writes, conflict semantics, authenticated authority and rollback.
+    """
+    return _provider_checkpoint_digest(db, expected_schema=expected_schema,
+                                       equity_witnesses=True)
+
+
 def provider_checkpoint_digest(db, *, expected_schema):
     """Commit to all ordinary main-table rows, exact schema and version metadata.
 
@@ -64,6 +108,11 @@ def provider_checkpoint_digest(db, *, expected_schema):
     This intentionally restricted adapter is not yet wired to any
     operational provider.
     """
+    return _provider_checkpoint_digest(db, expected_schema=expected_schema,
+                                       equity_witnesses=False)
+
+
+def _provider_checkpoint_digest(db, *, expected_schema, equity_witnesses):
     if (type(db) is not sqlite3.Connection or not db.in_transaction
             or db.row_factory is not None or db.text_factory is not str
             or type(expected_schema) is not tuple or not expected_schema):
@@ -76,9 +125,14 @@ def provider_checkpoint_digest(db, *, expected_schema):
     schema = tuple(db.execute(
         "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
         "ORDER BY type COLLATE BINARY,name COLLATE BINARY").fetchall())
-    if schema != expected_schema or any(
-            row[0] not in ("table", "index") for row in schema):
+    allowed_types = ("table", "index", "trigger") if equity_witnesses else ("table", "index")
+    if schema != expected_schema or any(row[0] not in allowed_types for row in schema):
         raise ValueError("PROVIDER_CHECKPOINT_SCHEMA_MISMATCH")
+    if equity_witnesses:
+        if frozenset(row for row in schema if row[0] == "trigger") != _EQUITY_WITNESS_DEFINITIONS:
+            raise ValueError("PROVIDER_CHECKPOINT_EQUITY_WITNESSES")
+        if db.execute("PRAGMA recursive_triggers").fetchone() != (1,):
+            raise ValueError("PROVIDER_CHECKPOINT_CONNECTION_POLICY:recursive_triggers")
 
     tables = {row[1] for row in schema if row[0] == "table"}
     listing = [row for row in db.execute("PRAGMA main.table_list")
@@ -112,6 +166,10 @@ def provider_checkpoint_digest(db, *, expected_schema):
     if not db.in_transaction:
         raise ValueError("PROVIDER_CHECKPOINT_TRANSACTION_REQUIRED")
     _require_connection_policy(db)
+    if equity_witnesses and db.execute("PRAGMA recursive_triggers").fetchone() != (1,):
+        raise ValueError("PROVIDER_CHECKPOINT_CONNECTION_POLICY:recursive_triggers")
+    domain = ("alphora.sqlite-equity-witness-checkpoint.v1" if equity_witnesses
+              else "alphora.sqlite-provider-checkpoint.v1")
     return hashlib.sha256(_canonical([
-        "alphora.sqlite-provider-checkpoint.v1", version, schema,
+        domain, version, schema,
         rows_by_table])).hexdigest()
