@@ -359,14 +359,32 @@ class OrderLedger:
             # hash chain alone does not authenticate the separate order row.
             if obj["kind"] == "CREATED":
                 view = orders[order_id]
-                expected_create, _ = _canonical_event(
-                    order_id, "CREATED", {
+                detail = {
                         "symbol": view.symbol, "side": view.side,
                         "qty": view.qty, "limit_price": str(view.limit_price),
                         "stop_price": (str(view.stop_price)
                                        if view.stop_price is not None else None),
                         "time_in_force": view.time_in_force,
-                    }, view.created_at)
+                    }
+                # Optional fixture-only admission witness is bound into the
+                # same CREATED event. Legacy events remain readable, but
+                # are not sufficient for atomic genesis retry admission.
+                extra = set(obj["detail"]) - set(detail)
+                if extra:
+                    if extra != {"genesis_fee_budget", "genesis_policy", "genesis_session"}:
+                        raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+                    fee = obj["detail"]["genesis_fee_budget"]
+                    policy = obj["detail"]["genesis_policy"]
+                    session = obj["detail"]["genesis_session"]
+                    if (view.side != "BUY" or type(fee) is not str
+                            or not _money(_decimal(fee), positive=False)
+                            or type(policy) is not str or not policy
+                            or session != view.session_id):
+                        raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+                    detail.update(genesis_fee_budget=fee,
+                                  genesis_policy=policy, genesis_session=session)
+                expected_create, _ = _canonical_event(
+                    order_id, "CREATED", detail, view.created_at)
                 if order_id in replay or canonical != expected_create:
                     raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
                 replay[order_id] = ("CREATED", 0, None, None, _iso(view.created_at))
@@ -598,7 +616,8 @@ class OrderLedger:
             raise ValueError("REAL_TRADING_DISABLED")
 
     def _create_locked(self, client_order_id, *, symbol, side, qty, limit_price,
-                       stop_price=None, time_in_force="DAY", now, mode="paper"):
+                       stop_price=None, time_in_force="DAY", now, mode="paper",
+                       genesis_fee_budget=None, genesis_policy=None):
         """Provisional ledger creation, not financial admission or authorization."""
         if not self._db.in_transaction:
             raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
@@ -632,6 +651,12 @@ class OrderLedger:
             "limit_price": str(limit_price),
             "stop_price": str(stop_price) if stop_price is not None else None,
             "time_in_force": time_in_force}
+        if genesis_fee_budget is not None or genesis_policy is not None:
+            if (side != "BUY" or not _money(genesis_fee_budget, positive=False)
+                    or type(genesis_policy) is not str or not genesis_policy):
+                raise ValueError("INVALID_GENESIS_WITNESS")
+            detail.update(genesis_fee_budget=str(genesis_fee_budget),
+                          genesis_policy=genesis_policy, genesis_session=self._session)
         self._append_event(client_order_id, "CREATED", detail, now)
         stamp = now.astimezone(timezone.utc)
         expected = OrderView(client_order_id, symbol, side, qty, "LIMIT",
