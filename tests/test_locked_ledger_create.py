@@ -1,4 +1,5 @@
 """Actual ledger participation in the scoped owner; no dispatch or risk admission."""
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -106,3 +107,50 @@ class LockedLedgerCreateTests(unittest.TestCase):
                          **dict(self.kwargs, qty=101))
         self.assertEqual(tuple(self.ledger._db.iterdump()), before)
         self.assertIsNone(self.ledger.get(self.oid))
+
+    def test_created_event_binds_immutable_order_on_retry_and_reopen(self):
+        self.ledger.create(self.oid, **self.kwargs)
+        original = tuple(self.ledger._db.iterdump())
+        # All mutations are structurally valid and leave the event chain intact.
+        for column, changed, restored, retry in (
+            ("symbol", "QQQ", "SPY", {"symbol": "QQQ"}),
+            ("side", "SELL", "BUY", {"side": "SELL"}),
+            ("qty", 101, 100, {"qty": 101}),
+            ("limit_price", "51", "50", {"limit_price": D("51")}),
+            ("stop_price", None, "48", {"stop_price": None}),
+            ("created_at", "2026-12-06T14:00:00+00:00",
+             "2026-12-06T15:00:00+00:00", {}),
+        ):
+            with self.subTest(column=column):
+                with sqlite3.connect(self.path) as other:
+                    other.execute(f"UPDATE orders SET {column}=? WHERE client_order_id=?",
+                                  (changed, self.oid))
+                corrupted = tuple(self.ledger._db.iterdump())
+                with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+                    self.ledger.create(self.oid, **dict(self.kwargs, **retry))
+                with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+                    with self.owner() as tx:
+                        tx.apply("ledger", self.ledger._create_locked, self.oid,
+                                 **dict(self.kwargs, **retry))
+                self.assertEqual(tuple(self.ledger._db.iterdump()), corrupted)
+                with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+                    OrderLedger(self.path, session_id="2026-12-06")
+                with sqlite3.connect(self.path) as other:
+                    other.execute(f"UPDATE orders SET {column}=? WHERE client_order_id=?",
+                                  (restored, self.oid))
+                self.assertEqual(tuple(self.ledger._db.iterdump()), original)
+        with self.owner() as tx:
+            self.assertEqual(tx.apply("ledger", self.ledger._create_locked,
+                                      self.oid, **self.kwargs).symbol, "SPY")
+
+    def test_order_without_created_event_is_refused_even_with_empty_chain(self):
+        self.ledger.create(self.oid, **self.kwargs)
+        with sqlite3.connect(self.path) as other:
+            other.execute("DELETE FROM order_events")
+            other.execute("DELETE FROM sqlite_sequence WHERE name='order_events'")
+        corrupted = tuple(self.ledger._db.iterdump())
+        with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+            self.ledger.get(self.oid)
+        with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+            OrderLedger(self.path, session_id="2026-12-06")
+        self.assertEqual(tuple(self.ledger._db.iterdump()), corrupted)

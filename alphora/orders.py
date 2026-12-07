@@ -331,6 +331,7 @@ class OrderLedger:
         if type(issued) is not int or issued != retained:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         previous = _GENESIS
+        created_orders = set()
         for expected, (sequence, event_id, order_id, canonical, prev, digest) in enumerate(rows, 1):
             try:
                 obj = json.loads(canonical)
@@ -350,7 +351,26 @@ class OrderLedger:
             if (not valid or sequence != expected or prev != previous
                     or digest != _digest(previous, canonical)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            # The first event must bind the immutable order facts. A valid
+            # hash chain alone does not authenticate the separate order row.
+            if obj["kind"] == "CREATED":
+                view = orders[order_id]
+                expected_create, _ = _canonical_event(
+                    order_id, "CREATED", {
+                        "symbol": view.symbol, "side": view.side,
+                        "qty": view.qty, "limit_price": str(view.limit_price),
+                        "stop_price": (str(view.stop_price)
+                                       if view.stop_price is not None else None),
+                        "time_in_force": view.time_in_force,
+                    }, view.created_at)
+                if order_id in created_orders or canonical != expected_create:
+                    raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+                created_orders.add(order_id)
+            elif order_id not in created_orders:
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             previous = digest
+        if created_orders != set(orders):
+            raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders
 
     def _row_view(self, row):
