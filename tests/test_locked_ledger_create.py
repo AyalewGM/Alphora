@@ -154,3 +154,75 @@ class LockedLedgerCreateTests(unittest.TestCase):
         with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
             OrderLedger(self.path, session_id="2026-12-06")
         self.assertEqual(tuple(self.ledger._db.iterdump()), corrupted)
+
+    def assert_lifecycle_corruption_refused(self):
+        corrupted = tuple(self.ledger._db.iterdump())
+        with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+            self.ledger.create(self.oid, **self.kwargs)
+        with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+            with self.owner() as tx:
+                tx.apply("ledger", self.ledger._create_locked, self.oid, **self.kwargs)
+        with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+            OrderLedger(self.path, session_id="2026-12-06")
+        self.assertEqual(tuple(self.ledger._db.iterdump()), corrupted)
+
+    def test_lifecycle_row_requires_matching_events(self):
+        now = self.kwargs["now"]
+        self.ledger.create(self.oid, **self.kwargs)
+        with sqlite3.connect(self.path) as other:
+            other.execute("UPDATE orders SET status='SENT' WHERE client_order_id=?",
+                          (self.oid,))
+        self.assert_lifecycle_corruption_refused()
+        with sqlite3.connect(self.path) as other:
+            other.execute("UPDATE orders SET status='CREATED' WHERE client_order_id=?",
+                          (self.oid,))
+        self.ledger.mark_sent(self.oid, now=now)
+        self.ledger.mark_acked(self.oid, "local-ack", now=now)
+        original = tuple(self.ledger._db.iterdump())
+        for col, changed, restored in (
+            ("broker_order_id", "other-ack", "local-ack"),
+            ("updated_at", "2026-12-06T16:00:00+00:00", now.isoformat()),
+        ):
+            with self.subTest(column=col):
+                with sqlite3.connect(self.path) as other:
+                    other.execute(f"UPDATE orders SET {col}=? WHERE client_order_id=?",
+                                  (changed, self.oid))
+                self.assert_lifecycle_corruption_refused()
+                with sqlite3.connect(self.path) as other:
+                    other.execute(f"UPDATE orders SET {col}=? WHERE client_order_id=?",
+                                  (restored, self.oid))
+                self.assertEqual(tuple(self.ledger._db.iterdump()), original)
+
+    def test_fill_rows_and_history_must_agree(self):
+        now = self.kwargs["now"]
+        self.ledger.create(self.oid, **self.kwargs)
+        self.ledger.mark_sent(self.oid, now=now)
+        self.ledger.mark_acked(self.oid, "local-ack", now=now)
+        self.ledger.record_fill(self.oid, "fill-1", 10, D("49"), fee=D("1"),
+                                occurred_at=now, now=now)
+        original = tuple(self.ledger._db.iterdump())
+        for col, changed, restored in (
+            ("price", "48", "49"), ("fee", "2", "1"),
+            ("occurred_at", "2026-12-06T14:00:00+00:00", now.isoformat()),
+        ):
+            with self.subTest(column=col):
+                with sqlite3.connect(self.path) as other:
+                    other.execute(f"UPDATE order_fills SET {col}=? WHERE fill_id='fill-1'",
+                                  (changed,))
+                self.assert_lifecycle_corruption_refused()
+                with sqlite3.connect(self.path) as other:
+                    other.execute(f"UPDATE order_fills SET {col}=? WHERE fill_id='fill-1'",
+                                  (restored,))
+                self.assertEqual(tuple(self.ledger._db.iterdump()), original)
+        # Append a second correctly hashed FILL event for an existing receipt.
+        self.ledger._append_event(self.oid, "FILL",
+                                  {"fill_id": "fill-1", "qty": 10, "price": "49",
+                                   "fee": "1", "occurred_at": now.isoformat()},
+                                  now.replace(hour=16))
+        self.assert_lifecycle_corruption_refused()
+        # Remove both FILL events and reset sequence checkpoint; rows still
+        # claim a partial fill. Hash-chain-only validation cannot detect this.
+        with sqlite3.connect(self.path) as other:
+            other.execute("DELETE FROM order_events WHERE sequence>3")
+            other.execute("UPDATE sqlite_sequence SET seq=3 WHERE name='order_events'")
+        self.assert_lifecycle_corruption_refused()

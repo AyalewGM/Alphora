@@ -307,6 +307,7 @@ class OrderLedger:
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             orders[view.client_order_id] = view
         fill_totals = {}
+        fills = {}
         for row in self._db.execute(
             "SELECT fill_id,client_order_id,qty,price,fee,occurred_at FROM order_fills"
         ):
@@ -316,6 +317,7 @@ class OrderLedger:
                     or (order.side == "BUY" and fill.price > order.limit_price)
                     or (order.side == "SELL" and fill.price < order.limit_price)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            fills[fill.fill_id] = fill
             key = fill.client_order_id
             fill_totals[key] = fill_totals.get(key, 0) + fill.qty
         for order in orders.values():
@@ -331,11 +333,13 @@ class OrderLedger:
         if type(issued) is not int or issued != retained:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         previous = _GENESIS
-        created_orders = set()
+        replay = {}
+        seen_fills = set()
         for expected, (sequence, event_id, order_id, canonical, prev, digest) in enumerate(rows, 1):
             try:
                 obj = json.loads(canonical)
                 valid = (isinstance(obj, dict)
+                         and set(obj) == {"client_order_id", "kind", "detail", "occurred_at"}
                          and obj.get("client_order_id") == order_id
                          and order_id in orders
                          and isinstance(event_id, str)
@@ -363,15 +367,89 @@ class OrderLedger:
                                        if view.stop_price is not None else None),
                         "time_in_force": view.time_in_force,
                     }, view.created_at)
-                if order_id in created_orders or canonical != expected_create:
+                if order_id in replay or canonical != expected_create:
                     raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
-                created_orders.add(order_id)
-            elif order_id not in created_orders:
-                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+                replay[order_id] = ("CREATED", 0, None, None, _iso(view.created_at))
+            else:
+                if order_id not in replay:
+                    raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+                replay[order_id] = self._replay_event(
+                    orders[order_id], replay[order_id], obj, fills, seen_fills)
             previous = digest
-        if created_orders != set(orders):
+        if set(replay) != set(orders) or seen_fills != set(fills):
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        for oid, view in orders.items():
+            if replay[oid] != (view.status, view.filled, view.broker_order_id,
+                               view.terminal_reason, _iso(view.updated_at)):
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders
+
+    @staticmethod
+    def _replay_event(view, state, event, fills, seen_fills):
+        """Bind materialized lifecycle rows to local canonical history.
+
+        This is consistency verification, not authentication of venue facts or
+        protection against an adversary rewriting the entire unkeyed chain.
+        Preserve the existing event timestamp semantics (receipt order is
+        sequence order; fill occurrence time is distinct from receipt time).
+        """
+        status, filled, broker_id, reason, _ = state
+        kind, detail = event["kind"], event["detail"]
+        target = kind
+        if kind == "FILL":
+            fill_id = detail.get("fill_id")
+            if not isinstance(fill_id, str):
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            fill = fills.get(fill_id)
+            if (fill is None or fill_id in seen_fills
+                    or fill.client_order_id != view.client_order_id
+                    or status not in _FILLABLE
+                    or type(detail.get("qty")) is not int
+                    or detail != {"fill_id": fill.fill_id, "qty": fill.qty,
+                                  "price": str(fill.price), "fee": str(fill.fee),
+                                  "occurred_at": _iso(fill.occurred_at)}):
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            seen_fills.add(fill_id)
+            filled += fill.qty
+            if filled > view.qty:
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            target = ("FILLED" if filled == view.qty else
+                      "CANCEL_PENDING" if status == "CANCEL_PENDING" else
+                      "PARTIALLY_FILLED")
+        elif kind == "ACKED":
+            broker_id = detail.get("broker_order_id")
+            if (set(detail) != {"broker_order_id"} or not isinstance(broker_id, str)
+                    or not _ID.fullmatch(broker_id)):
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        elif kind == "CANCEL_REQUESTED":
+            target = "CANCEL_PENDING"
+            if detail:
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        elif kind == "CANCELLED":
+            if detail == {"venue": "local"}:
+                if status != "CREATED":
+                    raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            elif (set(detail) != {"confirmed_absent"}
+                  or type(detail["confirmed_absent"]) is not bool
+                  or (status == "SENT" and not detail["confirmed_absent"])):
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        elif kind == "REJECTED":
+            reason = detail.get("reason")
+            if (not isinstance(reason, str) or not reason.strip() or len(reason) > 256
+                    or (set(detail) != {"reason"} and
+                        (set(detail) != {"reason", "local_created_veto"}
+                         or detail["local_created_veto"] is not True
+                         or status != "CREATED"))):
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        elif kind in ("SENT", "EXPIRED"):
+            if detail:
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        else:
+            raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        if not (kind == "FILL" and status == target == "CANCEL_PENDING"):
+            if target not in _TRANSITIONS[status]:
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        return target, filled, broker_id, reason, event["occurred_at"]
 
     def _row_view(self, row):
         (order_id, symbol, side, qty, order_type, limit, stop, tif, status,
