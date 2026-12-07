@@ -13,6 +13,9 @@ from alphora.session_authority_checkpoint_admission import (
 )
 
 
+from alphora.session_provider_transaction import SQLiteCheckpointProviderStore
+
+
 class Store:
     def __init__(self, path, *, provision=False, lost_reply=False):
         self.path = path
@@ -163,3 +166,100 @@ class CheckpointAdmissionTests(unittest.TestCase):
         self.assertIsNotNone(self.gate.state()[2])
         with self.store.transaction() as tx:
             self.assertEqual(tx.checkpoint_digest(), self.initial)
+
+
+class ActualProviderCheckpointIntegrationTests(unittest.TestCase):
+    """Real restricted adapter + durable gate test double; not authentication."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "provider.sqlite"
+        self.gate_path = Path(directory.name) / "gate.sqlite"
+        self.authority = "b" * 64
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE state (id INTEGER PRIMARY KEY, "
+                       "halted INTEGER NOT NULL CHECK(halted IN (0,1)))")
+            db.execute("INSERT INTO state VALUES(1,0)")
+            self.schema = tuple(db.execute(
+                "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+                "ORDER BY type COLLATE BINARY,name COLLATE BINARY"))
+        self.initial = self.digest()
+        self.gate = Gate(self.gate_path, self.authority, initial=self.initial)
+
+    def store(self):
+        return SQLiteCheckpointProviderStore(self.path, expected_schema=self.schema)
+
+    def digest(self):
+        with self.store().transaction() as tx:
+            return tx.checkpoint_digest()
+
+    def wrapper(self, gate=None):
+        return CheckpointGuardedProviderStore(
+            self.store(), gate if gate is not None else self.gate,
+            authority_id=self.authority)
+
+    def test_actual_adapter_rejects_restored_pre_halt_checkpoint(self):
+        with self.wrapper().transaction() as tx:
+            tx.execute("UPDATE state SET halted=1 WHERE id=1")
+        retained = self.gate.state()
+        self.assertEqual(retained, (1, self.digest(), None))
+        self.assertNotEqual(retained[1], self.initial)
+        # Model restoration of a previous internally consistent provider image.
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE state SET halted=0 WHERE id=1")
+        self.assertEqual(self.digest(), self.initial)
+        with self.assertRaisesRegex(ValueError, "RESTORE_MISMATCH"):
+            with self.wrapper().transaction():
+                self.fail("restored pre-halt state entered operation")
+        pending = self.gate.state()
+        self.assertEqual(pending[:2], retained[:2])
+        self.assertIsNotNone(pending[2])
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            with self.wrapper().transaction():
+                self.fail("unresolved restore entered operation")
+        self.assertEqual(self.gate.state(), pending)
+        self.assertEqual(self.digest(), self.initial)
+
+    def test_actual_adapter_process_death_between_commit_and_confirm(self):
+        # Hard exit from the confirmation callback: provider commit has
+        # returned, but the gate must remain pending across cold reopen.
+        import subprocess
+        import sys
+        script = """
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_session_authority_checkpoint_admission import Gate
+from alphora.session_authority_checkpoint_admission import CheckpointGuardedProviderStore
+from alphora.session_provider_transaction import SQLiteCheckpointProviderStore
+import ast
+class CrashGate(Gate):
+    def confirm_checkpoint(self, authority_id, claim, successor_digest):
+        os._exit(73)
+path, gate_path, authority, schema = sys.argv[2:]
+store = SQLiteCheckpointProviderStore(Path(path), expected_schema=ast.literal_eval(schema))
+gate = CrashGate(Path(gate_path), authority)
+with CheckpointGuardedProviderStore(store, gate, authority_id=authority).transaction() as tx:
+    tx.execute("UPDATE state SET halted=1 WHERE id=1")
+raise AssertionError("confirmation never invoked")
+"""
+        child = subprocess.run(
+            [sys.executable, "-c", script, str(Path(__file__).resolve().parent),
+             str(self.path), str(self.gate_path), self.authority, repr(self.schema)],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(child.returncode, 73, child.stderr)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT halted FROM state").fetchall(), [(1,)])
+        self.assertNotEqual(self.digest(), self.initial)
+        reopened_gate = Gate(self.gate_path, self.authority)
+        pending = reopened_gate.state()
+        self.assertEqual(pending[:2], (0, self.initial))
+        self.assertIsNotNone(pending[2])
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            with self.wrapper(reopened_gate).transaction():
+                self.fail("uncertain commit entered operation")
+        self.assertEqual(reopened_gate.state(), pending)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT halted FROM state").fetchall(), [(1,)])
