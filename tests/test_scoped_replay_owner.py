@@ -3,6 +3,7 @@
 Synthetic local fixture only: CREATED plus venue acceptance is not an ACK,
 manager authorization, authenticated non-dispatch evidence or settlement.
 """
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D
 import json
@@ -11,7 +12,9 @@ import tempfile
 import unittest
 
 from alphora._financial_transaction import FinancialTransactionError
-from alphora._genesis_admission import _GenesisBuyIntent, _verify_genesis_pair
+from alphora._genesis_admission import (
+    _GenesisBuyIntent, _verify_genesis_pair, _read_genesis_refusal_fixture,
+)
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.broker.bounded_local_replay import BoundedLocalReplay
 from alphora.orders import OrderLedger
@@ -232,6 +235,54 @@ class ScopedReplayOwnerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
         self.assertEqual(self.dump(), committed)
 
+
+    def test_genesis_refusal_binds_sent_order_and_reserved_cash(self):
+        i = self.intent
+        # Pin the expected enrollment from the test configuration before
+        # replaying any receipt; it is not an external authority.
+        pin = self.replay._risk_enrollment_digest()
+        occupied = json.dumps(["dispatch", "occupied", "SPY", "BUY", 1000, "99"],
+                              separators=(",", ":"))
+
+        def read(tx, intent=i, operation="dispatch-fixture", enrollment=pin):
+            return tx.check(_read_genesis_refusal_fixture, self.db, self.book,
+                            self.ledger, self.venue(), intent, now=self.now,
+                            operation=operation,
+                            expected_enrollment_digest=enrollment)
+
+        with self.owner() as tx:
+            self.stage(tx)
+        created = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                read(tx)
+        self.assertEqual(self.dump(), created)
+        with self.owner() as tx:
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            tx.apply("venue", self.replay._execute_in_transaction, self.db,
+                     "occupied-op", occupied, transition=False)
+            receipt = self.dispatch(tx)
+            self.assertFalse(receipt["accepted"])
+            self.assertEqual(read(tx), receipt)
+        committed = self.dump()
+        with self.owner() as tx:
+            self.assertEqual(read(tx), receipt)
+        for wrong in (replace(i, qty=99), replace(i, price=D(51)),
+                      replace(i, fee_budget=D(2)), replace(i, session_id="wrong")):
+            with self.assertRaises(FinancialTransactionError):
+                with self.owner() as tx:
+                    read(tx, intent=wrong)
+            self.assertEqual(self.dump(), committed)
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                read(tx, enrollment="0" * 64)
+        with self.assertRaisesRegex(ValueError, "REPLAY_OPERATION_CONFLICT"):
+            with self.owner() as tx:
+                read(tx, operation="occupied-op")
+        self.assertEqual(self.dump(), committed)
+        self.assertEqual(self.ledger.get(i.order_id).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
 
     def test_scoped_sell_refusals_and_client_conflict(self):
         # Local venue evidence only; no ledger binding or release authority.
