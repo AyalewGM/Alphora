@@ -1,10 +1,12 @@
 """Actual single-session book containment; no operational rollover authority."""
+from datetime import datetime, timezone
 from decimal import Decimal as D
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 
+from alphora.orders import OrderLedger
 from alphora.paper_config import PaperRiskConfig
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
@@ -281,3 +283,52 @@ class BookRolloverContainmentTests(unittest.TestCase):
                         self.assertEqual(reopened.snapshot(), original)
                 finally:
                     reopened.close()
+
+    def test_fresh_enrollment_checks_colocated_ledger_history_and_identity(self):
+        session = "2026-11-02"
+        for scenario in ("empty", "created", "sent", "wrong_session", "partial_schema",
+                         "residual_sequence"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "combined.sqlite"
+                book = OfflineReservations(path, session_id=session)
+                ledger = None
+                try:
+                    if scenario == "partial_schema":
+                        book._db.execute("CREATE TABLE ledger_meta (key TEXT, value TEXT)")
+                    else:
+                        ledger = OrderLedger(path, session_id=(
+                            "2026-11-03" if scenario == "wrong_session" else session))
+                        if scenario in ("created", "sent", "residual_sequence"):
+                            now = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
+                            ledger.create("a" * 64, symbol="SPY", side="BUY", qty=1,
+                                          limit_price=D(40), stop_price=D(39), now=now)
+                            if scenario == "sent":
+                                ledger.mark_sent("a" * 64, now=now)
+                            elif scenario == "residual_sequence":
+                                with ledger._write():
+                                    ledger._db.execute("DELETE FROM order_events")
+                                    ledger._db.execute("DELETE FROM orders")
+                        ledger.close()
+                        ledger = None
+                finally:
+                    if ledger is not None:
+                        ledger.close()
+                    book.close()
+                book = OfflineReservations(path, session_id=session)
+                try:
+                    cp = SessionEquityCheckpoint(book._db)
+                    before = tuple(book._db.iterdump())
+                    if scenario == "empty":
+                        enrolled = cp.bootstrap(session, D(100000), "b" * 64,
+                                                proven_new_book=True)
+                        self.assertEqual(cp.snapshot(), enrolled)
+                    else:
+                        with book._write():
+                            with self.assertRaisesRegex(ValueError,
+                                                        "^FRESH_BOOK_EVIDENCE_REQUIRED$"):
+                                cp.bootstrap(session, D(100000), "b" * 64,
+                                             proven_new_book=True)
+                        self.assertFalse(book._db.in_transaction)
+                        self.assertEqual(tuple(book._db.iterdump()), before)
+                finally:
+                    book.close()

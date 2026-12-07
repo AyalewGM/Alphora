@@ -211,6 +211,35 @@ class SessionEquityCheckpoint:
             meta_rows = self._db.execute(
                 "SELECT key,value FROM main.book_meta").fetchall()
             meta = dict(meta_rows)
+            # A co-located ledger can have durable order history even when
+            # the reservation book itself is pristine. Missing members of a
+            # detected ledger schema are ambiguous, not proof of freshness.
+            ledger_tables = ("ledger_meta", "orders", "order_events", "order_fills")
+            ledger_rows = {
+                table: self._db.execute(
+                    "SELECT type,name,tbl_name FROM main.sqlite_master "
+                    "WHERE lower(name)=?", (table,)).fetchall()
+                for table in ledger_tables
+            }
+            if any(ledger_rows.values()):
+                for table in ledger_tables:
+                    if ledger_rows[table] != [("table", table, table)]:
+                        raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+                if self._db.execute(
+                        "SELECT key,value FROM main.ledger_meta"
+                ).fetchall() != [("session_id", meta.get("session_id"))]:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+                for table in ledger_tables[1:]:
+                    if self._db.execute(
+                            f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() is not None:
+                        raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+                # The supported ledger uses AUTOINCREMENT for order events.
+                # Residual sequence history is additional negative evidence.
+                if self._db.execute(
+                        "SELECT 1 FROM main.sqlite_sequence "
+                        "WHERE lower(name)='order_events' LIMIT 1"
+                ).fetchone() is not None:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
             if (len(meta_rows) != 5 or set(meta) !=
                     {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
                     or meta["halted"] != "0"
