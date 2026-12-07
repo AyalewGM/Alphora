@@ -61,3 +61,34 @@ class NoncommittingEquityStepTests(unittest.TestCase):
             finally:
                 other.close()
             db.close()
+
+    def test_locked_replay_rejects_non_decimal_equal_amount_before_writes(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        cp = SessionEquityCheckpoint(db)
+        initial = cp.bootstrap("2026-12-07", Decimal("100000"), "a" * 64,
+                               proven_new_book=True)
+        args = dict(session_id=initial.session_id, equity=Decimal("98000"),
+                    receipt="b" * 64, expected_revision=0)
+        db.execute("BEGIN IMMEDIATE")
+        halted = cp._observe_locked(**args)
+        db.commit()
+        before = tuple(db.iterdump())
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            # Numeric equality is insufficient: int and float compare
+            # equal to Decimal but are not valid money inputs.
+            for invalid in (98000, 98000.0, Decimal("98000.001"),
+                            Decimal("NaN"), Decimal("Infinity")):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaisesRegex(ValueError, "INVALID_SESSION_EQUITY"):
+                        cp._observe_locked(**dict(args, equity=invalid))
+                    self.assertEqual(tuple(db.iterdump()), before)
+            with self.assertRaisesRegex(ValueError, "INVALID_SESSION_RECEIPT"):
+                cp._observe_locked(**dict(args, receipt="not-a-receipt"))
+            # A valid exact replay keeps its original revision and halt.
+            self.assertEqual(cp._observe_locked(**args), halted)
+            self.assertEqual(tuple(db.iterdump()), before)
+        finally:
+            db.rollback()
+        self.assertEqual(cp.snapshot(), halted)

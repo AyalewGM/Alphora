@@ -730,11 +730,15 @@ class SessionEquityCheckpoint:
         """Internal noncommitting step; caller owns validation and rollback.
 
         Not an admission API. Only use under a serialized transaction owner
-        that rolls back the entire transaction on failure. The public method
-        retains its original atomic/savepoint behavior.
+        that rolls back the entire transaction on failure and independently
+        verifies reconciliation and mark provenance. Recheck scalar inputs
+        here, including on the replay path; do not rely on public wrappers.
         """
         if not self._db.in_transaction:
             raise ValueError("SESSION_CHECKPOINT_TRANSACTION_REQUIRED")
+        _session(session_id)
+        _amount(equity)
+        _receipt(receipt)
         old = self._read()
         book_enrolled = self._book_enrollment(old)
         if old.session_id != session_id:
