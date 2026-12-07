@@ -231,3 +231,81 @@ class ScopedReplayOwnerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(i.order_id).status, "SENT")
         self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
         self.assertEqual(self.dump(), committed)
+
+
+    def test_scoped_sell_refusals_and_client_conflict(self):
+        # Local venue evidence only; no ledger binding or release authority.
+        def command(client, side, qty, price):
+            return json.dumps(["dispatch", client, "SPY", side, qty, price],
+                              separators=(",", ":"))
+
+        buy = command("seed-position", "BUY", 1, "50")
+        no_shares = command("too-many-shares", "SELL", 2, "50")
+        fee_short = command("fee-short", "SELL", 1, "0.50")
+        conflict = command("too-many-shares", "SELL", 1, "50")
+        advance = json.dumps(["advance", {"SPY": "50"}, self.now.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            def run(op, cmd):
+                return tx.apply("venue", self.replay._execute_in_transaction,
+                                self.db, op, cmd, transition=False)
+            self.assertTrue(run("seed-buy", buy)["accepted"])
+            self.assertEqual(len(run("seed-fill", advance)), 1)
+            for op, cmd, reason in (
+                ("shares-refusal", no_shares, "INSUFFICIENT_SHARES"),
+                ("fee-refusal", fee_short, "SELL_FEE_EXCEEDS_PROCEEDS"),
+                ("client-conflict", conflict, "CLIENT_ORDER_ID_CONFLICT"),
+            ):
+                receipt = run(op, cmd)
+                self.assertFalse(receipt["accepted"])
+                self.assertEqual(receipt["reason"], reason)
+        before = self.dump()
+        restarted = self.venue()
+        for op, cmd, reason in (
+            ("shares-refusal", no_shares, "INSUFFICIENT_SHARES"),
+            ("fee-refusal", fee_short, "SELL_FEE_EXCEEDS_PROCEEDS"),
+        ):
+            with self.owner() as tx:
+                receipt = tx.check(restarted._read_terminal_dispatch_refusal_locked,
+                                   self.db, op, cmd)
+                self.assertEqual(receipt["reason"], reason)
+                self.assertFalse(receipt["accepted"])
+                self.assertIsNone(receipt["broker_order_id"])
+            self.assertEqual(self.dump(), before)
+        with self.assertRaisesRegex(ValueError, "NOT_TERMINAL_DISPATCH_REFUSAL"):
+            with self.owner() as tx:
+                tx.check(restarted._read_terminal_dispatch_refusal_locked,
+                         self.db, "client-conflict", conflict)
+        with self.assertRaisesRegex(ValueError, "REPLAY_OPERATION_CONFLICT"):
+            with self.owner() as tx:
+                tx.check(restarted._read_terminal_dispatch_refusal_locked,
+                         self.db, "shares-refusal", conflict)
+        wrong_account = BoundedLocalReplay(self.path, account="wrong-account",
+                                           generation="genesis", max_events=8,
+                                           fee="1.00")
+        with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+            with self.owner() as tx:
+                tx.check(wrong_account._read_terminal_dispatch_refusal_locked,
+                         self.db, "shares-refusal", no_shares)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(self.ledger.orders()), 0)
+
+    def test_corrupt_refusal_history_fails_closed(self):
+        command = json.dumps(["dispatch", "no-position", "SPY", "SELL", 1, "50"],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            receipt = tx.apply("venue", self.replay._execute_in_transaction,
+                               self.db, "refusal", command, transition=False)
+            self.assertEqual(receipt["reason"], "INSUFFICIENT_SHARES")
+        # Deliberate out-of-band corruption of a local fixture, not a trusted
+        # financial mutation. The replay chain must reject it without repair.
+        self.db.execute("UPDATE events SET receipt=? WHERE operation=?",
+                        ('{}', "refusal"))
+        before = self.dump()
+        with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_DIGEST"):
+            with self.owner() as tx:
+                tx.check(self.replay._read_terminal_dispatch_refusal_locked,
+                         self.db, "refusal", command)
+        self.assertEqual(self.dump(), before)
+        self.assertFalse(self.db.in_transaction)
