@@ -123,3 +123,54 @@ class ScopedReplayOwnerTests(unittest.TestCase):
             self.stage(tx)
             self.assertTrue(self.dispatch(tx)["accepted"])
         self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+
+
+    def test_scoped_sent_ack_rollback_and_exact_receipt(self):
+        # Synthetic fixture only; no manager authorization or settlement.
+        i = self.intent
+        before = self.dump()
+        predecessor = self.replay.checkpoint_digest_fixture()
+
+        def accept(tx):
+            self.stage(tx)
+            sent = tx.apply("ledger", self.ledger._mark_sent_locked,
+                            i.order_id, now=self.now, require_dispatch_slot=True)
+            self.assertEqual(sent.status, "SENT")
+            receipt = self.dispatch(tx)
+            self.assertTrue(receipt["accepted"])
+            self.assertEqual(receipt["client_order_id"], i.order_id)
+            acked = tx.apply("ledger", self.ledger._mark_acked_locked,
+                             i.order_id, receipt["broker_order_id"], now=self.now)
+            self.assertEqual(acked.status, "ACKED")
+            self.assertEqual(acked.broker_order_id, receipt["broker_order_id"])
+            return receipt
+
+        with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+            self.ledger._mark_sent_locked(i.order_id, now=self.now,
+                                          require_dispatch_slot=True)
+        with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+            self.ledger._mark_acked_locked(i.order_id, "fixture", now=self.now)
+        with self.assertRaisesRegex(RuntimeError, "abort after ACK"):
+            with self.owner() as tx:
+                accept(tx)
+                raise RuntimeError("abort after ACK")
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), predecessor)
+        with self.owner() as tx:
+            receipt = accept(tx)
+        after = self.dump()
+        self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.venue().inspect_fixture().account_snapshot().reserved_cash,
+                         D(5001))
+        with self.owner() as tx:
+            self.assertEqual(self.dispatch(tx), receipt)
+            acked = tx.apply("ledger", self.ledger._mark_acked_locked,
+                             i.order_id, receipt["broker_order_id"], now=self.now)
+            self.assertEqual(acked.status, "ACKED")
+        self.assertEqual(self.dump(), after)
+        with self.assertRaisesRegex(ValueError, "DISPATCH_STATE_CHANGED"):
+            with self.owner() as tx:
+                tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                         now=self.now, require_dispatch_slot=True)
+        self.assertEqual(self.dump(), after)
