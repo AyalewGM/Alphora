@@ -122,7 +122,8 @@ class BoundedLocalReplay:
                  capacity_transitions=False, guarded_authority=None,
                  archive_sealed_fixture=False, reserve_archive_exit_fixture=False,
                  reserve_one_replacement_fixture=False,
-                 allow_repeat_replacement_fixture=False):
+                 allow_repeat_replacement_fixture=False,
+                 preserve_idle_mark_exit_fixture=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -134,6 +135,10 @@ class BoundedLocalReplay:
         if type(reserve_exit_capacity) is not bool:
             raise ValueError("INVALID_REPLAY_EXIT_CAPACITY_POLICY")
         self._reserve_exit_capacity = reserve_exit_capacity
+        if (type(preserve_idle_mark_exit_fixture) is not bool or
+                (preserve_idle_mark_exit_fixture and not reserve_exit_capacity)):
+            raise ValueError("INVALID_REPLAY_IDLE_MARK_EXIT_POLICY")
+        self._preserve_idle_mark_exit = preserve_idle_mark_exit_fixture
         if type(capacity_transitions) is not bool:
             raise ValueError("INVALID_REPLAY_TRANSITION_POLICY")
         self._capacity_transitions = capacity_transitions
@@ -172,6 +177,9 @@ class BoundedLocalReplay:
                                         self._enrollment, segment_events])
         if reserve_exit_capacity:
             self._enrollment = _encode(["alphora-buy-capacity-fixture-v1",
+                                        self._enrollment])
+        if self._preserve_idle_mark_exit:
+            self._enrollment = _encode(["alphora-idle-mark-exit-fixture-v1",
                                         self._enrollment])
         if capacity_transitions:
             self._enrollment = _encode(["alphora-capacity-transition-fixture-v1",
@@ -297,6 +305,24 @@ class BoundedLocalReplay:
                 working_orders=tuple((o.side, o.symbol) for o in venue.open_orders()))
         if not plan.projected_discretionary_state_fits:
             raise ValueError("REPLAY_BUY_EXIT_CAPACITY")
+
+    def _check_idle_mark_capacity(self, venue, command, value, retained_events, cap):
+        """Protect a finite liquidation budget from idle marks only.
+
+        This separately enrolled fixture never vetoes a fill or cancellation
+        and does not solve failed exits, partial exits or physical storage.
+        """
+        if (not self._preserve_idle_mark_exit or command[:1] != ["advance"]
+                or value != [] or venue.open_orders()):
+            return
+        from .replay_capacity import plan_segment_capacity
+        with localcontext(_replay_context()):
+            plan = plan_segment_capacity(
+                retained_events=retained_events, event_capacity=cap,
+                held_symbols=tuple(p.symbol for p in venue.positions()),
+                working_orders=())
+        if not plan.projected_discretionary_state_fits:
+            raise ValueError("REPLAY_IDLE_MARK_EXIT_CAPACITY")
 
     def _archive_exit_fits(self, venue, seq, replacement_used=False):
         """Reserve a finite full-fill path, not arbitrary retry/cancel capacity.
@@ -462,6 +488,7 @@ class BoundedLocalReplay:
             if active + len(venue.open_orders()) > cap:
                 raise ValueError("REPLAY_HISTORY_CAPACITY")
             self._check_buy_capacity(venue, command, active, cap)
+            self._check_idle_mark_capacity(venue, command, result, active, cap)
             if not self._archive_exit_fits(venue, seq, replacement_used):
                 raise ValueError("REPLAY_HISTORY_ARCHIVE_EXIT_CAPACITY")
             if self._segment_events is not None and seq % self._segment_events == 0:
@@ -631,6 +658,7 @@ class BoundedLocalReplay:
         if active + len(venue.open_orders()) > cap:
             raise ValueError("REPLAY_CAPACITY")
         self._check_buy_capacity(venue, command, active, cap)
+        self._check_idle_mark_capacity(venue, command, value, active, cap)
         if not self._archive_exit_fits(venue, n + 1, replacement_used):
             # venue is a detached replay; no SQL mutation has occurred yet.
             if report_capacity_refusal:

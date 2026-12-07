@@ -226,6 +226,44 @@ class ReplaySegmentSealTests(unittest.TestCase):
                 self.assertEqual(s.execute_fixture("fill", FILL), fill)
                 self.assertEqual(s.execute_fixture("mark", mark), [])
 
+    def test_idle_mark_policy_preserves_exact_exit_after_restart(self):
+        mark = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:01:00+00:00")
+        sell = cmd("dispatch", "sell", "SPY", "SELL", 3, "33.33")
+        final_mark = cmd("advance", {"SPY": "33.33"}, "2026-11-30T15:02:00+00:00")
+        for cap in (4, 5):
+            with self.subTest(cap=cap), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "venue.db"
+                config = dict(max_events=cap, reserve_exit_capacity=True,
+                              preserve_idle_mark_exit_fixture=True)
+                s = store(path, **config)
+                s.enroll_new()
+                ack = s.execute_fixture("buy", BUY)
+                fill = s.execute_fixture("fill", FILL)
+                before = s.checkpoint_digest_fixture()
+                if cap == 4:
+                    with self.assertRaisesRegex(ValueError, "^REPLAY_IDLE_MARK_EXIT_CAPACITY$"):
+                        s.execute_fixture("mark", mark)
+                    s = store(path, **config)
+                    self.assertEqual(s.checkpoint_digest_fixture(), before)
+                    self.assertEqual(s.capacity_checkpoint_fixture()[0], 2)
+                else:
+                    self.assertEqual(s.execute_fixture("mark", mark), [])
+                    s = store(path, **config)
+                    self.assertEqual(s.execute_fixture("mark", mark), [])
+                    self.assertEqual(s.capacity_checkpoint_fixture()[0], 3)
+                self.assertTrue(s.execute_fixture("sell", sell)["accepted"])
+                exit_receipt = s.execute_fixture("exit", final_mark)
+                self.assertEqual(len(exit_receipt), 1)
+                s = store(path, **config)
+                self.assertEqual(s.inspect_fixture().positions(), ())
+                self.assertEqual(s.inspect_fixture().account_snapshot().cash, D("99999.96"))
+                self.assertEqual(s.execute_fixture("exit", final_mark), exit_receipt)
+                self.assertEqual(s.execute_fixture("buy", BUY), ack)
+                self.assertEqual(s.execute_fixture("fill", FILL), fill)
+                self.assertEqual(s.capacity_checkpoint_fixture()[0], cap)
+                with self.assertRaisesRegex(ValueError, "REPLAY_ENROLLMENT_MISMATCH"):
+                    store(path, max_events=cap, reserve_exit_capacity=True).inspect_fixture()
+
     def test_explicit_capacity_transition_preserves_history_and_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "expand.db"
