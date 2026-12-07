@@ -92,3 +92,43 @@ class NoncommittingEquityStepTests(unittest.TestCase):
         finally:
             db.rollback()
         self.assertEqual(cp.snapshot(), halted)
+
+    def test_locked_steps_reject_temp_shadow_and_attached_database(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        cp = SessionEquityCheckpoint(db)
+        initial = cp.bootstrap("2026-12-07", Decimal("100000"), "a" * 64,
+                               proven_new_book=True)
+        args = dict(session_id=initial.session_id, equity=Decimal("98000"),
+                    receipt="b" * 64, expected_revision=0)
+        before = tuple(db.iterdump())
+        for create, cleanup, error in (
+            ("CREATE TEMP TABLE session_equity_checkpoint AS "
+             "SELECT * FROM main.session_equity_checkpoint",
+             "DROP TABLE temp.session_equity_checkpoint", "TEMP_SHADOW"),
+            ("ATTACH DATABASE ':memory:' AS sibling",
+             "DETACH DATABASE sibling", "ATTACHED_DATABASE"),
+        ):
+            with self.subTest(error=error):
+                db.execute(create)
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    for operation in (lambda: cp._observe_locked(**args),
+                                      cp._halt_locked):
+                        statements = []
+                        db.set_trace_callback(statements.append)
+                        try:
+                            with self.assertRaisesRegex(ValueError, error):
+                                operation()
+                        finally:
+                            db.set_trace_callback(None)
+                        self.assertTrue(db.in_transaction)
+                        self.assertFalse(any(sql.strip().upper().startswith(
+                            ("INSERT", "UPDATE", "DELETE", "REPLACE",
+                             "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"))
+                            for sql in statements))
+                finally:
+                    db.rollback()
+                    db.execute(cleanup)
+                self.assertEqual(tuple(db.iterdump()), before)
+                self.assertEqual(cp.snapshot(), initial)
