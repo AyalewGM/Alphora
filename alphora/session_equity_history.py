@@ -155,7 +155,7 @@ def revalidate_equity_epoch_in_transaction(
     return current
 
 
-def reject_checkpoint_buy_veto(db, book_snapshot, policy):
+def reject_checkpoint_buy_veto(db, book_snapshot, policy, *, opening_equity=None):
     """Additional local veto for the existing serialized reservation writer.
 
     Never authorizes a BUY, proves enrollment, or substitutes for mandatory
@@ -163,6 +163,9 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
     deferred reader is not sufficient. No checkpoint objects is the legacy
     compatibility case only if no local enrollment witness remains. A full 
     file restore or removal of both families still requires independent trust.
+    An explicit opening_equity must be pinned by the owning book, never taken
+    from a caller mark. Legacy snapshots without an opening field must supply
+    it explicitly; rollover still requires independent enrollment evidence.
     """
     if not db.in_transaction:
         raise ValueError("CHECKPOINT_BUY_OWNER_REQUIRED")
@@ -185,8 +188,10 @@ def reject_checkpoint_buy_veto(db, book_snapshot, policy):
     checkpoint = SessionEquityCheckpoint(db)
     state = checkpoint._read()
     checkpoint._book_enrollment(state)
+    if opening_equity is None:
+        opening_equity = getattr(book_snapshot, "session_open_equity", None)
     if (state.session_id != book_snapshot.session_id
-            or state.opening_equity != book_snapshot.session_open_equity
+            or state.opening_equity != opening_equity
             or state.policy.risk_policy() != policy):
         raise ValueError("CHECKPOINT_BUY_SESSION_POLICY_MISMATCH")
     if state.halted:

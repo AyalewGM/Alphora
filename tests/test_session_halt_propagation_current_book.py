@@ -4,12 +4,16 @@ from decimal import Decimal as D
 from pathlib import Path
 import tempfile
 import unittest
+import subprocess
+import sys
 
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_equity_history import equity_epoch_snapshot
-from alphora.session_halt_propagation import propagate_committed_checkpoint_halt
+from alphora.session_halt_propagation import (
+    propagate_committed_checkpoint_halt, reject_current_book_checkpoint_buy_veto,
+)
 
 
 class SessionHaltPropagationCurrentBookTests(unittest.TestCase):
@@ -109,3 +113,61 @@ class SessionHaltPropagationCurrentBookTests(unittest.TestCase):
                 self.assertEqual(book.snapshot(), replace(before, halted=True))
             finally:
                 book.close()
+
+    def test_locked_checkpoint_veto_before_bridge_after_hard_process_death(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "book.sqlite"
+            book = OfflineReservations(path, session_id=self.session)
+            try:
+                account = PaperAccount(D(100000), D(100000), D(100000),
+                                       D(0), self.session)
+                proposal = BuyProposal("SPY", D(100), D(40), D(39))
+                book.reserve_buy("pending", account, proposal, reconciled=True)
+                with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_OWNER_REQUIRED"):
+                    reject_current_book_checkpoint_buy_veto(book)
+                with book._write():
+                    reject_current_book_checkpoint_buy_veto(book)  # legacy
+                cp = SessionEquityCheckpoint(book._db)
+                cp.bootstrap(self.session, D(100000), "c" * 64,
+                             proven_new_book=True)
+                with book._write():
+                    reject_current_book_checkpoint_buy_veto(book)  # enrolled
+                before = book.snapshot()
+            finally:
+                book.close()
+            script = """
+import os, sys
+from decimal import Decimal as D
+from alphora.reservations import OfflineReservations
+from alphora.session_equity import SessionEquityCheckpoint
+book = OfflineReservations(sys.argv[1], session_id=sys.argv[2])
+state = SessionEquityCheckpoint(book._db).observe(
+    session_id=sys.argv[2], equity=D(98000), receipt="d"*64,
+    expected_revision=0, reconciled=True, marks_verified=True)
+if not state.halted or book._db.in_transaction:
+    raise RuntimeError("halt not durable")
+os._exit(73)
+"""
+            result = subprocess.run([sys.executable, "-c", script, str(path),
+                                     self.session], capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 73, result.stderr.decode())
+            reopened = OfflineReservations(path, session_id=self.session)
+            try:
+                self.assertEqual(reopened._guard_state()[0], "CLEAR")
+                self.assertEqual(reopened._meta("halted"), "0")
+                self.assertEqual(reopened.snapshot(), before)
+                self.assertTrue(SessionEquityCheckpoint(reopened._db).snapshot().halted)
+                # Exercise the exact read-only gate that the common owner must
+                # call before either a new intent or an idempotent retry.
+                for intent in ("pending", "new"):
+                    with self.subTest(intent=intent):
+                        with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
+                            with reopened._write():
+                                reject_current_book_checkpoint_buy_veto(reopened)
+                                self.fail("owner continued past checkpoint veto")
+                self.assertEqual(reopened.snapshot(), before)
+                self.assertEqual(reopened._meta("halted"), "0")
+                propagate_committed_checkpoint_halt(reopened, **self.identity)
+                self.assertEqual(reopened.snapshot(), replace(before, halted=True))
+            finally:
+                reopened.close()

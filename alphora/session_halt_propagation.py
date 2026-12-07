@@ -8,7 +8,8 @@ from dataclasses import replace
 from decimal import Decimal
 
 from .reservations import OfflineReservations
-from .session_equity_history import equity_epoch_snapshot
+from .risk import INITIAL_EQUITY
+from .session_equity_history import equity_epoch_snapshot, reject_checkpoint_buy_veto
 
 
 def propagate_committed_checkpoint_halt(book, *, authority_id, account_digest,
@@ -52,3 +53,25 @@ def propagate_committed_checkpoint_halt(book, *, authority_id, account_digest,
                 or book._snapshot() != replace(before, halted=True)
                 or equity_epoch_snapshot(db, **identity) != current):
             raise ValueError("HALT_PROPAGATION_WRITE_MISMATCH")
+
+
+def reject_current_book_checkpoint_buy_veto(book):
+    """Read the checkpoint veto inside the *existing* serialized book owner.
+
+    No writes, no separate transaction and no authority to admit or dispatch.
+    The caller MUST already hold the book's BEGIN IMMEDIATE capability and
+    invoke this before both new and retry BUYs and final dispatch. Merely
+    having a transaction is not proof of that capability. The current book
+    is intentionally single-session; never derive its opening from a mark.
+    """
+    if type(book) is not OfflineReservations or not book._db.in_transaction:
+        raise ValueError("CHECKPOINT_BUY_OWNER_REQUIRED")
+    db = book._db
+    if [row[1] for row in db.execute("PRAGMA database_list")] != ["main"]:
+        raise ValueError("CHECKPOINT_BUY_SCHEMA_INVALID")
+    opening = Decimal(book._meta("starting_cash"))
+    if (opening != INITIAL_EQUITY
+            or book._meta("risk_policy") != book._policy.fingerprint()):
+        raise ValueError("CHECKPOINT_BUY_SESSION_POLICY_MISMATCH")
+    reject_checkpoint_buy_veto(db, book._snapshot(), book._policy,
+                               opening_equity=opening)
