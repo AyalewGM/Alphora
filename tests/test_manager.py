@@ -735,6 +735,81 @@ class ManagerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def test_checkpoint_halt_after_sent_quarantines_unresolved_buy(self):
+        """Containment witness, not proof of operational SELL availability."""
+        from unittest.mock import patch
+        from alphora.session_equity import SessionEquityCheckpoint
+
+        # Establish a previously accepted and fully settled position.
+        cp = SessionEquityCheckpoint(self.book._db)
+        cp.bootstrap("2026-11-02", D(100000), "c" * 64,
+                     proven_new_book=True)
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        filled = self.ledger.get(KEY)
+        receipts = self.ledger.fills(KEY)
+        before = self.book.snapshot()
+        self.assertEqual(filled.status, "FILLED")
+        self.assertEqual(before.positions, (("SPY", 100, D("4900")),))
+        key = "b" * 64
+        plan = self.entry(key, symbol="QQQ")
+        clean = self.recon(at(2))
+        self.assertEqual(clean.status, "CLEAN")
+        account = self.account()
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        original = self.mgr._assert_dispatchable
+        committed = []
+
+        def interleave(**kwargs):
+            original(**kwargs)
+            order = self.ledger.get(key)
+            if order is not None and order.status == "SENT" and not committed:
+                state = SessionEquityCheckpoint(other._db).observe(
+                    session_id="2026-11-02", equity=D(98000),
+                    receipt="d" * 64, expected_revision=0,
+                    reconciled=True, marks_verified=True)
+                self.assertTrue(state.halted)
+                self.assertFalse(other._db.in_transaction)
+                committed.append(True)
+
+        try:
+            with patch.object(self.mgr, "_assert_dispatchable",
+                              side_effect=interleave), patch.object(
+                    self.venue, "dispatch", wraps=self.venue.dispatch) as send:
+                with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
+                    self.mgr.execute_entry(plan, account, recon=clean,
+                                           now=at(2), reconciled=True)
+                send.assert_not_called()
+            self.assertEqual(committed, [True])
+            self.assertIsNone(self.venue.order_by_client(key))
+            self.assertEqual(self.ledger.get(key).status, "SENT")
+            pending = self.book.snapshot()
+            self.assertEqual(pending.cash, before.cash)
+            self.assertEqual(pending.positions, before.positions)
+            self.assertEqual(pending.reserved_cash, D(5000))
+        finally:
+            other.close()
+        self.reopen()
+        self.assertTrue(SessionEquityCheckpoint(self.book._db).snapshot().halted)
+        self.assertEqual(self.book.snapshot(), pending)
+        self.assertIn(f"UNRESOLVED_DISPATCH:{key}", self.mgr.sync(now=at(3)))
+        self.assertEqual(self.ledger.get(key).status, "SENT")
+        self.assertEqual(self.book.snapshot(), pending)
+        self.assertEqual(self.ledger.get(KEY), filled)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
+        exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT",
+                             D(40), "e" * 64, "SPY")
+        # Even an otherwise fresh CLEAN snapshot cannot override SENT.
+        with patch.object(self.venue, "dispatch", wraps=self.venue.dispatch) as send:
+            with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                self.mgr.execute_exit(exit_plan, symbol="SPY", limit_price=D(48),
+                                      recon=clean, now=at(3))
+            send.assert_not_called()
+        self.assertIsNone(self.ledger.get(exit_plan.intent_key))
+        self.assertEqual(self.book.snapshot(), pending)
+
     def test_dispatch_fence_buy_checking_guard_wins(self):
         self._exercise_dispatch_fence(side="BUY", guard="CHECKING", guard_wins=True)
 
