@@ -746,16 +746,23 @@ class ManagerTests(unittest.TestCase):
                      proven_new_book=True)
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(), reconciled=True)
+        # Reserve the second intent while flat; current book intentionally
+        # refuses any new BUY after a position exists. Retry the exact hold.
+        key = "b" * 64
+        plan = self.entry(key, symbol="QQQ")
+        clean = self.recon(at())
+        self.assertEqual(clean.status, "CLEAN")
+        self.book.reserve_buy(key, self.account(), plan.proposal, reconciled=True)
         self.mgr.advance({"SPY": D("49")}, at=at(1))
         filled = self.ledger.get(KEY)
         receipts = self.ledger.fills(KEY)
         before = self.book.snapshot()
         self.assertEqual(filled.status, "FILLED")
         self.assertEqual(before.positions, (("SPY", 100, D("4900")),))
-        key = "b" * 64
-        plan = self.entry(key, symbol="QQQ")
-        clean = self.recon(at(2))
-        self.assertEqual(clean.status, "CLEAN")
+        retry = self.recon(at(2))
+        self.assertEqual(retry.status, "WARN")
+        self.assertEqual([(d.kind, d.detail) for d in retry.diffs],
+                         [("UNLINKED_RESERVATION", key)])
         account = self.account()
         other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
                                     session_id="2026-11-02")
@@ -779,7 +786,7 @@ class ManagerTests(unittest.TestCase):
                               side_effect=interleave), patch.object(
                     self.venue, "dispatch", wraps=self.venue.dispatch) as send:
                 with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
-                    self.mgr.execute_entry(plan, account, recon=clean,
+                    self.mgr.execute_entry(plan, account, recon=retry,
                                            now=at(2), reconciled=True)
                 send.assert_not_called()
             self.assertEqual(committed, [True])
