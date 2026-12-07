@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
+from alphora.paper_config import PaperRiskConfig
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 from alphora.session_equity import SessionEquityCheckpoint
@@ -171,3 +172,62 @@ class BookRolloverContainmentTests(unittest.TestCase):
                 self.assertEqual(tuple(reopened._db.iterdump()), dump)
             finally:
                 reopened.close()
+
+    def test_checkpoint_enrollment_requires_book_session_capital_and_policy(self):
+        session = "2026-11-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            book = OfflineReservations(Path(tmp) / "book.sqlite", session_id=session)
+            try:
+                db = book._db
+                cp = SessionEquityCheckpoint(db)
+                before = tuple(db.iterdump())
+                for sid, amount, policy in (
+                    ("2026-11-03", D(100000), PaperRiskConfig()),
+                    (session, D(95000), PaperRiskConfig(starting_equity_usd=D(95000))),
+                    (session, D(100000), PaperRiskConfig(daily_loss_fraction=D("0.01"))),
+                ):
+                    with self.subTest(sid=sid, amount=amount, policy=policy):
+                        with self.assertRaisesRegex(ValueError,
+                                                    "^BOOK_EQUITY_SESSION_POLICY_MISMATCH$"):
+                            cp.bootstrap(sid, amount, "a" * 64,
+                                         proven_new_book=True, policy=policy)
+                        self.assertEqual(tuple(db.iterdump()), before)
+                        self.assertFalse(db.in_transaction)
+                valid = cp.bootstrap(session, D(100000), "a" * 64,
+                                     proven_new_book=True)
+                self.assertEqual(cp.snapshot(), valid)
+            finally:
+                book.close()
+
+    def test_book_checkpoint_rejects_persisted_identity_disagreement(self):
+        session = "2026-11-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            book = OfflineReservations(Path(tmp) / "book.sqlite", session_id=session)
+            try:
+                db = book._db
+                cp = SessionEquityCheckpoint(db)
+                valid = cp.bootstrap(session, D(100000), "a" * 64,
+                                     proven_new_book=True)
+                for key, value in (("session_id", "2026-11-03"),
+                                   ("starting_cash", "95000"),
+                                   ("starting_cash", "not-money"),
+                                   ("risk_policy", "invalid")):
+                    with self.subTest(key=key, value=value):
+                        previous = db.execute("SELECT value FROM book_meta WHERE key=?",
+                                              (key,)).fetchone()[0]
+                        db.execute("UPDATE book_meta SET value=? WHERE key=?", (value, key))
+                        before = tuple(db.iterdump())
+                        with self.assertRaisesRegex(ValueError,
+                                                    "^BOOK_EQUITY_SESSION_POLICY_MISMATCH$"):
+                            cp.snapshot()
+                        with self.assertRaisesRegex(ValueError,
+                                                    "^BOOK_EQUITY_SESSION_POLICY_MISMATCH$"):
+                            cp.observe(session_id=session, equity=D(98000),
+                                       receipt="b" * 64, expected_revision=0,
+                                       reconciled=True, marks_verified=True)
+                        self.assertEqual(tuple(db.iterdump()), before)
+                        self.assertFalse(db.in_transaction)
+                        db.execute("UPDATE book_meta SET value=? WHERE key=?", (previous, key))
+                        self.assertEqual(cp.snapshot(), valid)
+            finally:
+                book.close()
