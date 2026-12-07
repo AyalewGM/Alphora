@@ -124,7 +124,8 @@ class BoundedLocalReplay:
                  reserve_one_replacement_fixture=False,
                  allow_repeat_replacement_fixture=False,
                  preserve_idle_mark_exit_fixture=False,
-                 preserve_working_buy_mark_exit_fixture=False):
+                 preserve_working_buy_mark_exit_fixture=False,
+                 preserve_working_sell_mark_exit_fixture=False):
         self.path = Path(path).resolve()
         if type(max_events) is not int or not 1 <= max_events <= MAX_EVENTS:
             raise ValueError("INVALID_REPLAY_CAP")
@@ -144,6 +145,11 @@ class BoundedLocalReplay:
                 (preserve_working_buy_mark_exit_fixture and not self._preserve_idle_mark_exit)):
             raise ValueError("INVALID_REPLAY_WORKING_BUY_MARK_EXIT_POLICY")
         self._preserve_working_buy_mark_exit = preserve_working_buy_mark_exit_fixture
+        if (type(preserve_working_sell_mark_exit_fixture) is not bool or
+                (preserve_working_sell_mark_exit_fixture and
+                 (not self._preserve_working_buy_mark_exit or archive_sealed_fixture))):
+            raise ValueError("INVALID_REPLAY_WORKING_SELL_MARK_EXIT_POLICY")
+        self._preserve_working_sell_mark_exit = preserve_working_sell_mark_exit_fixture
         if type(capacity_transitions) is not bool:
             raise ValueError("INVALID_REPLAY_TRANSITION_POLICY")
         self._capacity_transitions = capacity_transitions
@@ -188,6 +194,9 @@ class BoundedLocalReplay:
                                         self._enrollment])
         if self._preserve_working_buy_mark_exit:
             self._enrollment = _encode(["alphora-working-buy-mark-exit-fixture-v1",
+                                        self._enrollment])
+        if self._preserve_working_sell_mark_exit:
+            self._enrollment = _encode(["alphora-working-sell-mark-exit-fixture-v1",
                                         self._enrollment])
         if capacity_transitions:
             self._enrollment = _encode(["alphora-capacity-transition-fixture-v1",
@@ -317,7 +326,8 @@ class BoundedLocalReplay:
     def _check_idle_mark_capacity(self, venue, command, value, retained_events, cap):
         """Protect a finite liquidation budget from discretionary no-fill marks.
 
-        Separate enrollment extends idle-only protection to working BUYs.
+        Separate enrollments extend idle-only protection to working BUYs
+        and SELL-only books with a quantity-aware residual liquidation budget.
         Never veto a fill or cancellation here. Failed exits, partial exits
         and physical storage are outside this fixture's guarantee.
         """
@@ -325,8 +335,14 @@ class BoundedLocalReplay:
                 or value != []):
             return
         orders = tuple((o.side, o.symbol) for o in venue.open_orders())
-        if orders and (not self._preserve_working_buy_mark_exit or
-                       not any(side == "BUY" for side, _ in orders)):
+        if orders and not any(side == "BUY" for side, _ in orders):
+            if self._preserve_working_sell_mark_exit:
+                # Working SELLs already own one terminal slot each. Only
+                # residual shares need an additional dispatch and fill.
+                if retained_events + self._full_fill_exit_slots(venue) > cap:
+                    raise ValueError("REPLAY_WORKING_SELL_MARK_EXIT_CAPACITY")
+            return
+        if orders and not self._preserve_working_buy_mark_exit:
             return
         from .replay_capacity import plan_segment_capacity
         with localcontext(_replay_context()):
@@ -338,8 +354,9 @@ class BoundedLocalReplay:
             raise ValueError("REPLAY_WORKING_BUY_MARK_EXIT_CAPACITY" if orders else
                              "REPLAY_IDLE_MARK_EXIT_CAPACITY")
 
-    def _archive_exit_fits(self, venue, seq, replacement_used=False):
-        """Reserve a finite full-fill path, not arbitrary retry/cancel capacity.
+    @staticmethod
+    def _full_fill_exit_slots(venue):
+        """Count terminal slots plus residual liquidation attempts.
 
         Each working order gets one terminal event. For every possible long
         quantity not covered by working SELLs, allow another dispatch + fill.
@@ -347,8 +364,6 @@ class BoundedLocalReplay:
         whole-fill simulator semantics only; marketability, physical storage,
         and repeated cancelled/failed exits are not guaranteed.
         """
-        if not self._reserve_archive_exit:
-            return True
         possible = {p.symbol: p.qty for p in venue.positions()}
         orders = venue.open_orders()
         for order in orders:
@@ -357,7 +372,13 @@ class BoundedLocalReplay:
                 possible[order.symbol] = possible.get(order.symbol, 0) + remaining
             else:
                 possible[order.symbol] = possible.get(order.symbol, 0) - remaining
-        required = len(orders) + 2 * sum(qty > 0 for qty in possible.values())
+        return len(orders) + 2 * sum(qty > 0 for qty in possible.values())
+
+    def _archive_exit_fits(self, venue, seq, replacement_used=False):
+        if not self._reserve_archive_exit:
+            return True
+        required = self._full_fill_exit_slots(venue)
+        orders = venue.open_orders()
         # Legacy enrollment reserves one replacement for the generation.
         # Repeat enrollment instead uses only surplus above terminal budget.
         if self._reserve_one_replacement and not replacement_used and (orders or required):
