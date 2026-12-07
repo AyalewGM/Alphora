@@ -14,6 +14,11 @@ from alphora.session_authority_checkpoint_admission import (
 
 
 from alphora.session_provider_transaction import SQLiteCheckpointProviderStore
+from alphora.session_combined_checkpoint import CombinedCheckpointIdentity
+from alphora.session_checkpoint_proof_gate import (
+    ProofBoundCheckpointGate, checkpoint_reply_bytes,
+)
+from test_session_checkpoint_proof_gate import FixtureProofs
 
 
 class Store:
@@ -261,5 +266,116 @@ raise AssertionError("confirmation never invoked")
             with self.wrapper(reopened_gate).transaction():
                 self.fail("uncertain commit entered operation")
         self.assertEqual(reopened_gate.state(), pending)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT halted FROM state").fetchall(), [(1,)])
+
+
+class DurableProofTransport:
+    """Synthetic proof oracle over the existing file-backed CAS test double.
+
+    No credential, signature algorithm, operational authority or protection
+    against restoration of both files is supplied by this fixture.
+    """
+    def __init__(self, gate, oracle, identity):
+        self.gate, self.oracle, self.identity = gate, oracle, identity
+
+    def begin(self, identity, challenge):
+        if identity != self.identity:
+            raise ValueError("FIXTURE_IDENTITY")
+        claim = self.gate.begin_checkpoint(identity.authority_id)
+        return claim, self.oracle.issue(identity, checkpoint_reply_bytes(
+            identity, challenge, claim))
+
+    def confirm(self, identity, challenge, claim, successor):
+        if identity != self.identity:
+            raise ValueError("FIXTURE_IDENTITY")
+        if self.gate.confirm_checkpoint(
+                identity.authority_id, claim, successor) is not True:
+            raise ValueError("FIXTURE_CAS_FAILED")
+        return self.oracle.issue(identity, checkpoint_reply_bytes(
+            identity, challenge, claim, successor=successor))
+
+
+class ProofBoundDurableRecoveryTests(unittest.TestCase):
+    """Compose real provider, durable CAS fixture and proof-bound gate."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "provider.sqlite"
+        self.gate_path = Path(directory.name) / "gate.sqlite"
+        self.identity = CombinedCheckpointIdentity(
+            "a"*64, "b"*64, 1, "c"*64, "d"*64)
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE state (id INTEGER PRIMARY KEY, "
+                       "halted INTEGER NOT NULL CHECK(halted IN (0,1)))")
+            db.execute("INSERT INTO state VALUES(1,0)")
+            self.schema = tuple(db.execute(
+                "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+                "ORDER BY type COLLATE BINARY,name COLLATE BINARY"))
+        self.initial = self.digest()
+        Gate(self.gate_path, self.identity.authority_id, initial=self.initial)
+
+    def digest(self):
+        with SQLiteCheckpointProviderStore(
+                self.path, expected_schema=self.schema).transaction() as tx:
+            return tx.checkpoint_digest()
+
+    def reopen(self, *, lost_reply=False, transport_class=DurableProofTransport):
+        # New gate instance and proof oracle: no in-memory continuity pin
+        # or cached challenge is carried over into a restarted client.
+        durable_gate = Gate(self.gate_path, self.identity.authority_id,
+                            lost_reply=lost_reply)
+        oracle = FixtureProofs()
+        transport = transport_class(durable_gate, oracle, self.identity)
+        proof_gate = ProofBoundCheckpointGate(
+            transport, pinned_identity=self.identity, verify_proof=oracle.verify)
+        store = SQLiteCheckpointProviderStore(
+            self.path, expected_schema=self.schema)
+        return CheckpointGuardedProviderStore(
+            store, proof_gate, authority_id=self.identity.authority_id)
+
+    def state(self):
+        return Gate(self.gate_path, self.identity.authority_id).state()
+
+    def test_cold_client_lost_confirmation_rejects_restored_provider(self):
+        with self.assertRaisesRegex(RuntimeError, "gate commit reply lost"):
+            with self.reopen(lost_reply=True).transaction() as tx:
+                tx.execute("UPDATE state SET halted=1 WHERE id=1")
+        retained = self.state()
+        self.assertEqual(retained, (1, self.digest(), None))
+        self.assertNotEqual(retained[1], self.initial)
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE state SET halted=0 WHERE id=1")
+        self.assertEqual(self.digest(), self.initial)
+        with self.assertRaisesRegex(ValueError, "RESTORE_MISMATCH"):
+            with self.reopen().transaction():
+                self.fail("restored provider entered operation")
+        pending = self.state()
+        self.assertEqual(pending[:2], retained[:2])
+        self.assertIsNotNone(pending[2])
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            with self.reopen().transaction():
+                self.fail("pending authority admitted after cold reopen")
+        self.assertEqual(self.state(), pending)
+
+    def test_cold_client_blocks_pending_after_provider_commit(self):
+        class InterruptedTransport(DurableProofTransport):
+            def confirm(self, identity, challenge, claim, successor):
+                raise RuntimeError("confirmation interrupted before CAS")
+
+        with self.assertRaisesRegex(RuntimeError, "confirmation interrupted"):
+            with self.reopen(transport_class=InterruptedTransport).transaction() as tx:
+                tx.execute("UPDATE state SET halted=1 WHERE id=1")
+        pending = self.state()
+        self.assertEqual(pending[:2], (0, self.initial))
+        self.assertIsNotNone(pending[2])
+        committed = self.digest()
+        self.assertNotEqual(committed, self.initial)
+        with self.assertRaisesRegex(ValueError, "ADMISSION_BLOCKED"):
+            with self.reopen().transaction():
+                self.fail("ambiguous commit entered operation")
+        self.assertEqual(self.state(), pending)
+        self.assertEqual(self.digest(), committed)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT halted FROM state").fetchall(), [(1,)])
