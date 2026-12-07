@@ -5,7 +5,8 @@ marks or rollover. Both components must use one exclusively owned connection.
 Legacy writers must not be used with this fixture.
 """
 from dataclasses import dataclass
-from decimal import Decimal as D, Inexact, localcontext
+import json
+from decimal import Decimal as D, DecimalException, Inexact, localcontext
 
 from ._financial_transaction import FinancialTransactionError
 from ._scoped_financial_transaction import _scoped_financial_write
@@ -37,8 +38,22 @@ def _bind(db, book, ledger, intent):
              D(0) < intent.stop < intent.price and intent.fee_budget >= D(0) and
              book._db is db and ledger._db is db and
              book._meta("session_id") == ledger._session == intent.session_id and
-             book._policy.fingerprint() == intent.policy_digest and
+             book._meta("risk_policy") == book._policy.fingerprint() == intent.policy_digest and
              all(name == "main" for _, name, _ in db.execute("PRAGMA database_list")))
+    # Revalidate the same fee-inclusive hard caps on BOTH creation and
+    # retry. There is exactly one cash-only genesis order, no holdings,
+    # and no other pending exposure in the accepted fixture.
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 50
+            ctx.traps[Inexact] = True
+            hold = intent.qty * intent.price + intent.fee_budget
+            loss = intent.qty * (intent.price - intent.stop) + intent.fee_budget
+            _require(hold <= INITIAL_EQUITY * book._policy.max_instrument_fraction
+                     and hold <= INITIAL_EQUITY
+                     and loss <= INITIAL_EQUITY * book._policy.risk_per_trade_fraction)
+    except DecimalException as exc:
+        raise FinancialTransactionError("GENESIS_ADMISSION_MISMATCH") from exc
     # Preserve the earlier #127 refusal to infer checkpoint-free authority.
     _require(db.execute(
         "SELECT 1 FROM main.sqlite_master "
@@ -79,6 +94,17 @@ def _verify_genesis_pair(db, book, ledger, intent, now):
               intent.session_id, "paper", "LIMIT", "DAY", "CREATED", 0,
               None, None))
     _require(now >= order.created_at and order.updated_at == order.created_at)
+    # Ledger replay has verified this event and its immutable order facts.
+    # Require an original fee/policy/session witness, not just a matching
+    # legacy pair or a caller's current claim. This is local consistency,
+    # not authentication against coordinated rewriting of the hash chain.
+    events = db.execute("SELECT canonical FROM order_events").fetchall()
+    _require(len(events) == 1)
+    detail = json.loads(events[0][0])["detail"]
+    _require("genesis_fee_budget" in detail
+             and D(detail["genesis_fee_budget"]) == intent.fee_budget
+             and detail.get("genesis_policy") == intent.policy_digest
+             and detail.get("genesis_session") == intent.session_id)
     with localcontext() as ctx:
         ctx.traps[Inexact] = True
         hold = intent.qty * intent.price + intent.fee_budget
@@ -121,5 +147,7 @@ def _admit_genesis_pair_fixture(db, book, ledger, intent, *, now):
                  account, proposal, fee_budget=intent.fee_budget, reconciled=True)
         tx.apply("ledger", ledger._create_locked, intent.order_id,
                  symbol=intent.symbol, side="BUY", qty=intent.qty,
-                 limit_price=intent.price, stop_price=intent.stop, now=now)
+                 limit_price=intent.price, stop_price=intent.stop, now=now,
+                 genesis_fee_budget=intent.fee_budget,
+                 genesis_policy=intent.policy_digest)
         return tx.check(_verify_genesis_pair, db, book, ledger, intent, now)
