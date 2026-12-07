@@ -1,6 +1,7 @@
 """Actual single-session book containment; no operational rollover authority."""
 from decimal import Decimal as D
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -63,3 +64,110 @@ class BookRolloverContainmentTests(unittest.TestCase):
                     self.assertEqual(tuple(reopened._db.iterdump()), dump)
                 finally:
                     reopened.close()
+
+    def test_halted_book_and_apparent_replay_cannot_advance(self):
+        session = "2026-11-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "book.sqlite"
+            book = OfflineReservations(path, session_id=session)
+            try:
+                cp = SessionEquityCheckpoint(book._db)
+                cp.bootstrap(session, D("100000"), "a" * 64,
+                             proven_new_book=True)
+                halted = cp.observe(session_id=session, equity=D("98000"),
+                                    receipt="b" * 64, expected_revision=0,
+                                    reconciled=True, marks_verified=True)
+                self.assertTrue(halted.halted)
+                dump = tuple(book._db.iterdump())
+                before = book.snapshot()
+                for previous, following, amount, receipt, revision in (
+                    (session, "2026-11-03", D("98000"), "c" * 64, halted.revision),
+                    ("2026-10-30", session, D("100000"), "a" * 64, 0),
+                ):
+                    with self.subTest(previous=previous, following=following):
+                        with self.assertRaisesRegex(ValueError,
+                                                    "^BOOK_ROLLOVER_REQUIRES_COMMON_OWNER$"):
+                            cp.rollover(previous_session=previous, next_session=following,
+                                        opening_equity=amount, opening_receipt=receipt,
+                                        opening_source_receipt="d" * 64,
+                                        expected_revision=revision, reconciled=True,
+                                        zero_pending=True, verified_calendar=True)
+                self.assertEqual(cp.snapshot(), halted)
+                self.assertEqual(book.snapshot(), before)
+                self.assertEqual(tuple(book._db.iterdump()), dump)
+            finally:
+                book.close()
+            reopened = OfflineReservations(path, session_id=session)
+            try:
+                self.assertEqual(SessionEquityCheckpoint(reopened._db).snapshot(), halted)
+                self.assertEqual(reopened.snapshot(), before)
+                self.assertEqual(tuple(reopened._db.iterdump()), dump)
+            finally:
+                reopened.close()
+
+    def test_competing_rollover_during_actual_book_admission(self):
+        session = "2026-11-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "book.sqlite"
+            book = OfflineReservations(path, session_id=session)
+            other = sqlite3.connect(path, timeout=0, isolation_level=None)
+            try:
+                cp = SessionEquityCheckpoint(book._db)
+                cp.bootstrap(session, D("100000"), "a" * 64,
+                             proven_new_book=True)
+                marked = cp.observe(session_id=session, equity=D("100000"),
+                                    receipt="b" * 64, expected_revision=0,
+                                    reconciled=True, marks_verified=True)
+                competing = SessionEquityCheckpoint(other)
+                request = dict(previous_session=session, next_session="2026-11-03",
+                               opening_equity=D("100000"), opening_receipt="c" * 64,
+                               opening_source_receipt="d" * 64,
+                               expected_revision=marked.revision, reconciled=True,
+                               zero_pending=True, verified_calendar=True)
+                outcomes = []
+
+                # Trace the actual reservation INSERT with a distinct connection.
+                # Capture exceptions explicitly: SQLite swallows trace exceptions.
+                def contend(sql):
+                    if sql.lstrip().upper().startswith("INSERT INTO BUY_INTENTS"):
+                        try:
+                            competing.rollover(**request)
+                        except Exception as exc:
+                            outcomes.append(exc)
+                        else:
+                            outcomes.append(None)
+
+                book._db.set_trace_callback(contend)
+                try:
+                    account = PaperAccount(D("100000"), D("100000"),
+                                           D("100000"), D("0"), session)
+                    reserved = book.reserve_buy("competing", account,
+                                                BuyProposal("SPY", D(100), D(40), D(39)),
+                                                reconciled=True)
+                finally:
+                    book._db.set_trace_callback(None)
+                self.assertTrue(outcomes)
+                for outcome in outcomes:
+                    self.assertIsInstance(outcome, sqlite3.OperationalError)
+                    self.assertIn("locked", str(outcome).lower())
+                self.assertFalse(other.in_transaction)
+                self.assertEqual(reserved.reserved_cash, D(4000))
+                dump = tuple(book._db.iterdump())
+                # Once the writer releases the lock, the same request is still
+                # rejected by the enrolled-book guard, not silently retried.
+                with self.assertRaisesRegex(ValueError,
+                                            "^BOOK_ROLLOVER_REQUIRES_COMMON_OWNER$"):
+                    competing.rollover(**request)
+                self.assertEqual(competing.snapshot(), marked)
+                self.assertEqual(book.snapshot(), reserved)
+                self.assertEqual(tuple(book._db.iterdump()), dump)
+            finally:
+                other.close()
+                book.close()
+            reopened = OfflineReservations(path, session_id=session)
+            try:
+                self.assertEqual(reopened.snapshot(), reserved)
+                self.assertEqual(SessionEquityCheckpoint(reopened._db).snapshot(), marked)
+                self.assertEqual(tuple(reopened._db.iterdump()), dump)
+            finally:
+                reopened.close()
