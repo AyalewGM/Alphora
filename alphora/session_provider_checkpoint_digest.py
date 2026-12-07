@@ -34,6 +34,19 @@ def _cell(value):
     raise ValueError("PROVIDER_CHECKPOINT_STORAGE_CLASS")
 
 
+def _require_connection_policy(db):
+    # These connection-local switches are not part of the logical DB digest.
+    # Check at each observation; the exclusive owner must prevent changes
+    # between observations, including temporary disable/re-enable sequences.
+    for key, expected in (
+        ("foreign_keys", 1), ("ignore_check_constraints", 0),
+        ("defer_foreign_keys", 0), ("trusted_schema", 0),
+        ("query_only", 0), ("writable_schema", 0),
+    ):
+        if db.execute("PRAGMA " + key).fetchone() != (expected,):
+            raise ValueError("PROVIDER_CHECKPOINT_CONNECTION_POLICY:" + key)
+
+
 def provider_checkpoint_digest(db, *, expected_schema):
     """Commit to all ordinary main-table rows, exact schema and version metadata.
 
@@ -44,7 +57,11 @@ def provider_checkpoint_digest(db, *, expected_schema):
     instead of silently omitting them. Rowids are included for rowid tables.
     The owner must prevent writes/DDL outside its lock and must authenticate the
     digest via the independent gate. in_transaction alone does not prove that
-    ownership. This intentionally restricted adapter is not yet wired to any
+    ownership. Configure foreign_keys=ON, trusted_schema=OFF and leave constraint
+    bypass/defer, writable_schema and query_only OFF before beginning the write
+    transaction. The owner must prohibit changes throughout the transaction;
+    these point-in-time checks cannot detect a switch restored before observation.
+    This intentionally restricted adapter is not yet wired to any
     operational provider.
     """
     if (type(db) is not sqlite3.Connection or not db.in_transaction
@@ -55,6 +72,7 @@ def provider_checkpoint_digest(db, *, expected_schema):
     if ([row[1] for row in databases] != ["main"] or not databases[0][2]
             or db.execute("PRAGMA main.writable_schema").fetchone() != (0,)):
         raise ValueError("PROVIDER_CHECKPOINT_MAIN_ONLY")
+    _require_connection_policy(db)
     schema = tuple(db.execute(
         "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
         "ORDER BY type COLLATE BINARY,name COLLATE BINARY").fetchall())
@@ -93,6 +111,7 @@ def provider_checkpoint_digest(db, *, expected_schema):
                for key in ("application_id", "user_version")]
     if not db.in_transaction:
         raise ValueError("PROVIDER_CHECKPOINT_TRANSACTION_REQUIRED")
+    _require_connection_policy(db)
     return hashlib.sha256(_canonical([
         "alphora.sqlite-provider-checkpoint.v1", version, schema,
         rows_by_table])).hexdigest()
