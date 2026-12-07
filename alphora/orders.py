@@ -680,18 +680,35 @@ class OrderLedger:
         if type(require_dispatch_slot) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
         with self._write():
-            self._verify()
-            view = self._order_row(client_order_id)
-            if require_dispatch_slot:
-                if self._db.execute(
-                        "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
-                ).fetchone():
-                    raise ValueError("UNRESOLVED_DISPATCH")
-                if view.status != "CREATED":
-                    raise ValueError("DISPATCH_STATE_CHANGED")
-            if view.status == "SENT":
-                return view
-            return self._transition(view, "SENT", now, kind="SENT", detail={})
+            return self._mark_sent_locked(
+                client_order_id, now=now,
+                require_dispatch_slot=require_dispatch_slot)
+
+    def _mark_sent_locked(self, client_order_id, *, now, require_dispatch_slot):
+        """Internal transition within an existing caller-owned write transaction.
+
+        This is a ledger operation only, not venue admission or a financial
+        writer capability. The transaction owner must establish authorization,
+        use a write lock, and commit or roll back the full operation.
+        """
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        if type(require_dispatch_slot) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
+        self._verify()
+        view = self._order_row(client_order_id)
+        if require_dispatch_slot:
+            if self._db.execute(
+                    "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
+            ).fetchone():
+                raise ValueError("UNRESOLVED_DISPATCH")
+            if view.status != "CREATED":
+                raise ValueError("DISPATCH_STATE_CHANGED")
+        if view.status == "SENT":
+            return view
+        return self._transition(view, "SENT", now, kind="SENT", detail={})
 
     def mark_acked(self, client_order_id, broker_order_id, *, now):
         """Record a caller-asserted venue acknowledgment and its order id."""
@@ -701,16 +718,27 @@ class OrderLedger:
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         with self._write():
-            self._verify()
-            view = self._order_row(client_order_id)
-            if view.status == "ACKED":
-                if view.broker_order_id != broker_order_id:
-                    raise ValueError("CONFLICTING_BROKER_ACK")
-                return view
-            return self._transition(
-                view, "ACKED", now, kind="ACKED",
-                detail={"broker_order_id": broker_order_id},
-                broker_order_id=broker_order_id, set_broker=True)
+            return self._mark_acked_locked(client_order_id, broker_order_id, now=now)
+
+    def _mark_acked_locked(self, client_order_id, broker_order_id, *, now):
+        """Internal provisional acknowledgement; no independent commit."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        if (not isinstance(broker_order_id, str)
+                or not _ID.fullmatch(broker_order_id)):
+            raise ValueError("INVALID_BROKER_ORDER_ID")
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        self._verify()
+        view = self._order_row(client_order_id)
+        if view.status == "ACKED":
+            if view.broker_order_id != broker_order_id:
+                raise ValueError("CONFLICTING_BROKER_ACK")
+            return view
+        return self._transition(
+            view, "ACKED", now, kind="ACKED",
+            detail={"broker_order_id": broker_order_id},
+            broker_order_id=broker_order_id, set_broker=True)
 
     def record_fill(self, client_order_id, fill_id, qty, price, *,
                     fee=D(0), occurred_at, now):

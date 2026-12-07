@@ -1,0 +1,176 @@
+"""Recover #127 actual-component transaction evidence on the scoped owner.
+
+Synthetic local fixture only: CREATED plus venue acceptance is not an ACK,
+manager authorization, authenticated non-dispatch evidence or settlement.
+"""
+from datetime import datetime, timezone
+from decimal import Decimal as D
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from alphora._financial_transaction import FinancialTransactionError
+from alphora._genesis_admission import _GenesisBuyIntent, _verify_genesis_pair
+from alphora._scoped_financial_transaction import _scoped_financial_write
+from alphora.broker.bounded_local_replay import BoundedLocalReplay
+from alphora.orders import OrderLedger
+from alphora.reservations import OfflineReservations
+from alphora.risk import BuyProposal, PaperAccount
+
+
+class ScopedReplayOwnerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "shared.db"
+        self.session = "2026-12-06"
+        self.now = datetime(2026, 12, 6, 15, tzinfo=timezone.utc)
+        self.book = OfflineReservations(self.path, session_id=self.session)
+        self.addCleanup(self.book.close)
+        self.ledger = OrderLedger(self.path, session_id=self.session)
+        self.ledger.close()
+        self.db = self.book._db
+        self.ledger._db = self.db
+        self.intent = _GenesisBuyIntent("a" * 64, self.session,
+            self.book._policy.fingerprint(), "SPY", 100, D(50), D(48), D(1))
+        self.replay = self.venue()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.replay._enroll_locked(self.db)
+            self.db.execute("COMMIT")
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        self.reads = {"book": self.book._transaction_rows,
+                      "ledger": self.ledger._transaction_rows,
+                      "venue": lambda: self.replay._checkpoint_digest_in_transaction(self.db)}
+        self.tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
+                                "hypothetical_sells", "reconciliation_guard"),
+                       "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
+                       "venue": ("enrollment", "events")}
+        self.command = json.dumps(["dispatch", self.intent.order_id, "SPY",
+                                   "BUY", 100, "50"], separators=(",", ":"))
+
+    def venue(self):
+        return BoundedLocalReplay(self.path, account="shared-fixture",
+                                  generation="genesis", max_events=8, fee="1.00")
+
+    def owner(self):
+        return _scoped_financial_write(self.db, self.reads, self.tables)
+
+    def stage(self, tx):
+        i = self.intent
+        tx.apply("book", self.book._reserve_genesis_buy_locked, i.order_id,
+                 PaperAccount(D(100000), D(100000), D(100000), D(0), self.session),
+                 BuyProposal(i.symbol, D(i.qty), i.price, i.stop),
+                 fee_budget=i.fee_budget, reconciled=True)
+        tx.apply("ledger", self.ledger._create_locked, i.order_id,
+                 symbol=i.symbol, side="BUY", qty=i.qty, limit_price=i.price,
+                 stop_price=i.stop, now=self.now, genesis_fee_budget=i.fee_budget,
+                 genesis_policy=i.policy_digest)
+        return tx.check(_verify_genesis_pair, self.db, self.book, self.ledger,
+                        i, self.now)
+
+    def dispatch(self, tx):
+        return tx.apply("venue", self.replay._execute_in_transaction, self.db,
+                        "dispatch-fixture", self.command, transition=False)
+
+    def dump(self):
+        return tuple(self.db.iterdump())
+
+    def test_actual_components_abort_and_exact_receipt_retry(self):
+        before = self.dump()
+        predecessor = self.replay.checkpoint_digest_fixture()
+        with self.assertRaisesRegex(RuntimeError, "fixture abort"):
+            with self.owner() as tx:
+                self.assertEqual(self.stage(tx)[0].reserved_cash, D(5001))
+                self.assertTrue(self.dispatch(tx)["accepted"])
+                raise RuntimeError("fixture abort")
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), predecessor)
+        self.assertEqual(self.venue().inspect_fixture().open_orders(), ())
+        with self.owner() as tx:
+            self.stage(tx)
+            receipt = self.dispatch(tx)
+            self.assertTrue(receipt["accepted"])
+        after = self.dump()
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.ledger.get(self.intent.order_id).status, "CREATED")
+        self.assertEqual(self.venue().inspect_fixture().account_snapshot().reserved_cash,
+                         D(5001))
+        with self.owner() as tx:
+            self.assertEqual(self.dispatch(tx), receipt)
+        self.assertEqual(self.dump(), after)
+        with self.assertRaisesRegex(ValueError, "COMBINED_REPLAY_OWNER_REQUIRED"):
+            self.venue().execute_fixture("dispatch-fixture", self.command)
+        self.assertEqual(self.dump(), after)
+
+    def test_sibling_trigger_denial_rolls_back_actual_components(self):
+        self.db.execute("CREATE TRIGGER injected_fault AFTER INSERT ON events "
+                        "BEGIN UPDATE orders SET qty=99; END")
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                self.stage(tx)
+                self.dispatch(tx)
+        self.assertEqual(self.dump(), before)
+        self.assertFalse(self.db.in_transaction)
+        self.db.execute("DROP TRIGGER injected_fault")
+        with self.owner() as tx:
+            self.stage(tx)
+            self.assertTrue(self.dispatch(tx)["accepted"])
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+
+
+    def test_scoped_sent_ack_rollback_and_exact_receipt(self):
+        # Synthetic fixture only; no manager authorization or settlement.
+        i = self.intent
+        before = self.dump()
+        predecessor = self.replay.checkpoint_digest_fixture()
+
+        def accept(tx):
+            self.stage(tx)
+            sent = tx.apply("ledger", self.ledger._mark_sent_locked,
+                            i.order_id, now=self.now, require_dispatch_slot=True)
+            self.assertEqual(sent.status, "SENT")
+            receipt = self.dispatch(tx)
+            self.assertTrue(receipt["accepted"])
+            self.assertEqual(receipt["client_order_id"], i.order_id)
+            acked = tx.apply("ledger", self.ledger._mark_acked_locked,
+                             i.order_id, receipt["broker_order_id"], now=self.now)
+            self.assertEqual(acked.status, "ACKED")
+            self.assertEqual(acked.broker_order_id, receipt["broker_order_id"])
+            return receipt
+
+        with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+            self.ledger._mark_sent_locked(i.order_id, now=self.now,
+                                          require_dispatch_slot=True)
+        with self.assertRaisesRegex(RuntimeError, "LEDGER_TRANSACTION_REQUIRED"):
+            self.ledger._mark_acked_locked(i.order_id, "fixture", now=self.now)
+        with self.assertRaisesRegex(RuntimeError, "abort after ACK"):
+            with self.owner() as tx:
+                accept(tx)
+                raise RuntimeError("abort after ACK")
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), predecessor)
+        with self.owner() as tx:
+            receipt = accept(tx)
+        after = self.dump()
+        self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.venue().inspect_fixture().account_snapshot().reserved_cash,
+                         D(5001))
+        with self.owner() as tx:
+            self.assertEqual(self.dispatch(tx), receipt)
+            acked = tx.apply("ledger", self.ledger._mark_acked_locked,
+                             i.order_id, receipt["broker_order_id"], now=self.now)
+            self.assertEqual(acked.status, "ACKED")
+        self.assertEqual(self.dump(), after)
+        with self.assertRaisesRegex(ValueError, "DISPATCH_STATE_CHANGED"):
+            with self.owner() as tx:
+                tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                         now=self.now, require_dispatch_slot=True)
+        self.assertEqual(self.dump(), after)
