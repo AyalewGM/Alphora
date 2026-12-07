@@ -114,6 +114,7 @@ class PaperBrokerAdapter:
         self._reserved_shares = {}  # symbol -> reserved qty for open sells
         self._orders = {}           # broker_order_id -> _Order
         self._by_client = {}        # client_order_id -> broker_order_id
+        self._refused = {}          # client_order_id -> (immutable terms, refusal)
         self._sequence = []         # broker_order_ids in dispatch order
         self._marks = {}            # symbol -> last supplied mark
         self._mark_times = {}       # symbol -> time at which mark was supplied
@@ -232,6 +233,16 @@ class PaperBrokerAdapter:
                 or not isinstance(client_order_id, str)
                 or not _ID.fullmatch(client_order_id)):
             raise ValueError("INVALID_DISPATCH")
+        # Resource-based refusals are terminal for this client identity in
+        # this sequential simulator instance, not durable settlement evidence.
+        terms = (req.symbol, req.side, req.qty, req.limit_price, req.time_in_force)
+        previous = self._refused.get(client_order_id)
+        if previous is not None:
+            original_terms, ack = previous
+            if original_terms == terms:
+                return ack
+            return DispatchAck(client_order_id, None, False,
+                               "CLIENT_ORDER_ID_CONFLICT")
         existing_id = self._by_client.get(client_order_id)
         if existing_id is not None:
             order = self._orders[existing_id]
@@ -255,13 +266,17 @@ class PaperBrokerAdapter:
             except DecimalException as exc:
                 raise ValueError("INEXACT_PAPER_RESERVATION") from exc
             if hold > available:
-                return DispatchAck(client_order_id, None, False,
-                                   "INSUFFICIENT_CASH")
+                ack = DispatchAck(client_order_id, None, False,
+                                  "INSUFFICIENT_CASH")
+                self._refused[client_order_id] = (terms, ack)
+                return ack
         else:
             held_qty, _ = self._position(req.symbol)
             if req.qty > held_qty - self._reserved_shares.get(req.symbol, 0):
-                return DispatchAck(client_order_id, None, False,
-                                   "INSUFFICIENT_SHARES")
+                ack = DispatchAck(client_order_id, None, False,
+                                  "INSUFFICIENT_SHARES")
+                self._refused[client_order_id] = (terms, ack)
+                return ack
         broker_id = f"paper-{len(self._sequence) + 1:08d}"
         order = _Order(broker_id, client_order_id, req.symbol, req.side,
                        req.qty, req.limit_price)
