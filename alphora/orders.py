@@ -9,7 +9,7 @@ OfflineReservations book's responsibility; atomic coupling of cash and order
 state is a later manager milestone. See docs/BROKER_ADAPTER.md.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
 from hashlib import sha256
