@@ -655,3 +655,77 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.rollback()
+
+    def test_callback_busy_timeout_mutation_refuses_confirmation_and_recovery(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        journal = self.attempt_journal
+        authority_db = sqlite3.connect(
+            self.path.with_name("callback-authority.sqlite"),
+            isolation_level=None, timeout=0)
+        self.addCleanup(authority_db.close)
+        authority = OfflineMigrationAuthority(authority_db)
+        authority.enroll(self.plan)
+        authority.advance(self.plan, expected_phase="READY")
+        original_confirm = self.confirm_migration
+        original_read = self.read_migration_status
+        changes = []
+
+        def change_wait(label):
+            self.assertTrue(journal._db.in_transaction)
+            journal._db.execute("PRAGMA busy_timeout=60000")
+            changes.append(label)
+
+        def confirm_and_change(plan, challenge):
+            reply = original_confirm(plan, challenge)
+            authority.advance(plan, expected_phase="PENDING")
+            change_wait("CAS")
+            return reply
+
+        def read_authority(plan, challenge):
+            authority.verify(plan, expected_phase=self.phase)
+            return original_read(plan, challenge)
+
+        self.confirm_migration = confirm_and_change
+        self.read_migration_status = read_authority
+        # The independent CAS may already be durable; refusing the adapter
+        # result must not imply that the authority write rolled back.
+        with self.assertRaisesRegex(ValueError, "MIGRATION_AUTHORITY_BUSY_TIMEOUT"):
+            self.confirm()
+        self.assertEqual(changes, ["CAS"])
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertFalse(journal._db.in_transaction)
+        self.assertEqual(journal._db.execute("PRAGMA busy_timeout").fetchone(), (60000,))
+        authority.verify(self.plan, expected_phase="CONFIRMED")
+        journal._db.execute("PRAGMA busy_timeout=0")
+        self.assertTrue(journal.verify_consumed(self.plan))
+
+        def read_and_change(plan, challenge):
+            if journal._db.in_transaction:
+                change_wait("held status")
+            return read_authority(plan, challenge)
+
+        self.read_migration_status = read_and_change
+        with self.assertRaisesRegex(ValueError, "MIGRATION_AUTHORITY_BUSY_TIMEOUT"):
+            self.confirm("CONFIRMED")
+        self.assertEqual(changes, ["CAS", "held status"])
+        self.assertFalse(journal._db.in_transaction)
+        self.assertEqual(journal._db.execute("PRAGMA busy_timeout").fetchone(), (60000,))
+
+        # Reopen the journal without resetting the durable consumed claim.
+        journal._db.execute("PRAGMA busy_timeout=0")
+        fresh = sqlite3.connect(self.attempt_path, isolation_level=None, timeout=0)
+        self.addCleanup(fresh.close)
+        self.attempt_journal = OfflineConfirmationAttemptJournal(fresh)
+        self.assertTrue(self.attempt_journal.verify_consumed(self.plan))
+        self.read_migration_status = read_authority
+        self.assertEqual(self.confirm("CONFIRMED"), "CONFIRMED_SUCCESSOR")
+        with self.assertRaisesRegex(ValueError, "PHASE_MISMATCH"):
+            self.confirm("PENDING")
+        self.assertEqual(self.confirm_calls, 1)
+        authority.verify(self.plan, expected_phase="CONFIRMED")
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
