@@ -9,7 +9,9 @@ must be retained outside this store; never refresh it from
 the store after an ambiguous write. No proof signing or automatic retry.
 """
 from contextlib import contextmanager
+from pathlib import Path
 import sqlite3
+import stat
 
 from .session_authority_contract import _canonical
 from .session_equity_migration_proof import GuardedMigrationPlan
@@ -195,3 +197,70 @@ class OfflineConfirmationAttemptJournal:
             if updated.rowcount != 1 or self._rows() != [(1, after)]:
                 raise ValueError("MIGRATION_ATTEMPT_WRITE")
         return True
+
+
+class OwnedOfflineConfirmationJournal:
+    """Bind both callbacks to one pre-enrolled local journal.
+
+    Each operation owns a fresh zero-wait connection, not passed to external
+    callbacks. No create, reset or enrollment API is exposed. The caller must
+    independently authenticate enrollment and protect the restore domain.
+    Pathname checks are negative controls, not descriptor authentication,
+    continuous namespace integrity or protection from malicious Python code.
+    """
+    def __init__(self, path, *, pinned_plan, verify_journal_enrollment):
+        if (type(pinned_plan) is not GuardedMigrationPlan
+                or not callable(verify_journal_enrollment)):
+            raise ValueError("MIGRATION_ATTEMPT_PIN")
+        pinned_plan.fields()
+        self._plan = pinned_plan
+        self._verify_enrollment = verify_journal_enrollment
+        self._path = Path(path).resolve(strict=True)
+        self._identity = self._file_identity()
+        self._enrolled()
+
+    def _file_identity(self):
+        try:
+            info = self._path.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise ValueError("MIGRATION_ATTEMPT_FILE_IDENTITY") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("MIGRATION_ATTEMPT_FILE_IDENTITY")
+        return info.st_dev, info.st_ino
+
+    def _enrolled(self):
+        if (self._file_identity() != self._identity
+                or self._verify_enrollment(self._plan, self._path) is not True
+                or self._file_identity() != self._identity):
+            raise ValueError("MIGRATION_ATTEMPT_FILE_IDENTITY")
+
+    @contextmanager
+    def _journal(self, plan):
+        if type(plan) is not GuardedMigrationPlan or plan != self._plan:
+            raise ValueError("MIGRATION_ATTEMPT_PIN")
+        self._enrolled()
+        db = sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True,
+                             isolation_level=None, timeout=0)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            self._enrolled()
+            yield OfflineConfirmationAttemptJournal(db)
+            self._enrolled()
+        finally:
+            try:
+                if db.in_transaction:
+                    db.rollback()
+            finally:
+                db.close()
+
+    def consume(self, plan):
+        with self._journal(plan) as journal:
+            return journal.consume(plan)
+
+    @contextmanager
+    def hold_consumed(self, plan):
+        with self._journal(plan) as journal:
+            with journal.hold_consumed(plan) as held:
+                self._enrolled()
+                yield held
+                self._enrolled()
