@@ -505,3 +505,66 @@ class ScopedReplayOwnerTests(unittest.TestCase):
         self.assertEqual(self.dump(), before)
         self.assertEqual(self.book.snapshot().cash, D(100000))
         self.assertEqual(self.ledger.get(order_id).status, "ACKED")
+
+    def test_local_fill_occurrence_precedes_delayed_ack_processing(self):
+        from alphora._local_fill_evidence import _read_local_full_fill_locked
+        from datetime import timedelta
+
+        i = self.intent
+        pin = self.replay._risk_enrollment_digest()
+        at = self.now + timedelta(minutes=1)
+        ack_at = at + timedelta(minutes=1)
+        advance = json.dumps(["advance", {"SPY": "50"}, at.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            ack = self.dispatch(tx)
+            self.assertTrue(ack["accepted"])
+            receipt = tx.apply("venue", self.replay._execute_in_transaction,
+                               self.db, "delayed-ack-fill", advance, transition=False)
+            self.assertEqual(len(receipt), 1)
+        # Persist the ACK later, after the venue receipt is already durable.
+        with self.owner() as tx:
+            tx.apply("ledger", self.ledger._mark_acked_locked, i.order_id,
+                     ack["broker_order_id"], now=ack_at)
+        before = self.dump()
+        with self.owner() as tx:
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.venue(), i.order_id, operation_id="delayed-ack-fill",
+                            command_json=advance, expected_enrollment_digest=pin)
+        self.assertEqual(fill.occurred_at, at)
+        self.assertEqual(fill.fill_id, receipt[0]["fill_id"])
+        self.assertEqual(self.ledger.get(i.order_id).updated_at, ack_at)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.dump(), before)
+
+    def test_local_fill_occurrence_before_sent_is_rejected(self):
+        from alphora._local_fill_evidence import _read_local_full_fill_locked
+        from datetime import timedelta
+
+        i = self.intent
+        pin = self.replay._risk_enrollment_digest()
+        sent_at = self.now + timedelta(minutes=1)
+        advance = json.dumps(["advance", {"SPY": "50"}, self.now.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=sent_at, require_dispatch_slot=True)
+            ack = self.dispatch(tx)
+            self.assertTrue(ack["accepted"])
+            receipt = tx.apply("venue", self.replay._execute_in_transaction,
+                               self.db, "pre-sent-fill", advance, transition=False)
+            self.assertEqual(len(receipt), 1)
+            tx.apply("ledger", self.ledger._mark_acked_locked, i.order_id,
+                     ack["broker_order_id"], now=sent_at)
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                         self.replay, i.order_id, operation_id="pre-sent-fill",
+                         command_json=advance, expected_enrollment_digest=pin)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
