@@ -13,6 +13,7 @@ from alphora.session_equity_migration_proof import (
     GuardedMigrationPlan, migration_reply_bytes,
 )
 from alphora.session_equity_migration_recovery import (
+    inspect_committed_guarded_migration_recovery,
     inspect_guarded_migration_recovery, migration_schema_digest,
     migration_status_bytes,
 )
@@ -121,3 +122,45 @@ class MigrationRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "STATE_MISMATCH"):
             self.inspect(self.db, replace(self.plan, predecessor_digest="0"*64))
         self.db.rollback()
+
+    def inspect_committed(self, path=None):
+        return inspect_committed_guarded_migration_recovery(
+            self.path if path is None else path, pinned_plan=self.plan,
+            predecessor_schema=self.v1, successor_schema=self.v2,
+            transport=self.status,
+            verify_proof=lambda identity, message, proof:
+                identity == self.plan.identity.gate_identity_digest and message == proof)
+
+    def test_fresh_committed_observation_rejects_staged_successor(self):
+        self.assertEqual(self.inspect_committed(), "PENDING_PREDECESSOR")
+        self.db.execute("BEGIN IMMEDIATE")
+        self.stage()
+        self.status.phase = "CONFIRMED"
+        # The old observer sees the uncommitted successor on its own writer.
+        self.assertEqual(self.inspect(self.db), "CONFIRMED_SUCCESSOR")
+        # The fresh observer cannot acquire the reservation and must fail.
+        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            self.inspect_committed()
+        self.db.rollback()
+        with self.assertRaisesRegex(ValueError, "CONFIRMED_PREDECESSOR"):
+            self.inspect_committed()
+        self.status.phase = "PENDING"
+        self.db.execute("BEGIN IMMEDIATE")
+        self.stage()
+        self.db.commit()
+        self.db.close()
+        self.assertEqual(self.inspect_committed(), "PENDING_SUCCESSOR")
+        self.status.phase = "CONFIRMED"
+        self.assertEqual(self.inspect_committed(), "CONFIRMED_SUCCESSOR")
+        reopened = self.connect(self.path)
+        self.assertTrue(SessionEquityCheckpoint(reopened).snapshot().halted)
+        # Reservation is released even after observation; no ownership is
+        # implied after the call returns.
+        reopened.execute("BEGIN IMMEDIATE")
+        reopened.rollback()
+
+    def test_fresh_observation_does_not_create_missing_database(self):
+        missing = self.path.with_name("missing.sqlite")
+        with self.assertRaises(FileNotFoundError):
+            self.inspect_committed(missing)
+        self.assertFalse(missing.exists())

@@ -5,6 +5,8 @@ authority and database observations. This function cannot establish ownership
 or distinguish staged from durable rows. No writes, retries or fallback.
 """
 import hashlib
+from pathlib import Path
+import sqlite3
 from secrets import token_hex
 
 from .session_authority_contract import _canonical
@@ -73,3 +75,35 @@ def inspect_guarded_migration_recovery(db, *, pinned_plan, predecessor_schema,
             raise ValueError("MIGRATION_RECOVERY_STATE_MISMATCH")
         return phase + "_SUCCESSOR"
     raise ValueError("MIGRATION_RECOVERY_SCHEMA_MISMATCH")
+
+
+def inspect_committed_guarded_migration_recovery(path, *, pinned_plan,
+                                                 predecessor_schema,
+                                                 successor_schema,
+                                                 transport, verify_proof):
+    """Offline fresh-connection observation under a SQLite writer reservation.
+
+    A trusted offline caller must supply the independently identified file.
+    Never open a new database or accept a caller's transaction/snapshot. A
+    competing writer causes immediate failure, including a staged migration.
+    This is committed-view evidence only: it does not prove fsync, file
+    identity, independent authority durability or ownership after return.
+    Never use this result to confirm migration or admit runtime activity.
+    """
+    uri = Path(path).resolve(strict=True).as_uri() + "?mode=rw"
+    db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0)
+    try:
+        for pragma in ("foreign_keys=ON", "trusted_schema=OFF",
+                       "recursive_triggers=ON"):
+            db.execute("PRAGMA " + pragma)
+        db.execute("BEGIN IMMEDIATE")
+        return inspect_guarded_migration_recovery(
+            db, pinned_plan=pinned_plan, predecessor_schema=predecessor_schema,
+            successor_schema=successor_schema, transport=transport,
+            verify_proof=verify_proof)
+    finally:
+        try:
+            if db.in_transaction:
+                db.rollback()
+        finally:
+            db.close()
