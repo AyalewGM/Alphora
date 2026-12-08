@@ -773,6 +773,8 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         original = tuple(self.db.iterdump())
         journal = OwnedOfflineConfirmationJournal(
             self.attempt_path, pinned_plan=self.plan,
+            pinned_file_identity=(self.attempt_path.stat().st_dev,
+                                  self.attempt_path.stat().st_ino),
             verify_journal_enrollment=lambda plan, path:
                 plan == self.plan and path == self.attempt_path.resolve())
 
@@ -798,6 +800,8 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         original = tuple(self.db.iterdump())
         journal = OwnedOfflineConfirmationJournal(
             self.attempt_path, pinned_plan=self.plan,
+            pinned_file_identity=(self.attempt_path.stat().st_dev,
+                                  self.attempt_path.stat().st_ino),
             verify_journal_enrollment=lambda plan, path: True)
         retained = self.attempt_path.with_name("retained-attempt.sqlite")
         replacement = self.attempt_path.with_name("replacement-attempt.sqlite")
@@ -825,3 +829,42 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             self.assertTrue(OfflineConfirmationAttemptJournal(db).verify_consumed(self.plan))
         finally:
             db.close()
+
+
+    def test_owned_journal_restart_requires_retained_file_identity(self):
+        self.stage()
+        self.db.commit()
+        original = tuple(self.db.iterdump())
+        info = self.attempt_path.stat()
+        pin = (info.st_dev, info.st_ino)
+
+        def reopen(identity=pin):
+            return OwnedOfflineConfirmationJournal(
+                self.attempt_path, pinned_plan=self.plan,
+                pinned_file_identity=identity,
+                verify_journal_enrollment=lambda plan, path:
+                    plan == self.plan and path == self.attempt_path.resolve())
+
+        self.assertTrue(reopen().consume(self.plan))
+        with reopen().hold_consumed(self.plan) as held:
+            self.assertIs(held, True)
+        for malformed in (None, [], (True, pin[1]), (pin[0], -1)):
+            with self.subTest(pin=malformed):
+                with self.assertRaisesRegex(ValueError, "MIGRATION_ATTEMPT_FILE_IDENTITY"):
+                    reopen(malformed)
+
+        retained = self.attempt_path.with_name("restart-retained.sqlite")
+        replacement = self.attempt_path.with_name("restart-replacement.sqlite")
+        shutil.copyfile(self.attempt_path, replacement)
+        os.replace(self.attempt_path, retained)
+        os.replace(replacement, self.attempt_path)
+        # A fresh owner with a pathname-only enrollment callback must not
+        # silently adopt the replacement inode as its initial identity.
+        with self.assertRaisesRegex(ValueError, "MIGRATION_ATTEMPT_FILE_IDENTITY"):
+            reopen()
+        os.replace(retained, self.attempt_path)
+        with reopen().hold_consumed(self.plan) as held:
+            self.assertIs(held, True)
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(tuple(self.db.iterdump()), original)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
