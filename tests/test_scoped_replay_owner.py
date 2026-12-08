@@ -648,3 +648,56 @@ class ScopedReplayOwnerTests(unittest.TestCase):
             with self.owner() as tx:
                 post(tx, now=processed)
         self.assertEqual(self.dump(), settled)
+
+
+    def test_restricted_buy_posting_exact_retry_and_conflict(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from datetime import timedelta
+
+        i = self.intent
+        pin = self.replay._risk_enrollment_digest()
+        at = self.now + timedelta(minutes=1)
+        ack_at = at + timedelta(minutes=1)
+        processed = ack_at + timedelta(minutes=1)
+        advance = json.dumps(["advance", {"SPY": "50"}, at.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            ack = self.dispatch(tx)
+            self.assertTrue(ack["accepted"])
+            tx.apply("venue", self.replay._execute_in_transaction,
+                     self.db, "owned-posting-fill", advance, transition=False)
+            tx.apply("ledger", self.ledger._mark_acked_locked, i.order_id,
+                     ack["broker_order_id"], now=ack_at)
+        before = self.dump()
+        venue_before = self.venue().checkpoint_digest_fixture()
+
+        def post(**overrides):
+            kwargs = dict(operation_id="owned-posting-fill",
+                          command_json=advance, expected_enrollment_digest=pin,
+                          now=processed)
+            kwargs.update(overrides)
+            return _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), i.order_id, **kwargs)
+
+        with self.assertRaises(FinancialTransactionError):
+            post(now=self.now)
+        self.assertEqual(self.dump(), before)
+        result = post()
+        self.assertEqual(result.status, "FILLED")
+        self.assertEqual(result.updated_at, processed)
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D(5001)),))
+        settled = self.dump()
+        self.assertEqual(post(now=processed + timedelta(minutes=1)), result)
+        self.assertEqual(self.dump(), settled)
+        for overrides in (dict(operation_id="missing"),
+                          dict(expected_enrollment_digest="0" * 64),
+                          dict(command_json=advance.replace('"50"', '"49"'))):
+            with self.assertRaises(FinancialTransactionError):
+                post(**overrides)
+            self.assertEqual(self.dump(), settled)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_before)
