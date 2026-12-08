@@ -858,6 +858,16 @@ class OfflineReservations:
         must never be bypassed by this bookkeeping option. Default denies it.
 
         """
+        with self._write():
+            return self._record_sell_fill_locked(
+                fill_id, symbol, qty, price, fee=fee,
+                allow_halted=allow_halted)
+
+    def _record_sell_fill_locked(self, fill_id, symbol, qty, price, *,
+                                 fee, allow_halted):
+        """Existing synthetic SELL accounting under a caller-owned lock."""
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
         if (not isinstance(fill_id, str) or not _ID.fullmatch(fill_id)
                 or not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
                 or not _integer_shares(qty)
@@ -865,56 +875,94 @@ class OfflineReservations:
                 or type(fee) is not D or not _money(fee)
                 or type(allow_halted) is not bool):
             raise ValueError("INVALID_SYNTHETIC_SELL")
-        with self._write():
-            state = self._snapshot()
-            existing = self._db.execute(
-                "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
-                (fill_id,)).fetchone()
-            if existing:
-                if (existing[0] != symbol or existing[1] != qty
-                        or _decimal(existing[2]) != price
-                        or _decimal(existing[3]) != fee):
-                    raise ValueError("CONFLICTING_SELL_FILL_ID")
-                return state
-            if state.halted and not allow_halted:
-                raise ValueError("PAPER_BOOK_HALTED")
-            if state.pending:
-                raise ValueError("PENDING_BUY_RECONCILIATION")
-            found = next(((held, basis) for name, held, basis in state.positions
-                          if name == symbol), None)
-            if found is None or qty > found[0]:
-                raise ValueError("SYNTHETIC_OVERSELL")
-            held, basis = found
-            try:
-                with localcontext() as context:
-                    context.prec = 50
-                    gross = price * qty
-                    if fee > gross:
-                        raise ValueError("SELL_FEE_EXCEEDS_PROCEEDS")
-                    retired = (basis if qty == held else
-                               (basis * qty / held).quantize(
-                                   D("0.01"), rounding=ROUND_HALF_EVEN))
-                    proceeds = gross - fee
-                    new_cash = state.cash + proceeds
-                    # No fractional-cent cash or corrupted basis.
-                    if (not new_cash.is_finite() or new_cash < 0
-                            or retired <= 0
-                            or new_cash != new_cash.quantize(D("0.01"))):
-                        raise ValueError("INVALID_SELL_ACCOUNTING")
-                next_sequence = self._db.execute(
-                    "SELECT COUNT(*) FROM hypothetical_sells").fetchone()[0] + 1
-            except DecimalException as exc:
-                raise ValueError("INVALID_SELL_ACCOUNTING") from exc
-            self._db.execute(
-                "INSERT INTO hypothetical_sells"
-                "(id,sequence,symbol,qty,price,fee,basis_retired) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (fill_id, next_sequence, symbol, qty, str(price),
-                 str(fee), str(retired)))
-            self._db.execute(
-                "UPDATE book_meta SET value=? WHERE key='cash'",
-                (str(new_cash),))
-            return self._snapshot()
+        state = self._snapshot()
+        existing = self._db.execute(
+            "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
+            (fill_id,)).fetchone()
+        if existing:
+            if (existing[0] != symbol or existing[1] != qty
+                    or _decimal(existing[2]) != price
+                    or _decimal(existing[3]) != fee):
+                raise ValueError("CONFLICTING_SELL_FILL_ID")
+            return state
+        if state.halted and not allow_halted:
+            raise ValueError("PAPER_BOOK_HALTED")
+        if state.pending:
+            raise ValueError("PENDING_BUY_RECONCILIATION")
+        found = next(((held, basis) for name, held, basis in state.positions
+                      if name == symbol), None)
+        if found is None or qty > found[0]:
+            raise ValueError("SYNTHETIC_OVERSELL")
+        held, basis = found
+        try:
+            with localcontext() as context:
+                context.prec = 50
+                gross = price * qty
+                if fee > gross:
+                    raise ValueError("SELL_FEE_EXCEEDS_PROCEEDS")
+                retired = (basis if qty == held else
+                           (basis * qty / held).quantize(
+                               D("0.01"), rounding=ROUND_HALF_EVEN))
+                proceeds = gross - fee
+                new_cash = state.cash + proceeds
+                # No fractional-cent cash or corrupted basis.
+                if (not new_cash.is_finite() or new_cash < 0
+                        or retired <= 0
+                        or new_cash != new_cash.quantize(D("0.01"))):
+                    raise ValueError("INVALID_SELL_ACCOUNTING")
+            next_sequence = self._db.execute(
+                "SELECT COUNT(*) FROM hypothetical_sells").fetchone()[0] + 1
+        except DecimalException as exc:
+            raise ValueError("INVALID_SELL_ACCOUNTING") from exc
+        self._db.execute(
+            "INSERT INTO hypothetical_sells"
+            "(id,sequence,symbol,qty,price,fee,basis_retired) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (fill_id, next_sequence, symbol, qty, str(price),
+             str(fee), str(retired)))
+        self._db.execute(
+            "UPDATE book_meta SET value=? WHERE key='cash'",
+            (str(new_cash),))
+        return self._snapshot()
+
+    def _record_checked_sell_fill_locked(self, fill_id, symbol, qty, price, *, fee):
+        """Provisional noncommitting SELL fixture; not venue authorization.
+
+        Preserve the existing arithmetic and prohibit halt/quarantine bypass.
+        A caller must still bind an exact venue receipt and ledger transition
+        under the shared financial owner before operational settlement.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        if self._guard_state()[0] != "CLEAR":
+            raise ValueError("CHECKED_SELL_FILL_PRECONDITION")
+        before = self._transaction_rows()
+        state = self._snapshot()
+        changes = self._db.total_changes
+        result = self._record_sell_fill_locked(
+            fill_id, symbol, qty, price, fee=fee, allow_halted=False)
+        if any(row[0] == fill_id for row in before[3]):
+            expected, count = before, 0
+        else:
+            held, basis = next((held, basis) for name, held, basis
+                               in state.positions if name == symbol)
+            with localcontext() as context:
+                context.prec = 50
+                gross = price * qty
+                retired = (basis if qty == held else
+                           (basis * qty / held).quantize(
+                               D("0.01"), rounding=ROUND_HALF_EVEN))
+                cash = state.cash + (gross - fee)
+            metadata = tuple((key, str(cash) if key == "cash" else value)
+                             for key, value in before[0])
+            sells = (*before[3], (fill_id, len(before[3]) + 1,
+                                  symbol, qty, str(price), str(fee), str(retired)))
+            expected = (metadata, before[1], before[2], sells) + before[4:]
+            count = 2
+        if (self._db.total_changes - changes != count
+                or self._raw_transaction_rows() != expected):
+            raise ValueError("SELL_FILL_WRITE_MISMATCH")
+        return result
 
     def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None):
         """Release a hold; local rejection recovery supplies immutable identity.
