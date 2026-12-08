@@ -1,0 +1,127 @@
+"""Actual SQLite components with synthetic, non-authenticated authority."""
+from decimal import Decimal
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from alphora.session_combined_checkpoint import CombinedCheckpointIdentity
+from alphora.session_equity import SessionEquityCheckpoint
+from alphora.session_equity_guarded_cutover import stage_guarded_equity_cutover
+from alphora.session_equity_migration_confirmation import confirm_guarded_migration_offline
+from alphora.session_equity_migration_proof import GuardedMigrationPlan, migration_reply_bytes
+from alphora.session_equity_migration_recovery import migration_schema_digest, migration_status_bytes
+from alphora.session_provider_checkpoint_digest import (
+    equity_witness_checkpoint_digest, guarded_equity_witness_checkpoint_digest,
+)
+
+
+class SerializedMigrationConfirmationTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "book.sqlite"
+        self.db = self.open_book(self.path, False)
+        new = self.open_book(Path(folder.name) / "new.sqlite", True)
+        def schema(db):
+            return tuple(db.execute(
+                "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+                "ORDER BY type COLLATE BINARY,name COLLATE BINARY"))
+        self.v1, self.v2 = schema(self.db), schema(new)
+        self.db.execute("BEGIN IMMEDIATE")
+        old_digest = equity_witness_checkpoint_digest(self.db, expected_schema=self.v1)
+        self.db.rollback()
+        new.execute("BEGIN IMMEDIATE")
+        new_digest = guarded_equity_witness_checkpoint_digest(new, expected_schema=self.v2)
+        new.rollback()
+        self.identity = CombinedCheckpointIdentity("a"*64, "b"*64, 1, "c"*64, "d"*64)
+        self.plan = GuardedMigrationPlan(
+            self.identity, "e"*64, 4, migration_schema_digest(self.v1),
+            old_digest, migration_schema_digest(self.v2), new_digest)
+        self.phase = "PENDING"
+        self.confirm_calls = 0
+        self.lose_reply = False
+        self.stale_status = False
+        self.file_allowed = True
+
+    def open_book(self, path, guarded):
+        db = sqlite3.connect(path, isolation_level=None, timeout=0)
+        self.addCleanup(db.close)
+        for pragma in ("foreign_keys=ON", "trusted_schema=OFF", "recursive_triggers=ON"):
+            db.execute("PRAGMA " + pragma)
+        checkpoint = SessionEquityCheckpoint(db)
+        checkpoint.bootstrap("2026-12-07", Decimal("100000"), "a"*64,
+                             proven_new_book=True, guarded_schema=guarded)
+        checkpoint.observe(session_id="2026-12-07", equity=Decimal("98000"),
+                           receipt="b"*64, expected_revision=0,
+                           reconciled=True, marks_verified=True)
+        return db
+
+    def stage(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        stage_guarded_equity_cutover(
+            self.db, predecessor_schema=self.v1,
+            predecessor_digest=self.plan.predecessor_digest,
+            successor_schema=self.v2, successor_digest=self.plan.successor_digest)
+
+    def read_migration_status(self, plan, challenge):
+        self.assertEqual(plan, self.plan)
+        return self.phase, migration_status_bytes(plan, challenge, phase=self.phase)
+
+    def confirm_migration(self, plan, challenge):
+        self.assertEqual(plan, self.plan)
+        self.assertEqual(self.phase, "PENDING")
+        self.confirm_calls += 1
+        # The same financial writer reservation must still exclude a
+        # different connection during the authority CAS.
+        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            self.db.execute("BEGIN IMMEDIATE")
+        if not self.stale_status:
+            self.phase = "CONFIRMED"
+        if self.lose_reply:
+            raise RuntimeError("synthetic response lost")
+        return migration_reply_bytes(plan, challenge, phase="CONFIRMED")
+
+    def confirm(self):
+        return confirm_guarded_migration_offline(
+            self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+            successor_schema=self.v2, transport=self,
+            verify_proof=lambda identity, message, proof:
+                identity == self.identity.gate_identity_digest and message == proof,
+            verify_file_enrollment=lambda identity, path:
+                self.file_allowed and identity == self.identity and path == self.path.resolve())
+
+    def test_serialized_confirmation_and_lost_reply_recovery(self):
+        self.stage()
+        self.db.commit()
+        self.lose_reply = True
+        with self.assertRaisesRegex(RuntimeError, "response lost"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertEqual(self.confirm(), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
+
+    def test_refuse_legacy_staged_and_unenrolled_file(self):
+        with self.assertRaisesRegex(ValueError, "NOT_COMMITTED"):
+            self.confirm()
+        self.stage()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            self.confirm()
+        self.db.commit()
+        self.file_allowed = False
+        with self.assertRaisesRegex(ValueError, "FILE_IDENTITY"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 0)
+
+    def test_confirmation_proof_without_confirmed_status_is_rejected(self):
+        self.stage()
+        self.db.commit()
+        self.stale_status = True
+        with self.assertRaisesRegex(ValueError, "UNRESOLVED"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 1)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
