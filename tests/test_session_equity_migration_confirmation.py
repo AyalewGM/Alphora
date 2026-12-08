@@ -8,6 +8,7 @@ import unittest
 from alphora.session_combined_checkpoint import CombinedCheckpointIdentity
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_equity_guarded_cutover import stage_guarded_equity_cutover
+from alphora.session_equity_migration_authority import OfflineMigrationAuthority
 from alphora.session_equity_migration_confirmation import confirm_guarded_migration_offline
 from alphora.session_equity_migration_proof import GuardedMigrationPlan, migration_reply_bytes
 from alphora.session_equity_migration_recovery import migration_schema_digest, migration_status_bytes
@@ -123,5 +124,76 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UNRESOLVED"):
             self.confirm()
         self.assertEqual(self.confirm_calls, 1)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
+
+    def test_durable_authority_cas_composes_with_serialized_confirmation(self):
+        # Separate real SQLite stores; phase pin and proof oracle are synthetic
+        # test fixtures, not authenticated independent production authority.
+        authority_path = self.path.with_name("authority.sqlite")
+        authority_db = sqlite3.connect(authority_path, isolation_level=None, timeout=0)
+        self.addCleanup(authority_db.close)
+        authority = OfflineMigrationAuthority(authority_db)
+        authority.enroll(self.plan)
+        authority.advance(self.plan, expected_phase="READY")
+        fixture = self
+
+        class Transport:
+            phase = "PENDING"
+            calls = 0
+
+            def read_migration_status(self, plan, challenge):
+                # Verify the independently supplied fixture phase, not a phase
+                # inferred by reading the authority file.
+                fixture.assertEqual(plan, fixture.plan)
+                authority.verify(plan, expected_phase=self.phase)
+                return self.phase, migration_status_bytes(plan, challenge, phase=self.phase)
+
+            def confirm_migration(self, plan, challenge):
+                fixture.assertEqual(plan, fixture.plan)
+                self.calls += 1
+                with fixture.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    fixture.db.execute("BEGIN IMMEDIATE")
+                authority.advance(plan, expected_phase="PENDING")
+                # Observe the actual authority commit through another connection
+                # before simulating a lost transport response.
+                reopened = sqlite3.connect(authority_path, isolation_level=None, timeout=0)
+                try:
+                    OfflineMigrationAuthority(reopened).verify(plan, expected_phase="CONFIRMED")
+                finally:
+                    reopened.close()
+                self.phase = "CONFIRMED"
+                raise RuntimeError("durable CAS reply lost")
+
+        transport = Transport()
+
+        def confirm():
+            return confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                successor_schema=self.v2, transport=transport,
+                verify_proof=lambda identity, message, proof:
+                    identity == self.identity.gate_identity_digest and message == proof,
+                verify_file_enrollment=lambda identity, path:
+                    identity == self.identity and path == self.path.resolve())
+
+        with self.assertRaisesRegex(ValueError, "NOT_COMMITTED"):
+            confirm()
+        authority.verify(self.plan, expected_phase="PENDING")
+        self.assertEqual(transport.calls, 0)
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        with self.assertRaisesRegex(RuntimeError, "durable CAS reply lost"):
+            confirm()
+        authority.verify(self.plan, expected_phase="CONFIRMED")
+        self.assertEqual(confirm(), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(transport.calls, 1)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        # A stale independent pin must fail instead of silently refreshing.
+        transport.phase = "PENDING"
+        with self.assertRaisesRegex(ValueError, "AUTHORITY_MISMATCH"):
+            confirm()
+        self.assertEqual(transport.calls, 1)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.rollback()
