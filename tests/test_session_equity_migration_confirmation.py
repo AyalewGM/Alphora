@@ -580,3 +580,78 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         competitor.rollback()
         self.assertEqual(tuple(self.db.iterdump()), before)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+
+
+    def test_nonzero_journal_busy_timeout_after_consumption_refuses_cas(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        journal = self.attempt_journal
+
+        def consume_then_change_wait(plan):
+            result = journal.consume(plan)
+            # No competing lock is needed to reproduce this unsafe policy.
+            # The caller must not be able to introduce a long SQLite wait
+            # while the financial writer reservation is held.
+            journal._db.execute("PRAGMA busy_timeout=60000")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "MIGRATION_AUTHORITY_BUSY_TIMEOUT"):
+            confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan,
+                predecessor_schema=self.v1, successor_schema=self.v2,
+                transport=self, expected_phase="PENDING",
+                consume_confirmation_attempt=consume_then_change_wait,
+                hold_consumed_attempt=journal.hold_consumed,
+                verify_proof=lambda identity, message, proof: message == proof,
+                verify_file_enrollment=lambda identity, path:
+                    identity == self.identity and path == self.path.resolve())
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(self.phase, "PENDING")
+        self.assertFalse(journal._db.in_transaction)
+        self.assertEqual(journal._db.execute("PRAGMA busy_timeout").fetchone(), (60000,))
+        journal._db.execute("PRAGMA busy_timeout=0")
+        self.assertTrue(journal.verify_consumed(self.plan))
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_ALREADY_CONSUMED"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
+
+    def test_journal_contention_after_consumption_never_replays_cas(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        rival = sqlite3.connect(self.attempt_path, isolation_level=None, timeout=0)
+        self.addCleanup(rival.close)
+
+        def consume_then_contend(plan):
+            result = self.attempt_journal.consume(plan)
+            rival.execute("BEGIN IMMEDIATE")
+            return result
+
+        try:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                confirm_guarded_migration_offline(
+                    self.path, pinned_plan=self.plan,
+                    predecessor_schema=self.v1, successor_schema=self.v2,
+                    transport=self, expected_phase="PENDING",
+                    consume_confirmation_attempt=consume_then_contend,
+                    hold_consumed_attempt=self.attempt_journal.hold_consumed,
+                    verify_proof=lambda identity, message, proof: message == proof,
+                    verify_file_enrollment=lambda identity, path:
+                        identity == self.identity and path == self.path.resolve())
+        finally:
+            rival.rollback()
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(self.phase, "PENDING")
+        self.assertTrue(self.attempt_journal.verify_consumed(self.plan))
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_ALREADY_CONSUMED"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
