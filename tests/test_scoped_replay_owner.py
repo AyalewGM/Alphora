@@ -934,3 +934,85 @@ os._exit(73)
         self.assertEqual(self.dump(), before)
         self.assertTrue(self.book.snapshot().halted)
         self.assertEqual(self.ledger.get(self.intent.order_id).status, "ACKED")
+
+
+    def test_restricted_buy_posting_concurrent_exact_and_conflicting_retries(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import timedelta
+        from threading import Barrier, Event, Lock
+
+        args = self._stage_restricted_buy_recovery()
+        order_id = self.intent.order_id
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        initialized = Barrier(3, timeout=10)
+        setup_lock = Lock()
+        committing = Event()
+        contender_begins = [Event(), Event()]
+        overlap = []
+
+        def worker(role):
+            # Each contender owns its own file-backed connection. Serialize
+            # constructors only; no application lock surrounds settlement.
+            with setup_lock:
+                book = OfflineReservations(self.path, session_id=self.session)
+                ledger = OrderLedger(self.path, session_id=self.session)
+                ledger.close()
+                ledger._db = book._db
+                book._db.execute("PRAGMA busy_timeout=10000")
+            try:
+                initialized.wait()
+
+                def trace(statement):
+                    sql = statement.strip().upper()
+                    if role == 0 and sql == "COMMIT":
+                        # The first owner still holds its writer transaction.
+                        # Pause at the actual SQLite commit boundary until
+                        # both contenders attempt BEGIN IMMEDIATE.
+                        committing.set()
+                        overlap.append(all(e.wait(3) for e in contender_begins))
+                    elif role != 0 and sql == "BEGIN IMMEDIATE":
+                        contender_begins[role - 1].set()
+
+                book._db.set_trace_callback(trace)
+                if role != 0:
+                    self.assertTrue(committing.wait(10))
+                request = dict(args)
+                if role != 0:
+                    request["now"] += timedelta(minutes=role)
+                if role == 2:
+                    request["command_json"] = request["command_json"].replace(
+                        '"50"', '"49"')
+                try:
+                    result = _post_genesis_buy_fixture(
+                        book, ledger, self.venue(), order_id, **request)
+                except FinancialTransactionError as exc:
+                    self.assertFalse(book._db.in_transaction)
+                    if role != 2:
+                        raise
+                    return str(exc)
+                self.assertFalse(book._db.in_transaction)
+                return result
+            finally:
+                book._db.set_trace_callback(None)
+                book.close()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(worker, role) for role in range(3)]
+            original, retry, conflict = [f.result(timeout=30) for f in futures]
+
+        self.assertEqual(overlap, [True], "both contenders must attempt the lock")
+        self.assertEqual(original.status, "FILLED")
+        self.assertEqual(original.updated_at, args["now"])
+        self.assertEqual(retry, original)
+        self.assertEqual(conflict, "LOCAL_FILL_EVIDENCE_MISMATCH")
+        self.assertEqual(self.ledger.get(order_id), original)
+        self.assertEqual(len(self.ledger.fills(order_id)), 1)
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D(5001)),))
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+        settled = self.dump()
+        self.assertEqual(_post_genesis_buy_fixture(
+            self.book, self.ledger, self.venue(), order_id, **args), original)
+        self.assertEqual(self.dump(), settled)
