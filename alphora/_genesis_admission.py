@@ -125,7 +125,7 @@ def _verify_genesis_state(db, book, ledger, intent, now, *, sent):
 
 
 def _read_genesis_refusal_fixture(db, book, ledger, replay, intent, *, now,
-                                  operation, expected_enrollment_digest):
+                                  operation_id, expected_enrollment_digest):
     """Bind local refusal evidence to the exact SENT genesis BUY and hold.
 
     Caller must own the scoped transaction and pin enrollment independently.
@@ -140,7 +140,7 @@ def _read_genesis_refusal_fixture(db, book, ledger, replay, intent, *, now,
     command = json.dumps(["dispatch", order.client_order_id, order.symbol,
                           order.side, order.qty, str(order.limit_price)],
                          separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    return replay._read_terminal_dispatch_refusal_locked(db, operation, command)
+    return replay._read_terminal_dispatch_refusal_locked(db, operation_id, command)
 
 
 def _admit_genesis_pair_fixture(db, book, ledger, intent, *, now):
