@@ -393,3 +393,66 @@ class ScopedReplayOwnerTests(unittest.TestCase):
                          self.db, "refusal", command)
         self.assertEqual(self.dump(), before)
         self.assertFalse(self.db.in_transaction)
+
+    def test_local_full_fill_evidence_is_exact_read_only_and_restartable(self):
+        from alphora._local_fill_evidence import _read_local_full_fill_locked
+
+        i = self.intent
+        pin = self.replay._risk_enrollment_digest()
+        advance = json.dumps(["advance", {"SPY": "50"}, self.now.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            ack = self.dispatch(tx)
+            self.assertTrue(ack["accepted"])
+            tx.apply("ledger", self.ledger._mark_acked_locked, i.order_id,
+                     ack["broker_order_id"], now=self.now)
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                         self.replay, i.order_id, operation_id="fill-op",
+                         command_json=advance, expected_enrollment_digest=pin)
+        self.assertEqual(self.dump(), before)
+        with self.owner() as tx:
+            receipt = tx.apply("venue", self.replay._execute_in_transaction,
+                               self.db, "fill-op", advance, transition=False)
+            self.assertEqual(len(receipt), 1)
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.replay, i.order_id, operation_id="fill-op",
+                            command_json=advance, expected_enrollment_digest=pin)
+            self.assertEqual(fill.fill_id, receipt[0]["fill_id"])
+            self.assertEqual((fill.qty, fill.price, fill.fee), (100, D(50), D(1)))
+        committed = self.dump()
+        restarted = self.venue()
+        with self.owner() as tx:
+            self.assertEqual(tx.check(_read_local_full_fill_locked, self.db,
+                self.ledger, restarted, i.order_id, operation_id="fill-op",
+                command_json=advance, expected_enrollment_digest=pin), fill)
+        for operation, command, enrollment in (
+            ("missing", advance, pin),
+            ("dispatch-fixture", advance, pin),
+            ("fill-op", advance.replace('"50"', '"49"'), pin),
+            ("fill-op", advance, "0" * 64),
+        ):
+            with self.assertRaises(FinancialTransactionError):
+                with self.owner() as tx:
+                    tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                             restarted, i.order_id, operation_id=operation,
+                             command_json=command, expected_enrollment_digest=enrollment)
+            self.assertEqual(self.dump(), committed)
+        self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.dump(), committed)
+        # A modified persisted receipt cannot be adopted or repaired.
+        self.db.execute("UPDATE events SET receipt=? WHERE operation=?",
+                        ("[]", "fill-op"))
+        corrupt = self.dump()
+        with self.assertRaisesRegex(ValueError, "REPLAY_HISTORY_DIGEST"):
+            with self.owner() as tx:
+                tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                         restarted, i.order_id, operation_id="fill-op",
+                         command_json=advance, expected_enrollment_digest=pin)
+        self.assertEqual(self.dump(), corrupt)
