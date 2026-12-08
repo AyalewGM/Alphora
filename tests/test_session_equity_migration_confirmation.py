@@ -50,7 +50,7 @@ def _exit_after_durable_attempt(book_path, attempt_path, authority_path, plan,
                 successor_schema=successor_schema, transport=Transport(),
                 expected_phase="PENDING",
                 consume_confirmation_attempt=consume_then_exit,
-                verify_consumed_attempt=journal.verify_consumed,
+                hold_consumed_attempt=journal.hold_consumed,
                 verify_proof=lambda identity, message, proof: message == proof,
                 verify_file_enrollment=lambda identity, path:
                     identity == plan.identity and path == Path(book_path).resolve())
@@ -133,7 +133,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
             successor_schema=self.v2, transport=self, expected_phase=expected_phase,
             consume_confirmation_attempt=self.attempt_journal.consume,
-            verify_consumed_attempt=self.attempt_journal.verify_consumed,
+            hold_consumed_attempt=self.attempt_journal.hold_consumed,
             verify_proof=lambda identity, message, proof:
                 identity == self.identity.gate_identity_digest and message == proof,
             verify_file_enrollment=lambda identity, path:
@@ -247,7 +247,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                 successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
                 consume_confirmation_attempt=self.attempt_journal.consume,
-                verify_consumed_attempt=self.attempt_journal.verify_consumed,
+                hold_consumed_attempt=self.attempt_journal.hold_consumed,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=lambda identity, path:
@@ -308,7 +308,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                     self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                     successor_schema=self.v2, transport=self, expected_phase="PENDING",
                     consume_confirmation_attempt=self.attempt_journal.consume,
-                    verify_consumed_attempt=self.attempt_journal.verify_consumed,
+                    hold_consumed_attempt=self.attempt_journal.hold_consumed,
                     verify_proof=lambda identity, message, proof: message == proof,
                     verify_file_enrollment=replace_file)
             self.assertEqual(self.confirm_calls, 0)
@@ -367,7 +367,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                 successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
                 consume_confirmation_attempt=self.attempt_journal.consume,
-                verify_consumed_attempt=self.attempt_journal.verify_consumed,
+                hold_consumed_attempt=self.attempt_journal.hold_consumed,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=enrolled)
@@ -392,7 +392,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         # Explicit recovery with the enrolled original and a separate status
         # observation must not replay the already committed authority CAS.
         self.assertEqual(attempt("CONFIRMED"), "CONFIRMED_SUCCESSOR")
-        self.assertEqual(transport.reads, 2)
+        self.assertEqual(transport.reads, 3)
         self.assertEqual(transport.calls, 1)
         self.assertEqual(tuple(self.db.iterdump()), before)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
@@ -482,7 +482,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 predecessor_schema=self.v1, successor_schema=self.v2,
                 transport=Transport(), expected_phase=phase,
                 consume_confirmation_attempt=journal.consume,
-                verify_consumed_attempt=journal.verify_consumed,
+                hold_consumed_attempt=journal.hold_consumed,
                 verify_proof=lambda identity, message, proof: message == proof,
                 verify_file_enrollment=lambda identity, path:
                     identity == self.identity and path == self.path.resolve())
@@ -535,11 +535,48 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                 successor_schema=self.v2, transport=self, expected_phase="PENDING",
                 consume_confirmation_attempt=lambda plan: True,
-                verify_consumed_attempt=self.attempt_journal.verify_consumed,
+                hold_consumed_attempt=self.attempt_journal.hold_consumed,
                 verify_proof=lambda identity, message, proof: message == proof,
                 verify_file_enrollment=lambda identity, path:
                     identity == self.identity and path == self.path.resolve())
         self.assertEqual(self.confirm_calls, 0)
         self.assertEqual(self.phase, "PENDING")
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+
+    def test_journal_writer_reservation_spans_confirmation_and_recovery(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        competitor = sqlite3.connect(self.attempt_path, isolation_level=None, timeout=0)
+        self.addCleanup(competitor.close)
+        original_confirm = self.confirm_migration
+        original_read = self.read_migration_status
+        blocked = []
+
+        def competing_write(label):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                competitor.execute("BEGIN IMMEDIATE")
+            blocked.append(label)
+
+        def confirm(plan, challenge):
+            competing_write("CAS")
+            return original_confirm(plan, challenge)
+
+        def read(plan, challenge):
+            # Initial status observation is deliberately outside the journal
+            # reservation; the second observation is inside it.
+            if self.phase == "CONFIRMED" and self.attempt_journal._db.in_transaction:
+                competing_write("status")
+            return original_read(plan, challenge)
+
+        self.confirm_migration = confirm
+        self.read_migration_status = read
+        self.assertEqual(self.confirm(), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(self.confirm("CONFIRMED"), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(blocked, ["CAS", "status", "status"])
+        self.assertEqual(self.confirm_calls, 1)
+        competitor.execute("BEGIN IMMEDIATE")
+        competitor.rollback()
         self.assertEqual(tuple(self.db.iterdump()), before)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)

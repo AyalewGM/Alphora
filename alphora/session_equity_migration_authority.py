@@ -156,6 +156,22 @@ class OfflineConfirmationAttemptJournal:
                 raise ValueError("MIGRATION_ATTEMPT_CONSUMED_PIN_MISMATCH")
         return True
 
+    @contextmanager
+    def hold_consumed(self, plan):
+        """Hold the same local journal writer reservation through verification.
+
+        The claim must already be durable. Exclude other SQLite writers until
+        the caller finishes; never reset or enroll on recovery. This does
+        not authenticate the file or prevent filesystem/restore substitution.
+        """
+        expected = self._payload(plan, True)
+        with self._store._locked():
+            if self._rows() != [(1, expected)]:
+                raise ValueError("MIGRATION_ATTEMPT_CONSUMED_PIN_MISMATCH")
+            yield True
+            if self._rows() != [(1, expected)]:
+                raise ValueError("MIGRATION_ATTEMPT_CONSUMED_PIN_MISMATCH")
+
     def consume(self, plan):
         """Commit the exact one-way attempt claim before returning True."""
         before = self._payload(plan, False)
