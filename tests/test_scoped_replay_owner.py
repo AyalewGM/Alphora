@@ -887,3 +887,50 @@ os._exit(73)
         self.assertEqual(retry, original)
         self.assertEqual(tuple(book._db.iterdump()), settled)
         self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+
+    def test_restricted_buy_posting_read_only_retry_preserves_halt(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from datetime import timedelta
+
+        args = self._stage_restricted_buy_recovery()
+        i = self.intent
+
+        def post(**overrides):
+            return _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), i.order_id,
+                **dict(args, **overrides))
+
+        original = post()
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        self.book.halt()
+        # Exact retrieval is not risk admission or a second posting.
+        # Exercise the persistent halt independently of the guard.
+        for guard in ("CLEAR", "CHECKING", "FATAL"):
+            if guard == "CHECKING":
+                self.assertIsNotNone(self.book.begin_reconciliation())
+            elif guard == "FATAL":
+                self.book.finish_reconciliation(None, fatal=True)
+            before = self.dump()
+            self.assertEqual(self.book._guard_state()[0], guard)
+            self.assertTrue(self.book.snapshot().halted)
+            self.assertEqual(post(now=args["now"] + timedelta(minutes=5)), original)
+            with self.assertRaises(FinancialTransactionError):
+                post(command_json=args["command_json"].replace('"50"', '"49"'))
+            self.assertEqual(self.dump(), before)
+            self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+            self.assertEqual(self.book.snapshot().cash, D(94999))
+            self.assertEqual(len(self.ledger.fills(i.order_id)), 1)
+
+    def test_restricted_buy_posting_unsettled_halt_still_blocks(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+
+        args = self._stage_restricted_buy_recovery()
+        self.book.halt()
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), self.intent.order_id, **args)
+        self.assertEqual(self.dump(), before)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.ledger.get(self.intent.order_id).status, "ACKED")
