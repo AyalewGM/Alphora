@@ -38,10 +38,43 @@ def confirm_guarded_migration_offline(
     A phase mismatch is a refusal, not a retry or a phase refresh. No return
     value grants runtime or migration admission.
     """
+    return _guarded_migration_offline(
+        path, pinned_plan=pinned_plan, predecessor_schema=predecessor_schema,
+        successor_schema=successor_schema, transport=transport,
+        verify_proof=verify_proof, verify_file_enrollment=verify_file_enrollment,
+        expected_phase=expected_phase,
+        consume_confirmation_attempt=consume_confirmation_attempt,
+        hold_consumed_attempt=hold_consumed_attempt, observation_only=False)
+
+
+def inspect_consumed_guarded_migration_offline(
+        path, *, pinned_plan, predecessor_schema, successor_schema,
+        transport, verify_proof, verify_file_enrollment, expected_phase,
+        hold_consumed_attempt):
+    """Read-only observation for an independently retained consumed attempt.
+
+    Require the exact externally pinned phase, committed successor and held
+    consumed journal. A PENDING result is stranded/blocked, not permission
+    to retry, reset or confirm. CONFIRMED is evidence only, not admission.
+    The trusted caller still owns operator authentication, independent
+    storage and connection ownership, transport deadlines and audit.
+    """
+    return _guarded_migration_offline(
+        path, pinned_plan=pinned_plan, predecessor_schema=predecessor_schema,
+        successor_schema=successor_schema, transport=transport,
+        verify_proof=verify_proof, verify_file_enrollment=verify_file_enrollment,
+        expected_phase=expected_phase, consume_confirmation_attempt=None,
+        hold_consumed_attempt=hold_consumed_attempt, observation_only=True)
+
+
+def _guarded_migration_offline(
+        path, *, pinned_plan, predecessor_schema, successor_schema,
+        transport, verify_proof, verify_file_enrollment, expected_phase,
+        consume_confirmation_attempt, hold_consumed_attempt, observation_only):
     if (type(pinned_plan) is not GuardedMigrationPlan
             or not callable(verify_proof)
             or not callable(verify_file_enrollment)
-            or not callable(consume_confirmation_attempt)
+            or (not observation_only and not callable(consume_confirmation_attempt))
             or not callable(hold_consumed_attempt)):
         raise ValueError("MIGRATION_CONFIRMATION_PIN_REQUIRED")
     pinned_plan.fields()
@@ -84,6 +117,20 @@ def confirm_guarded_migration_offline(
                 predecessor_schema=predecessor_schema,
                 successor_schema=successor_schema, transport=transport,
                 verify_proof=verify_proof)
+
+        if observation_only:
+            # No attempt consumption or CAS is reachable from this branch.
+            # Hold both local writer reservations while checking the proof
+            # and committed successor, then recheck enrollment before exit.
+            with hold_consumed_attempt(pinned_plan) as held:
+                if held is not True:
+                    raise ValueError("MIGRATION_CONFIRMATION_CONSUMED_PIN_REQUIRED")
+                enrolled()
+                observed = observe()
+                if observed != expected_phase + "_SUCCESSOR":
+                    raise ValueError("MIGRATION_CONFIRMATION_PHASE_MISMATCH")
+                enrolled()
+                return observed
 
         if expected_phase == "CONFIRMED":
             # Check the expected authority state first so a false phase pin
