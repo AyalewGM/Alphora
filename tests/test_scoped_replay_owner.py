@@ -280,7 +280,7 @@ class ScopedReplayOwnerTests(unittest.TestCase):
         def read(tx, intent=i, operation="dispatch-fixture", enrollment=pin):
             return tx.check(_read_genesis_refusal_fixture, self.db, self.book,
                             self.ledger, self.venue(), intent, now=self.now,
-                            operation=operation,
+                            operation_id=operation,
                             expected_enrollment_digest=enrollment)
 
         with self.owner() as tx:
