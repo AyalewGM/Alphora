@@ -2,11 +2,16 @@
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 
 from alphora.session_equity import SessionEquityCheckpoint
-from alphora.session_equity_guarded_cutover import rehearse_guarded_equity_cutover
+from alphora.session_equity_guarded_cutover import (
+    rehearse_guarded_equity_cutover, stage_guarded_equity_cutover,
+)
 from alphora.session_provider_checkpoint_digest import (
     equity_witness_checkpoint_digest, guarded_equity_witness_checkpoint_digest,
 )
@@ -84,3 +89,73 @@ class GuardedCutoverTests(unittest.TestCase):
                 self.assertTrue(old.in_transaction)
                 self.assertEqual(tuple(old.iterdump()), before)
         old.rollback()
+
+
+    def test_staged_exact_cutover_commit_and_hard_exit_recovery(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "legacy.sqlite"
+        old = self.open_db(path, False)
+        new = self.open_db(Path(folder.name) / "guarded.sqlite", True)
+        v1, v2 = self.schema(old), self.schema(new)
+        new.execute("BEGIN IMMEDIATE")
+        target = guarded_equity_witness_checkpoint_digest(new, expected_schema=v2)
+        new.rollback()
+        before = tuple(old.iterdump())
+        old.execute("BEGIN IMMEDIATE")
+        digest = equity_witness_checkpoint_digest(old, expected_schema=v1)
+        old.rollback()
+        old.close()
+        args = dict(predecessor_schema=v1, predecessor_digest=digest,
+                    successor_schema=v2, successor_digest=target)
+        # A child stages actual DDL then dies without cleanup or commit.
+        child = r"""
+import json, os, sqlite3, sys
+from alphora.session_equity_guarded_cutover import stage_guarded_equity_cutover
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+for pragma in ("foreign_keys=ON", "trusted_schema=OFF", "recursive_triggers=ON"):
+    db.execute("PRAGMA " + pragma)
+args = json.loads(sys.argv[2])
+for key in ("predecessor_schema", "successor_schema"):
+    args[key] = tuple(tuple(row) for row in args[key])
+db.execute("BEGIN IMMEDIATE")
+stage_guarded_equity_cutover(db, **args)
+os._exit(77)
+"""
+        result = subprocess.run([sys.executable, "-c", child, str(path),
+                                 json.dumps(args)], capture_output=True,
+                                timeout=30)
+        self.assertEqual(result.returncode, 77, result.stderr.decode())
+        db = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(db.close)
+        for pragma in ("foreign_keys=ON", "trusted_schema=OFF",
+                       "recursive_triggers=ON"):
+            db.execute("PRAGMA " + pragma)
+        self.assertEqual(tuple(db.iterdump()), before)
+        db.execute("BEGIN IMMEDIATE")
+        self.assertEqual(equity_witness_checkpoint_digest(
+            db, expected_schema=v1), digest)
+        # Wrong target leaves the caller obligated to roll back the whole tx.
+        with self.assertRaisesRegex(ValueError, "SUCCESSOR_DIGEST_MISMATCH"):
+            stage_guarded_equity_cutover(db, **dict(args, successor_digest="0"*64))
+        self.assertTrue(db.in_transaction)
+        db.rollback()
+        self.assertEqual(tuple(db.iterdump()), before)
+        db.execute("BEGIN IMMEDIATE")
+        self.assertEqual(stage_guarded_equity_cutover(db, **args), target)
+        self.assertTrue(db.in_transaction)
+        # Explicit test-owned commit on the isolated fixture only.
+        db.commit()
+        db.close()
+        reopened = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(reopened.close)
+        for pragma in ("foreign_keys=ON", "trusted_schema=OFF",
+                       "recursive_triggers=ON"):
+            reopened.execute("PRAGMA " + pragma)
+        reopened.execute("BEGIN IMMEDIATE")
+        self.assertEqual(guarded_equity_witness_checkpoint_digest(
+            reopened, expected_schema=v2), target)
+        self.assertTrue(SessionEquityCheckpoint(reopened).snapshot().halted)
+        with self.assertRaisesRegex(ValueError, "SCHEMA_MISMATCH"):
+            stage_guarded_equity_cutover(reopened, **args)
+        reopened.rollback()
