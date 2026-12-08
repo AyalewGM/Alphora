@@ -151,6 +151,19 @@ def exercise(browser, origin, width, reference):
         expect(form.get_by_role("status")).to_have_text("Validated local preview — NOT APPLIED")
         expect(form.get_by_text("Nothing was saved, sent, activated or scheduled.", exact=True)).to_be_visible()
         expect(form.get_by_role("table").get_by_role("row")).to_have_count(6)
+        # A valid tightening proposal is still local: neither the displayed
+        # reference values nor the unknown effective account state may change.
+        expect(page.locator(".metrics .metric strong")).to_have_text(
+            ["$100,000", "0.5%", "10.0%", "2.0%"]
+        )
+        expect(figures.get_by_text("Unavailable", exact=True)).to_have_count(8)
+        expect(safety.locator("dd")).to_have_text([
+            "UNKNOWN — not attested", "NOT VERIFIED", "NOT AVAILABLE",
+            "NOT AVAILABLE", "NOT VERIFIED", "NOT AVAILABLE",
+        ])
+        expect(page.get_by_text("UNAVAILABLE — NOT ZERO POSITIONS.", exact=True)).to_be_visible()
+        expect(page.get_by_text("NOT VERIFIED — NOT AN EMPTY JOURNAL.", exact=True)).to_be_visible()
+        expect(page.get_by_role("heading", name="Unattended paper execution BLOCKED — P0 #42")).to_be_visible()
         trade.fill("0.3")
         expect(form.locator(".draft-result")).to_have_count(0)
         reset.click()
