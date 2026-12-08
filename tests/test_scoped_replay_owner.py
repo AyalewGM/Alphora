@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -127,6 +128,38 @@ class ScopedReplayOwnerTests(unittest.TestCase):
             self.assertTrue(self.dispatch(tx)["accepted"])
         self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
 
+
+    def test_caught_venue_abort_poisons_actual_components(self):
+        # A SQL statement rejection is not itself a transaction rollback.
+        # Catch outside the trusted venue primitive: the owner must still
+        # refuse to commit earlier book and ledger writes.
+        self.db.execute("CREATE TRIGGER injected_abort BEFORE INSERT ON events "
+                        "BEGIN SELECT RAISE(ABORT, 'fixture venue abort'); END")
+        before = self.dump()
+        predecessor = self.replay.checkpoint_digest_fixture()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "FINANCIAL_TRANSACTION_UNUSABLE"):
+            with self.owner() as tx:
+                self.stage(tx)
+                tx.apply("ledger", self.ledger._mark_sent_locked,
+                         self.intent.order_id, now=self.now,
+                         require_dispatch_slot=True)
+                with self.assertRaisesRegex(sqlite3.IntegrityError,
+                                            "fixture venue abort"):
+                    self.dispatch(tx)
+                self.assertTrue(self.db.in_transaction)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(self.ledger.orders()), 0)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), predecessor)
+        self.assertEqual(self.venue().inspect_fixture().open_orders(), ())
+        # Once the synthetic fault is removed, an exact new attempt works.
+        self.db.execute("DROP TRIGGER injected_abort")
+        with self.owner() as tx:
+            self.stage(tx)
+            self.assertTrue(self.dispatch(tx)["accepted"])
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
 
     def test_scoped_sent_ack_rollback_and_exact_receipt(self):
         # Synthetic fixture only; no manager authorization or settlement.
