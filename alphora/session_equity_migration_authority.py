@@ -204,11 +204,15 @@ class OwnedOfflineConfirmationJournal:
 
     Each operation owns a fresh zero-wait connection, not passed to external
     callbacks. No create, reset or enrollment API is exposed. The caller must
-    independently authenticate enrollment and protect the restore domain.
+    independently authenticate enrollment, retain the device/inode pin across
+    restarts and protect the restore domain. Never obtain the pin by observing
+    the candidate file at recovery time. Device/inode pins alone cannot detect
+    in-place restore or inode reuse, and are not authentication.
     Pathname checks are negative controls, not descriptor authentication,
     continuous namespace integrity or protection from malicious Python code.
     """
-    def __init__(self, path, *, pinned_plan, verify_journal_enrollment):
+    def __init__(self, path, *, pinned_plan, pinned_file_identity,
+                 verify_journal_enrollment):
         if (type(pinned_plan) is not GuardedMigrationPlan
                 or not callable(verify_journal_enrollment)):
             raise ValueError("MIGRATION_ATTEMPT_PIN")
@@ -216,7 +220,15 @@ class OwnedOfflineConfirmationJournal:
         self._plan = pinned_plan
         self._verify_enrollment = verify_journal_enrollment
         self._path = Path(path).resolve(strict=True)
-        self._identity = self._file_identity()
+        # Never learn the enrollment identity from the file being opened.
+        # The trusted caller must retain this pin outside the restore domain.
+        if (type(pinned_file_identity) is not tuple
+                or len(pinned_file_identity) != 2
+                or any(type(value) is not int or value < 0
+                       for value in pinned_file_identity)
+                or pinned_file_identity[1] == 0):
+            raise ValueError("MIGRATION_ATTEMPT_FILE_IDENTITY")
+        self._identity = pinned_file_identity
         self._enrolled()
 
     def _file_identity(self):
