@@ -190,6 +190,56 @@ class OrderLedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(self.oid), expected)
         self.assertEqual(len(self.ledger.fills(self.oid)), 1)
 
+    def test_new_fill_receipt_before_creation_fails_without_mutation(self):
+        # Receipt time controls ledger updates; venue occurrence time is separate.
+        for index, (side, pending, qty, locked) in enumerate((
+                ("BUY", False, 4, False), ("SELL", False, 10, False),
+                ("BUY", True, 10, True), ("SELL", True, 4, True))):
+            with self.subTest(side=side, pending=pending, qty=qty, locked=locked):
+                oid = format(index + 1, "064x")
+                self.create(oid, side=side, qty=10, stop_price=None)
+                self.ledger.mark_sent(oid, now=at(1))
+                self.ledger.mark_acked(oid, "paper-" + str(index), now=at(2))
+                if pending:
+                    self.ledger.request_cancel(oid, now=at(3))
+                fid = "receipt-" + str(index)
+                before = tuple(self.ledger._db.iterdump())
+
+                def fill(method, receipt):
+                    return method(oid, fid, qty, D("50"), fee=D("0.25"),
+                                  occurred_at=at(1), now=receipt)
+
+                if locked:
+                    with self.ledger._write():
+                        # Even if the caller catches the rejection, no fill
+                        # or history change may have been staged.
+                        with self.assertRaisesRegex(ValueError, "INVALID_TIMESTAMP"):
+                            fill(self.ledger._record_fill_locked, at(-1))
+                        self.assertEqual(tuple(self.ledger._db.iterdump()), before)
+                else:
+                    with self.assertRaisesRegex(ValueError, "INVALID_TIMESTAMP"):
+                        fill(self.ledger.record_fill, at(-1))
+                self.reopen()
+                self.assertEqual(tuple(self.ledger._db.iterdump()), before)
+                self.assertEqual(self.ledger.fills(oid), ())
+
+                # A delayed venue occurrence predating ACK is still valid.
+                if locked:
+                    with self.ledger._write():
+                        accepted = fill(self.ledger._record_fill_locked, at(5))
+                else:
+                    accepted = fill(self.ledger.record_fill, at(5))
+                self.assertEqual(accepted.filled, qty)
+                self.assertEqual(accepted.status, "FILLED" if qty == 10 else
+                                 "CANCEL_PENDING" if pending else "PARTIALLY_FILLED")
+                self.assertEqual(accepted.updated_at, at(5))
+                self.reopen()
+                self.assertEqual(self.ledger.get(oid), accepted)
+                self.assertEqual(self.ledger.fills(oid)[0].occurred_at, at(1))
+                after = tuple(self.ledger._db.iterdump())
+                self.assertEqual(fill(self.ledger.record_fill, at(6)), accepted)
+                self.assertEqual(tuple(self.ledger._db.iterdump()), after)
+
     def test_sell_fill_must_respect_minimum_limit(self):
         self.create(symbol="QQQ", side="SELL", qty=10, limit_price=D("100"),
                     stop_price=None)
