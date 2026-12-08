@@ -177,3 +177,98 @@ def _post_genesis_buy_fixture(book, ledger, replay, order_id, *,
         verified, _ = tx.check(inspect)
         tx.check(_require, verified == result and result.status == "FILLED")
         return result
+
+def _post_genesis_sell_fixture(book, ledger, replay, order_id, *,
+                               operation_id, command_json,
+                               expected_enrollment_digest, now,
+                               buy_order_id, buy_operation_id, buy_command_json):
+    """Post or recover one full liquidation of one verified synthetic BUY.
+
+    Restricted fixture only. Both original acquisition and liquidation must
+    match persisted local receipts. No new venue execution, partial/batch
+    fills, unrelated orders, authenticated authority, or halt bypass.
+    """
+    from .reservations import OfflineReservations
+    from .orders import _aware
+    from ._scoped_financial_transaction import _scoped_financial_write
+
+    _require(type(book) is OfflineReservations and type(ledger) is OrderLedger
+             and type(replay) is BoundedLocalReplay and _aware(now))
+    db = book._db
+    _require(ledger._db is db and buy_order_id != order_id)
+    reads = {"book": book._transaction_rows, "ledger": ledger._transaction_rows,
+             "venue": lambda: replay._checkpoint_digest_in_transaction(db)}
+    tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
+                       "hypothetical_sells", "reconciliation_guard"),
+              "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
+              "venue": ()}
+
+    def inspect():
+        buy = _read_local_full_fill_locked(
+            db, ledger, replay, buy_order_id, operation_id=buy_operation_id,
+            command_json=buy_command_json,
+            expected_enrollment_digest=expected_enrollment_digest,
+            _allow_settled=True)
+        sell = _read_local_full_fill_locked(
+            db, ledger, replay, order_id, operation_id=operation_id,
+            command_json=command_json,
+            expected_enrollment_digest=expected_enrollment_digest,
+            _allow_settled=True)
+        acquired = ledger._order_row(buy_order_id)
+        order = ledger._order_row(order_id)
+        state = book._snapshot()
+        _require(acquired.side == "BUY" and acquired.status == "FILLED"
+                 and order.side == "SELL"
+                 and acquired.session_id == order.session_id == book._meta("session_id")
+                 and acquired.symbol == order.symbol and acquired.qty == order.qty
+                 and acquired.updated_at <= order.created_at
+                 and buy.occurred_at <= sell.occurred_at
+                 and buy.fill_id != sell.fill_id
+                 and set(db.execute("SELECT client_order_id FROM orders").fetchall())
+                     == {(buy_order_id,), (order_id,)})
+        rows = db.execute(
+            "SELECT id,symbol,qty,limit_price,stop_price,fee_budget,filled,"
+            "fees_paid,status FROM buy_intents").fetchall()
+        _require(len(rows) == 1)
+        ident, symbol, qty, limit, stop, budget, filled, paid, status = rows[0]
+        _require((ident, symbol, qty, D(limit), D(stop), filled, D(paid), status)
+                 == (buy_order_id, acquired.symbol, acquired.qty,
+                     acquired.limit_price, acquired.stop_price, buy.qty, buy.fee, "FILLED")
+                 and D(budget) >= buy.fee)
+        postings = db.execute(
+            "SELECT id,intent_id,qty,price,fee FROM hypothetical_fills").fetchall()
+        _require(len(postings) == 1 and
+                 (postings[0][0], postings[0][1], postings[0][2],
+                  D(postings[0][3]), D(postings[0][4]))
+                 == (buy.fill_id, buy_order_id, buy.qty, buy.price, buy.fee))
+        from decimal import localcontext
+        with localcontext() as context:
+            context.prec = 50
+            basis = buy.price * buy.qty + buy.fee
+        sales = db.execute(
+            "SELECT id,sequence,symbol,qty,price,fee,basis_retired "
+            "FROM hypothetical_sells").fetchall()
+        if order.status == "ACKED":
+            _require(book._guard_state()[0] == "CLEAR" and not state.halted
+                     and not sales and state.positions == ((symbol, qty, basis),)
+                     and now >= order.updated_at and now >= sell.occurred_at)
+        else:
+            _require(len(sales) == 1 and not state.positions and
+                     (sales[0][0], sales[0][1], sales[0][2], sales[0][3],
+                      D(sales[0][4]), D(sales[0][5]), D(sales[0][6]))
+                     == (sell.fill_id, 1, symbol, qty, sell.price, sell.fee, basis))
+        _require(state.reserved_cash == D(0))
+        return order, sell
+
+    with _scoped_financial_write(db, reads, tables) as tx:
+        order, fill = tx.check(inspect)
+        if order.status == "FILLED":
+            return order
+        tx.apply("book", book._record_checked_sell_fill_locked,
+                 fill.fill_id, fill.symbol, fill.qty, fill.price, fee=fill.fee)
+        result = tx.apply("ledger", ledger._record_fill_locked,
+                          order_id, fill.fill_id, fill.qty, fill.price,
+                          fee=fill.fee, occurred_at=fill.occurred_at, now=now)
+        verified, _ = tx.check(inspect)
+        tx.check(_require, verified == result and result.status == "FILLED")
+        return result

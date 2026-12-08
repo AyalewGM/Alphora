@@ -1018,10 +1018,8 @@ os._exit(73)
         self.assertEqual(self.dump(), settled)
 
 
-    def test_persisted_full_sell_atomic_accounting_and_rollback_fixture(self):
-        from alphora._local_fill_evidence import (
-            _post_genesis_buy_fixture, _read_local_full_fill_locked,
-        )
+    def _stage_restricted_sell_recovery(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
         from datetime import timedelta
 
         # Restricted, synthetic single-position fixture. Seed both the
@@ -1061,6 +1059,13 @@ os._exit(73)
         venue_pin = self.venue().checkpoint_digest_fixture()
         evidence = dict(operation_id="sell-posting-fill", command_json=advance,
                         expected_enrollment_digest=buy_args["expected_enrollment_digest"])
+
+        return buy_args, buy_id, buy_result, sell_id, occurred, processed, evidence, venue_pin
+
+    def test_persisted_full_sell_atomic_accounting_and_rollback_fixture(self):
+        from alphora._local_fill_evidence import _read_local_full_fill_locked
+        (buy_args, buy_id, buy_result, sell_id, occurred, processed,
+         evidence, venue_pin) = self._stage_restricted_sell_recovery()
 
         def post(tx):
             fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
@@ -1111,3 +1116,61 @@ os._exit(73)
                             self.venue(), sell_id, _allow_settled=True, **evidence)
             self.assertEqual(fill.fill_id, fills[0].fill_id)
         self.assertEqual(self.dump(), settled)
+
+
+    def test_restricted_sell_posting_exact_retry_and_conflict(self):
+        from alphora._local_fill_evidence import _post_genesis_sell_fixture
+        from datetime import timedelta
+        (buy_args, buy_id, buy_result, sell_id, occurred, processed,
+         evidence, venue_pin) = self._stage_restricted_sell_recovery()
+        args = dict(evidence, now=processed, buy_order_id=buy_id,
+                    buy_operation_id=buy_args["operation_id"],
+                    buy_command_json=buy_args["command_json"])
+
+        def post(**overrides):
+            return _post_genesis_sell_fixture(
+                self.book, self.ledger, self.venue(), sell_id,
+                **dict(args, **overrides))
+
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            post(buy_operation_id="missing-buy")
+        self.assertEqual(self.dump(), before)
+        result = post()
+        self.assertEqual(result.status, "FILLED")
+        self.assertEqual(result.updated_at, processed)
+        self.assertEqual(self.ledger.get(buy_id), buy_result)
+        self.assertEqual(self.book.snapshot().cash, D(100498))
+        self.assertEqual(self.book.snapshot().realized_pnl, D(498))
+        self.assertEqual(self.book.snapshot().positions, ())
+        self.assertEqual(len(self.ledger.fills(sell_id)), 1)
+        self.assertEqual(self.ledger.fills(sell_id)[0].occurred_at, occurred)
+        settled = self.dump()
+        self.assertEqual(post(now=processed + timedelta(minutes=1)), result)
+        with self.assertRaises(FinancialTransactionError):
+            post(command_json=args["command_json"].replace('"55"', '"56"'))
+        self.assertEqual(self.dump(), settled)
+        self.book.halt()
+        self.assertIsNotNone(self.book.begin_reconciliation())
+        guarded = self.dump()
+        self.assertEqual(post(), result)
+        self.assertEqual(self.dump(), guarded)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book._guard_state()[0], "CHECKING")
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+    def test_restricted_sell_posting_unsettled_halt_blocks_fixture(self):
+        from alphora._local_fill_evidence import _post_genesis_sell_fixture
+        (buy_args, buy_id, buy_result, sell_id, occurred, processed,
+         evidence, venue_pin) = self._stage_restricted_sell_recovery()
+        self.book.halt()
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            _post_genesis_sell_fixture(
+                self.book, self.ledger, self.venue(), sell_id,
+                **dict(evidence, now=processed, buy_order_id=buy_id,
+                       buy_operation_id=buy_args["operation_id"],
+                       buy_command_json=buy_args["command_json"]))
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
