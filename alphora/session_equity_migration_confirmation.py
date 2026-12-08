@@ -9,6 +9,7 @@ that authority, durable CAS storage, filesystem durability or runtime wiring.
 from pathlib import Path
 from secrets import token_hex
 import sqlite3
+import stat
 
 from .session_equity_migration_proof import (
     GuardedMigrationPlan, migration_reply_bytes,
@@ -33,8 +34,23 @@ def confirm_guarded_migration_offline(
     pinned_plan.fields()
     resolved = Path(path).resolve(strict=True)
 
+    def file_identity():
+        # Local negative control, not authenticated enrollment or a stable
+        # SQLite file descriptor. The independent namespace contract remains.
+        try:
+            info = resolved.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise ValueError("MIGRATION_CONFIRMATION_FILE_IDENTITY") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("MIGRATION_CONFIRMATION_FILE_IDENTITY")
+        return info.st_dev, info.st_ino
+
+    initial_identity = file_identity()
+
     def enrolled():
-        if verify_file_enrollment(pinned_plan.identity, resolved) is not True:
+        if (file_identity() != initial_identity
+                or verify_file_enrollment(pinned_plan.identity, resolved) is not True
+                or file_identity() != initial_identity):
             raise ValueError("MIGRATION_CONFIRMATION_FILE_IDENTITY")
 
     enrolled()

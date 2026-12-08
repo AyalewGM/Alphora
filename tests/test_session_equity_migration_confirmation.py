@@ -2,6 +2,8 @@
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
+import os
+import shutil
 import tempfile
 import unittest
 
@@ -197,3 +199,46 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.assertEqual(transport.calls, 1)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.rollback()
+
+    def test_reject_hard_linked_financial_file_before_confirmation(self):
+        self.stage()
+        self.db.commit()
+        alias = self.path.with_name("alias.sqlite")
+        os.link(self.path, alias)
+        with self.assertRaisesRegex(ValueError, "FILE_IDENTITY"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(self.phase, "PENDING")
+        alias.unlink()
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+
+    def test_reject_same_digest_file_replacement_during_enrollment(self):
+        self.stage()
+        self.db.commit()
+        replacement = self.path.with_name("replacement.sqlite")
+        displaced = self.path.with_name("displaced.sqlite")
+        shutil.copyfile(self.path, replacement)
+        before = tuple(self.db.iterdump())
+
+        def replace_file(identity, path):
+            self.assertEqual(identity, self.identity)
+            self.assertEqual(path, self.path.resolve())
+            self.path.rename(displaced)
+            replacement.rename(self.path)
+            return True
+
+        try:
+            with self.assertRaisesRegex(ValueError, "FILE_IDENTITY"):
+                confirm_guarded_migration_offline(
+                    self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                    successor_schema=self.v2, transport=self,
+                    verify_proof=lambda identity, message, proof: message == proof,
+                    verify_file_enrollment=replace_file)
+            self.assertEqual(self.confirm_calls, 0)
+            self.assertEqual(self.phase, "PENDING")
+        finally:
+            if displaced.exists():
+                self.path.unlink(missing_ok=True)
+                displaced.rename(self.path)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
