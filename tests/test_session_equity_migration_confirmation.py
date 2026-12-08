@@ -10,7 +10,9 @@ import unittest
 from alphora.session_combined_checkpoint import CombinedCheckpointIdentity
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_equity_guarded_cutover import stage_guarded_equity_cutover
-from alphora.session_equity_migration_authority import OfflineMigrationAuthority
+from alphora.session_equity_migration_authority import (
+    OfflineConfirmationAttemptJournal, OfflineMigrationAuthority,
+)
 from alphora.session_equity_migration_confirmation import confirm_guarded_migration_offline
 from alphora.session_equity_migration_proof import GuardedMigrationPlan, migration_reply_bytes
 from alphora.session_equity_migration_recovery import migration_schema_digest, migration_status_bytes
@@ -41,6 +43,11 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.plan = GuardedMigrationPlan(
             self.identity, "e"*64, 4, migration_schema_digest(self.v1),
             old_digest, migration_schema_digest(self.v2), new_digest)
+        self.attempt_path = self.path.with_name("attempt.sqlite")
+        attempt_db = sqlite3.connect(self.attempt_path, isolation_level=None, timeout=0)
+        self.addCleanup(attempt_db.close)
+        self.attempt_journal = OfflineConfirmationAttemptJournal(attempt_db)
+        self.attempt_journal.enroll(self.plan)
         self.phase = "PENDING"
         self.confirm_calls = 0
         self.lose_reply = False
@@ -89,6 +96,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         return confirm_guarded_migration_offline(
             self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
             successor_schema=self.v2, transport=self, expected_phase=expected_phase,
+            consume_confirmation_attempt=self.attempt_journal.consume,
             verify_proof=lambda identity, message, proof:
                 identity == self.identity.gate_identity_digest and message == proof,
             verify_file_enrollment=lambda identity, path:
@@ -201,6 +209,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             return confirm_guarded_migration_offline(
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                 successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
+                consume_confirmation_attempt=self.attempt_journal.consume,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=lambda identity, path:
@@ -260,6 +269,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 confirm_guarded_migration_offline(
                     self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                     successor_schema=self.v2, transport=self, expected_phase="PENDING",
+                    consume_confirmation_attempt=self.attempt_journal.consume,
                     verify_proof=lambda identity, message, proof: message == proof,
                     verify_file_enrollment=replace_file)
             self.assertEqual(self.confirm_calls, 0)
@@ -317,6 +327,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             return confirm_guarded_migration_offline(
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                 successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
+                consume_confirmation_attempt=self.attempt_journal.consume,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=enrolled)
@@ -343,6 +354,35 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.assertEqual(attempt("CONFIRMED"), "CONFIRMED_SUCCESSOR")
         self.assertEqual(transport.reads, 2)
         self.assertEqual(transport.calls, 1)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
+
+    def test_consumed_attempt_refuses_pending_replay_after_cold_reopen(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        # The authority still reports PENDING after a lost/ambiguous reply.
+        # A fresh caller must not be able to repeat the transport CAS merely
+        # by supplying the same expected phase after restarting.
+        self.stale_status = True
+        with self.assertRaisesRegex(ValueError, "UNRESOLVED"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertEqual(self.phase, "PENDING")
+        fresh_db = sqlite3.connect(self.attempt_path, isolation_level=None, timeout=0)
+        self.addCleanup(fresh_db.close)
+        self.attempt_journal = OfflineConfirmationAttemptJournal(fresh_db)
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_ALREADY_CONSUMED"):
+            self.confirm()
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_ALREADY_ENROLLED"):
+            self.attempt_journal.enroll(self.plan)
+        self.assertEqual(self.confirm_calls, 1)
+        # Read-only confirmed recovery cannot consume a second attempt.
+        self.phase = "CONFIRMED"
+        self.assertEqual(self.confirm("CONFIRMED"), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(self.confirm_calls, 1)
         self.assertEqual(tuple(self.db.iterdump()), before)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
         self.db.execute("BEGIN IMMEDIATE")

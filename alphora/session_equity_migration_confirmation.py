@@ -19,20 +19,25 @@ from .session_equity_migration_recovery import inspect_guarded_migration_recover
 
 def confirm_guarded_migration_offline(
         path, *, pinned_plan, predecessor_schema, successor_schema,
-        transport, verify_proof, verify_file_enrollment, expected_phase):
+        transport, verify_proof, verify_file_enrollment, expected_phase,
+        consume_confirmation_attempt):
     """One explicit offline attempt, holding the same writer reservation.
 
     Transport must CAS the exact independent PENDING plan to CONFIRMED.
     The caller must supply an independently retained phase, not one inferred
     from the transport or financial store. PENDING permits one explicit CAS
-    attempt; CONFIRMED is recovery-only and can never issue a CAS. After an
-    ambiguous failure, independently reconcile before any new PENDING attempt.
+    attempt, only after independently durable one-way attempt consumption;
+    CONFIRMED is recovery-only and can never issue a CAS or consume a claim.
+    The trusted caller must protect its attempt journal against rollback and
+    authenticate the journal's identity. A consumed attempt cannot be reset.
+    After ambiguous failure, independently reconcile; never replay the CAS.
     A phase mismatch is a refusal, not a retry or a phase refresh. No return
     value grants runtime or migration admission.
     """
     if (type(pinned_plan) is not GuardedMigrationPlan
             or not callable(verify_proof)
-            or not callable(verify_file_enrollment)):
+            or not callable(verify_file_enrollment)
+            or not callable(consume_confirmation_attempt)):
         raise ValueError("MIGRATION_CONFIRMATION_PIN_REQUIRED")
     pinned_plan.fields()
     if type(expected_phase) is not str or expected_phase not in ("PENDING", "CONFIRMED"):
@@ -85,6 +90,11 @@ def confirm_guarded_migration_offline(
             raise ValueError("MIGRATION_CONFIRMATION_PHASE_MISMATCH")
         if phase != "PENDING_SUCCESSOR":
             raise ValueError("MIGRATION_CONFIRMATION_NOT_COMMITTED")
+        enrolled()
+        # Commit the independently retained attempt pin before any transport
+        # write. Even a crash before the request conservatively consumes it.
+        if consume_confirmation_attempt(pinned_plan) is not True:
+            raise ValueError("MIGRATION_CONFIRMATION_ATTEMPT_NOT_CONSUMED")
         enrolled()
         challenge = token_hex(32)
         proof = transport.confirm_migration(pinned_plan, challenge)

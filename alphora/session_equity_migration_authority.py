@@ -103,3 +103,61 @@ class OfflineMigrationAuthority:
                 "WHERE singleton=1 AND payload=?", (after, before))
             if updated.rowcount != 1 or self._rows() != [(1, after)]:
                 raise ValueError("MIGRATION_AUTHORITY_WRITE")
+
+
+class OfflineConfirmationAttemptJournal:
+    """One-shot offline attempt pin, enrolled in a separate local store.
+
+    This is a reference implementation for the trusted caller's durable
+    attempt-consumption contract, not an authenticated independent service.
+    The caller must protect this file from replacement and joint rollback
+    with either the financial database or migration authority. A consumed
+    attempt has no reset or automatic retry, including after process death.
+    """
+    _SCHEMA = ("CREATE TABLE confirmation_attempt ("
+               "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+               "payload BLOB NOT NULL)")
+
+    def __init__(self, db):
+        self._store = OfflineMigrationAuthority(db)
+        self._db = db
+
+    @staticmethod
+    def _payload(plan, consumed):
+        if type(plan) is not GuardedMigrationPlan:
+            raise ValueError("MIGRATION_ATTEMPT_PIN")
+        return _canonical(["alphora.offline-confirmation-attempt.v1",
+                           plan.fields(), consumed])
+
+    def _rows(self):
+        if self._store._schema() != [
+                ("table", "confirmation_attempt", "confirmation_attempt", self._SCHEMA)]:
+            raise ValueError("MIGRATION_ATTEMPT_SCHEMA")
+        return self._db.execute(
+            "SELECT singleton,payload FROM main.confirmation_attempt").fetchall()
+
+    def enroll(self, plan):
+        """Explicit enrollment before any confirmation request."""
+        payload = self._payload(plan, False)
+        with self._store._locked():
+            if self._store._schema():
+                raise ValueError("MIGRATION_ATTEMPT_ALREADY_ENROLLED")
+            self._db.execute(self._SCHEMA)
+            self._db.execute(
+                "INSERT INTO main.confirmation_attempt VALUES(1,?)", (payload,))
+            if self._rows() != [(1, payload)]:
+                raise ValueError("MIGRATION_ATTEMPT_WRITE")
+
+    def consume(self, plan):
+        """Commit the exact one-way attempt claim before returning True."""
+        before = self._payload(plan, False)
+        after = self._payload(plan, True)
+        with self._store._locked():
+            if self._rows() != [(1, before)]:
+                raise ValueError("MIGRATION_ATTEMPT_ALREADY_CONSUMED_OR_MISMATCH")
+            updated = self._db.execute(
+                "UPDATE main.confirmation_attempt SET payload=? "
+                "WHERE singleton=1 AND payload=?", (after, before))
+            if updated.rowcount != 1 or self._rows() != [(1, after)]:
+                raise ValueError("MIGRATION_ATTEMPT_WRITE")
+        return True
