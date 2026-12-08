@@ -261,12 +261,16 @@ class SessionEquityCheckpoint:
             raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED") from exc
 
     def bootstrap(self, session_id, opening_equity, opening_receipt, *,
-                  proven_new_book=False, policy=None):
+                  proven_new_book=False, policy=None, guarded_schema=False):
         """Only the book constructor may provide a proven fresh-book gate.
 
         Never call this on an old SQLite file, even if currently flat. The
         untrusted boolean is intentionally NOT a substitute for book evidence.
         """
+        # Explicit fresh provisioning only: never upgrade an enrolled legacy
+        # file as a side effect of opening it. This is not runtime admission.
+        if type(guarded_schema) is not bool:
+            raise ValueError("INVALID_CHECKPOINT_SCHEMA_SELECTION")
         _session(session_id)
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
@@ -312,6 +316,20 @@ class SessionEquityCheckpoint:
                 BEFORE UPDATE OF policy_json,policy_receipt
                 ON session_equity_checkpoint
                 BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_POLICY'); END""")
+            if guarded_schema:
+                # BEFORE INSERT also covers REPLACE/UPSERT regardless of
+                # recursive_triggers; the active singleton is never recreated.
+                self._db.execute("""CREATE TRIGGER session_equity_checkpoint_no_reinsert
+                BEFORE INSERT ON session_equity_checkpoint
+                WHEN EXISTS (SELECT 1 FROM session_equity_checkpoint)
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_CHECKPOINT_SINGLETON'); END""")
+                self._db.execute("""CREATE TRIGGER session_equity_checkpoint_no_delete
+                BEFORE DELETE ON session_equity_checkpoint
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_CHECKPOINT_SINGLETON'); END""")
+                self._db.execute("""CREATE TRIGGER session_equity_checkpoint_no_unhalt
+                BEFORE UPDATE OF halted ON session_equity_checkpoint
+                WHEN OLD.halted=1 AND NEW.halted IS NOT 1
+                BEGIN SELECT RAISE(ABORT, 'PERSISTED_SAFETY_HALT'); END""")
             # Append-only session mark receipts share the book's transaction.
             # A previously used receipt must not overwrite any newer mark.
             self._db.execute("""CREATE TABLE session_equity_marks (

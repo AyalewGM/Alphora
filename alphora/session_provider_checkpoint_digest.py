@@ -75,6 +75,24 @@ def _equity_witness_definitions():
 
 _EQUITY_WITNESS_DEFINITIONS = _equity_witness_definitions()
 
+# Independent v2 pin; keep the legacy digest contract unchanged.
+_GUARDED_WITNESS_DEFINITIONS = _EQUITY_WITNESS_DEFINITIONS | frozenset((
+    ("trigger", "session_equity_checkpoint_no_reinsert", "session_equity_checkpoint",
+     "CREATE TRIGGER session_equity_checkpoint_no_reinsert\n"
+     "                BEFORE INSERT ON session_equity_checkpoint\n"
+     "                WHEN EXISTS (SELECT 1 FROM session_equity_checkpoint)\n"
+     "                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_CHECKPOINT_SINGLETON'); END"),
+    ("trigger", "session_equity_checkpoint_no_delete", "session_equity_checkpoint",
+     "CREATE TRIGGER session_equity_checkpoint_no_delete\n"
+     "                BEFORE DELETE ON session_equity_checkpoint\n"
+     "                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_CHECKPOINT_SINGLETON'); END"),
+    ("trigger", "session_equity_checkpoint_no_unhalt", "session_equity_checkpoint",
+     "CREATE TRIGGER session_equity_checkpoint_no_unhalt\n"
+     "                BEFORE UPDATE OF halted ON session_equity_checkpoint\n"
+     "                WHEN OLD.halted=1 AND NEW.halted IS NOT 1\n"
+     "                BEGIN SELECT RAISE(ABORT, 'PERSISTED_SAFETY_HALT'); END"),
+))
+
 
 def equity_witness_checkpoint_digest(db, *, expected_schema):
     """Opt-in digest characterization, NOT operational provider admission.
@@ -89,6 +107,16 @@ def equity_witness_checkpoint_digest(db, *, expected_schema):
     """
     return _provider_checkpoint_digest(db, expected_schema=expected_schema,
                                        equity_witnesses=True)
+
+
+def guarded_equity_witness_checkpoint_digest(db, *, expected_schema):
+    """Versioned fresh-schema digest; not an operational admission gate.
+
+    Reject legacy schemas, even if the caller repins them. Migration and
+    external authority transition must be separately authenticated.
+    """
+    return _provider_checkpoint_digest(db, expected_schema=expected_schema,
+                                       equity_witnesses=True, guarded=True)
 
 
 def provider_checkpoint_digest(db, *, expected_schema):
@@ -112,7 +140,7 @@ def provider_checkpoint_digest(db, *, expected_schema):
                                        equity_witnesses=False)
 
 
-def _provider_checkpoint_digest(db, *, expected_schema, equity_witnesses):
+def _provider_checkpoint_digest(db, *, expected_schema, equity_witnesses, guarded=False):
     if (type(db) is not sqlite3.Connection or not db.in_transaction
             or db.row_factory is not None or db.text_factory is not str
             or type(expected_schema) is not tuple or not expected_schema):
@@ -129,7 +157,9 @@ def _provider_checkpoint_digest(db, *, expected_schema, equity_witnesses):
     if schema != expected_schema or any(row[0] not in allowed_types for row in schema):
         raise ValueError("PROVIDER_CHECKPOINT_SCHEMA_MISMATCH")
     if equity_witnesses:
-        if frozenset(row for row in schema if row[0] == "trigger") != _EQUITY_WITNESS_DEFINITIONS:
+        required = (_GUARDED_WITNESS_DEFINITIONS if guarded
+                    else _EQUITY_WITNESS_DEFINITIONS)
+        if frozenset(row for row in schema if row[0] == "trigger") != required:
             raise ValueError("PROVIDER_CHECKPOINT_EQUITY_WITNESSES")
         if db.execute("PRAGMA recursive_triggers").fetchone() != (1,):
             raise ValueError("PROVIDER_CHECKPOINT_CONNECTION_POLICY:recursive_triggers")
@@ -168,7 +198,8 @@ def _provider_checkpoint_digest(db, *, expected_schema, equity_witnesses):
     _require_connection_policy(db)
     if equity_witnesses and db.execute("PRAGMA recursive_triggers").fetchone() != (1,):
         raise ValueError("PROVIDER_CHECKPOINT_CONNECTION_POLICY:recursive_triggers")
-    domain = ("alphora.sqlite-equity-witness-checkpoint.v1" if equity_witnesses
+    domain = ("alphora.sqlite-equity-witness-checkpoint.v2" if guarded else
+              "alphora.sqlite-equity-witness-checkpoint.v1" if equity_witnesses
               else "alphora.sqlite-provider-checkpoint.v1")
     return hashlib.sha256(_canonical([
         domain, version, schema,
