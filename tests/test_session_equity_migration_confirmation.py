@@ -15,6 +15,7 @@ from alphora.session_equity_migration_authority import (
     OfflineConfirmationAttemptJournal, OfflineMigrationAuthority,
 )
 from alphora.session_equity_migration_confirmation import confirm_guarded_migration_offline
+from alphora.session_equity_migration_confirmation import inspect_consumed_guarded_migration_offline
 from alphora.session_equity_migration_proof import GuardedMigrationPlan, migration_reply_bytes
 from alphora.session_equity_migration_recovery import migration_schema_digest, migration_status_bytes
 from alphora.session_provider_checkpoint_digest import (
@@ -499,6 +500,40 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.assertTrue(SessionEquityCheckpoint(fresh_book).snapshot().halted)
         fresh_book.execute("BEGIN IMMEDIATE")
         fresh_book.rollback()
+
+    def test_consumed_attempt_read_only_operator_observation(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+
+        def inspect(phase):
+            return inspect_consumed_guarded_migration_offline(
+                self.path, pinned_plan=self.plan,
+                predecessor_schema=self.v1, successor_schema=self.v2,
+                transport=self, expected_phase=phase,
+                hold_consumed_attempt=self.attempt_journal.hold_consumed,
+                verify_proof=lambda identity, message, proof:
+                    identity == self.identity.gate_identity_digest and message == proof,
+                verify_file_enrollment=lambda identity, path:
+                    identity == self.identity and path == self.path.resolve())
+
+        with self.assertRaisesRegex(ValueError, "CONSUMED_PIN_MISMATCH"):
+            inspect("PENDING")
+        self.assertTrue(self.attempt_journal.consume(self.plan))
+        # Repeated observation is read-only, even when a consumed attempt
+        # is stranded in PENDING. Never invoke the transport CAS.
+        self.assertEqual(inspect("PENDING"), "PENDING_SUCCESSOR")
+        self.assertEqual(inspect("PENDING"), "PENDING_SUCCESSOR")
+        with self.assertRaisesRegex(ValueError, "PHASE_MISMATCH"):
+            inspect("CONFIRMED")
+        self.phase = "CONFIRMED"
+        with self.assertRaisesRegex(ValueError, "PHASE_MISMATCH"):
+            inspect("PENDING")
+        self.assertEqual(inspect("CONFIRMED"), "CONFIRMED_SUCCESSOR")
+        self.assertTrue(self.attempt_journal.verify_consumed(self.plan))
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
 
     def test_confirmed_recovery_requires_exact_consumed_journal(self):
         self.stage()
