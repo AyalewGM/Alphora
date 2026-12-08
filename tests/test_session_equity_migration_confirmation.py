@@ -13,6 +13,7 @@ from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_equity_guarded_cutover import stage_guarded_equity_cutover
 from alphora.session_equity_migration_authority import (
     OfflineConfirmationAttemptJournal, OfflineMigrationAuthority,
+    OwnedOfflineConfirmationJournal,
 )
 from alphora.session_equity_migration_confirmation import confirm_guarded_migration_offline
 from alphora.session_equity_migration_confirmation import inspect_consumed_guarded_migration_offline
@@ -764,3 +765,63 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.rollback()
+
+
+    def test_owned_journal_composes_without_exposing_connection(self):
+        self.stage()
+        self.db.commit()
+        original = tuple(self.db.iterdump())
+        journal = OwnedOfflineConfirmationJournal(
+            self.attempt_path, pinned_plan=self.plan,
+            verify_journal_enrollment=lambda plan, path:
+                plan == self.plan and path == self.attempt_path.resolve())
+
+        def run(phase):
+            return confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                successor_schema=self.v2, transport=self, expected_phase=phase,
+                consume_confirmation_attempt=journal.consume,
+                hold_consumed_attempt=journal.hold_consumed,
+                verify_proof=lambda identity, message, proof: message == proof,
+                verify_file_enrollment=lambda identity, path: path == self.path.resolve())
+
+        self.assertEqual(run("PENDING"), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(run("CONFIRMED"), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertTrue(self.attempt_journal.verify_consumed(self.plan))
+        self.assertEqual(tuple(self.db.iterdump()), original)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+
+    def test_owned_journal_refuses_identical_replacement_between_callbacks(self):
+        self.stage()
+        self.db.commit()
+        original = tuple(self.db.iterdump())
+        journal = OwnedOfflineConfirmationJournal(
+            self.attempt_path, pinned_plan=self.plan,
+            verify_journal_enrollment=lambda plan, path: True)
+        retained = self.attempt_path.with_name("retained-attempt.sqlite")
+        replacement = self.attempt_path.with_name("replacement-attempt.sqlite")
+
+        def consume_then_replace(plan):
+            result = journal.consume(plan)
+            shutil.copyfile(self.attempt_path, replacement)
+            os.replace(self.attempt_path, retained)
+            os.replace(replacement, self.attempt_path)
+            return result
+
+        with self.assertRaisesRegex(ValueError, "MIGRATION_ATTEMPT_FILE_IDENTITY"):
+            confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                successor_schema=self.v2, transport=self, expected_phase="PENDING",
+                consume_confirmation_attempt=consume_then_replace,
+                hold_consumed_attempt=journal.hold_consumed,
+                verify_proof=lambda identity, message, proof: message == proof,
+                verify_file_enrollment=lambda identity, path: path == self.path.resolve())
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(tuple(self.db.iterdump()), original)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        db = sqlite3.connect(retained, isolation_level=None, timeout=0)
+        try:
+            self.assertTrue(OfflineConfirmationAttemptJournal(db).verify_consumed(self.plan))
+        finally:
+            db.close()
