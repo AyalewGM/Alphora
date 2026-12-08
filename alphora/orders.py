@@ -773,6 +773,11 @@ class OrderLedger:
             if not same:
                 raise ValueError("CONFLICTING_FILL_ID")
             return self._order_row(client_order_id)
+        # A new fill's receipt becomes the materialized order update time.
+        # Do not persist a state that the ledger cannot verify on restart.
+        # Venue occurrence time and exact replay have separate semantics.
+        if now < view.created_at:
+            raise ValueError("INVALID_TIMESTAMP")
         if view.status not in _FILLABLE:
             raise ValueError("INVALID_TRANSITION")
         if (view.filled + qty > view.qty
@@ -817,6 +822,7 @@ class OrderLedger:
         self._verify_unchanged_rows(client_order_id,
                                     (orders, expected_fills, meta, history),
                                     "FILL", detail, now)
+        self._verify()
         return actual
 
     def request_cancel(self, client_order_id, *, now, require_created=False):
