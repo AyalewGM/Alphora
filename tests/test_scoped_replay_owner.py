@@ -648,3 +648,371 @@ class ScopedReplayOwnerTests(unittest.TestCase):
             with self.owner() as tx:
                 post(tx, now=processed)
         self.assertEqual(self.dump(), settled)
+
+
+    def test_restricted_buy_posting_exact_retry_and_conflict(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from datetime import timedelta
+
+        i = self.intent
+        pin = self.replay._risk_enrollment_digest()
+        at = self.now + timedelta(minutes=1)
+        ack_at = at + timedelta(minutes=1)
+        processed = ack_at + timedelta(minutes=1)
+        advance = json.dumps(["advance", {"SPY": "50"}, at.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            ack = self.dispatch(tx)
+            self.assertTrue(ack["accepted"])
+            tx.apply("venue", self.replay._execute_in_transaction,
+                     self.db, "owned-posting-fill", advance, transition=False)
+            tx.apply("ledger", self.ledger._mark_acked_locked, i.order_id,
+                     ack["broker_order_id"], now=ack_at)
+        before = self.dump()
+        venue_before = self.venue().checkpoint_digest_fixture()
+
+        def post(**overrides):
+            kwargs = dict(operation_id="owned-posting-fill",
+                          command_json=advance, expected_enrollment_digest=pin,
+                          now=processed)
+            kwargs.update(overrides)
+            return _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), i.order_id, **kwargs)
+
+        with self.assertRaises(FinancialTransactionError):
+            post(now=self.now)
+        self.assertEqual(self.dump(), before)
+        result = post()
+        self.assertEqual(result.status, "FILLED")
+        self.assertEqual(result.updated_at, processed)
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D(5001)),))
+        settled = self.dump()
+        self.assertEqual(post(now=processed + timedelta(minutes=1)), result)
+        self.assertEqual(self.dump(), settled)
+        for overrides in (dict(operation_id="missing"),
+                          dict(expected_enrollment_digest="0" * 64),
+                          dict(command_json=advance.replace('"50"', '"49"'))):
+            with self.assertRaises(FinancialTransactionError):
+                post(**overrides)
+            self.assertEqual(self.dump(), settled)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_before)
+
+
+    def _stage_restricted_buy_recovery(self):
+        from datetime import timedelta
+        i = self.intent
+        at = self.now + timedelta(minutes=1)
+        ack_at = at + timedelta(minutes=1)
+        advance = json.dumps(["advance", {"SPY": "50"}, at.isoformat()],
+                             separators=(",", ":"))
+        pin = self.replay._risk_enrollment_digest()
+        with self.owner() as tx:
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            ack = self.dispatch(tx)
+            receipt = tx.apply("venue", self.replay._execute_in_transaction,
+                               self.db, "recovery-fill", advance, transition=False)
+            self.assertEqual(len(receipt), 1)
+            tx.apply("ledger", self.ledger._mark_acked_locked, i.order_id,
+                     ack["broker_order_id"], now=ack_at)
+        return dict(operation_id="recovery-fill", command_json=advance,
+                    expected_enrollment_digest=pin,
+                    now=ack_at + timedelta(minutes=1))
+
+    def test_restricted_buy_posting_cold_reopen_exact_retry(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from datetime import timedelta
+        args = self._stage_restricted_buy_recovery()
+        i = self.intent
+        result = _post_genesis_buy_fixture(
+            self.book, self.ledger, self.venue(), i.order_id, **args)
+        settled = self.dump()
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        self.book.close()
+        # Reopen both actual components from disk, not cached objects.
+        book = OfflineReservations(self.path, session_id=self.session)
+        self.addCleanup(book.close)
+        ledger = OrderLedger(self.path, session_id=self.session)
+        ledger.close()
+        ledger._db = book._db
+        self.assertEqual(tuple(book._db.iterdump()), settled)
+        retry = _post_genesis_buy_fixture(
+            book, ledger, self.venue(), i.order_id,
+            **dict(args, now=args["now"] + timedelta(minutes=5)))
+        self.assertEqual(retry, result)
+        self.assertEqual(ledger.get(i.order_id).updated_at, args["now"])
+        self.assertEqual(book.snapshot().cash, D(94999))
+        self.assertEqual(book.snapshot().positions, (("SPY", 100, D(5001)),))
+        self.assertEqual(tuple(book._db.iterdump()), settled)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+    def test_restricted_buy_posting_ledger_sql_failure_rolls_back(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        args = self._stage_restricted_buy_recovery()
+        i = self.intent
+        # A prohibited trigger write during ledger insertion after book
+        # posting must abort the entire transaction.
+        self.db.execute("CREATE TRIGGER injected_fill_fault AFTER INSERT ON order_fills "
+                        "BEGIN UPDATE buy_intents SET filled=0; END")
+        before = self.dump()
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        with self.assertRaises(FinancialTransactionError):
+            _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), i.order_id, **args)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+        self.db.execute("DROP TRIGGER injected_fill_fault")
+        self.assertEqual(_post_genesis_buy_fixture(
+            self.book, self.ledger, self.venue(), i.order_id, **args).status, "FILLED")
+
+    def test_restricted_buy_posting_rejects_one_sided_book(self):
+        from alphora._local_fill_evidence import (
+            _post_genesis_buy_fixture, _read_local_full_fill_locked,
+        )
+        args = self._stage_restricted_buy_recovery()
+        i = self.intent
+        # Persist a valid but one-sided book posting as a negative fixture.
+        with self.owner() as tx:
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.venue(), i.order_id,
+                            **{k: v for k, v in args.items() if k != "now"})
+            tx.apply("book", self.book._record_checked_buy_fill_locked,
+                     i.order_id, fill.fill_id, fill.qty, fill.price,
+                     fee=fill.fee, expected_order=(i.symbol, i.qty, i.price, i.stop))
+        before = self.dump()
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+        with self.assertRaises(FinancialTransactionError):
+            _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), i.order_id, **args)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+
+    def test_restricted_buy_posting_rejects_one_sided_ledger(self):
+        from alphora._local_fill_evidence import (
+            _post_genesis_buy_fixture, _read_local_full_fill_locked,
+        )
+        args = self._stage_restricted_buy_recovery()
+        i = self.intent
+        with self.owner() as tx:
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.venue(), i.order_id,
+                            **{k: v for k, v in args.items() if k != "now"})
+            tx.apply("ledger", self.ledger._record_fill_locked,
+                     i.order_id, fill.fill_id, fill.qty, fill.price,
+                     fee=fill.fee, occurred_at=fill.occurred_at, now=args["now"])
+        before = self.dump()
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        self.assertEqual(self.ledger.get(i.order_id).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        with self.assertRaises(FinancialTransactionError):
+            _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), i.order_id, **args)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+    def test_restricted_buy_posting_process_exit_after_commit(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from datetime import timedelta
+        import subprocess
+        import sys
+
+        args = self._stage_restricted_buy_recovery()
+        i = self.intent
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        self.book.close()
+        # A separate interpreter commits, then exits without returning a
+        # settlement result or running connection cleanup. The parent must
+        # recover the persisted original outcome, not issue another fill.
+        child = """
+import os
+import sys
+from datetime import datetime
+from alphora._local_fill_evidence import _post_genesis_buy_fixture
+from alphora.broker.bounded_local_replay import BoundedLocalReplay
+from alphora.orders import OrderLedger
+from alphora.reservations import OfflineReservations
+path, session, order_id, operation, command, pin, now = sys.argv[1:]
+book = OfflineReservations(path, session_id=session)
+ledger = OrderLedger(path, session_id=session)
+ledger.close()
+ledger._db = book._db
+venue = BoundedLocalReplay(path, account="shared-fixture",
+                          generation="genesis", max_events=8, fee="1.00")
+result = _post_genesis_buy_fixture(
+    book, ledger, venue, order_id, operation_id=operation,
+    command_json=command, expected_enrollment_digest=pin,
+    now=datetime.fromisoformat(now))
+if result.status != "FILLED" or book._db.in_transaction:
+    raise RuntimeError("settlement not committed")
+os._exit(73)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child, str(self.path), self.session,
+             i.order_id, args["operation_id"], args["command_json"],
+             args["expected_enrollment_digest"], args["now"].isoformat()],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 73, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        book = OfflineReservations(self.path, session_id=self.session)
+        self.addCleanup(book.close)
+        ledger = OrderLedger(self.path, session_id=self.session)
+        ledger.close()
+        ledger._db = book._db
+        original = ledger.get(i.order_id)
+        self.assertEqual(original.status, "FILLED")
+        self.assertEqual(original.updated_at, args["now"])
+        self.assertEqual(book.snapshot().cash, D(94999))
+        self.assertEqual(book.snapshot().reserved_cash, D(0))
+        self.assertEqual(book.snapshot().positions, (("SPY", 100, D(5001)),))
+        self.assertEqual(len(ledger.fills(i.order_id)), 1)
+        settled = tuple(book._db.iterdump())
+        retry = _post_genesis_buy_fixture(
+            book, ledger, self.venue(), i.order_id,
+            **dict(args, now=args["now"] + timedelta(minutes=5)))
+        self.assertEqual(retry, original)
+        self.assertEqual(tuple(book._db.iterdump()), settled)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+
+    def test_restricted_buy_posting_read_only_retry_preserves_halt(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from datetime import timedelta
+
+        args = self._stage_restricted_buy_recovery()
+        i = self.intent
+
+        def post(**overrides):
+            return _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), i.order_id,
+                **dict(args, **overrides))
+
+        original = post()
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        self.book.halt()
+        # Exact retrieval is not risk admission or a second posting.
+        # Exercise the persistent halt independently of the guard.
+        for guard in ("CLEAR", "CHECKING", "FATAL"):
+            if guard == "CHECKING":
+                self.assertIsNotNone(self.book.begin_reconciliation())
+            elif guard == "FATAL":
+                self.book.finish_reconciliation(None, fatal=True)
+            before = self.dump()
+            self.assertEqual(self.book._guard_state()[0], guard)
+            self.assertTrue(self.book.snapshot().halted)
+            self.assertEqual(post(now=args["now"] + timedelta(minutes=5)), original)
+            with self.assertRaises(FinancialTransactionError):
+                post(command_json=args["command_json"].replace('"50"', '"49"'))
+            self.assertEqual(self.dump(), before)
+            self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+            self.assertEqual(self.book.snapshot().cash, D(94999))
+            self.assertEqual(len(self.ledger.fills(i.order_id)), 1)
+
+    def test_restricted_buy_posting_unsettled_halt_still_blocks(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+
+        args = self._stage_restricted_buy_recovery()
+        self.book.halt()
+        before = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            _post_genesis_buy_fixture(
+                self.book, self.ledger, self.venue(), self.intent.order_id, **args)
+        self.assertEqual(self.dump(), before)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.ledger.get(self.intent.order_id).status, "ACKED")
+
+
+    def test_restricted_buy_posting_concurrent_exact_and_conflicting_retries(self):
+        from alphora._local_fill_evidence import _post_genesis_buy_fixture
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import timedelta
+        from threading import Barrier, Event, Lock
+
+        args = self._stage_restricted_buy_recovery()
+        order_id = self.intent.order_id
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        initialized = Barrier(3, timeout=10)
+        setup_lock = Lock()
+        committing = Event()
+        contender_begins = [Event(), Event()]
+        overlap = []
+
+        def worker(role):
+            # Each contender owns its own file-backed connection. Serialize
+            # constructors only; no application lock surrounds settlement.
+            with setup_lock:
+                book = OfflineReservations(self.path, session_id=self.session)
+                ledger = OrderLedger(self.path, session_id=self.session)
+                ledger.close()
+                ledger._db = book._db
+                book._db.execute("PRAGMA busy_timeout=10000")
+            try:
+                initialized.wait()
+
+                def trace(statement):
+                    sql = statement.strip().upper()
+                    if role == 0 and sql == "COMMIT":
+                        # The first owner still holds its writer transaction.
+                        # Pause at the actual SQLite commit boundary until
+                        # both contenders attempt BEGIN IMMEDIATE.
+                        committing.set()
+                        overlap.append(all(e.wait(3) for e in contender_begins))
+                    elif role != 0 and sql == "BEGIN IMMEDIATE":
+                        contender_begins[role - 1].set()
+
+                book._db.set_trace_callback(trace)
+                if role != 0:
+                    self.assertTrue(committing.wait(10))
+                request = dict(args)
+                if role != 0:
+                    request["now"] += timedelta(minutes=role)
+                if role == 2:
+                    request["command_json"] = request["command_json"].replace(
+                        '"50"', '"49"')
+                try:
+                    result = _post_genesis_buy_fixture(
+                        book, ledger, self.venue(), order_id, **request)
+                except FinancialTransactionError as exc:
+                    self.assertFalse(book._db.in_transaction)
+                    if role != 2:
+                        raise
+                    return str(exc)
+                self.assertFalse(book._db.in_transaction)
+                return result
+            finally:
+                book._db.set_trace_callback(None)
+                book.close()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(worker, role) for role in range(3)]
+            original, retry, conflict = [f.result(timeout=30) for f in futures]
+
+        self.assertEqual(overlap, [True], "both contenders must attempt the lock")
+        self.assertEqual(original.status, "FILLED")
+        self.assertEqual(original.updated_at, args["now"])
+        self.assertEqual(retry, original)
+        self.assertEqual(conflict, "LOCAL_FILL_EVIDENCE_MISMATCH")
+        self.assertEqual(self.ledger.get(order_id), original)
+        self.assertEqual(len(self.ledger.fills(order_id)), 1)
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D(5001)),))
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+        settled = self.dump()
+        self.assertEqual(_post_genesis_buy_fixture(
+            self.book, self.ledger, self.venue(), order_id, **args), original)
+        self.assertEqual(self.dump(), settled)
