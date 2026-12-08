@@ -48,7 +48,15 @@ def _read_local_full_fill_locked(db, ledger, replay, order_id, *,
              and len(command) == 3 and command[0] == "advance"
              and type(command[1]) is dict and set(command[1]) == {order.symbol})
     at = _utc(command[2])
-    _require(at >= order.updated_at)
+    # ACK processing can lag an already-incurred venue fill. Preserve the
+    # occurrence timestamp; bound it by the verified local SENT event rather
+    # than the later ACK. This is local synthetic evidence, not clock trust.
+    events = [json.loads(row[0]) for row in db.execute(
+        "SELECT canonical FROM order_events WHERE client_order_id=? "
+        "ORDER BY sequence", (order.client_order_id,))]
+    _require([event["kind"] for event in events] == ["CREATED", "SENT", "ACKED"])
+    sent_at = _utc(events[1]["occurred_at"])
+    _require(order.created_at <= sent_at <= order.updated_at and at >= sent_at)
     # Rebuild validates the complete local history and enrollment, including
     # archived events. Read exact operation evidence, never generate a fill.
     venue, _, _, _ = replay._rebuild_with_capacity(db)
