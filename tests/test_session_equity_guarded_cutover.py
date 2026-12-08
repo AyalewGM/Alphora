@@ -159,3 +159,49 @@ os._exit(77)
         with self.assertRaisesRegex(ValueError, "SCHEMA_MISMATCH"):
             stage_guarded_equity_cutover(reopened, **args)
         reopened.rollback()
+
+    def test_cutover_rejects_weak_journal_or_sync_before_any_ddl(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        old = self.open_db(Path(folder.name) / "legacy.sqlite", False)
+        new = self.open_db(Path(folder.name) / "guarded.sqlite", True)
+        v1, v2 = self.schema(old), self.schema(new)
+        old.execute("BEGIN IMMEDIATE")
+        digest = equity_witness_checkpoint_digest(old, expected_schema=v1)
+        old.rollback()
+        new.execute("BEGIN IMMEDIATE")
+        target = guarded_equity_witness_checkpoint_digest(new, expected_schema=v2)
+        new.rollback()
+        args = dict(predecessor_schema=v1, predecessor_digest=digest,
+                    successor_schema=v2)
+        before = tuple(old.iterdump())
+        for mode, sync in (("delete", "OFF"), ("wal", "NORMAL"),
+                           ("memory", "FULL"), ("off", "FULL")):
+            with self.subTest(mode=mode, sync=sync):
+                old.execute("PRAGMA journal_mode=" + mode)
+                old.execute("PRAGMA synchronous=" + sync)
+                for operation, kwargs in (
+                    (rehearse_guarded_equity_cutover, args),
+                    (stage_guarded_equity_cutover, dict(args, successor_digest=target)),
+                ):
+                    old.execute("BEGIN IMMEDIATE")
+                    statements = []
+                    old.set_trace_callback(statements.append)
+                    try:
+                        with self.assertRaisesRegex(ValueError, "CUTOVER_DURABILITY"):
+                            operation(old, **kwargs)
+                        self.assertTrue(old.in_transaction)
+                        self.assertFalse(any(s.lstrip().upper().startswith("CREATE TRIGGER")
+                                             for s in statements))
+                        self.assertEqual(tuple(old.iterdump()), before)
+                    finally:
+                        old.set_trace_callback(None)
+                        old.rollback()
+                old.execute("PRAGMA journal_mode=DELETE")
+                old.execute("PRAGMA synchronous=FULL")
+                self.assertEqual(tuple(old.iterdump()), before)
+        old.close()
+        reopened = sqlite3.connect(Path(folder.name) / "legacy.sqlite", isolation_level=None)
+        self.addCleanup(reopened.close)
+        self.assertEqual(tuple(reopened.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(reopened).snapshot().halted)

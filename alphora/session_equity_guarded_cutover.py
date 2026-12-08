@@ -13,6 +13,16 @@ from .session_provider_checkpoint_digest import (
 )
 
 
+def _require_cutover_durability(db):
+    # A matching logical digest says nothing about rollback or crash safety.
+    # Check before any DDL; the caller must retain control of the connection.
+    if (db.execute("PRAGMA main.journal_mode").fetchone()
+            not in (("delete",), ("truncate",), ("persist",), ("wal",))
+            or db.execute("PRAGMA main.synchronous").fetchone()
+            not in ((2,), (3,))):
+        raise ValueError("EQUITY_CUTOVER_DURABILITY")
+
+
 def rehearse_guarded_equity_cutover(db, *, predecessor_schema,
                                     predecessor_digest, successor_schema):
     """Compute a candidate v2 digest, always rolling back the three guard DDLs.
@@ -21,6 +31,7 @@ def rehearse_guarded_equity_cutover(db, *, predecessor_schema,
     the returned digest to clear an authority ticket or admit a legacy book.
     The full predecessor digest is rechecked after rollback.
     """
+    _require_cutover_durability(db)
     before = equity_witness_checkpoint_digest(
         db, expected_schema=predecessor_schema)
     if type(predecessor_digest) is not str or before != predecessor_digest:
@@ -63,6 +74,7 @@ def stage_guarded_equity_cutover(db, *, predecessor_schema, predecessor_digest,
     Do not wire this primitive into runtime until the authority protocol and
     mandatory common owner are independently accepted.
     """
+    _require_cutover_durability(db)
     before = equity_witness_checkpoint_digest(
         db, expected_schema=predecessor_schema)
     if type(predecessor_digest) is not str or before != predecessor_digest:
