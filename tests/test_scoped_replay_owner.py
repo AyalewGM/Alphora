@@ -456,3 +456,52 @@ class ScopedReplayOwnerTests(unittest.TestCase):
                          restarted, i.order_id, operation_id="fill-op",
                          command_json=advance, expected_enrollment_digest=pin)
         self.assertEqual(self.dump(), corrupt)
+
+    def test_local_full_sell_evidence_and_foreign_ledger_identity(self):
+        from alphora._local_fill_evidence import _read_local_full_fill_locked
+        from datetime import timedelta
+
+        # Intentional book/venue divergence: read-only evidence is not
+        # reconciliation, protective SELL authorization, or settlement.
+        order_id, foreign_id = "b" * 64, "c" * 64
+        pin = self.replay._risk_enrollment_digest()
+        def command(value):
+            return json.dumps(value, separators=(",", ":"))
+        later = self.now + timedelta(minutes=1)
+        fill_command = command(["advance", {"SPY": "55"}, later.isoformat()])
+        with self.owner() as tx:
+            def run(operation, value):
+                return tx.apply("venue", self.replay._execute_in_transaction,
+                                self.db, operation, command(value), transition=False)
+            self.assertTrue(run("seed-buy", ["dispatch", "seed", "SPY",
+                                              "BUY", 2, "50"])["accepted"])
+            self.assertEqual(len(run("seed-fill", ["advance", {"SPY": "50"},
+                                                    self.now.isoformat()])), 1)
+            ack = run("sell", ["dispatch", order_id, "SPY", "SELL", 2, "55"])
+            self.assertTrue(ack["accepted"])
+            for ident, broker_id in ((order_id, ack["broker_order_id"]),
+                                     (foreign_id, "foreign-broker-order")):
+                tx.apply("ledger", self.ledger._create_locked, ident,
+                         symbol="SPY", side="SELL", qty=2, limit_price=D(55),
+                         now=self.now)
+                tx.apply("ledger", self.ledger._mark_sent_locked, ident,
+                         now=self.now, require_dispatch_slot=True)
+                tx.apply("ledger", self.ledger._mark_acked_locked, ident,
+                         broker_id, now=self.now)
+            receipt = run("sell-fill", json.loads(fill_command))
+            self.assertEqual(len(receipt), 1)
+        before = self.dump()
+        with self.owner() as tx:
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.replay, order_id, operation_id="sell-fill",
+                            command_json=fill_command, expected_enrollment_digest=pin)
+            self.assertEqual((fill.side, fill.qty, fill.price, fill.fee),
+                             ("SELL", 2, D(55), D(1)))
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                         self.replay, foreign_id, operation_id="sell-fill",
+                         command_json=fill_command, expected_enrollment_digest=pin)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+        self.assertEqual(self.ledger.get(order_id).status, "ACKED")
