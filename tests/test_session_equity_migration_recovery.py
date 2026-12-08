@@ -3,6 +3,9 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -164,3 +167,143 @@ class MigrationRecoveryTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.inspect_committed(missing)
         self.assertFalse(missing.exists())
+
+
+    def test_hard_death_after_commit_and_lost_confirmation(self):
+        # Separate persistent synthetic authority fixture. Its equality proof
+        # and SQLite storage are NOT independent authenticated authority.
+        # Only characterize recovery after a hard process exit; no admission.
+        worker = r"""
+import json, os, sqlite3, sys
+from alphora.session_combined_checkpoint import CombinedCheckpointIdentity
+from alphora.session_equity_guarded_cutover import stage_guarded_equity_cutover
+from alphora.session_equity_migration_proof import (
+    GuardedMigrationPlan, ProofBoundGuardedMigration, migration_reply_bytes,
+)
+from alphora.session_equity_migration_recovery import (
+    inspect_committed_guarded_migration_recovery, migration_status_bytes,
+)
+
+path, authority_path, boundary, payload = sys.argv[1:]
+data = json.loads(payload)
+plan = GuardedMigrationPlan(CombinedCheckpointIdentity(*data["identity"]),
+                           *data["plan"])
+v1, v2 = (tuple(tuple(row) for row in data[key]) for key in ("v1", "v2"))
+
+class SyntheticAuthority:
+    def transition(self, old, new):
+        db = sqlite3.connect(authority_path, isolation_level=None)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute("UPDATE status SET phase=? WHERE phase=?", (new, old))
+            if cur.rowcount != 1:
+                raise RuntimeError("unexpected synthetic authority phase")
+            db.commit()
+        finally:
+            db.close()
+
+    def begin_migration(self, candidate, challenge):
+        if candidate != plan:
+            raise RuntimeError("unexpected plan")
+        self.transition("READY", "PENDING")
+        return migration_reply_bytes(candidate, challenge, phase="PENDING")
+
+    def confirm_migration(self, candidate, challenge):
+        if candidate != plan:
+            raise RuntimeError("unexpected plan")
+        self.transition("PENDING", "CONFIRMED")
+        # Simulate a committed authority transition with no returned proof.
+        os._exit(79)
+
+    def read_migration_status(self, candidate, challenge):
+        db = sqlite3.connect(authority_path)
+        try:
+            phase, = db.execute("SELECT phase FROM status").fetchone()
+        finally:
+            db.close()
+        return phase, migration_status_bytes(candidate, challenge, phase=phase)
+
+def verify(identity, message, proof):
+    return identity == plan.identity.gate_identity_digest and message == proof
+
+transport = SyntheticAuthority()
+adapter = ProofBoundGuardedMigration(transport, pinned_plan=plan, verify_proof=verify)
+adapter.begin()
+db = sqlite3.connect(path, isolation_level=None)
+try:
+    for pragma in ("foreign_keys=ON", "trusted_schema=OFF", "recursive_triggers=ON"):
+        db.execute("PRAGMA " + pragma)
+    db.execute("BEGIN IMMEDIATE")
+    stage_guarded_equity_cutover(
+        db, predecessor_schema=v1, predecessor_digest=plan.predecessor_digest,
+        successor_schema=v2, successor_digest=plan.successor_digest)
+    db.commit()
+finally:
+    db.close()
+if boundary == "before_confirmation":
+    os._exit(78)
+observed = inspect_committed_guarded_migration_recovery(
+    path, pinned_plan=plan, predecessor_schema=v1, successor_schema=v2,
+    transport=transport, verify_proof=verify)
+if observed != "PENDING_SUCCESSOR":
+    raise RuntimeError("unexpected postcommit observation")
+# No competing writer in this fixture; this is NOT an operational owner.
+adapter.confirm(observed_successor_digest=plan.successor_digest)
+raise RuntimeError("confirmation unexpectedly returned")
+"""
+        payload = json.dumps({
+            "identity": self.plan.identity.fields(),
+            "plan": [self.plan.operation_id, self.plan.revision,
+                     self.plan.predecessor_schema_digest, self.plan.predecessor_digest,
+                     self.plan.successor_schema_digest, self.plan.successor_digest],
+            "v1": self.v1, "v2": self.v2,
+        })
+        for boundary, exit_code, phase in (
+            ("before_confirmation", 78, "PENDING"),
+            ("after_authority_commit", 79, "CONFIRMED"),
+        ):
+            with self.subTest(boundary=boundary):
+                path = self.path.with_name(boundary + ".sqlite")
+                authority = self.path.with_name(boundary + "-authority.sqlite")
+                copied = sqlite3.connect(path)
+                try:
+                    self.db.backup(copied)
+                finally:
+                    copied.close()
+                status_db = sqlite3.connect(authority)
+                try:
+                    status_db.execute("CREATE TABLE status(phase TEXT NOT NULL)")
+                    status_db.execute("INSERT INTO status VALUES ('READY')")
+                    status_db.commit()
+                finally:
+                    status_db.close()
+                result = subprocess.run(
+                    [sys.executable, "-c", worker, str(path), str(authority),
+                     boundary, payload], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+
+                class ReopenedStatus:
+                    def read_migration_status(self, plan, challenge):
+                        db = sqlite3.connect(authority)
+                        try:
+                            actual, = db.execute("SELECT phase FROM status").fetchone()
+                        finally:
+                            db.close()
+                        return actual, migration_status_bytes(plan, challenge, phase=actual)
+
+                transport = ReopenedStatus()
+                for _ in range(2):
+                    self.assertEqual(inspect_committed_guarded_migration_recovery(
+                        path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                        successor_schema=self.v2, transport=transport,
+                        verify_proof=lambda identity, message, proof:
+                            identity == self.plan.identity.gate_identity_digest
+                            and message == proof), phase + "_SUCCESSOR")
+                reopened = self.connect(path)
+                self.assertTrue(SessionEquityCheckpoint(reopened).snapshot().halted)
+                reopened.execute("BEGIN IMMEDIATE")
+                try:
+                    self.assertEqual(guarded_equity_witness_checkpoint_digest(
+                        reopened, expected_schema=self.v2), self.plan.successor_digest)
+                finally:
+                    reopened.rollback()
