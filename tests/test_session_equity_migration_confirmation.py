@@ -242,3 +242,80 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 displaced.rename(self.path)
         self.assertEqual(tuple(self.db.iterdump()), before)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+
+    def test_post_cas_file_replacement_requires_explicit_recovery(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        enrolled_stat = self.path.stat()
+        replacement = self.path.with_name("post-cas-replacement.sqlite")
+        displaced = self.path.with_name("post-cas-displaced.sqlite")
+        shutil.copyfile(self.path, replacement)
+        authority_path = self.path.with_name("post-cas-authority.sqlite")
+        authority_db = sqlite3.connect(authority_path, isolation_level=None, timeout=0)
+        self.addCleanup(authority_db.close)
+        authority = OfflineMigrationAuthority(authority_db)
+        authority.enroll(self.plan)
+        authority.advance(self.plan, expected_phase="READY")
+        fixture = self
+
+        class Transport:
+            phase = "PENDING"
+            reads = 0
+            calls = 0
+
+            def read_migration_status(self, plan, challenge):
+                self.reads += 1
+                authority.verify(plan, expected_phase=self.phase)
+                return self.phase, migration_status_bytes(plan, challenge, phase=self.phase)
+
+            def confirm_migration(self, plan, challenge):
+                self.calls += 1
+                authority.advance(plan, expected_phase="PENDING")
+                self.phase = "CONFIRMED"
+                fixture.path.rename(displaced)
+                replacement.rename(fixture.path)
+                return migration_reply_bytes(plan, challenge, phase="CONFIRMED")
+
+        transport = Transport()
+
+        def enrolled(identity, path):
+            current = path.stat()
+            return (identity == self.identity
+                    and (current.st_dev, current.st_ino)
+                    == (enrolled_stat.st_dev, enrolled_stat.st_ino))
+
+        def attempt():
+            return confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                successor_schema=self.v2, transport=transport,
+                verify_proof=lambda identity, message, proof:
+                    identity == self.identity.gate_identity_digest and message == proof,
+                verify_file_enrollment=enrolled)
+
+        try:
+            with self.assertRaisesRegex(ValueError, "FILE_IDENTITY"):
+                attempt()
+            self.assertEqual(transport.calls, 1)
+            # Do not request a fresh status proof using the displaced handle.
+            self.assertEqual(transport.reads, 1)
+            authority.verify(self.plan, expected_phase="CONFIRMED")
+            # Even a byte-identical substitute must not be accepted.
+            with self.assertRaisesRegex(ValueError, "FILE_IDENTITY"):
+                attempt()
+            self.assertEqual(transport.reads, 1)
+            self.assertEqual(transport.calls, 1)
+        finally:
+            if displaced.exists():
+                self.path.unlink(missing_ok=True)
+                displaced.rename(self.path)
+
+        # Explicit recovery with the enrolled original and a separate status
+        # observation must not replay the already committed authority CAS.
+        self.assertEqual(attempt(), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(transport.reads, 2)
+        self.assertEqual(transport.calls, 1)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()

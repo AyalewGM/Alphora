@@ -84,6 +84,11 @@ def confirm_guarded_migration_offline(
                 or verify_proof(pinned_plan.identity.gate_identity_digest,
                                 message, proof) is not True):
             raise ValueError("MIGRATION_CONFIRMATION_UNAUTHENTICATED")
+        # A successful authority CAS may already be durable. Never issue a
+        # fresh status request on a financial handle whose pathname identity
+        # has visibly changed. Reject and require explicit reconciliation.
+        if file_identity() != initial_identity:
+            raise ValueError("MIGRATION_CONFIRMATION_FILE_IDENTITY")
         # Do not accept an acknowledged transition without a fresh independent
         # status observation and the same locked financial digest.
         if observe() != "CONFIRMED_SUCCESSOR":
