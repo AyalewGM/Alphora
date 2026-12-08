@@ -2,6 +2,7 @@
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
+import multiprocessing
 import os
 import shutil
 import tempfile
@@ -19,6 +20,40 @@ from alphora.session_equity_migration_recovery import migration_schema_digest, m
 from alphora.session_provider_checkpoint_digest import (
     equity_witness_checkpoint_digest, guarded_equity_witness_checkpoint_digest,
 )
+
+
+def _exit_after_durable_attempt(book_path, attempt_path, authority_path, plan,
+                                predecessor_schema, successor_schema):
+    """Spawned child: terminate after the claim commit, before CAS transport."""
+    with sqlite3.connect(attempt_path, isolation_level=None, timeout=0) as attempts:
+        with sqlite3.connect(authority_path, isolation_level=None, timeout=0) as authority_db:
+            journal = OfflineConfirmationAttemptJournal(attempts)
+            authority = OfflineMigrationAuthority(authority_db)
+
+            class Transport:
+                def read_migration_status(self, pinned, challenge):
+                    authority.verify(pinned, expected_phase="PENDING")
+                    return "PENDING", migration_status_bytes(
+                        pinned, challenge, phase="PENDING")
+
+                def confirm_migration(self, pinned, challenge):
+                    raise AssertionError("transport must never be reached")
+
+            def consume_then_exit(pinned):
+                if journal.consume(pinned) is not True:
+                    raise AssertionError("claim was not consumed")
+                os._exit(73)
+
+            confirm_guarded_migration_offline(
+                book_path, pinned_plan=plan,
+                predecessor_schema=predecessor_schema,
+                successor_schema=successor_schema, transport=Transport(),
+                expected_phase="PENDING",
+                consume_confirmation_attempt=consume_then_exit,
+                verify_proof=lambda identity, message, proof: message == proof,
+                verify_file_enrollment=lambda identity, path:
+                    identity == plan.identity and path == Path(book_path).resolve())
+    raise AssertionError("child returned instead of terminating")
 
 
 class SerializedMigrationConfirmationTests(unittest.TestCase):
@@ -387,3 +422,74 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.rollback()
+
+    def test_process_death_after_attempt_commit_before_transport(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        authority_path = self.path.with_name("kill-authority.sqlite")
+        with sqlite3.connect(authority_path, isolation_level=None, timeout=0) as db:
+            authority = OfflineMigrationAuthority(db)
+            authority.enroll(self.plan)
+            authority.advance(self.plan, expected_phase="READY")
+        db.close()
+
+        # Spawn, rather than fork, to avoid inherited SQLite connections.
+        child = multiprocessing.get_context("spawn").Process(
+            target=_exit_after_durable_attempt,
+            args=(self.path, self.attempt_path, authority_path,
+                  self.plan, self.v1, self.v2))
+        child.start()
+        try:
+            child.join(20)
+            self.assertEqual(child.exitcode, 73)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(5)
+            child.close()
+
+        # All observations below use fresh connections after actual process
+        # death. Never create a new journal to recover a consumed attempt.
+        fresh_book = sqlite3.connect(self.path, isolation_level=None, timeout=0)
+        fresh_attempts = sqlite3.connect(self.attempt_path, isolation_level=None, timeout=0)
+        fresh_authority = sqlite3.connect(authority_path, isolation_level=None, timeout=0)
+        for connection in (fresh_book, fresh_attempts, fresh_authority):
+            self.addCleanup(connection.close)
+        authority = OfflineMigrationAuthority(fresh_authority)
+        authority.verify(self.plan, expected_phase="PENDING")
+        journal = OfflineConfirmationAttemptJournal(fresh_attempts)
+        calls = []
+
+        class Transport:
+            def read_migration_status(self, pinned, challenge):
+                authority.verify(pinned, expected_phase="PENDING")
+                return "PENDING", migration_status_bytes(
+                    pinned, challenge, phase="PENDING")
+
+            def confirm_migration(self, pinned, challenge):
+                calls.append(pinned)
+                raise AssertionError("recovery attempted transport CAS")
+
+        def attempt(phase):
+            return confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan,
+                predecessor_schema=self.v1, successor_schema=self.v2,
+                transport=Transport(), expected_phase=phase,
+                consume_confirmation_attempt=journal.consume,
+                verify_proof=lambda identity, message, proof: message == proof,
+                verify_file_enrollment=lambda identity, path:
+                    identity == self.identity and path == self.path.resolve())
+
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_ALREADY_CONSUMED"):
+            attempt("PENDING")
+        with self.assertRaisesRegex(ValueError, "PHASE_MISMATCH"):
+            attempt("CONFIRMED")
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_ALREADY_ENROLLED"):
+            journal.enroll(self.plan)
+        self.assertEqual(calls, [])
+        authority.verify(self.plan, expected_phase="PENDING")
+        self.assertEqual(tuple(fresh_book.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(fresh_book).snapshot().halted)
+        fresh_book.execute("BEGIN IMMEDIATE")
+        fresh_book.rollback()
