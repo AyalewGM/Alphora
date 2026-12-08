@@ -148,6 +148,14 @@ class OfflineConfirmationAttemptJournal:
             if self._rows() != [(1, payload)]:
                 raise ValueError("MIGRATION_ATTEMPT_WRITE")
 
+    def verify_consumed(self, plan):
+        """Read the exact consumed pin; never mutate, enroll or reset it."""
+        expected = self._payload(plan, True)
+        with self._store._locked():
+            if self._rows() != [(1, expected)]:
+                raise ValueError("MIGRATION_ATTEMPT_CONSUMED_PIN_MISMATCH")
+        return True
+
     def consume(self, plan):
         """Commit the exact one-way attempt claim before returning True."""
         before = self._payload(plan, False)

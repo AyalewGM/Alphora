@@ -20,7 +20,7 @@ from .session_equity_migration_recovery import inspect_guarded_migration_recover
 def confirm_guarded_migration_offline(
         path, *, pinned_plan, predecessor_schema, successor_schema,
         transport, verify_proof, verify_file_enrollment, expected_phase,
-        consume_confirmation_attempt):
+        consume_confirmation_attempt, verify_consumed_attempt):
     """One explicit offline attempt, holding the same writer reservation.
 
     Transport must CAS the exact independent PENDING plan to CONFIRMED.
@@ -28,8 +28,11 @@ def confirm_guarded_migration_offline(
     from the transport or financial store. PENDING permits one explicit CAS
     attempt, only after independently durable one-way attempt consumption;
     CONFIRMED is recovery-only and can never issue a CAS or consume a claim.
-    The trusted caller must protect its attempt journal against rollback and
-    authenticate the journal's identity. A consumed attempt cannot be reset.
+    Both paths require exact read-only verification of the consumed attempt;
+    successful consumption alone is not proof of the retained journal state.
+    The trusted caller must bind both callbacks to the same authenticated,
+    rollback-protected journal. This adapter cannot establish that binding.
+    A consumed attempt cannot be reset.
     After ambiguous failure, independently reconcile; never replay the CAS.
     A phase mismatch is a refusal, not a retry or a phase refresh. No return
     value grants runtime or migration admission.
@@ -37,7 +40,8 @@ def confirm_guarded_migration_offline(
     if (type(pinned_plan) is not GuardedMigrationPlan
             or not callable(verify_proof)
             or not callable(verify_file_enrollment)
-            or not callable(consume_confirmation_attempt)):
+            or not callable(consume_confirmation_attempt)
+            or not callable(verify_consumed_attempt)):
         raise ValueError("MIGRATION_CONFIRMATION_PIN_REQUIRED")
     pinned_plan.fields()
     if type(expected_phase) is not str or expected_phase not in ("PENDING", "CONFIRMED"):
@@ -80,11 +84,16 @@ def confirm_guarded_migration_offline(
                 successor_schema=successor_schema, transport=transport,
                 verify_proof=verify_proof)
 
+        def require_consumed():
+            if verify_consumed_attempt(pinned_plan) is not True:
+                raise ValueError("MIGRATION_CONFIRMATION_CONSUMED_PIN_REQUIRED")
+            enrolled()
+
         phase = observe()
         if expected_phase == "CONFIRMED":
             if phase != "CONFIRMED_SUCCESSOR":
                 raise ValueError("MIGRATION_CONFIRMATION_PHASE_MISMATCH")
-            enrolled()
+            require_consumed()
             return phase
         if phase == "CONFIRMED_SUCCESSOR":
             raise ValueError("MIGRATION_CONFIRMATION_PHASE_MISMATCH")
@@ -95,7 +104,7 @@ def confirm_guarded_migration_offline(
         # write. Even a crash before the request conservatively consumes it.
         if consume_confirmation_attempt(pinned_plan) is not True:
             raise ValueError("MIGRATION_CONFIRMATION_ATTEMPT_NOT_CONSUMED")
-        enrolled()
+        require_consumed()
         challenge = token_hex(32)
         proof = transport.confirm_migration(pinned_plan, challenge)
         message = migration_reply_bytes(pinned_plan, challenge, phase="CONFIRMED")
@@ -112,7 +121,7 @@ def confirm_guarded_migration_offline(
         # status observation and the same locked financial digest.
         if observe() != "CONFIRMED_SUCCESSOR":
             raise ValueError("MIGRATION_CONFIRMATION_UNRESOLVED")
-        enrolled()
+        require_consumed()
         return "CONFIRMED_SUCCESSOR"
     finally:
         try:

@@ -50,6 +50,7 @@ def _exit_after_durable_attempt(book_path, attempt_path, authority_path, plan,
                 successor_schema=successor_schema, transport=Transport(),
                 expected_phase="PENDING",
                 consume_confirmation_attempt=consume_then_exit,
+                verify_consumed_attempt=journal.verify_consumed,
                 verify_proof=lambda identity, message, proof: message == proof,
                 verify_file_enrollment=lambda identity, path:
                     identity == plan.identity and path == Path(book_path).resolve())
@@ -132,6 +133,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
             successor_schema=self.v2, transport=self, expected_phase=expected_phase,
             consume_confirmation_attempt=self.attempt_journal.consume,
+            verify_consumed_attempt=self.attempt_journal.verify_consumed,
             verify_proof=lambda identity, message, proof:
                 identity == self.identity.gate_identity_digest and message == proof,
             verify_file_enrollment=lambda identity, path:
@@ -245,6 +247,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                 successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
                 consume_confirmation_attempt=self.attempt_journal.consume,
+                verify_consumed_attempt=self.attempt_journal.verify_consumed,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=lambda identity, path:
@@ -305,6 +308,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                     self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                     successor_schema=self.v2, transport=self, expected_phase="PENDING",
                     consume_confirmation_attempt=self.attempt_journal.consume,
+                    verify_consumed_attempt=self.attempt_journal.verify_consumed,
                     verify_proof=lambda identity, message, proof: message == proof,
                     verify_file_enrollment=replace_file)
             self.assertEqual(self.confirm_calls, 0)
@@ -363,6 +367,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
                 successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
                 consume_confirmation_attempt=self.attempt_journal.consume,
+                verify_consumed_attempt=self.attempt_journal.verify_consumed,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=enrolled)
@@ -477,6 +482,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                 predecessor_schema=self.v1, successor_schema=self.v2,
                 transport=Transport(), expected_phase=phase,
                 consume_confirmation_attempt=journal.consume,
+                verify_consumed_attempt=journal.verify_consumed,
                 verify_proof=lambda identity, message, proof: message == proof,
                 verify_file_enrollment=lambda identity, path:
                     identity == self.identity and path == self.path.resolve())
@@ -493,3 +499,47 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.assertTrue(SessionEquityCheckpoint(fresh_book).snapshot().halted)
         fresh_book.execute("BEGIN IMMEDIATE")
         fresh_book.rollback()
+
+    def test_confirmed_recovery_requires_exact_consumed_journal(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        # CONFIRMED is insufficient if the retained attempt journal was
+        # never consumed or was restored.
+        self.phase = "CONFIRMED"
+        fresh_db = sqlite3.connect(self.attempt_path, isolation_level=None, timeout=0)
+        self.addCleanup(fresh_db.close)
+        self.attempt_journal = OfflineConfirmationAttemptJournal(fresh_db)
+        saved = fresh_db.execute("SELECT payload FROM confirmation_attempt").fetchone()[0]
+        with self.assertRaisesRegex(ValueError, "CONSUMED_PIN_MISMATCH"):
+            self.confirm("CONFIRMED")
+        self.assertTrue(self.attempt_journal.consume(self.plan))
+        journal_before = tuple(fresh_db.iterdump())
+        self.assertEqual(self.confirm("CONFIRMED"), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(tuple(fresh_db.iterdump()), journal_before)
+        fresh_db.execute("UPDATE confirmation_attempt SET payload=?", (saved,))
+        with self.assertRaisesRegex(ValueError, "CONSUMED_PIN_MISMATCH"):
+            self.confirm("CONFIRMED")
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
+
+    def test_unverified_consumption_cannot_reach_transport(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        with self.assertRaisesRegex(ValueError, "CONSUMED_PIN_MISMATCH"):
+            confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                successor_schema=self.v2, transport=self, expected_phase="PENDING",
+                consume_confirmation_attempt=lambda plan: True,
+                verify_consumed_attempt=self.attempt_journal.verify_consumed,
+                verify_proof=lambda identity, message, proof: message == proof,
+                verify_file_enrollment=lambda identity, path:
+                    identity == self.identity and path == self.path.resolve())
+        self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(self.phase, "PENDING")
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
