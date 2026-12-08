@@ -106,9 +106,10 @@ def _post_genesis_buy_fixture(book, ledger, replay, order_id, *,
                               expected_enrollment_digest, now):
     """Post or recover one previously incurred full BUY in a genesis fixture.
 
-    No runtime wiring, halt/quarantine bypass, new venue execution, partial
-    fills, unrelated orders or authenticated authority. The original ledger
-    processing timestamp is retained on an exact already-settled retry.
+    No runtime wiring, new venue execution, partial fills, unrelated orders
+    or authenticated authority. New posting still requires a clear, nonhalted
+    book. Exact already-settled retrieval is read-only even during a halt or
+    reconciliation guard; the original ledger processing timestamp is retained.
     """
     from .reservations import OfflineReservations
     from .orders import _aware
@@ -134,7 +135,6 @@ def _post_genesis_buy_fixture(book, ledger, replay, order_id, *,
         order = ledger._order_row(order_id)
         state = book._snapshot()
         _require(order.side == "BUY" and book._meta("session_id") == order.session_id
-                 and book._guard_state()[0] == "CLEAR" and not state.halted
                  and db.execute("SELECT client_order_id FROM orders").fetchall()
                      == [(order_id,)]
                  and not db.execute("SELECT 1 FROM hypothetical_sells").fetchone())
@@ -149,6 +149,9 @@ def _post_genesis_buy_fixture(book, ledger, replay, order_id, *,
         postings = db.execute(
             "SELECT id,intent_id,qty,price,fee FROM hypothetical_fills").fetchall()
         if order.status == "ACKED":
+            # Keep the new-posting gate; do not apply it to verified read-only
+            # retrieval of a receipt already recorded in both components.
+            _require(book._guard_state()[0] == "CLEAR" and not state.halted)
             _require((filled, D(paid), status) == (0, D(0), "OPEN")
                      and not postings and not state.positions
                      and now >= order.updated_at and now >= fill.occurred_at)
