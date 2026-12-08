@@ -568,3 +568,83 @@ class ScopedReplayOwnerTests(unittest.TestCase):
                          command_json=advance, expected_enrollment_digest=pin)
         self.assertEqual(self.dump(), before)
         self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
+
+    def test_persisted_buy_fill_atomic_posting_and_rollback_fixture(self):
+        # Composition evidence only: venue already incurred the synthetic fill.
+        # No new dispatch or venue advance during posting; no runtime admission.
+        from alphora._local_fill_evidence import _read_local_full_fill_locked
+        from datetime import timedelta
+
+        i = self.intent
+        pin = self.replay._risk_enrollment_digest()
+        occurred = self.now + timedelta(minutes=1)
+        ack_at = occurred + timedelta(minutes=1)
+        processed = ack_at + timedelta(minutes=1)
+        advance = json.dumps(["advance", {"SPY": "50"}, occurred.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            self.stage(tx)
+            tx.apply("ledger", self.ledger._mark_sent_locked, i.order_id,
+                     now=self.now, require_dispatch_slot=True)
+            ack = self.dispatch(tx)
+            self.assertTrue(ack["accepted"])
+            receipt = tx.apply("venue", self.replay._execute_in_transaction,
+                               self.db, "posting-fill", advance, transition=False)
+            self.assertEqual(len(receipt), 1)
+        with self.owner() as tx:
+            tx.apply("ledger", self.ledger._mark_acked_locked, i.order_id,
+                     ack["broker_order_id"], now=ack_at)
+        before = self.dump()
+        venue_before = self.venue().checkpoint_digest_fixture()
+
+        def post(tx, *, now):
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.venue(), i.order_id, operation_id="posting-fill",
+                            command_json=advance, expected_enrollment_digest=pin)
+            self.assertEqual(fill.fill_id, receipt[0]["fill_id"])
+            tx.apply("book", self.book._record_checked_buy_fill_locked,
+                     i.order_id, fill.fill_id, fill.qty, fill.price,
+                     fee=fill.fee, expected_order=(i.symbol, i.qty, i.price, i.stop))
+            return tx.apply("ledger", self.ledger._record_fill_locked,
+                            i.order_id, fill.fill_id, fill.qty, fill.price,
+                            fee=fill.fee, occurred_at=fill.occurred_at, now=now)
+
+        # A real ledger validation failure after the book write must poison
+        # the shared owner even if the fixture caller catches the error.
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                with self.assertRaisesRegex(ValueError, "INVALID_TIMESTAMP"):
+                    post(tx, now=self.now - timedelta(minutes=1))
+        self.assertEqual(self.dump(), before)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_before)
+
+        # Abort after both provisional writes, before commit.
+        with self.assertRaisesRegex(RuntimeError, "posting abort"):
+            with self.owner() as tx:
+                self.assertEqual(post(tx, now=processed).status, "FILLED")
+                raise RuntimeError("posting abort")
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(5001))
+        self.assertEqual(self.ledger.get(i.order_id).status, "ACKED")
+
+        # Re-read the same persisted receipt and commit both accounting writes.
+        with self.owner() as tx:
+            self.assertEqual(post(tx, now=processed).status, "FILLED")
+        state = self.book.snapshot()
+        self.assertEqual(state.cash, D(94999))
+        self.assertEqual(state.reserved_cash, D(0))
+        self.assertEqual(state.positions, (("SPY", 100, D(5001)),))
+        self.assertEqual(self.ledger.get(i.order_id).updated_at, processed)
+        fills = self.ledger.fills(i.order_id)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].occurred_at, occurred)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_before)
+
+        # No second posting. The current evidence contract explicitly rejects
+        # a FILLED ledger; this is not yet idempotent success recovery.
+        settled = self.dump()
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                post(tx, now=processed)
+        self.assertEqual(self.dump(), settled)
