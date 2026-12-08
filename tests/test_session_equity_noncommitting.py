@@ -132,3 +132,59 @@ class NoncommittingEquityStepTests(unittest.TestCase):
                     db.execute(cleanup)
                 self.assertEqual(tuple(db.iterdump()), before)
                 self.assertEqual(cp.snapshot(), initial)
+
+    def test_replaced_checkpoint_cannot_hide_retained_halt_witness(self):
+        # The common owner must ultimately prohibit singleton replacement.
+        # Characterize independent history validation without relaxing it.
+        for reason in ("MANUAL", "LOSS"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "equity.sqlite"
+                db = sqlite3.connect(path, isolation_level=None)
+                try:
+                    db.execute("PRAGMA recursive_triggers=ON")
+                    cp = SessionEquityCheckpoint(db)
+                    initial = cp.bootstrap("2026-12-07", Decimal("100000"), "a" * 64,
+                                           proven_new_book=True)
+                    if reason == "MANUAL":
+                        halted = cp.halt()
+                    else:
+                        cp.observe(session_id=initial.session_id, equity=Decimal("98000"),
+                                   receipt="b" * 64, expected_revision=0,
+                                   reconciled=True, marks_verified=True)
+                        halted = cp.observe(
+                            session_id=initial.session_id, equity=Decimal("105000"),
+                            receipt="c" * 64, expected_revision=1,
+                            reconciled=True, marks_verified=True)
+                    self.assertTrue(halted.halted)
+                    before = tuple(db.iterdump())
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        db.execute(
+                            "INSERT OR REPLACE INTO session_equity_checkpoint "
+                            "SELECT id,session_id,opening_equity,last_equity,"
+                            "opening_receipt,last_mark_receipt,revision,observations,"
+                            "0,policy_json,policy_receipt FROM session_equity_checkpoint")
+                        self.assertEqual(db.execute(
+                            "SELECT halted FROM session_equity_checkpoint"
+                        ).fetchone(), (0,))
+                        corrupt = tuple(db.iterdump())
+                        for operation in (
+                            cp.snapshot, cp._halt_locked,
+                            lambda: cp._observe_locked(
+                                session_id=initial.session_id, equity=Decimal("106000"),
+                                receipt="d" * 64, expected_revision=halted.revision),
+                        ):
+                            with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+                                operation()
+                            self.assertTrue(db.in_transaction)
+                            self.assertEqual(tuple(db.iterdump()), corrupt)
+                    finally:
+                        db.rollback()
+                    self.assertEqual(tuple(db.iterdump()), before)
+                finally:
+                    db.close()
+                reopened = sqlite3.connect(path)
+                try:
+                    self.assertEqual(SessionEquityCheckpoint(reopened).snapshot(), halted)
+                finally:
+                    reopened.close()
