@@ -3,7 +3,9 @@
 This is not an independently authenticated authority, a transport, or an
 admission gate. Its file must be independently enrolled and isolated from
 the financial database and its restore domain by the future composition root.
-The expected phase must be retained outside this store; never refresh it from
+All reference connections must use timeout=0; this bounds local SQLite lock
+waiting, not arbitrary transport latency or filesystem I/O. The expected phase
+must be retained outside this store; never refresh it from
 the store after an ambiguous write. No proof signing or automatic retry.
 """
 from contextlib import contextmanager
@@ -39,6 +41,12 @@ class OfflineMigrationAuthority:
         db = self._db
         if db.in_transaction or getattr(db, "autocommit", None) is False:
             raise ValueError("MIGRATION_AUTHORITY_TRANSACTION")
+        # Never wait on another local SQLite writer while a financial
+        # reservation may be held by the caller. Reject rather than mutate
+        # the connection's configured busy handler; a consumed attempt
+        # remains consumed if acquiring the next reservation fails.
+        if db.execute("PRAGMA busy_timeout").fetchone() != (0,):
+            raise ValueError("MIGRATION_AUTHORITY_BUSY_TIMEOUT")
         db.execute("BEGIN IMMEDIATE")
         try:
             databases = db.execute("PRAGMA database_list").fetchall()
@@ -53,6 +61,8 @@ class OfflineMigrationAuthority:
                     not in ((2,), (3,))):
                 raise ValueError("MIGRATION_AUTHORITY_DURABILITY")
             yield
+            if db.execute("PRAGMA busy_timeout").fetchone() != (0,):
+                raise ValueError("MIGRATION_AUTHORITY_BUSY_TIMEOUT")
             db.execute("COMMIT")
         finally:
             if db.in_transaction:
