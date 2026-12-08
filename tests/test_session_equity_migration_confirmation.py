@@ -85,10 +85,10 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             raise RuntimeError("synthetic response lost")
         return migration_reply_bytes(plan, challenge, phase="CONFIRMED")
 
-    def confirm(self):
+    def confirm(self, expected_phase="PENDING"):
         return confirm_guarded_migration_offline(
             self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
-            successor_schema=self.v2, transport=self,
+            successor_schema=self.v2, transport=self, expected_phase=expected_phase,
             verify_proof=lambda identity, message, proof:
                 identity == self.identity.gate_identity_digest and message == proof,
             verify_file_enrollment=lambda identity, path:
@@ -101,7 +101,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "response lost"):
             self.confirm()
         self.assertEqual(self.confirm_calls, 1)
-        self.assertEqual(self.confirm(), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(self.confirm("CONFIRMED"), "CONFIRMED_SUCCESSOR")
         self.assertEqual(self.confirm_calls, 1)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
         self.db.execute("BEGIN IMMEDIATE")
@@ -126,6 +126,34 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UNRESOLVED"):
             self.confirm()
         self.assertEqual(self.confirm_calls, 1)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.rollback()
+
+    def test_recovery_phase_pin_refuses_pending_and_never_replays_cas(self):
+        self.stage()
+        self.db.commit()
+        before = tuple(self.db.iterdump())
+        # The transport returns a confirmation proof, but its subsequent
+        # status remains PENDING. Recovery must not repeat the ambiguous CAS.
+        self.stale_status = True
+        with self.assertRaisesRegex(ValueError, "UNRESOLVED"):
+            self.confirm()
+        self.assertEqual(self.confirm_calls, 1)
+        with self.assertRaisesRegex(ValueError, "PHASE_MISMATCH"):
+            self.confirm("CONFIRMED")
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertEqual(self.phase, "PENDING")
+        # A trusted caller must explicitly pin CONFIRMED after independent
+        # reconciliation. Neither a stale PENDING nor invalid pin can succeed.
+        self.phase = "CONFIRMED"
+        with self.assertRaisesRegex(ValueError, "PHASE_MISMATCH"):
+            self.confirm("PENDING")
+        with self.assertRaisesRegex(ValueError, "PHASE_PIN_REQUIRED"):
+            self.confirm(None)
+        self.assertEqual(self.confirm("CONFIRMED"), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.rollback()
 
@@ -169,10 +197,10 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
 
         transport = Transport()
 
-        def confirm():
+        def confirm(expected_phase="PENDING"):
             return confirm_guarded_migration_offline(
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
-                successor_schema=self.v2, transport=transport,
+                successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=lambda identity, path:
@@ -188,14 +216,14 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "durable CAS reply lost"):
             confirm()
         authority.verify(self.plan, expected_phase="CONFIRMED")
-        self.assertEqual(confirm(), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(confirm("CONFIRMED"), "CONFIRMED_SUCCESSOR")
         self.assertEqual(transport.calls, 1)
         self.assertEqual(tuple(self.db.iterdump()), before)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
         # A stale independent pin must fail instead of silently refreshing.
         transport.phase = "PENDING"
         with self.assertRaisesRegex(ValueError, "AUTHORITY_MISMATCH"):
-            confirm()
+            confirm("CONFIRMED")
         self.assertEqual(transport.calls, 1)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.rollback()
@@ -231,7 +259,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "FILE_IDENTITY"):
                 confirm_guarded_migration_offline(
                     self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
-                    successor_schema=self.v2, transport=self,
+                    successor_schema=self.v2, transport=self, expected_phase="PENDING",
                     verify_proof=lambda identity, message, proof: message == proof,
                     verify_file_enrollment=replace_file)
             self.assertEqual(self.confirm_calls, 0)
@@ -285,10 +313,10 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
                     and (current.st_dev, current.st_ino)
                     == (enrolled_stat.st_dev, enrolled_stat.st_ino))
 
-        def attempt():
+        def attempt(expected_phase="PENDING"):
             return confirm_guarded_migration_offline(
                 self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
-                successor_schema=self.v2, transport=transport,
+                successor_schema=self.v2, transport=transport, expected_phase=expected_phase,
                 verify_proof=lambda identity, message, proof:
                     identity == self.identity.gate_identity_digest and message == proof,
                 verify_file_enrollment=enrolled)
@@ -312,7 +340,7 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
 
         # Explicit recovery with the enrolled original and a separate status
         # observation must not replay the already committed authority CAS.
-        self.assertEqual(attempt(), "CONFIRMED_SUCCESSOR")
+        self.assertEqual(attempt("CONFIRMED"), "CONFIRMED_SUCCESSOR")
         self.assertEqual(transport.reads, 2)
         self.assertEqual(transport.calls, 1)
         self.assertEqual(tuple(self.db.iterdump()), before)
