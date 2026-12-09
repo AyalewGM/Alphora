@@ -24,6 +24,8 @@ def verify_financial_connection(db):
             ("recursive_triggers", (1,)),
             ("ignore_check_constraints", (0,)),
             ("writable_schema", (0,)),
+            # Reading journal_mode can reset the deferred-FK flag in autocommit.
+            ("defer_foreign_keys", (0,)),
             ("main.journal_mode", ("delete", "wal")),
             ("main.synchronous", (2, 3)),
         )

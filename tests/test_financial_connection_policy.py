@@ -61,6 +61,26 @@ class FinancialConnectionPolicyTests(unittest.TestCase):
                     self.db.execute("PRAGMA writable_schema=OFF")
                 verify_financial_connection(self.db)
 
+    def test_deferred_foreign_keys_rejected_before_journal_readback(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal):
+                self.db.execute("PRAGMA journal_mode=" + journal)
+                before = tuple(self.db.iterdump())
+                self.db.execute("PRAGMA defer_foreign_keys=ON")
+                try:
+                    self.assertEqual(self.db.execute(
+                        "PRAGMA defer_foreign_keys").fetchone(), (1,))
+                    with self.assertRaisesRegex(FinancialConnectionPolicyError,
+                                                "UNSAFE:defer_foreign_keys"):
+                        verify_financial_connection(self.db)
+                    self.assertEqual(self.db.execute(
+                        "PRAGMA defer_foreign_keys").fetchone(), (1,))
+                    self.assertFalse(self.db.in_transaction)
+                finally:
+                    self.db.execute("PRAGMA defer_foreign_keys=OFF")
+                self.assertEqual(tuple(self.db.iterdump()), before)
+                verify_financial_connection(self.db)
+
     def test_existing_transaction_untouched(self):
         self.db.execute("BEGIN IMMEDIATE")
         try:
