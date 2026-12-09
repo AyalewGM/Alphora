@@ -44,6 +44,23 @@ class FinancialConnectionPolicyTests(unittest.TestCase):
                 self.db.execute(f"PRAGMA {name}={good}")
                 verify_financial_connection(self.db)
 
+    def test_writable_schema_rejected_in_both_journal_modes(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal):
+                self.db.execute("PRAGMA journal_mode=" + journal)
+                before = tuple(self.db.iterdump())
+                self.db.execute("PRAGMA writable_schema=ON")
+                try:
+                    with self.assertRaisesRegex(FinancialConnectionPolicyError,
+                                                "UNSAFE:writable_schema"):
+                        verify_financial_connection(self.db)
+                    self.assertEqual(self.db.execute("PRAGMA writable_schema").fetchone(), (1,))
+                    self.assertFalse(self.db.in_transaction)
+                    self.assertEqual(tuple(self.db.iterdump()), before)
+                finally:
+                    self.db.execute("PRAGMA writable_schema=OFF")
+                verify_financial_connection(self.db)
+
     def test_existing_transaction_untouched(self):
         self.db.execute("BEGIN IMMEDIATE")
         try:

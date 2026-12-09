@@ -23,6 +23,7 @@ def verify_financial_connection(db):
             ("foreign_keys", (1,)),
             ("recursive_triggers", (1,)),
             ("ignore_check_constraints", (0,)),
+            ("writable_schema", (0,)),
             ("main.journal_mode", ("delete", "wal")),
             ("main.synchronous", (2, 3)),
         )
