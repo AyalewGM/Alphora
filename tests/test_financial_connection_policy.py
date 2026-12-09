@@ -87,3 +87,55 @@ class FinancialConnectionPolicyTests(unittest.TestCase):
                 verify_financial_connection(self.db)
         finally:
             self.db.set_authorizer(None)
+
+    def test_preflight_composes_with_scoped_owner_without_runtime_wiring(self):
+        from alphora._scoped_financial_transaction import _scoped_financial_write
+
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal):
+                self.db.execute("PRAGMA journal_mode=" + journal)
+                verify_financial_connection(self.db)
+                snapshots = {"history": lambda: tuple(self.db.execute(
+                    "SELECT value FROM history"))}
+                with _scoped_financial_write(self.db, snapshots, {
+                        "history": ("history",)}) as tx:
+                    tx.apply("history", self.db.execute,
+                             "UPDATE history SET value=value+1")
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(self.db.execute("SELECT value FROM history").fetchone(),
+                                 (2 if journal == "DELETE" else 3,))
+                verify_financial_connection(self.db)
+
+    def test_post_preflight_pragma_write_denial_rolls_back_owner(self):
+        from alphora._financial_transaction import FinancialTransactionError
+        from alphora._scoped_financial_transaction import _scoped_financial_write
+
+        snapshots = {"history": lambda: tuple(self.db.execute(
+            "SELECT value FROM history"))}
+        for journal in ("DELETE", "WAL"):
+            self.db.execute("PRAGMA journal_mode=" + journal)
+            for statement in ("PRAGMA writable_schema=ON",
+                              "PRAGMA ignore_check_constraints=ON",
+                              "PRAGMA recursive_triggers=OFF",
+                              "PRAGMA foreign_keys=OFF",
+                              "PRAGMA defer_foreign_keys=ON",
+                              "PRAGMA synchronous=OFF",
+                              "PRAGMA journal_mode=MEMORY"):
+                with self.subTest(journal=journal, statement=statement):
+                    verify_financial_connection(self.db)
+                    before = tuple(self.db.iterdump())
+
+                    def operation():
+                        self.db.execute("UPDATE history SET value=2")
+                        with self.assertRaises(sqlite3.DatabaseError):
+                            self.db.execute(statement)
+
+                    with self.assertRaises(FinancialTransactionError):
+                        with _scoped_financial_write(self.db, snapshots, {
+                                "history": ("history",)}) as tx:
+                            tx.apply("history", operation)
+                    self.assertFalse(self.db.in_transaction)
+                    self.assertEqual(tuple(self.db.iterdump()), before)
+                    self.assertEqual(self.db.execute(
+                        "PRAGMA defer_foreign_keys").fetchone(), (0,))
+                    verify_financial_connection(self.db)
