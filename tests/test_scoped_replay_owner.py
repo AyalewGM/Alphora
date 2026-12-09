@@ -1018,7 +1018,7 @@ os._exit(73)
         self.assertEqual(self.dump(), settled)
 
 
-    def _stage_restricted_sell_recovery(self):
+    def _stage_restricted_sell_recovery(self, sell_qty=100):
         from alphora._local_fill_evidence import _post_genesis_buy_fixture
         from datetime import timedelta
 
@@ -1038,13 +1038,13 @@ os._exit(73)
         occurred = sent + timedelta(minutes=1)
         ack_at = occurred + timedelta(minutes=1)
         processed = ack_at + timedelta(minutes=1)
-        dispatch = json.dumps(["dispatch", sell_id, "SPY", "SELL", 100, "55"],
+        dispatch = json.dumps(["dispatch", sell_id, "SPY", "SELL", sell_qty, "55"],
                               separators=(",", ":"))
         advance = json.dumps(["advance", {"SPY": "55"}, occurred.isoformat()],
                              separators=(",", ":"))
         with self.owner() as tx:
             tx.apply("ledger", self.ledger._create_locked, sell_id,
-                     symbol="SPY", side="SELL", qty=100, limit_price=D(55), now=sent)
+                     symbol="SPY", side="SELL", qty=sell_qty, limit_price=D(55), now=sent)
             tx.apply("ledger", self.ledger._mark_sent_locked, sell_id,
                      now=sent, require_dispatch_slot=True)
             ack = tx.apply("venue", self.replay._execute_in_transaction,
@@ -1417,3 +1417,50 @@ os._exit(73)
         self.assertEqual(_post_genesis_sell_fixture(
             self.book, self.ledger, self.venue(), order_id, **args), original)
         self.assertEqual(self.dump(), settled)
+
+    def test_restricted_sell_posting_rejects_partial_liquidation(self):
+        from alphora._local_fill_evidence import _post_genesis_sell_fixture
+        # A fully filled smaller SELL order is not a full liquidation of
+        # the acquired position. Both receipts are genuine synthetic evidence.
+        (buy_args, buy_id, buy_result, sell_id, occurred, processed,
+         evidence, venue_pin) = self._stage_restricted_sell_recovery(sell_qty=40)
+        before = self.dump()
+        self.assertEqual(self.ledger.get(sell_id).qty, 40)
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D(5001)),))
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FILL_EVIDENCE_MISMATCH"):
+            _post_genesis_sell_fixture(
+                self.book, self.ledger, self.venue(), sell_id,
+                **dict(evidence, now=processed, buy_order_id=buy_id,
+                       buy_operation_id=buy_args["operation_id"],
+                       buy_command_json=buy_args["command_json"]))
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.ledger.get(buy_id), buy_result)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+    def test_restricted_sell_posting_rejects_unrelated_order_history(self):
+        from alphora._local_fill_evidence import _post_genesis_sell_fixture
+        (buy_args, buy_id, buy_result, sell_id, occurred, processed,
+         evidence, venue_pin) = self._stage_restricted_sell_recovery()
+        # Valid ledger-only CREATED order, no dispatch or additional fill.
+        with self.owner() as tx:
+            extra = tx.apply("ledger", self.ledger._create_locked, "c" * 64,
+                             symbol="QQQ", side="SELL", qty=1,
+                             limit_price=D(100), now=processed)
+        self.assertEqual(extra.status, "CREATED")
+        before = self.dump()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FILL_EVIDENCE_MISMATCH"):
+            _post_genesis_sell_fixture(
+                self.book, self.ledger, self.venue(), sell_id,
+                **dict(evidence, now=processed, buy_order_id=buy_id,
+                       buy_operation_id=buy_args["operation_id"],
+                       buy_command_json=buy_args["command_json"]))
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.ledger.get(buy_id), buy_result)
+        self.assertEqual(self.ledger.get(extra.client_order_id), extra)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
