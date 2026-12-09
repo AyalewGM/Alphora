@@ -86,6 +86,14 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         self.addCleanup(attempt_db.close)
         self.attempt_journal = OfflineConfirmationAttemptJournal(attempt_db)
         self.attempt_journal.enroll(self.plan)
+        # Synthetic independent restore-domain fixture; not a production
+        # authenticated authority.
+        independent_db = sqlite3.connect(
+            self.path.with_name("independent-attempt.sqlite"),
+            isolation_level=None, timeout=0)
+        self.addCleanup(independent_db.close)
+        self.independent_attempt = OfflineConfirmationAttemptJournal(independent_db)
+        self.independent_attempt.enroll(self.plan)
         self.phase = "PENDING"
         self.confirm_calls = 0
         self.lose_reply = False
@@ -775,6 +783,8 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             self.attempt_path, pinned_plan=self.plan,
             pinned_file_identity=(self.attempt_path.stat().st_dev,
                                   self.attempt_path.stat().st_ino),
+            consume_independent_attempt=self.independent_attempt.consume,
+            verify_independent_attempt=self.independent_attempt.verify_consumed,
             verify_journal_enrollment=lambda plan, path:
                 plan == self.plan and path == self.attempt_path.resolve())
 
@@ -802,6 +812,8 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             self.attempt_path, pinned_plan=self.plan,
             pinned_file_identity=(self.attempt_path.stat().st_dev,
                                   self.attempt_path.stat().st_ino),
+            consume_independent_attempt=self.independent_attempt.consume,
+            verify_independent_attempt=self.independent_attempt.verify_consumed,
             verify_journal_enrollment=lambda plan, path: True)
         retained = self.attempt_path.with_name("retained-attempt.sqlite")
         replacement = self.attempt_path.with_name("replacement-attempt.sqlite")
@@ -842,6 +854,8 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
             return OwnedOfflineConfirmationJournal(
                 self.attempt_path, pinned_plan=self.plan,
                 pinned_file_identity=identity,
+                consume_independent_attempt=self.independent_attempt.consume,
+                verify_independent_attempt=self.independent_attempt.verify_consumed,
                 verify_journal_enrollment=lambda plan, path:
                     plan == self.plan and path == self.attempt_path.resolve())
 
@@ -866,5 +880,49 @@ class SerializedMigrationConfirmationTests(unittest.TestCase):
         with reopen().hold_consumed(self.plan) as held:
             self.assertIs(held, True)
         self.assertEqual(self.confirm_calls, 0)
+        self.assertEqual(tuple(self.db.iterdump()), original)
+        self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
+
+
+    def test_owned_journal_in_place_restore_cannot_repeat_independent_claim(self):
+        self.stage()
+        self.db.commit()
+        original = tuple(self.db.iterdump())
+        info = self.attempt_path.stat()
+        pin = (info.st_dev, info.st_ino)
+        saved = self.attempt_journal._db.execute(
+            "SELECT payload FROM confirmation_attempt").fetchone()[0]
+
+        def reopen():
+            return OwnedOfflineConfirmationJournal(
+                self.attempt_path, pinned_plan=self.plan,
+                pinned_file_identity=pin,
+                consume_independent_attempt=self.independent_attempt.consume,
+                verify_independent_attempt=self.independent_attempt.verify_consumed,
+                verify_journal_enrollment=lambda plan, path:
+                    plan == self.plan and path == self.attempt_path.resolve())
+
+        def run(journal):
+            return confirm_guarded_migration_offline(
+                self.path, pinned_plan=self.plan, predecessor_schema=self.v1,
+                successor_schema=self.v2, transport=self, expected_phase="PENDING",
+                consume_confirmation_attempt=journal.consume,
+                hold_consumed_attempt=journal.hold_consumed,
+                verify_proof=lambda identity, message, proof: message == proof,
+                verify_file_enrollment=lambda identity, path: path == self.path.resolve())
+
+        self.stale_status = True
+        with self.assertRaisesRegex(ValueError, "UNRESOLVED"):
+            run(reopen())
+        self.assertEqual(self.confirm_calls, 1)
+        # Restore just the local claim, retaining inode.
+        self.attempt_journal._db.execute(
+            "UPDATE confirmation_attempt SET payload=?", (saved,))
+        info = self.attempt_path.stat()
+        self.assertEqual((info.st_dev, info.st_ino), pin)
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_ALREADY_CONSUMED"):
+            run(reopen())
+        self.assertEqual(self.confirm_calls, 1)
+        self.assertTrue(self.independent_attempt.verify_consumed(self.plan))
         self.assertEqual(tuple(self.db.iterdump()), original)
         self.assertTrue(SessionEquityCheckpoint(self.db).snapshot().halted)
