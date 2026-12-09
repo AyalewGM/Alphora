@@ -210,15 +210,27 @@ class OwnedOfflineConfirmationJournal:
     in-place restore or inode reuse, and are not authentication.
     Pathname checks are negative controls, not descriptor authentication,
     continuous namespace integrity or protection from malicious Python code.
+
+    The independent callbacks must bind the exact plan to one authenticated,
+    durable, monotonic one-shot claim outside the local restore domain.
+    Consume must be an atomic unused-to-consumed CAS, never an idempotent
+    success for a consumed claim. Verify must be read-only. A crash between
+    external and local commits strands the attempt: neither may be reset.
+    These callbacks are a contract, not an implemented trusted service.
     """
     def __init__(self, path, *, pinned_plan, pinned_file_identity,
-                 verify_journal_enrollment):
+                 verify_journal_enrollment, consume_independent_attempt,
+                 verify_independent_attempt):
         if (type(pinned_plan) is not GuardedMigrationPlan
-                or not callable(verify_journal_enrollment)):
+                or not callable(verify_journal_enrollment)
+                or not callable(consume_independent_attempt)
+                or not callable(verify_independent_attempt)):
             raise ValueError("MIGRATION_ATTEMPT_PIN")
         pinned_plan.fields()
         self._plan = pinned_plan
         self._verify_enrollment = verify_journal_enrollment
+        self._consume_independent = consume_independent_attempt
+        self._verify_independent = verify_independent_attempt
         self._path = Path(path).resolve(strict=True)
         # Never learn the enrollment identity from the file being opened.
         # The trusted caller must retain this pin outside the restore domain.
@@ -265,14 +277,28 @@ class OwnedOfflineConfirmationJournal:
             finally:
                 db.close()
 
+    def _independent_consumed(self, plan):
+        if self._verify_independent(plan) is not True:
+            raise ValueError("MIGRATION_ATTEMPT_INDEPENDENT_PIN")
+
     def consume(self, plan):
         with self._journal(plan) as journal:
-            return journal.consume(plan)
+            # Consume outside the local restore domain first. Any ambiguity
+            # strands the claim; never automatically retry or undo it.
+            if self._consume_independent(plan) is not True:
+                raise ValueError("MIGRATION_ATTEMPT_INDEPENDENT_CONSUME")
+            self._independent_consumed(plan)
+            self._enrolled()
+            result = journal.consume(plan)
+            self._independent_consumed(plan)
+            return result
 
     @contextmanager
     def hold_consumed(self, plan):
         with self._journal(plan) as journal:
             with journal.hold_consumed(plan) as held:
+                self._independent_consumed(plan)
                 self._enrolled()
                 yield held
+                self._independent_consumed(plan)
                 self._enrolled()
