@@ -103,6 +103,31 @@ class RolloverCalendarTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ROLLOVER_VENUE_HALT_UNSUPPORTED"):
             self.check(calendar=halted, expected_calendar_sha256=halted.sha256)
 
+    def test_intervening_exceptional_closure_is_not_a_normal_gap(self):
+        prior = VenueDay(date(2026, 11, 23), "REGULAR", at(23, 9, 30),
+                         at(23, 16), at(22, 12))
+        successor = VenueDay(date(2026, 11, 25), "REGULAR", at(25, 9, 30),
+                             at(25, 16), at(22, 12))
+        for reason in ("HOLIDAY", "FULL_DAY_HALT", "EMERGENCY_CLOSURE"):
+            with self.subTest(reason=reason):
+                gap = VenueDay(date(2026, 11, 24), "CLOSED", None, None,
+                               at(22, 12), reason)
+                calendar = self.receipt((prior, gap, successor),
+                                        as_of=at(22, 13))
+                args = dict(calendar=calendar,
+                            expected_calendar_sha256=calendar.sha256,
+                            previous_session="2026-11-23",
+                            next_session="2026-11-25",
+                            final_mark_at=at(23, 16),
+                            rollover_at=at(25, 9, 30))
+                if reason == "HOLIDAY":
+                    self.assertEqual(self.check(**args).next_session,
+                                     "2026-11-25")
+                else:
+                    with self.assertRaisesRegex(
+                            ValueError, "ROLLOVER_VENUE_HALT_UNSUPPORTED"):
+                        self.check(**args)
+
     def test_naive_time_and_bad_session_rejected(self):
         for changes in (
             {"final_mark_at": at(27, 13).replace(tzinfo=None)},

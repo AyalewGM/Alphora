@@ -139,6 +139,10 @@ class LegacyMigrationRehearsalTests(unittest.TestCase):
             path = Path(directory) / "book.sqlite"
             book = OfflineReservations(path, session_id="2026-11-02")
             try:
+                # Enroll while the book is pristine. This remains a synthetic
+                # fixture, not an authenticated enrollment or migration API.
+                SessionEquityCheckpoint(book._db).bootstrap(
+                    "2026-11-02", D("100000"), "1"*64, proven_new_book=True)
                 # Preserve an actual partial synthetic fill and a live reservation,
                 # rather than merely checking empty financial tables.
                 account = PaperAccount(D("100000"), D("100000"),
@@ -165,10 +169,6 @@ class LegacyMigrationRehearsalTests(unittest.TestCase):
             db = _connect(path)
             try:
                 store = SessionEquityCheckpoint(db)
-                # Fixture only: explicitly construct a local checkpoint on
-                # this simulated book; not an enrollment/migration API.
-                store.bootstrap("2026-11-02", D("100000"), "1"*64,
-                                proven_new_book=True)
                 halted = store.observe(session_id="2026-11-02", equity=D("98000"),
                                       receipt="2"*64, expected_revision=0,
                                       reconciled=True, marks_verified=True)
