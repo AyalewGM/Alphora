@@ -1260,3 +1260,160 @@ os._exit(73)
         self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
         self.assertEqual(self.book.snapshot().cash, D(94999))
         self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+
+    def test_restricted_sell_posting_process_exit_after_commit(self):
+        from alphora._local_fill_evidence import _post_genesis_sell_fixture
+        from datetime import timedelta
+        import subprocess
+        import sys
+
+        (buy_args, buy_id, buy_result, sell_id, occurred, processed,
+         evidence, venue_pin) = self._stage_restricted_sell_recovery()
+        args = dict(evidence, now=processed, buy_order_id=buy_id,
+                    buy_operation_id=buy_args["operation_id"],
+                    buy_command_json=buy_args["command_json"])
+        self.book.close()
+        # Exit the child after durable commit, before returning any receipt.
+        child = """
+import os
+import sys
+from datetime import datetime
+from alphora._local_fill_evidence import _post_genesis_sell_fixture
+from alphora.broker.bounded_local_replay import BoundedLocalReplay
+from alphora.orders import OrderLedger
+from alphora.reservations import OfflineReservations
+(path, session, sell_id, operation, command, pin, now,
+ buy_id, buy_operation, buy_command) = sys.argv[1:]
+book = OfflineReservations(path, session_id=session)
+ledger = OrderLedger(path, session_id=session)
+ledger.close()
+ledger._db = book._db
+venue = BoundedLocalReplay(path, account="shared-fixture",
+                          generation="genesis", max_events=8, fee="1.00")
+result = _post_genesis_sell_fixture(
+    book, ledger, venue, sell_id, operation_id=operation,
+    command_json=command, expected_enrollment_digest=pin,
+    now=datetime.fromisoformat(now), buy_order_id=buy_id,
+    buy_operation_id=buy_operation, buy_command_json=buy_command)
+if result.status != "FILLED" or book._db.in_transaction:
+    raise RuntimeError("settlement not committed")
+os._exit(73)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child, str(self.path), self.session,
+             sell_id, args["operation_id"], args["command_json"],
+             args["expected_enrollment_digest"], processed.isoformat(),
+             buy_id, args["buy_operation_id"], args["buy_command_json"]],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 73, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        book = OfflineReservations(self.path, session_id=self.session)
+        self.addCleanup(book.close)
+        ledger = OrderLedger(self.path, session_id=self.session)
+        ledger.close()
+        ledger._db = book._db
+        original = ledger.get(sell_id)
+        self.assertEqual(original.status, "FILLED")
+        self.assertEqual(original.updated_at, processed)
+        self.assertEqual(ledger.get(buy_id), buy_result)
+        self.assertEqual(len(ledger.fills(sell_id)), 1)
+        self.assertEqual(ledger.fills(sell_id)[0].occurred_at, occurred)
+        self.assertEqual(book.snapshot().cash, D(100498))
+        self.assertEqual(book.snapshot().realized_pnl, D(498))
+        self.assertEqual(book.snapshot().positions, ())
+        self.assertEqual(book.snapshot().reserved_cash, D(0))
+        settled = tuple(book._db.iterdump())
+        retry = _post_genesis_sell_fixture(
+            book, ledger, self.venue(), sell_id,
+            **dict(args, now=processed + timedelta(minutes=5)))
+        self.assertEqual(retry, original)
+        self.assertEqual(tuple(book._db.iterdump()), settled)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+
+    def test_restricted_sell_posting_concurrent_exact_and_conflicting_retries(self):
+        from alphora._local_fill_evidence import _post_genesis_sell_fixture
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import timedelta
+        from threading import Barrier, Event, Lock
+
+        (buy_args, buy_id, buy_result, order_id, occurred, processed,
+         evidence, venue_pin) = self._stage_restricted_sell_recovery()
+        args = dict(evidence, now=processed, buy_order_id=buy_id,
+                    buy_operation_id=buy_args["operation_id"],
+                    buy_command_json=buy_args["command_json"])
+        initialized = Barrier(3, timeout=10)
+        setup_lock = Lock()
+        committing = Event()
+        contender_begins = [Event(), Event()]
+        overlap = []
+
+        def worker(role):
+            # Each contender owns its own file-backed connection. Serialize
+            # constructors only; no application lock surrounds settlement.
+            with setup_lock:
+                book = OfflineReservations(self.path, session_id=self.session)
+                ledger = OrderLedger(self.path, session_id=self.session)
+                ledger.close()
+                ledger._db = book._db
+                book._db.execute("PRAGMA busy_timeout=10000")
+            try:
+                initialized.wait()
+
+                def trace(statement):
+                    sql = statement.strip().upper()
+                    if role == 0 and sql == "COMMIT":
+                        # The first owner still holds its writer transaction.
+                        # Pause at the actual SQLite commit boundary until
+                        # both contenders attempt BEGIN IMMEDIATE.
+                        committing.set()
+                        overlap.append(all(e.wait(3) for e in contender_begins))
+                    elif role != 0 and sql == "BEGIN IMMEDIATE":
+                        contender_begins[role - 1].set()
+
+                book._db.set_trace_callback(trace)
+                if role != 0:
+                    self.assertTrue(committing.wait(10))
+                request = dict(args)
+                if role != 0:
+                    request["now"] += timedelta(minutes=role)
+                if role == 2:
+                    request["command_json"] = request["command_json"].replace(
+                        '"55"', '"56"')
+                try:
+                    result = _post_genesis_sell_fixture(
+                        book, ledger, self.venue(), order_id, **request)
+                except FinancialTransactionError as exc:
+                    self.assertFalse(book._db.in_transaction)
+                    if role != 2:
+                        raise
+                    return str(exc)
+                self.assertFalse(book._db.in_transaction)
+                return result
+            finally:
+                book._db.set_trace_callback(None)
+                book.close()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(worker, role) for role in range(3)]
+            original, retry, conflict = [f.result(timeout=30) for f in futures]
+
+        self.assertEqual(overlap, [True], "both contenders must attempt the lock")
+        self.assertEqual(original.status, "FILLED")
+        self.assertEqual(original.updated_at, args["now"])
+        self.assertEqual(retry, original)
+        self.assertEqual(conflict, "LOCAL_FILL_EVIDENCE_MISMATCH")
+        self.assertEqual(self.ledger.get(order_id), original)
+        self.assertEqual(len(self.ledger.fills(order_id)), 1)
+        self.assertEqual(self.book.snapshot().cash, D(100498))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, ())
+        self.assertEqual(self.book.snapshot().realized_pnl, D(498))
+        self.assertEqual(self.ledger.get(buy_id), buy_result)
+        self.assertEqual(self.ledger.fills(order_id)[0].occurred_at, occurred)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+        settled = self.dump()
+        self.assertEqual(_post_genesis_sell_fixture(
+            self.book, self.ledger, self.venue(), order_id, **args), original)
+        self.assertEqual(self.dump(), settled)
