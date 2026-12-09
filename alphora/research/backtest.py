@@ -141,7 +141,10 @@ def backtest(bars,strategy,*,initial=D("100000"),cost_bps=D("5"),max_allocation=
     transactions=0
     for i in range(1,len(bars)):
         # Only through yesterday's close; fill at today's open.
-        want=signal([b.close for b in bars[:i]],strategy,lookback)
+        # All supported signals need at most lookback + 1 observed closes.
+        # Avoid rebuilding the entire historical prefix on every session.
+        start=max(0,i-lookback-1)
+        want=signal([b.close for b in bars[start:i]],strategy,lookback)
         opening=bars[i].open
         if shares and not want:
             cash=_exact_ledger(lambda: cash+shares*opening*(1-costs))
