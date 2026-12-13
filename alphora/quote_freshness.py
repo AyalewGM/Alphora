@@ -20,7 +20,7 @@ _CADENCE = {
     "WATCHLIST": (15, D("30")),
     "DISCOVERY": (60, D("120")),
 }
-_MICROS = D("1000000")
+_MICROS = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -48,9 +48,13 @@ def _aware(value):
 
 
 def _seconds(delta: timedelta) -> D:
-    """Convert exact timedelta microseconds without float rounding."""
-    return (D(delta.days * 86400 + delta.seconds)
-            + D(delta.microseconds) / _MICROS)
+    """Convert exact timedelta microseconds independently of Decimal context."""
+    total = (delta.days * 86400 + delta.seconds) * _MICROS + delta.microseconds
+    whole, fraction = divmod(abs(total), _MICROS)
+    sign = "-" if total < 0 else ""
+    # Decimal construction from a string is exact, even with precision/traps
+    # set by unrelated callers. Do not perform Decimal arithmetic here.
+    return D(f"{sign}{whole}.{fraction:06d}".rstrip("0").rstrip("."))
 
 
 def _price(value):
