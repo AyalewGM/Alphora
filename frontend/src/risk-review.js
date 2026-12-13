@@ -4,6 +4,9 @@ import { DEFAULT_RISK_DRAFT, validateRiskDraft } from "./risk-draft.js";
 
 const BASELINE = validateRiskDraft(DEFAULT_RISK_DRAFT);
 
+// A presentation caveat only. No cost model or effective policy is inferred.
+export const PLANNED_RISK_NOTICE = "Fee and slippage cost basis not yet finalized. Planned risk is not a guaranteed realized-loss limit.";
+
 function millionthUnits(fraction) {
   if (typeof fraction !== "string" ||
       !/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,6})?$/.test(fraction)) {
@@ -63,5 +66,5 @@ export function buildRiskReview(draft) {
       meaning: "Schedule proposal only; no active scheduler"
     })
   ]);
-  return Object.freeze({ wire, rows });
+  return Object.freeze({ wire, rows, plannedRiskNotice: PLANNED_RISK_NOTICE });
 }
