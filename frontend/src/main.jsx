@@ -5,7 +5,7 @@ import { APPROVED_POLICY, loadLocalReadOnlyStatus } from "./api.js";
 import { parseLocalDailySnapshot } from "./local-bars.js";
 import { normalizedVolumeHeights } from "./chart-scale.js";
 import { DEFAULT_RISK_DRAFT, describeRiskDraftError } from "./risk-draft.js";
-import { buildRiskReview } from "./risk-review.js";
+import { buildRiskReview, PLANNED_RISK_NOTICE } from "./risk-review.js";
 
 const WATCHLIST = [
   { symbol: "SPY", name: "S&P 500 ETF", base: 582.40, change: 0.82 },
@@ -182,7 +182,7 @@ function App() {
         </section>
         <div className="metrics">
           <div className="metric"><span>Initial virtual equity</span><strong>${Number(policy.starting_virtual_equity).toLocaleString("en-US")}</strong><small>Policy reference · not account balance</small></div>
-          <div className="metric"><span>Planned risk per trade</span><strong>{pct(policy.max_planned_trade_risk_fraction)}</strong><small>Hard policy maximum</small></div>
+          <div className="metric"><span>Planned risk per trade</span><strong>{pct(policy.max_planned_trade_risk_fraction)}</strong><small>Hard policy maximum · {PLANNED_RISK_NOTICE}</small></div>
           <div className="metric"><span>Instrument allocation cap</span><strong>{pct(policy.max_instrument_allocation_fraction)}</strong><small>Per ticker including reservations</small></div>
           <div className="metric"><span>Daily loss shutdown</span><strong>{pct(policy.daily_loss_shutdown_fraction)}</strong><small>Not continuously monitored here</small></div>
         </div>
@@ -280,6 +280,7 @@ function App() {
           {riskPreview && <div className="draft-result">
             <strong>Local comparison only — NOT EFFECTIVE POLICY</strong>
             <p>This is a comparison with approved <strong>hard ceilings and new-portfolio defaults</strong>, not the account's effective policy. No effective revision or account snapshot has been verified.</p>
+            <p>{riskPreview.plannedRiskNotice}</p>
             <div className="draft-review-wrap" role="region" aria-label="Draft risk comparison table, horizontally scrollable" tabIndex="0">
               <table className="draft-review-table">
                 <caption>Approved reference versus locally validated, unapplied paper-risk proposal</caption>
