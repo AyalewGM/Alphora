@@ -51,7 +51,7 @@ def validate_receipt(receipt: LeanBacktestReceipt) -> None:
     """Reject malformed/unsafe caller attestations without accessing files."""
     if type(receipt) is not LeanBacktestReceipt:
         raise ValueError("INVALID_LEAN_RECEIPT")
-    if receipt.run_mode != "backtest":
+    if type(receipt.run_mode) is not str or receipt.run_mode != "backtest":
         raise ValueError("UNSAFE_LEAN_RUN_MODE")
     if type(receipt.benchmark_mode) is not str or receipt.benchmark_mode not in _MODES:
         raise ValueError("INVALID_BENCHMARK_MODE")
