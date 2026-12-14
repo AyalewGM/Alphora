@@ -831,6 +831,34 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(self.book.reconciliation_guarded())
         self.assertEqual(self.ledger.fills(KEY), ())
 
+    def test_sync_rejects_incoherent_status_before_posting_any_fill(self):
+        from unittest.mock import patch
+
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(),
+                                      reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        original = self.venue.order_status(view.broker_order_id)
+        before = self.book.snapshot()
+        partial = replace(receipt, qty=40)
+        for status, quantity, receipts in (
+                ("REJECTED", 40, (partial,)),
+                ("ACCEPTED", 40, (partial,)),
+                ("PARTIALLY_FILLED", 0, ())):
+            with self.subTest(status=status):
+                asserted = replace(original, status=status, filled=quantity)
+                with patch.object(self.venue, "order_status", return_value=asserted):
+                    with patch.object(self.venue, "fills", return_value=receipts):
+                        with self.assertRaisesRegex(RuntimeError,
+                                                    "SYNC_RECEIPT_DIVERGENCE"):
+                            self.mgr.sync(now=at(2))
+                self.assertEqual(self.ledger.get(KEY), view)
+                self.assertEqual(self.ledger.fills(KEY), ())
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.ledger.fills(KEY), ())
+
     def test_terminal_fill_recovers_after_book_write_failure(self):
         """An ACKed final fill must settle exactly once after a book fault."""
         from unittest.mock import patch
