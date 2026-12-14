@@ -24,7 +24,8 @@ from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
 from ..risk import PaperAccount, validate_buy
-from .base import BrokerAdapter, DispatchRequest
+from .base import (BrokerAdapter, BrokerOrderView, DispatchRequest, FillEvent,
+                   VENUE_STATUSES)
 from .paper import PaperBrokerAdapter
 
 MAX_RECON_AGE_SECONDS = 120
@@ -402,11 +403,12 @@ class PaperOrderManager:
                 else:
                     raise RuntimeError("VENUE_ORDER_MISSING")
                 continue
+            receipts = self._validated_sync_receipts(view, venue)
             if view.status == "SENT":
                 view = self._ledger.mark_acked(view.client_order_id,
                                                venue.broker_order_id, now=now)
                 actions.append(f"ACKED:{view.client_order_id}")
-            for fill in self._adapter.fills(venue.broker_order_id):
+            for fill in receipts:
                 self._record_fill(view, fill, now)
                 view = self._ledger.get(view.client_order_id)
             if (venue.status == "CANCELLED" and view.status
@@ -431,6 +433,72 @@ class PaperOrderManager:
                 self._release_reservation(view)
                 actions.append(f"EXPIRED:{view.client_order_id}")
         return tuple(actions)
+
+    def _validated_sync_receipts(self, view, venue):
+        """Preflight a complete asserted local order/fill batch before posting.
+
+        Compare existing immutable ledger receipts without changing their
+        precision. This is not vendor authentication, a durable receipt
+        version, or the common financial transaction owner. A mismatch
+        latches the existing FATAL guard before returning an error.
+        """
+        def diverged():
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("SYNC_RECEIPT_DIVERGENCE")
+
+        if (not isinstance(venue, BrokerOrderView)
+                or view.status == "CREATED"
+                or type(venue.broker_order_id) is not str
+                or not venue.broker_order_id
+                or (view.broker_order_id is not None
+                    and venue.broker_order_id != view.broker_order_id)
+                or venue.client_order_id != view.client_order_id
+                or venue.symbol != view.symbol or venue.side != view.side
+                or type(venue.qty) is not int or venue.qty != view.qty
+                or not _money(venue.limit_price)
+                or venue.limit_price != view.limit_price
+                or venue.status not in VENUE_STATUSES
+                or type(venue.filled) is not int
+                or not 0 <= venue.filled <= view.qty
+                or (venue.status == "FILLED" and venue.filled != view.qty)):
+            diverged()
+
+        receipts = tuple(self._adapter.fills(venue.broker_order_id))
+        by_id = {}
+        for fill in receipts:
+            if (not isinstance(fill, FillEvent)
+                    or type(fill.fill_id) is not str or not fill.fill_id
+                    or fill.fill_id in by_id
+                    or fill.client_order_id != view.client_order_id
+                    or fill.broker_order_id != venue.broker_order_id
+                    or fill.symbol != view.symbol or fill.side != view.side
+                    or type(fill.qty) is not int or not 0 < fill.qty <= view.qty
+                    or not _money(fill.price)
+                    or not isinstance(fill.fee, D) or not fill.fee.is_finite()
+                    or fill.fee < 0 or not _aware(fill.occurred_at)
+                    or (view.side == "BUY" and fill.price > view.limit_price)
+                    or (view.side == "SELL" and fill.price < view.limit_price)):
+                diverged()
+            by_id[fill.fill_id] = fill
+        if sum(fill.qty for fill in receipts) != venue.filled:
+            diverged()
+
+        recorded = self._ledger.fills(view.client_order_id)
+        if sum(receipt.qty for receipt in recorded) != view.filled:
+            diverged()
+        for receipt in recorded:
+            fill = by_id.get(receipt.fill_id)
+            if (fill is None or fill.qty != receipt.qty
+                    or fill.price != receipt.price or fill.fee != receipt.fee):
+                diverged()
+            try:
+                same_time = (fill.occurred_at.astimezone(timezone.utc)
+                             == receipt.occurred_at.astimezone(timezone.utc))
+            except (OverflowError, ValueError):
+                same_time = False
+            if not same_time:
+                diverged()
+        return receipts
 
     def _recover_local_rejection_holds(self):
         """Heal a crash after a marked local veto, not ambiguous venue absence."""

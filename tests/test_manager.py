@@ -783,6 +783,50 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.mgr.cancel(KEY, now=at(3)).status, "CANCELLED")
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
+    def test_sync_rejects_wrong_venue_order_before_recording_receipt(self):
+        from unittest.mock import patch
+
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(),
+                                      reconciled=True)
+        self.venue.advance({"SPY": D("49")}, at=at(1))
+        original = self.venue.order_status(view.broker_order_id)
+        before = self.book.snapshot()
+        with patch.object(self.venue, "order_status",
+                          return_value=replace(original, symbol="QQQ")):
+            with self.assertRaisesRegex(RuntimeError, "SYNC_RECEIPT_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY), view)
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.fills(KEY), ())
+
+    def test_sync_preflights_complete_batch_before_any_receipt_posting(self):
+        from unittest.mock import patch
+
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(),
+                                      reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        # Synthetic split batch: a valid first component and a wrong-client
+        # second component; quantities still total the asserted full fill.
+        first = replace(receipt, fill_id="split-1", qty=40)
+        second = replace(receipt, fill_id="split-2", qty=60,
+                         client_order_id="wrong-client")
+        before = self.book.snapshot()
+        with patch.object(self.venue, "fills", return_value=(first, second)):
+            with self.assertRaisesRegex(RuntimeError, "SYNC_RECEIPT_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.ledger.get(KEY), view)
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.ledger.fills(KEY), ())
+
     def test_terminal_fill_recovers_after_book_write_failure(self):
         """An ACKed final fill must settle exactly once after a book fault."""
         from unittest.mock import patch
