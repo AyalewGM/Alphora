@@ -78,6 +78,65 @@ class OfflinePortfolioMarkTests(unittest.TestCase):
         self.assertFalse(marked(quotes=(quote(bid=D("99"), ask=D("99.10")),)).halt_required)
         self.assertEqual(marked(policy="0.01").reason, "INVALID_RISK_POLICY")
 
+    def test_policy_consumption_rejects_mutated_or_missing_fields(self):
+        class PolicySubclass(RiskPolicy):
+            pass
+
+        bad_policies = [PolicySubclass(), None, "0.02"]
+        for name, value in (
+            ("daily_loss_fraction", D("0.03")),
+            ("daily_loss_fraction", D("NaN")),
+            ("daily_loss_fraction", D("sNaN")),
+            ("daily_loss_fraction", D("0")),
+            ("daily_loss_fraction", D("1e-100000")),
+            ("daily_loss_fraction", "0.01"),
+            ("risk_per_trade_fraction", D("0.01")),
+            ("max_instrument_fraction", D("0.20")),
+        ):
+            policy = RiskPolicy()
+            object.__setattr__(policy, name, value)
+            bad_policies.append(policy)
+        for name in ("daily_loss_fraction", "risk_per_trade_fraction",
+                     "max_instrument_fraction"):
+            policy = RiskPolicy(D("0.004"), D("0.08"), D("0.01"))
+            object.__delattr__(policy, name)
+            bad_policies.append(policy)
+
+        for index, policy in enumerate(bad_policies):
+            for prior_halt in (False, True):
+                snap = replace(book(cash=D("98000"), positions=()),
+                               halted=prior_halt)
+                with self.subTest(index=index, prior_halt=prior_halt):
+                    result = marked(snapshot=snap, quotes=(), policy=policy)
+                    self.assertEqual(result, MarkResult(False, "INVALID_RISK_POLICY"))
+
+    def test_cash_only_loss_boundaries_and_zero_observed_equity(self):
+        for opening, current, expected in (
+            ("105000", "102000", True),
+            ("105000", "102899.99", True),
+            ("105000", "102900.00", True),
+            ("105000", "102900.01", False),
+            ("95000", "93099.99", True),
+            ("95000", "93100.00", True),
+            ("95000", "93100.01", False),
+            ("100000", "0", True),
+        ):
+            for prior_halt in (False, True):
+                snap = replace(book(cash=D(current), positions=()),
+                               session_open_equity=D(opening), halted=prior_halt)
+                with self.subTest(opening=opening, current=current, prior=prior_halt):
+                    result = marked(snapshot=snap, quotes=(), policy=RiskPolicy())
+                    self.assertTrue(result.valid)
+                    self.assertEqual(result.account.equity, D(current))
+                    self.assertEqual(result.halt_required, expected or prior_halt)
+                    self.assertEqual(result.account.halted, expected or prior_halt)
+        for current, expected in (("99000.01", False), ("99000", True),
+                                  ("98999.99", True)):
+            result = marked(snapshot=book(cash=D(current), positions=()), quotes=(),
+                            policy=RiskPolicy(daily_loss_fraction=D("0.01")))
+            self.assertTrue(result.valid)
+            self.assertEqual(result.halt_required, expected)
+
     def test_realized_loss_with_no_positions_still_halts(self):
         flat = marked(snapshot=book(cash=D("97000"), positions=()), quotes=())
         self.assertTrue(flat.valid)
