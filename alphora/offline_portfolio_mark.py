@@ -11,7 +11,9 @@ from decimal import Decimal as D, DecimalException, Inexact, localcontext
 import re
 from zoneinfo import ZoneInfo
 
-from .risk import DEFAULT_RISK_POLICY, PaperAccount, RiskPolicy
+from .risk import (
+    DEFAULT_RISK_POLICY, PaperAccount, RiskPolicy, _validated_policy_snapshot,
+)
 
 _ET = ZoneInfo("America/New_York")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z", re.ASCII)
@@ -118,7 +120,11 @@ def mark_reconciled_paper_portfolio(
     """
     if mode != "paper":
         return MarkResult(False, "REAL_TRADING_DISABLED")
-    if type(policy) is not RiskPolicy:
+    # Share the BUY guard's explicit-field validation and scalar copy.
+    # This checks values, not the effective durable policy/session identity.
+    try:
+        policy = _validated_policy_snapshot(policy)
+    except (ValueError, DecimalException):
         return MarkResult(False, "INVALID_RISK_POLICY")
     if not _aware(as_of) or not _session_id_ok(
         getattr(snapshot, "session_id", None), as_of
