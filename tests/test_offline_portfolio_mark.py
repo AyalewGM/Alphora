@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from alphora.offline_portfolio_mark import (
     HeldPosition, PortfolioMarkInput, SourceQuote, MarkResult,
-    mark_reconciled_paper_portfolio,
+    mark_reconciled_paper_portfolio, observe_exact_reconciled_paper_portfolio,
 )
 from alphora.risk import DAILY_LOSS_FRACTION, INITIAL_EQUITY, validate_buy, BuyProposal, RiskPolicy
 
@@ -39,6 +39,57 @@ def marked(snapshot=None, quotes=None, **changes):
 
 
 class OfflinePortfolioMarkTests(unittest.TestCase):
+    def test_exact_reconciled_legacy_mark_is_observation_not_admission(self):
+        for cash, expected_equity, required in (
+            ("92000", "98000", True),
+            ("91999.995", "97999.995", True),
+            ("91999.99", "97999.99", True),
+            ("92000.005", "98000.005", False),
+            ("92000.01", "98000.01", False),
+        ):
+            for prior in (False, True):
+                with self.subTest(cash=cash, prior=prior):
+                    snap = replace(book(cash=D(cash), positions=(HeldPosition("SPY", 100),)),
+                                   halted=prior)
+                    qs = (quote(bid=D("60"), ask=D("60.01")),)
+                    observed = observe_exact_reconciled_paper_portfolio(
+                        snap, qs, as_of=AS_OF, session_verified=True)
+                    self.assertTrue(observed.valid)
+                    self.assertEqual(observed.settled_cash, D(cash))
+                    self.assertEqual(observed.equity, D(expected_equity))
+                    self.assertEqual(observed.day_pnl, D(expected_equity)-INITIAL_EQUITY)
+                    self.assertEqual(observed.halt_required, required or prior)
+                    self.assertTrue(observed.admission_blocked)
+                    self.assertFalse(hasattr(observed, "account"))
+                    proposal = BuyProposal("QQQ", D(1), D(50), D(49))
+                    self.assertFalse(validate_buy(observed, proposal,
+                                                 expected_session_id=snap.session_id).permitted)
+                    if D(cash) % D(".01"):
+                        self.assertEqual(marked(snapshot=snap, quotes=qs).reason,
+                                         "UNREPRESENTABLE_VALUATION")
+
+    def test_exact_reconciled_mark_requires_same_evidence_and_bounded_cash(self):
+        snap = book(cash=D("91999.995"), positions=(HeldPosition("SPY", 100),))
+        qs = (quote(bid=D("60"), ask=D("60.01")),)
+        cases = (
+            (replace(snap, reconciled=False), qs, True, "RECONCILIATION_REQUIRED"),
+            (replace(snap, pending_state_clear=False), qs, True, "RECONCILIATION_REQUIRED"),
+            (snap, qs, False, "UNVERIFIED_SESSION"),
+            (snap, (replace(qs[0], observed_at=AS_OF-timedelta(seconds=6)),),
+             True, "UNVERIFIED_OR_STALE_QUOTE"),
+            (replace(snap, cash=D("1e78")), qs, True, "UNREPRESENTABLE_VALUATION"),
+            (replace(snap, cash=D("1e-63")), qs, True, "UNREPRESENTABLE_VALUATION"),
+        )
+        for state, marks, verified, reason in cases:
+            with self.subTest(reason=reason):
+                observed = observe_exact_reconciled_paper_portfolio(
+                    state, marks, as_of=AS_OF, session_verified=verified)
+                self.assertFalse(observed.valid)
+                self.assertEqual(observed.reason, reason)
+                self.assertIsNone(observed.equity)
+                self.assertIsNone(observed.halt_required)
+                self.assertTrue(observed.admission_blocked)
+
     def test_start_equity_and_default_owner_loss_policy(self):
         self.assertEqual(INITIAL_EQUITY, D("100000"))
         self.assertEqual(DAILY_LOSS_FRACTION, D("0.02"))

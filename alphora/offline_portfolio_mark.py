@@ -15,7 +15,7 @@ from .risk import (
     DEFAULT_RISK_POLICY, PaperAccount, RiskPolicy, _validated_policy_snapshot,
 )
 from ._exact_valuation import (
-    AGGREGATE_CAP, MAX_POSITIONS, MAX_SHARES, as_decimal, cash_scaled,
+    AGGREGATE_CAP, CASH_CAP, MAX_POSITIONS, MAX_SHARES, as_decimal, cash_scaled,
     loss_required, policy_scaled, quote_scaled, scaled,
 )
 
@@ -103,10 +103,11 @@ def _valid_quote(quote, as_of):
         return False
 
 
-def mark_reconciled_paper_portfolio(
+def _mark_reconciled_paper_portfolio(
     snapshot: PortfolioMarkInput, quotes: tuple[SourceQuote, ...], *,
     as_of: datetime, mode: str = "paper", session_verified: bool = False,
     policy: RiskPolicy = DEFAULT_RISK_POLICY,
+    exact_reconciled_cash: bool = False,
 ) -> MarkResult:
     """Read-only bid-mark portfolio valuation plus proposed daily halt.
 
@@ -166,7 +167,8 @@ def mark_reconciled_paper_portfolio(
         return MarkResult(False, "QUOTE_SET_MISMATCH")
 
     try:
-        cash = cash_scaled(snapshot.cash)
+        cash = (scaled(snapshot.cash, cap=CASH_CAP) if exact_reconciled_cash
+                else cash_scaled(snapshot.cash))
         opening = scaled(snapshot.session_open_equity, positive=True)
         # Validate even a padded zero external-flow representation.
         cash_scaled(snapshot.external_cash_flow)
@@ -189,3 +191,62 @@ def mark_reconciled_paper_portfolio(
         )
     except (DecimalException, OverflowError, ValueError):
         return MarkResult(False, "UNREPRESENTABLE_VALUATION")
+
+
+def mark_reconciled_paper_portfolio(
+    snapshot: PortfolioMarkInput, quotes: tuple[SourceQuote, ...], *,
+    as_of: datetime, mode: str = "paper", session_verified: bool = False,
+    policy: RiskPolicy = DEFAULT_RISK_POLICY,
+) -> MarkResult:
+    """Existing cent-cash mark contract; no change to admission semantics."""
+    return _mark_reconciled_paper_portfolio(
+        snapshot, quotes, as_of=as_of, mode=mode,
+        session_verified=session_verified, policy=policy,
+    )
+
+
+@dataclass(frozen=True)
+class ExactReconciledMark:
+    """Observation only; deliberately not a PaperAccount or buying-power API.
+
+    Invalid results do not claim a known halt state. Even valid results cannot
+    clear a durable admission/reconciliation guard. The common financial owner
+    must authenticate the original receipts, session, marks and policy revision.
+    """
+    valid: bool
+    reason: str
+    session_id: str | None = None
+    opening_equity: D | None = None
+    settled_cash: D | None = None
+    equity: D | None = None
+    day_pnl: D | None = None
+    halt_required: bool | None = None
+    admission_blocked: bool = True
+
+
+def observe_exact_reconciled_paper_portfolio(
+    snapshot: PortfolioMarkInput, quotes: tuple[SourceQuote, ...], *,
+    as_of: datetime, mode: str = "paper", session_verified: bool = False,
+    policy: RiskPolicy = DEFAULT_RISK_POLICY,
+) -> ExactReconciledMark:
+    """Value already reconciled exact historical cash without rounding.
+
+    Pure observation only, not a receipt verifier, durable halt writer or
+    reconciliation API. No caller may use this result to admit a new intent.
+    Even aggregate-cent legacy cash may conceal subcent receipt components.
+    The existing strict cent-cash mark and BUY guard remain unchanged.
+    """
+    result = _mark_reconciled_paper_portfolio(
+        snapshot, quotes, as_of=as_of, mode=mode,
+        session_verified=session_verified, policy=policy,
+        exact_reconciled_cash=True,
+    )
+    if not result.valid or result.account is None:
+        return ExactReconciledMark(False, result.reason)
+    account = result.account
+    return ExactReconciledMark(
+        True,
+        "DAILY_LOSS_HALT_REQUIRED" if result.halt_required else "OBSERVATION_ONLY",
+        account.session_id, account.session_open_equity, account.cash,
+        account.equity, account.day_pnl, result.halt_required,
+    )
