@@ -5,7 +5,7 @@ No implicit migration, defaults on reopen, adapter activation or session
 rollover. Genesis cash is not current cash or session-opening equity.
 """
 from dataclasses import dataclass
-from decimal import Decimal, DecimalException, Inexact, localcontext, ROUND_HALF_EVEN
+from decimal import Decimal, DecimalException, localcontext
 from hashlib import sha256
 import json
 
@@ -13,6 +13,7 @@ from .._exact_valuation import cash_scaled, scaled, encode_valuation, UNIT
 from ._local_venue_events import _ident, _require_writer
 from ._local_venue_lifecycle import LIFECYCLE_TABLES
 from ._local_venue_quarantine import QUARANTINE_TABLES
+from .paper import _venue_arithmetic_context
 
 CONFIG_TABLES = ("local_venue_config_v1",)
 _ALGORITHM = "offline-full-fill-cent-v1"
@@ -35,10 +36,7 @@ def _canonical_bps(value):
     # Refuse an input that the current algorithm would silently round
     # when constructing either slippage factor.
     try:
-        with localcontext() as ctx:
-            ctx.prec = 50
-            ctx.rounding = ROUND_HALF_EVEN
-            ctx.traps[Inexact] = True
+        with localcontext(_venue_arithmetic_context(exact=True)):
             factor = Decimal(text) / Decimal(10_000)
             Decimal(1) + factor
             Decimal(1) - factor
@@ -134,4 +132,6 @@ class _LocalVenueConfiguration:
             raise ValueError("INVALID_LOCAL_VENUE_CONFIG")
         if self.snapshot() != (config.row(),):
             raise ValueError("LOCAL_VENUE_CONFIG_UNVERIFIED")
-        return config
+        # Return verified canonical values for owner-side adapter reconstruction.
+        row = config.row()
+        return _LocalVenueConfig(row[1], *(Decimal(v) for v in row[3:]))

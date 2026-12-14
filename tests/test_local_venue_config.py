@@ -1,7 +1,8 @@
 """Author regressions for the actual scoped configuration writer."""
 from dataclasses import replace
 from datetime import datetime, timezone
-from decimal import Decimal as D, localcontext
+from decimal import (Decimal as D, Inexact, Rounded, Subnormal, Underflow,
+                     ROUND_DOWN, localcontext)
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -9,6 +10,8 @@ import unittest
 
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.broker._local_venue_events import _install_local_venue_events
+from alphora.broker.base import DispatchRequest
+from alphora.broker.paper import PaperBrokerAdapter
 from alphora.broker._local_venue_lifecycle import _install_local_venue_lifecycle
 from alphora.broker._local_venue_quarantine import (
     _install_local_venue_quarantine, _LocalVenueQuarantine)
@@ -70,6 +73,72 @@ class LocalVenueConfigurationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "UNVERIFIED"):
                 self.store.require(changed)
         self.assertEqual(self.store.snapshot(), saved)
+
+    def test_cold_reopen_canonical_config_is_context_independent(self):
+        self.assertTrue(self.bind(self.config))
+        saved = self.store.snapshot()
+        capture = self.config.capture_id(operation_id="op-a", ordinal=0)
+        equivalent = replace(self.config, genesis_cash=D("100000.00"),
+                             slippage_bps=D("37.25" + "0" * 60),
+                             fee_per_order=D("0.0100"))
+        for precision in (3, 28, 80):
+            for emin in (-2, -10):
+                with self.subTest(precision=precision, emin=emin):
+                    self.db.close()
+                    self.reopen()
+                    with localcontext() as ctx:
+                        ctx.prec, ctx.Emin, ctx.Emax = precision, emin, 2
+                        ctx.rounding, ctx.clamp = ROUND_DOWN, 1
+                        for signal in (Rounded, Subnormal, Underflow, Inexact):
+                            ctx.traps[signal] = True
+                        self.assertFalse(self.bind(equivalent))
+                        verified = self.store.require(equivalent)
+                        self.assertEqual(verified.row(), saved[0])
+                        self.assertEqual(verified.slippage_bps.as_tuple(),
+                                         D("37.25").as_tuple())
+                        self.assertEqual(verified.genesis_cash.as_tuple(),
+                                         D("100000").as_tuple())
+                        self.assertEqual(verified.fee_per_order.as_tuple(),
+                                         D("0.01").as_tuple())
+                        self.assertEqual(verified.capture_id(
+                            operation_id="op-a", ordinal=0), capture)
+                        with self.assertRaises(ValueError):
+                            self.bind(replace(equivalent, slippage_bps=D("1e-60")))
+                    self.assertEqual(self.store.snapshot(), saved)
+
+    def test_verified_config_offline_adapter_context_parity(self):
+        self.assertTrue(self.bind(self.config))
+        equivalent = replace(self.config, slippage_bps=D("37.25" + "0" * 60))
+
+        def exercise(expected):
+            verified = self.store.require(expected)
+            venue = PaperBrokerAdapter(starting_cash=verified.genesis_cash,
+                                       slippage_bps=verified.slippage_bps,
+                                       fee_per_order=verified.fee_per_order)
+            at = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+            ack = venue.dispatch(DispatchRequest("SPY", "BUY", 2, D("50")),
+                                 client_order_id="buy-fixture")
+            self.assertTrue(ack.accepted)
+            fills = venue.advance({"SPY": D("49.70")}, at=at)
+            self.assertEqual(len(fills), 1)
+            self.assertEqual(fills[0].price, D("49.89"))
+            self.assertEqual(venue.account_snapshot().cash, D("99900.21"))
+            ack = venue.dispatch(DispatchRequest("SPY", "SELL", 1, D("49.80")),
+                                 client_order_id="sell-fixture")
+            self.assertTrue(ack.accepted)
+            sales = venue.advance({"SPY": D("50.00")}, at=at)
+            self.assertEqual(len(sales), 1)
+            self.assertEqual(sales[0].price, D("49.81"))
+            self.assertEqual(venue.account_snapshot().cash, D("99950.01"))
+            return (fills, sales, venue.account_snapshot(), venue.positions())
+
+        baseline = exercise(self.config)
+        with localcontext() as ctx:
+            ctx.prec, ctx.Emin, ctx.Emax = 3, -2, 2
+            ctx.rounding, ctx.clamp = ROUND_DOWN, 1
+            for signal in (Rounded, Subnormal, Underflow, Inexact):
+                ctx.traps[signal] = True
+            self.assertEqual(exercise(equivalent), baseline)
 
     def test_failed_transaction_and_invalid_config(self):
         with self.assertRaisesRegex(RuntimeError, "abort"):

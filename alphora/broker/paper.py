@@ -14,7 +14,9 @@ from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal as D, ROUND_HALF_EVEN, Inexact, localcontext, DecimalException
+from decimal import (Context, Decimal as D, DecimalException, DivisionByZero,
+                     Inexact, InvalidOperation, Overflow, ROUND_HALF_EVEN,
+                     localcontext)
 import re
 
 from ..risk import INITIAL_EQUITY
@@ -28,12 +30,24 @@ _BPS_DENOMINATOR = D(10_000)
 _CENT = D("0.01")
 
 
+def _venue_arithmetic_context(*, exact=False):
+    """Fresh version-1 context; independent of caller and DefaultContext.
+
+    Exact reservation and equity paths retain the Inexact trap. Existing
+    simulated fill-price and average-cost rounding remains HALF_EVEN.
+    """
+    traps = [InvalidOperation, DivisionByZero, Overflow]
+    if exact:
+        traps.append(Inexact)
+    return Context(prec=50, rounding=ROUND_HALF_EVEN, Emin=-999999,
+                   Emax=999999, capitals=1, clamp=0, flags=[], traps=traps)
+
+
 def _cents(value):
     if not _money(value, positive=False):
         raise ValueError("INVALID_MONEY")
     try:
-        with localcontext() as ctx:
-            ctx.prec = 50
+        with localcontext(_venue_arithmetic_context()):
             return value.quantize(_CENT, rounding=ROUND_HALF_EVEN)
     except DecimalException as exc:
         raise ValueError("INVALID_MONEY") from exc
@@ -47,10 +61,7 @@ def _cent_average(total, qty):
     reservation/equity accounting, the read model is permitted to round
     *only* the resulting per-share display value to the nearest cent.
     """
-    with localcontext() as ctx:
-        ctx.prec = 50
-        ctx.rounding = ROUND_HALF_EVEN
-        ctx.traps[Inexact] = False
+    with localcontext(_venue_arithmetic_context()):
         return _cents(total / qty)
 
 
@@ -151,9 +162,7 @@ class PaperBrokerAdapter:
         # rounding $98,002 to $98,000 can falsely engage the 2% loss halt.
         # The snapshot itself never mutates venue state.
         try:
-            with localcontext() as ctx:
-                ctx.prec = 50
-                ctx.traps[Inexact] = True
+            with localcontext(_venue_arithmetic_context(exact=True)):
                 marked = self._mark_value()
                 equity = self._cash + marked
                 available = self._cash - self._reserved
@@ -246,9 +255,7 @@ class PaperBrokerAdapter:
             # Decimal precision must not round an over-budget BUY down or
             # silently round the sum of pending holds up/down.
             try:
-                with localcontext() as ctx:
-                    ctx.prec = 50
-                    ctx.traps[Inexact] = True
+                with localcontext(_venue_arithmetic_context(exact=True)):
                     hold = req.qty * req.limit_price + self._fee
                     available = self._cash - self._reserved
                     next_reserved = self._reserved + hold
@@ -280,9 +287,7 @@ class PaperBrokerAdapter:
             # A cancelled/expired/filled order must release exactly the
             # cents it held, independent of the caller's Decimal context.
             try:
-                with localcontext() as ctx:
-                    ctx.prec = 50
-                    ctx.traps[Inexact] = True
+                with localcontext(_venue_arithmetic_context(exact=True)):
                     hold = order.qty * order.limit_price + self._fee
                     remaining = self._reserved - hold
             except DecimalException as exc:
@@ -387,10 +392,7 @@ class PaperBrokerAdapter:
         # at prec=3, a 37bps slippage factor rounds from 1.0037 to 1.00.
         # Explicit cent quantization below intentionally rounds venue prices;
         # the whole fill sequence otherwise runs in a stable local context.
-        with localcontext() as ctx:
-            ctx.prec = 50
-            ctx.rounding = ROUND_HALF_EVEN
-            ctx.traps[Inexact] = False
+        with localcontext(_venue_arithmetic_context()):
             buy_adjust = D(1) + self._slippage_bps / _BPS_DENOMINATOR
             sell_adjust = D(1) - self._slippage_bps / _BPS_DENOMINATOR
             events = []
@@ -417,8 +419,7 @@ class PaperBrokerAdapter:
                 else:
                     self._cash += qty * price - fee
                     held, cost = self._position(order.symbol)
-                    with localcontext() as ctx:
-                        ctx.prec = 50
+                    with localcontext(_venue_arithmetic_context()):
                         cost -= cost if qty == held else _cents(cost * qty / held)
                     left = held - qty
                     if left:
