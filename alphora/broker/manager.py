@@ -462,7 +462,11 @@ class PaperOrderManager:
                 or type(venue.status) is not str or venue.status not in VENUE_STATUSES
                 or type(venue.filled) is not int
                 or not 0 <= venue.filled <= view.qty
-                or ((venue.status == "FILLED") != (venue.filled == view.qty))):
+                or ((venue.status == "FILLED") != (venue.filled == view.qty))
+                or (venue.status in ("ACCEPTED", "REJECTED") and venue.filled != 0)
+                or (venue.status == "PARTIALLY_FILLED" and venue.filled == 0)
+                or (venue.status == "REJECTED"
+                    and view.status not in ("SENT", "ACKED"))):
             diverged()
 
         receipts = self._adapter.fills(venue.broker_order_id)
