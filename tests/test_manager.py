@@ -814,15 +814,19 @@ class ManagerTests(unittest.TestCase):
         # Synthetic split batch: a valid first component and a wrong-client
         # second component; quantities still total the asserted full fill.
         first = replace(receipt, fill_id="split-1", qty=40)
-        second = replace(receipt, fill_id="split-2", qty=60,
-                         client_order_id="wrong-client")
+        second = replace(receipt, fill_id="split-2", qty=60)
         before = self.book.snapshot()
-        with patch.object(self.venue, "fills", return_value=(first, second)):
-            with self.assertRaisesRegex(RuntimeError, "SYNC_RECEIPT_DIVERGENCE"):
-                self.mgr.sync(now=at(2))
-        self.assertEqual(self.ledger.get(KEY), view)
-        self.assertEqual(self.ledger.fills(KEY), ())
-        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        for bad in (replace(second, client_order_id="wrong-client"),
+                    replace(second, fill_id="invalid id"),
+                    replace(second, fill_id=first.fill_id)):
+            with self.subTest(receipt=bad):
+                with patch.object(self.venue, "fills", return_value=(first, bad)):
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "SYNC_RECEIPT_DIVERGENCE"):
+                        self.mgr.sync(now=at(2))
+                self.assertEqual(self.ledger.get(KEY), view)
+                self.assertEqual(self.ledger.fills(KEY), ())
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
         self.reopen()
         self.assertTrue(self.book.reconciliation_guarded())
         self.assertEqual(self.ledger.fills(KEY), ())

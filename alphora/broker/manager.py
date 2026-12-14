@@ -14,6 +14,7 @@ still be in flight or the local venue may have lost its history. Ledger and book
 separate databases; a crash between them leaves the ledger ahead, which the
 next idempotent sync heals — divergence beyond that is reconciliation's job.
 """
+import re
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D, DecimalException, localcontext
@@ -29,6 +30,7 @@ from .base import (BrokerAdapter, BrokerOrderView, DispatchRequest, FillEvent,
 from .paper import PaperBrokerAdapter
 
 MAX_RECON_AGE_SECONDS = 120
+_RECEIPT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 
 
 def _aware(value):
@@ -449,7 +451,7 @@ class PaperOrderManager:
         if (not isinstance(venue, BrokerOrderView)
                 or view.status == "CREATED"
                 or type(venue.broker_order_id) is not str
-                or not venue.broker_order_id
+                or not _RECEIPT_ID.fullmatch(venue.broker_order_id)
                 or (view.broker_order_id is not None
                     and venue.broker_order_id != view.broker_order_id)
                 or venue.client_order_id != view.client_order_id
@@ -457,17 +459,19 @@ class PaperOrderManager:
                 or type(venue.qty) is not int or venue.qty != view.qty
                 or not _money(venue.limit_price)
                 or venue.limit_price != view.limit_price
-                or venue.status not in VENUE_STATUSES
+                or type(venue.status) is not str or venue.status not in VENUE_STATUSES
                 or type(venue.filled) is not int
                 or not 0 <= venue.filled <= view.qty
-                or (venue.status == "FILLED" and venue.filled != view.qty)):
+                or ((venue.status == "FILLED") != (venue.filled == view.qty))):
             diverged()
 
-        receipts = tuple(self._adapter.fills(venue.broker_order_id))
+        receipts = self._adapter.fills(venue.broker_order_id)
+        if type(receipts) is not tuple or len(receipts) > view.qty:
+            diverged()
         by_id = {}
         for fill in receipts:
             if (not isinstance(fill, FillEvent)
-                    or type(fill.fill_id) is not str or not fill.fill_id
+                    or type(fill.fill_id) is not str or not _RECEIPT_ID.fullmatch(fill.fill_id)
                     or fill.fill_id in by_id
                     or fill.client_order_id != view.client_order_id
                     or fill.broker_order_id != venue.broker_order_id
@@ -478,6 +482,10 @@ class PaperOrderManager:
                     or fill.fee < 0 or not _aware(fill.occurred_at)
                     or (view.side == "BUY" and fill.price > view.limit_price)
                     or (view.side == "SELL" and fill.price < view.limit_price)):
+                diverged()
+            try:
+                fill.occurred_at.astimezone(timezone.utc)
+            except (OverflowError, ValueError):
                 diverged()
             by_id[fill.fill_id] = fill
         if sum(fill.qty for fill in receipts) != venue.filled:
