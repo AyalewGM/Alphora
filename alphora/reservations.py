@@ -11,6 +11,7 @@ import re
 import sqlite3
 from uuid import uuid4
 
+from ._exact_valuation import UNIT, cash_scaled, quote_scaled
 from .risk import (BuyProposal, PaperAccount, RiskPolicy, DEFAULT_RISK_POLICY,
                    INITIAL_EQUITY, validate_buy)
 
@@ -20,6 +21,21 @@ _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z")
 
 def _money(value, *, positive=False):
     return isinstance(value, D) and value.is_finite() and (value > 0 if positive else value >= 0)
+
+
+def _require_executable_cents(price, stop, fee):
+    """New local admission only; never round or rewrite historical receipts."""
+    for value, reason in ((price, "INEXACT_PAPER_PRICE"),
+                          (stop, "INEXACT_PAPER_STOP")):
+        try:
+            if quote_scaled(value) % (UNIT // 100):
+                raise ValueError("NONCENT_QUOTE")
+        except ValueError as exc:
+            raise ValueError(reason) from exc
+    try:
+        cash_scaled(fee)
+    except ValueError as exc:
+        raise ValueError("INEXACT_PAPER_FEE_BUDGET") from exc
 
 
 def _integer_shares(value):
@@ -466,11 +482,7 @@ class OfflineReservations:
                     proposal: BuyProposal, *, fee_budget: D = D(0),
                     reconciled: bool = False):
         """Reserve virtual cash; NEVER communicate this intent to any venue."""
-        if (not isinstance(intent_id, str) or not _ID.fullmatch(intent_id)
-                or not isinstance(account, PaperAccount)
-                or not isinstance(proposal, BuyProposal)
-                or not _money(fee_budget)
-                or reconciled is not True):
+        if not isinstance(account, PaperAccount) or reconciled is not True:
             raise ValueError("INVALID_OR_UNRECONCILED_INTENT")
         # Preserve the established already-halted rejection contract while
         # recording new loss observations even on idempotent retries.
@@ -484,6 +496,12 @@ class OfflineReservations:
         observed = self.observe_daily_loss(account, reconciled=reconciled)
         if observed.halted:
             raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
+        # The existing reconciled observation commits before validation of a
+        # new proposal. Rejecting a fee or tick must not undo that loss halt.
+        if (not isinstance(intent_id, str) or not _ID.fullmatch(intent_id)
+                or not isinstance(proposal, BuyProposal)):
+            raise ValueError("INVALID_OR_UNRECONCILED_INTENT")
+        _require_executable_cents(proposal.price, proposal.stop_price, fee_budget)
         with self._write():
             snapshot = self._snapshot()
             if snapshot.halted:
@@ -496,6 +514,19 @@ class OfflineReservations:
                 raise ValueError("UNRECONCILED_CASH_OR_SESSION")
             if not isinstance(proposal.symbol, str) or not _SYMBOL.fullmatch(proposal.symbol):
                 raise ValueError("INVALID_SYMBOL")
+            # New exposure (including dispatch retries) cannot use an
+            # incompatible legacy OPEN hold, even when its total is cents.
+            # Keep its original fields and IDs for separate reconciliation.
+            try:
+                cash_scaled(snapshot.cash)
+                cash_scaled(snapshot.available_cash)
+                for limit, stop, budget, paid in self._db.execute(
+                        "SELECT limit_price,stop_price,fee_budget,fees_paid "
+                        "FROM buy_intents WHERE status='OPEN'"):
+                    _require_executable_cents(*map(_decimal, (limit, stop, budget)))
+                    cash_scaled(_decimal(paid))
+            except ValueError as exc:
+                raise ValueError("RISK_VETO:LEGACY_EXECUTABLE_QUANTUM") from exc
             existing = self._db.execute(
                 "SELECT symbol,qty,limit_price,stop_price,fee_budget,status FROM buy_intents WHERE id=?",
                 (intent_id,)).fetchone()

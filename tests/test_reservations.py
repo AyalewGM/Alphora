@@ -385,13 +385,84 @@ class OfflineReservationTests(unittest.TestCase):
         prior = self.reserve("first", self.proposal(qty="180", stop="49"))
         self.assertEqual(prior.reserved_cash, D("9000"))
         fee = D("0.0000000000000000000000001")
-        with self.assertRaisesRegex(ValueError, "UNREPRESENTABLE_LEDGER_ARITHMETIC"):
+        with self.assertRaisesRegex(ValueError, "INEXACT_PAPER_FEE_BUDGET"):
             self.reserve("rounded-fee", self.proposal(qty="20", stop="49"),
                          fee_budget=fee)
         self.assertEqual(self.book.snapshot(), prior)
         self.book.close()
         self.book = OfflineReservations(self.path, session_id="2026-11-02")
         self.assertEqual(self.book.snapshot(), prior)
+
+    def test_executable_cents_validate_individual_fields_before_hold(self):
+        before = self.book.snapshot()
+        cases = (
+            ("price", self.proposal(qty="2", price="50.005", stop="49"),
+             D("0"), "INEXACT_PAPER_PRICE"),
+            ("stop", self.proposal(qty="2", price="50", stop="49.005"),
+             D("0"), "INEXACT_PAPER_STOP"),
+            ("fee", self.proposal(qty="1", price="50", stop="49"),
+             D("0.005"), "INEXACT_PAPER_FEE_BUDGET"),
+            ("masked", self.proposal(qty="1", price="50.005", stop="49"),
+             D("0.005"), "INEXACT_PAPER_PRICE"),
+        )
+        for ident, proposal, fee, reason in cases:
+            with self.subTest(ident=ident):
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.reserve(ident, proposal, fee_budget=fee)
+                self.assertEqual(self.book.snapshot(), before)
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertEqual(self.book.snapshot(), before)
+        valid = self.reserve("cent-padded", self.proposal(qty="2", price="50.000",
+                                                         stop="49.000"),
+                             fee_budget=D("0.0100"))
+        self.assertEqual(valid.reserved_cash, D("100.01"))
+        self.assertEqual(valid.available_cash, D("99899.99"))
+        self.assertEqual(self.reserve("cent-padded",
+                                      self.proposal(qty="2", price="50", stop="49"),
+                                      fee_budget=D("0.01")), valid)
+
+    def test_malformed_fee_cannot_swallow_existing_loss_observation(self):
+        breached = self.account(equity=D("98000"), day_pnl=D("-2000"))
+        with self.assertRaisesRegex(ValueError, "DAILY_LOSS_HALT"):
+            self.book.reserve_buy("bad-fee-loss", breached, self.proposal(),
+                                  fee_budget=D("NaN"), reconciled=True)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().pending, ())
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().pending, ())
+
+    def test_legacy_open_components_quarantine_new_admission_not_receipts(self):
+        # Construct a historical row with two subcent inputs whose aggregate
+        # is exactly cents. Do not route it through the new-intent validator.
+        self.book.close()
+        with sqlite3.connect(self.path) as db:
+            db.execute(
+                "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget) "
+                "VALUES(?,?,?,?,?,?)",
+                ("legacy", "SPY", 1, "50.005", "49", "0.005"),
+            )
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        before = self.book.snapshot()
+        self.assertEqual(before.reserved_cash, D("50.010"))
+        with self.assertRaisesRegex(ValueError, "LEGACY_EXECUTABLE_QUANTUM"):
+            self.reserve("new", self.proposal(qty="2", symbol="QQQ"))
+        self.assertEqual(self.book.snapshot(), before)
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("SELECT id,limit_price,stop_price,fee_budget,status "
+                             "FROM buy_intents").fetchall()
+        self.assertEqual(row, [("legacy", "50.005", "49", "0.005", "OPEN")])
+        # Historical synthetic fill accounting is deliberately unchanged.
+        after = self.book.record_hypothetical_fill("legacy", "historical-fill",
+                                                   1, D("50"), fee=D("0"))
+        self.assertEqual(after.cash, D("99950"))
+        self.assertEqual(after.pending, ())
+        self.assertEqual(after.positions, (("SPY", 1, D("50")),))
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertEqual(self.book.snapshot(), after)
 
     def test_subcent_synthetic_fill_fee_cannot_round_out_of_cash(self):
         # A one-share $50 fill with a tiny positive fee must never post
