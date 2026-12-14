@@ -7,18 +7,23 @@ guaranteed execution price), and never invents a price for a missing mark.
 """
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal as D, DecimalException, Inexact, localcontext
+from decimal import Decimal as D, DecimalException
 import re
 from zoneinfo import ZoneInfo
 
-from .risk import DEFAULT_RISK_POLICY, PaperAccount, RiskPolicy
+from .risk import (
+    DEFAULT_RISK_POLICY, PaperAccount, RiskPolicy, _validated_policy_snapshot,
+)
+from ._exact_valuation import (
+    AGGREGATE_CAP, MAX_POSITIONS, MAX_SHARES, as_decimal, cash_scaled,
+    loss_required, policy_scaled, quote_scaled, scaled,
+)
 
 _ET = ZoneInfo("America/New_York")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z", re.ASCII)
 MAX_MARK_AGE_SECONDS = 5
 MAX_SPREAD_PERCENT = D("1")
-MAX_POSITIONS = 500
-MAX_SHARES_PER_SYMBOL = 1_000_000_000
+MAX_SHARES_PER_SYMBOL = MAX_SHARES
 
 
 @dataclass(frozen=True)
@@ -91,13 +96,9 @@ def _valid_quote(quote, as_of):
         age = as_of.astimezone(timezone.utc) - quote.observed_at.astimezone(timezone.utc)
         if not timedelta(0) <= age <= timedelta(seconds=MAX_MARK_AGE_SECONDS):
             return False
-        # Exact cross-product comparison, NOT a rounded percentage. Trap
-        # inexact arithmetic rather than let an unsafe wide spread pass.
-        with localcontext() as ctx:
-            ctx.traps[Inexact] = True
-            ctx.prec = 50
-            return (D("200") * (quote.ask - quote.bid)
-                    <= MAX_SPREAD_PERCENT * (quote.ask + quote.bid))
+        bid = quote_scaled(quote.bid)
+        ask = quote_scaled(quote.ask)
+        return 200 * (ask - bid) <= int(MAX_SPREAD_PERCENT) * (ask + bid)
     except (DecimalException, OverflowError, ValueError):
         return False
 
@@ -118,7 +119,11 @@ def mark_reconciled_paper_portfolio(
     """
     if mode != "paper":
         return MarkResult(False, "REAL_TRADING_DISABLED")
-    if type(policy) is not RiskPolicy:
+    # Share the BUY guard's explicit-field validation and scalar copy.
+    # This checks values, not the effective durable policy/session identity.
+    try:
+        policy = _validated_policy_snapshot(policy)
+    except (ValueError, DecimalException):
         return MarkResult(False, "INVALID_RISK_POLICY")
     if not _aware(as_of) or not _session_id_ok(
         getattr(snapshot, "session_id", None), as_of
@@ -161,23 +166,26 @@ def mark_reconciled_paper_portfolio(
         return MarkResult(False, "QUOTE_SET_MISMATCH")
 
     try:
-        with localcontext() as ctx:
-            ctx.traps[Inexact] = True
-            ctx.prec = 50
-            equity = snapshot.cash
-            for position in snapshot.positions:
-                equity += position.shares * by_symbol[position.symbol].bid
-            day_pnl = equity - snapshot.session_open_equity
-            loss_limit = snapshot.session_open_equity * policy.daily_loss_fraction
-            halt = snapshot.halted or day_pnl <= -loss_limit
-            account = PaperAccount(
-                equity=equity, session_open_equity=snapshot.session_open_equity,
-                cash=snapshot.cash, day_pnl=day_pnl,
-                session_id=snapshot.session_id, halted=halt,
-            )
-            return MarkResult(
-                True, "DAILY_LOSS_HALT_REQUIRED" if halt else "MARK_VALID",
-                account, halt,
-            )
+        cash = cash_scaled(snapshot.cash)
+        opening = scaled(snapshot.session_open_equity, positive=True)
+        # Validate even a padded zero external-flow representation.
+        cash_scaled(snapshot.external_cash_flow)
+        equity = cash
+        for position in snapshot.positions:
+            equity += position.shares * quote_scaled(by_symbol[position.symbol].bid)
+            if equity >= AGGREGATE_CAP:
+                raise ValueError("INVALID_EXACT_VALUE")
+        day_pnl = equity - opening
+        halt = loss_required(opening, equity, policy_scaled(policy.daily_loss_fraction),
+                             prior_halt=snapshot.halted)
+        account = PaperAccount(
+            equity=as_decimal(equity), session_open_equity=as_decimal(opening),
+            cash=as_decimal(cash), day_pnl=as_decimal(day_pnl),
+            session_id=snapshot.session_id, halted=halt,
+        )
+        return MarkResult(
+            True, "DAILY_LOSS_HALT_REQUIRED" if halt else "MARK_VALID",
+            account, halt,
+        )
     except (DecimalException, OverflowError, ValueError):
         return MarkResult(False, "UNREPRESENTABLE_VALUATION")

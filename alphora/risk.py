@@ -3,8 +3,13 @@
 This module never contacts a broker. Use Decimal for money calculations.
 """
 from dataclasses import dataclass
-from decimal import Decimal, DecimalException, Inexact, localcontext
+from decimal import Decimal, DecimalException
 import re
+
+from ._exact_valuation import (
+    UNIT, MAX_SHARES, scaled, cash_scaled, quote_scaled, policy_scaled,
+    loss_required,
+)
 
 INITIAL_EQUITY = Decimal("100000")
 RISK_FRACTION = Decimal("0.005")
@@ -107,6 +112,28 @@ def _positive_finite(value: Decimal) -> bool:
     return isinstance(value, Decimal) and value.is_finite() and value > 0
 
 
+def _validated_policy_snapshot(policy: RiskPolicy) -> RiskPolicy:
+    """Copy and revalidate explicit scalar fields at the pure guard boundary.
+
+    This is not evidence of an effective durable policy or session revision.
+    The transaction owner must independently bind that identity before admission.
+    """
+    if type(policy) is not RiskPolicy:
+        raise ValueError("INVALID_RISK_POLICY")
+    fields = vars(policy)
+    if type(fields) is not dict:
+        raise ValueError("INVALID_RISK_POLICY")
+    # Never read class defaults for missing instance fields, or continue to
+    # consume a caller-owned object after checking its values.
+    fields = fields.copy()
+    try:
+        return RiskPolicy(fields["risk_per_trade_fraction"],
+                          fields["max_instrument_fraction"],
+                          fields["daily_loss_fraction"])
+    except KeyError as exc:
+        raise ValueError("INVALID_RISK_POLICY") from exc
+
+
 def validate_buy(
     account: PaperAccount,
     proposal: BuyProposal,
@@ -121,7 +148,9 @@ def validate_buy(
     """
     if mode != "paper":
         return Decision(False, "REAL_TRADING_DISABLED")
-    if not isinstance(policy, RiskPolicy):
+    try:
+        policy = _validated_policy_snapshot(policy)
+    except (ValueError, DecimalException):
         return Decision(False, "INVALID_RISK_POLICY")
     # Invalid/untyped paper snapshots must never be interpreted as an
     # affirmative risk decision. In particular, `0`/None are not a valid
@@ -139,8 +168,6 @@ def validate_buy(
         return Decision(False, "INVALID_ACCOUNT_OR_ORDER")
     # Direct callers of the final risk guard must not bypass the whole-share
     # contract of the offline decision engine with fractional order proposals.
-    if proposal.quantity != proposal.quantity.to_integral_value():
-        return Decision(False, "INVALID_ACCOUNT_OR_ORDER")
     if (not isinstance(account.cash, Decimal) or not account.cash.is_finite()
             or account.cash < 0 or not isinstance(account.day_pnl, Decimal)
             or not account.day_pnl.is_finite()):
@@ -160,42 +187,41 @@ def validate_buy(
         return Decision(False, "INVALID_PENDING_POSITION")
     if not isinstance(proposal.symbol, str) or not _SYMBOL.fullmatch(proposal.symbol):
         return Decision(False, "INVALID_SYMBOL")
-    # Malformed extreme Decimal values can overflow calculations despite
-    # passing the finite-input test. Return a deterministic veto, never an
-    # uncaught arithmetic exception or affirmative paper decision.
+    # The pure guard shares the exact domain with the offline mark.  All
+    # scaling is bounded before multiplication; limits use integer cross
+    # products, including signed P&L and existing pending exposure.
     try:
-        # Reject any rounded accounting calculation; a small loss or
-        # allocation excess must not disappear at the Decimal precision boundary.
-        with localcontext() as context:
-            # Use a fixed precision for every direct caller, just as the
-            # offline paper venue does. A caller's precision=3 must not
-            # spuriously reject a valid cent-priced trade; still trap any
-            # inexact >50-digit arithmetic rather than round away risk.
-            context.prec = 50
-            context.traps[Inexact] = True
-            # Do not let an inconsistent reported P&L bypass the daily loss halt.
-            observed_day_pnl = account.equity - account.session_open_equity
-            # Use the effective, session-pinned limit, never an independent
-            # global 2% threshold when an approved policy is tighter.
-            loss_limit = -(account.session_open_equity * policy.daily_loss_fraction)
-            if account.halted or account.day_pnl <= loss_limit or observed_day_pnl <= loss_limit:
-                return Decision(False, "DAILY_LOSS_HALT")
-            # Cash-only, no deposits/withdrawals in this paper snapshot.
-            if (account.cash > account.equity or
-                    abs(observed_day_pnl - account.day_pnl) > Decimal("0.01")):
-                return Decision(False, "INCONSISTENT_ACCOUNT_STATE")
-            notional = proposal.price * proposal.quantity
-            planned_risk = (proposal.price - proposal.stop_price) * proposal.quantity
-            # Very small Decimals may round a positive order to zero in the
-            # active decimal context; never treat that as a free, safe purchase.
-            if notional <= 0 or planned_risk <= 0:
-                return Decision(False, "INVALID_ACCOUNT_OR_ORDER")
-            if planned_risk > account.equity * policy.risk_per_trade_fraction:
-                return Decision(False, "TRADE_RISK_EXCEEDED")
-            if proposal.existing_instrument_value + notional > account.equity * policy.max_instrument_fraction:
-                return Decision(False, "INSTRUMENT_ALLOCATION_EXCEEDED")
-            if notional > account.cash:
-                return Decision(False, "INSUFFICIENT_CASH")
-    except DecimalException:
+        equity = scaled(account.equity, positive=True)
+        opening = scaled(account.session_open_equity, positive=True)
+        cash = cash_scaled(account.cash)
+        reported_pnl = scaled(account.day_pnl, signed=True)
+        quantity_scaled = scaled(proposal.quantity, positive=True,
+                                 cap=(MAX_SHARES + 1) * UNIT)
+        quantity, remainder = divmod(quantity_scaled, UNIT)
+        if remainder or quantity > MAX_SHARES:
+            return Decision(False, "INVALID_ACCOUNT_OR_ORDER")
+        price = quote_scaled(proposal.price)
+        stop = quote_scaled(proposal.stop_price)
+        existing = scaled(proposal.existing_instrument_value)
+        scaled(proposal.pending_included_value)
+        loss_fraction = policy_scaled(policy.daily_loss_fraction)
+        observed_pnl = equity - opening
+        if (loss_required(opening, equity, loss_fraction, prior_halt=account.halted)
+                or -reported_pnl * UNIT >= opening * loss_fraction):
+            return Decision(False, "DAILY_LOSS_HALT")
+        # Preserve the existing one-cent reported-P&L consistency tolerance.
+        if cash > equity or abs(observed_pnl - reported_pnl) > UNIT // 100:
+            return Decision(False, "INCONSISTENT_ACCOUNT_STATE")
+        notional = price * quantity
+        planned_risk = (price - stop) * quantity
+        if notional <= 0 or planned_risk <= 0:
+            return Decision(False, "INVALID_ACCOUNT_OR_ORDER")
+        if planned_risk * UNIT > equity * policy_scaled(policy.risk_per_trade_fraction):
+            return Decision(False, "TRADE_RISK_EXCEEDED")
+        if (existing + notional) * UNIT > equity * policy_scaled(policy.max_instrument_fraction):
+            return Decision(False, "INSTRUMENT_ALLOCATION_EXCEEDED")
+        if notional > cash:
+            return Decision(False, "INSUFFICIENT_CASH")
+    except (ValueError, DecimalException):
         return Decision(False, "INVALID_ACCOUNT_OR_ORDER")
     return Decision(True, "PAPER_BUY_ALLOWED")
