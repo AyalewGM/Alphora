@@ -177,6 +177,98 @@ class LocalVenueConfigurationTests(unittest.TestCase):
                     ctx.traps[Inexact] = True
                     self.assertEqual(_allocated_cost(D(cost), qty, held), D(expected))
 
+    def test_single_round_slippage_both_sides_and_limit_eligibility(self):
+        at = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+        for mark, bps, buy, sell in (
+            ("4.01", "12.468827930174563591022443890274314214463840399",
+             "4.01", "4.01"),
+            ("14.81", "77.650236326806212018906144496961512491559756921",
+             "14.93", "14.69"),
+        ):
+            with self.subTest(mark=mark):
+                from decimal import localcontext
+                venue = PaperBrokerAdapter(slippage_bps=D(bps), fee_per_order=D(".01"))
+                # At the previous falsely eligible BUY price, no fill.
+                below = D(buy) - D(".01")
+                a = venue.dispatch(DispatchRequest("AAA", "BUY", 1, below),
+                                   client_order_id="below")
+                self.assertTrue(a.accepted)
+                self.assertEqual(venue.advance({"AAA": D(mark)}, at=at), ())
+                venue.cancel(a.broker_order_id)
+                a = venue.dispatch(DispatchRequest("AAA", "BUY", 1, D(buy)),
+                                   client_order_id="buy")
+                self.assertTrue(a.accepted)
+                with localcontext() as ctx:
+                    ctx.prec = 3
+                    fills = venue.advance({"AAA": D(mark)}, at=at)
+                self.assertEqual(tuple(f.price for f in fills), (D(buy),))
+                self.assertEqual(venue.account_snapshot().cash, D("100000") - D(buy) - D(".01"))
+                a = venue.dispatch(DispatchRequest("AAA", "SELL", 1, D(sell) + D(".01")),
+                                   client_order_id="above")
+                self.assertTrue(a.accepted)
+                self.assertEqual(venue.advance({"AAA": D(mark)}, at=at), ())
+                venue.cancel(a.broker_order_id)
+                a = venue.dispatch(DispatchRequest("AAA", "SELL", 1, D(sell)),
+                                   client_order_id="sell")
+                self.assertTrue(a.accepted)
+                self.assertEqual(tuple(f.price for f in venue.advance({"AAA": D(mark)}, at=at)),
+                                 (D(sell),))
+                self.assertEqual(venue.account_snapshot().cash,
+                                 D("100000") - D(buy) + D(sell) - D(".02"))
+
+    def test_fee_deficit_sell_reservation_and_both_matching_sequences(self):
+        at = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+        for sell_first in (False, True):
+            for price in ("0.01", "9.99", "10.00", "10.01"):
+                with self.subTest(sell_first=sell_first, price=price):
+                    venue = PaperBrokerAdapter(fee_per_order=D("10"))
+                    seed = venue.dispatch(DispatchRequest("AAA", "BUY", 100, D("50")),
+                                          client_order_id="seed")
+                    self.assertTrue(seed.accepted)
+                    venue.advance({"AAA": D("50")}, at=at)
+                    deficit = max(D(0), D("10") - D(price))
+                    buy_limit = D("94980") - deficit
+                    requests = [
+                        ("sale", DispatchRequest("AAA", "SELL", 1, D(price))),
+                        ("buy", DispatchRequest("BBB", "BUY", 1, buy_limit)),
+                    ]
+                    if not sell_first:
+                        requests.reverse()
+                    for key, req in requests:
+                        self.assertTrue(venue.dispatch(req, client_order_id=key).accepted)
+                    self.assertEqual(venue.account_snapshot().available_cash, D(0))
+                    fills = venue.advance({"AAA": D(price), "BBB": buy_limit}, at=at)
+                    self.assertEqual(len(fills), 2)
+                    snap = venue.account_snapshot()
+                    self.assertEqual(snap.cash, max(D(0), D(price) - D("10")))
+                    self.assertEqual(snap.reserved_cash, D(0))
+                    self.assertEqual(snap.available_cash, snap.cash)
+
+    def test_fee_deficit_rejects_unfunded_intent_and_releases_on_cancel(self):
+        at = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+        venue = PaperBrokerAdapter(fee_per_order=D("10"))
+        venue.dispatch(DispatchRequest("AAA", "BUY", 100, D("50")),
+                       client_order_id="seed")
+        venue.advance({"AAA": D("50")}, at=at)
+        full = venue.dispatch(DispatchRequest("BBB", "BUY", 1, D("94980")),
+                              client_order_id="full")
+        sale = DispatchRequest("AAA", "SELL", 1, D(".01"))
+        before = venue.account_snapshot()
+        self.assertFalse(venue.dispatch(sale, client_order_id="sale").accepted)
+        self.assertEqual(venue.account_snapshot(), before)
+        venue.cancel(full.broker_order_id)
+        accepted = venue.dispatch(sale, client_order_id="sale")
+        self.assertTrue(accepted.accepted)
+        self.assertEqual(venue.account_snapshot().reserved_cash, D("9.99"))
+        self.assertTrue(venue.dispatch(sale, client_order_id="sale").accepted)
+        self.assertEqual(venue.account_snapshot().reserved_cash, D("9.99"))
+        venue.cancel(accepted.broker_order_id)
+        self.assertEqual(venue.account_snapshot().reserved_cash, D(0))
+        accepted = venue.dispatch(sale, client_order_id="expire")
+        self.assertTrue(accepted.accepted)
+        venue.expire_session(at=at)
+        self.assertEqual(venue.account_snapshot().reserved_cash, D(0))
+
     def test_failed_transaction_and_invalid_config(self):
         with self.assertRaisesRegex(RuntimeError, "abort"):
             with self.writer() as tx:
