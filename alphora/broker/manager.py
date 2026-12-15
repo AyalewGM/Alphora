@@ -427,6 +427,7 @@ class PaperOrderManager:
                 elif view.status == "CREATED":
                     continue  # reserved but never sent; caller may retry
                 else:
+                    self._book.finish_reconciliation(None, fatal=True)
                     raise RuntimeError("VENUE_ORDER_MISSING")
                 continue
             receipts = self._validated_sync_receipts(view, venue)
@@ -448,6 +449,7 @@ class PaperOrderManager:
                 self._release_reservation(view)
                 actions.append(f"CANCELLED:{view.client_order_id}")
             elif venue.status == "FILLED" and view.status != "FILLED":
+                self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("VENUE_LEDGER_DIVERGENCE")
             elif venue.status == "REJECTED":
                 self._ledger.mark_rejected(view.client_order_id,
@@ -575,12 +577,14 @@ class PaperOrderManager:
                     or venue.symbol != view.symbol or venue.side != view.side
                     or venue.qty != view.qty or venue.filled != view.qty
                     or venue.limit_price != view.limit_price):
+                self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("TERMINAL_BUY_ORDER_DIVERGENCE")
             recorded = self._ledger.fills(view.client_order_id)
             asserted = self._adapter.fills(view.broker_order_id)
             by_id = {fill.fill_id: fill for fill in asserted}
             if (len(by_id) != len(asserted) or len(by_id) != len(recorded)
                     or not recorded or sum(f.qty for f in recorded) != view.qty):
+                self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
             for receipt in recorded:
                 fill = by_id.get(receipt.fill_id)
@@ -592,6 +596,7 @@ class PaperOrderManager:
                         or not _aware(fill.occurred_at)
                         or fill.occurred_at.astimezone(timezone.utc)
                            != receipt.occurred_at.astimezone(timezone.utc)):
+                    self._book.finish_reconciliation(None, fatal=True)
                     raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
             # All receipts were checked before any write. Existing receipts
             # are harmless replays; an unapplied receipt consumes its hold.

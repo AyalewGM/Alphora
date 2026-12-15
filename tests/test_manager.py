@@ -907,10 +907,78 @@ class ManagerTests(unittest.TestCase):
                           return_value=(replace(receipt, price=D("48.99")),)):
             with self.assertRaisesRegex(RuntimeError, "TERMINAL_BUY_FILL_DIVERGENCE"):
                 self.mgr.sync(now=at(2))
-        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertTrue(self.book.reconciliation_guarded())
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
         self.mgr.sync(now=at(3))
         self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+
+    def test_direct_sync_missing_acked_order_latches_fatal_on_reopen(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        second = self.entry(key="b" * 64, qty="10", symbol="QQQ")
+        view = self.mgr.execute_entry(second, self.account(),
+                                      recon=self.recon(at(2)), now=at(2),
+                                      reconciled=True)
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        receipts = self.ledger.fills(KEY)
+        self.assertTrue(before.positions)
+        self.assertTrue(receipts)
+        self.assertEqual(view.status, "ACKED")
+        with patch.object(self.venue, "order_status", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ORDER_MISSING"):
+                self.mgr.sync(now=at(3))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        # Even a subsequent successful sync cannot clear the permanent veto.
+        self.mgr.sync(now=at(4))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
+
+    def test_direct_sync_missing_terminal_buy_order_preserves_accepted_fill(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        receipts = self.ledger.fills(KEY)
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        self.assertTrue(receipts)
+        self.assertTrue(before.pending)
+        self.reopen()
+        with patch.object(self.venue, "order_status", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "TERMINAL_BUY_ORDER_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        for now in (at(3), at(4)):
+            self.mgr.sync(now=now)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D("4900")),))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
 
     def _assert_terminal_buy_reservation_divergence(self, field, value):
         import sqlite3
