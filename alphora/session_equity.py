@@ -557,71 +557,97 @@ class SessionEquityCheckpoint:
         The next opening equity must exactly match the previous final verified
         mark; external cash flows/corporate actions remain unsupported.
         """
+        with self._atomic():
+            return self._rollover_in_transaction(
+                previous_session=previous_session, next_session=next_session,
+                opening_equity=opening_equity, opening_receipt=opening_receipt,
+                expected_revision=expected_revision, reconciled=reconciled,
+                zero_pending=zero_pending, verified_calendar=verified_calendar)
+
+    def _rollover_in_transaction(self, *, previous_session, next_session,
+                                 opening_equity, opening_receipt,
+                                 expected_revision, reconciled=False,
+                                 zero_pending=False, verified_calendar=False):
+        """Internal owner primitive; provisional until the owner commits.
+
+        No independent authorization or transaction control. The trusted
+        owner must establish the evidence and roll back on any failure.
+        All halted sessions remain ineligible for a new rollover.
+        """
+        self._require_owner_transaction()
         _session(previous_session)
         _session(next_session)
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
-        with self._atomic():
-            old = self._read()
-            if old.session_id == next_session:
-                # A retry is valid only for the exact, previously committed
-                # transition. Matching the active opening alone mistakenly
-                # treats genesis (or a forged predecessor) as a rollover.
-                prior = self._db.execute(
-                    "SELECT previous_session,revision FROM session_equity_rollovers "
-                    "WHERE next_session=?", (next_session,)).fetchone()
-                # An exact retry must carry the *original* pre-transition
-                # revision and the same trusted reconciliation/calendar
-                # assertions. The active checkpoint revision may have
-                # advanced after the transition, so do not use it as a replay
-                # token or silently treat missing assertions as verified.
-                if (prior is not None and prior[0] == previous_session
-                        and type(expected_revision) is int
-                        and expected_revision == prior[1] - 1
-                        and reconciled is True and zero_pending is True
-                        and verified_calendar is True
-                        and old.opening_equity == opening_equity
-                        and old.opening_receipt == opening_receipt):
-                    return old
-                raise ValueError("CONFLICTING_SESSION_REPLAY")
-            if (old.session_id != previous_session
-                    or _session(next_session) <= _session(previous_session)):
-                raise ValueError("SESSION_MISMATCH")
-            if old.halted:
-                raise ValueError("PERSISTED_SAFETY_HALT")
-            if (reconciled is not True or zero_pending is not True
-                    or verified_calendar is not True or old.observations == 0):
-                raise ValueError("ROLLOVER_NOT_VERIFIED")
-            if type(expected_revision) is not int or expected_revision != old.revision:
-                raise ValueError("STALE_SESSION_REVISION")
-            if opening_equity != old.last_equity:
-                raise ValueError("OPENING_EQUITY_MISMATCH")
-            self._db.execute(
-                "INSERT INTO session_equity_rollovers "
-                "(ordinal,previous_session,next_session,previous_mark_receipt,"
-                "opening_receipt,opening_equity,revision) "
-                "VALUES ((SELECT COALESCE(MAX(ordinal),0)+1 FROM "
-                "session_equity_rollovers),?,?,?,?,?,?)",
-                (previous_session, next_session, old.last_mark_receipt,
-                 opening_receipt, str(opening_equity), old.revision + 1))
-            self._db.execute("UPDATE session_equity_checkpoint SET "
-                             "session_id=?,opening_equity=?,last_equity=?,"
-                             "opening_receipt=?,last_mark_receipt=NULL,"
-                             "revision=?,observations=0 WHERE id=1",
-                             (next_session, str(opening_equity), str(opening_equity),
-                              opening_receipt, old.revision + 1))
-            return self._read()
+        old = self._read()
+        if old.session_id == next_session:
+            # A retry is valid only for the exact, previously committed
+            # transition. Matching the active opening alone mistakenly
+            # treats genesis (or a forged predecessor) as a rollover.
+            prior = self._db.execute(
+                "SELECT previous_session,revision FROM session_equity_rollovers "
+                "WHERE next_session=?", (next_session,)).fetchone()
+            # An exact retry must carry the *original* pre-transition
+            # revision and the same trusted reconciliation/calendar
+            # assertions. The active checkpoint revision may have
+            # advanced after the transition, so do not use it as a replay
+            # token or silently treat missing assertions as verified.
+            if (prior is not None and prior[0] == previous_session
+                    and type(expected_revision) is int
+                    and expected_revision == prior[1] - 1
+                    and reconciled is True and zero_pending is True
+                    and verified_calendar is True
+                    and old.opening_equity == opening_equity
+                    and old.opening_receipt == opening_receipt):
+                return old
+            raise ValueError("CONFLICTING_SESSION_REPLAY")
+        if (old.session_id != previous_session
+                or _session(next_session) <= _session(previous_session)):
+            raise ValueError("SESSION_MISMATCH")
+        if old.halted:
+            raise ValueError("PERSISTED_SAFETY_HALT")
+        if (reconciled is not True or zero_pending is not True
+                or verified_calendar is not True or old.observations == 0):
+            raise ValueError("ROLLOVER_NOT_VERIFIED")
+        if type(expected_revision) is not int or expected_revision != old.revision:
+            raise ValueError("STALE_SESSION_REVISION")
+        if opening_equity != old.last_equity:
+            raise ValueError("OPENING_EQUITY_MISMATCH")
+        self._db.execute(
+            "INSERT INTO session_equity_rollovers "
+            "(ordinal,previous_session,next_session,previous_mark_receipt,"
+            "opening_receipt,opening_equity,revision) "
+            "VALUES ((SELECT COALESCE(MAX(ordinal),0)+1 FROM "
+            "session_equity_rollovers),?,?,?,?,?,?)",
+            (previous_session, next_session, old.last_mark_receipt,
+             opening_receipt, str(opening_equity), old.revision + 1))
+        self._db.execute("UPDATE session_equity_checkpoint SET "
+                         "session_id=?,opening_equity=?,last_equity=?,"
+                         "opening_receipt=?,last_mark_receipt=NULL,"
+                         "revision=?,observations=0 WHERE id=1",
+                         (next_session, str(opening_equity), str(opening_equity),
+                          opening_receipt, old.revision + 1))
+        return self._read()
 
     def halt(self):
         """Manual/FATAL permanent veto; no clear method exists."""
         with self._atomic():
-            old = self._read()
-            if not old.halted:
-                self._db.execute(
-                    "INSERT INTO session_equity_halt_events "
-                    "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
-                    (old.session_id, "MANUAL", old.revision + 1))
-                self._db.execute("UPDATE session_equity_checkpoint "
-                                 "SET halted=1,revision=? WHERE id=1",
-                                 (old.revision + 1,))
-            return self._read()
+            return self._halt_in_transaction()
+
+    def _halt_in_transaction(self):
+        """Internal provisional sticky halt; trusted owner apply only.
+
+        Existing first-halt witness semantics are preserved. An independent
+        permanent-veto witness after a LOSS still requires its own contract.
+        """
+        self._require_owner_transaction()
+        old = self._read()
+        if not old.halted:
+            self._db.execute(
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
+                (old.session_id, "MANUAL", old.revision + 1))
+            self._db.execute("UPDATE session_equity_checkpoint "
+                             "SET halted=1,revision=? WHERE id=1",
+                             (old.revision + 1,))
+        return self._read()

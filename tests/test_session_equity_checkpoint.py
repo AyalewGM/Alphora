@@ -934,5 +934,90 @@ class SessionEquityCheckpointTests(unittest.TestCase):
         self.assertTrue(result.halted)
 
 
+
+    def test_scoped_owner_rollover_and_halt_atomicity(self):
+        self.initial()
+        before = self.mark("105000")
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": self.store._snapshot_in_transaction,
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_marks",
+                           "session_equity_halt_events", "session_equity_rollovers"),
+            "book": ("fixture_book",),
+        }
+        args = dict(previous_session=before.session_id, next_session="2026-11-03",
+                    opening_equity=D("105000"), opening_receipt=C,
+                    expected_revision=before.revision, reconciled=True,
+                    zero_pending=True, verified_calendar=True)
+        for operation, kwargs in ((self.store._rollover_in_transaction, args),
+                                  (self.store._halt_in_transaction, {})):
+            with self.assertRaisesRegex(ValueError, "SESSION_OWNER_TRANSACTION_REQUIRED"):
+                operation(**kwargs)
+        # Each missing attestation poisons the entire owning transaction.
+        for field in ("reconciled", "zero_pending", "verified_calendar"):
+            with self.subTest(field=field):
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                        tx.apply("book", self.conn.execute,
+                                 "UPDATE fixture_book SET value=1")
+                        try:
+                            tx.apply("checkpoint", self.store._rollover_in_transaction,
+                                     **dict(args, **{field: False}))
+                        except ValueError as exc:
+                            self.assertEqual(str(exc), "ROLLOVER_NOT_VERIFIED")
+                self.assertEqual(self.store.snapshot(), before)
+                self.assertEqual(snapshots["book"](), ((0,),))
+        # Roll back a provisional rollover AND halt on a conflicting replay.
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                tx.apply("checkpoint", self.store._rollover_in_transaction, **args)
+                tx.apply("checkpoint", self.store._halt_in_transaction)
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                try:
+                    tx.apply("checkpoint", self.store._rollover_in_transaction,
+                             **dict(args, opening_receipt="d" * 64))
+                except ValueError as exc:
+                    self.assertEqual(str(exc), "CONFLICTING_SESSION_REPLAY")
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM session_equity_rollovers").fetchone(), (0,))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM session_equity_halt_events").fetchone(), (0,))
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            opened = tx.apply("checkpoint", self.store._rollover_in_transaction, **args)
+            self.assertEqual(opened.opening_equity, D("105000"))
+            self.assertEqual(tx.apply("checkpoint", self.store._rollover_in_transaction,
+                                      **args), opened)
+            halted = tx.apply("checkpoint", self.store._halt_in_transaction)
+            self.assertTrue(halted.halted)
+            self.assertEqual(halted.revision, opened.revision + 1)
+            self.assertEqual(tx.apply("checkpoint", self.store._halt_in_transaction), halted)
+            tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), halted)
+        self.assertEqual(self.conn.execute("SELECT value FROM fixture_book").fetchone(), (1,))
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision FROM session_equity_halt_events").fetchone(),
+                         ("MANUAL", halted.revision))
+        # Reopen, recover, and attempt a genuinely new session: never clear halt.
+        next_args = dict(args, previous_session="2026-11-03", next_session="2026-11-04",
+                         expected_revision=halted.revision, opening_receipt="e" * 64)
+        snapshots["checkpoint"] = self.store._snapshot_in_transaction
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                try:
+                    tx.apply("checkpoint", self.store._rollover_in_transaction, **next_args)
+                except ValueError as exc:
+                    self.assertEqual(str(exc), "PERSISTED_SAFETY_HALT")
+        self.assertEqual(self.store.snapshot(), halted)
+
+
 if __name__ == "__main__":
     unittest.main()
