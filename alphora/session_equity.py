@@ -274,11 +274,17 @@ class SessionEquityCheckpoint:
             return self._read()
 
     def _halt_schema_version(self):
-        row = self._db.execute(
-            "SELECT sql FROM main.sqlite_master "
-            "WHERE type='table' AND name='session_equity_halt_events'"
-        ).fetchone()
-        actual = _schema_sql(row[0]) if row else None
+        try:
+            row = self._db.execute(
+                "SELECT sql FROM main.sqlite_master "
+                "WHERE type='table' AND name='session_equity_halt_events'"
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
+        if row is None:
+            # Preserve the existing missing-witness corruption contract.
+            raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+        actual = _schema_sql(row[0])
         if actual == _schema_sql(_HALT_SCHEMA_V2):
             return 2
         if actual == _schema_sql(_HALT_SCHEMA_V1):
