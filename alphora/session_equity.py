@@ -70,6 +70,8 @@ class SessionEquityState:
     halted: bool
     policy: PaperRiskConfig
     policy_receipt: str
+    permanent_veto_reason: str | None = None
+    permanent_veto_revision: int | None = None
 
 
 def _policy_record(value):
@@ -230,14 +232,14 @@ class SessionEquityCheckpoint:
                 BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
             self._db.execute("INSERT INTO session_equity_genesis VALUES(1,?,?,?)",
                              (session_id, str(opening_equity), opening_receipt))
-            # One-time, append-only safety halt evidence. A recovered mark
-            # cannot erase an earlier loss breach; non-price/manual halts
-            # require their own durable witness.
+            # First loss and first permanent veto are distinct witnesses.
+            # A later permanent veto must not be lost behind an earlier LOSS.
             self._db.execute("""CREATE TABLE session_equity_halt_events (
-                session_id TEXT PRIMARY KEY,
-                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL')),
+                session_id TEXT NOT NULL,
+                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL','FATAL')),
                 revision INTEGER NOT NULL CHECK(revision >= 1),
-                mark_receipt TEXT
+                mark_receipt TEXT,
+                PRIMARY KEY (session_id, reason)
             )""")
             self._db.execute("""CREATE TRIGGER session_equity_halts_no_update
                 BEFORE UPDATE ON session_equity_halt_events
@@ -413,63 +415,59 @@ class SessionEquityCheckpoint:
             # recovery. A manual/FATAL halt must have a non-price witness.
             halt_rows = self._db.execute(
                 "SELECT session_id,reason,revision,mark_receipt "
-                "FROM session_equity_halt_events").fetchall()
-            # Rollover of a halted session is forbidden. A witness from an
-            # older session cannot be silently bypassed by changing the
-            # checkpoint's active session ID.
-            if (len(halt_rows) > 1 or bool(halt_rows) != bool(halted)
-                    or (halt_rows and halt_rows[0][0] != sid)):
+                "FROM session_equity_halt_events ORDER BY revision").fetchall()
+            # Only the active session may have a witness: rollover of ANY
+            # halted session remains forbidden. At most one first LOSS and
+            # one first permanent veto are possible, in that order.
+            if (len(halt_rows) > 2 or bool(halt_rows) != bool(halted)
+                    or any(row[0] != sid for row in halt_rows)
+                    or (len(halt_rows) == 2 and (
+                        halt_rows[0][1] != "LOSS"
+                        or halt_rows[1][1] not in ("MANUAL", "FATAL")))):
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             if prior_breach and not halted:
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
-            if halt_rows:
-                _, reason, event_revision, event_receipt = halt_rows[0]
-                # Receipt and revision together attest the *first* loss mark.
-                # A later below-floor mark cannot retroactively mint the halt;
-                # nor may a prior session's revision impersonate a manual halt.
-                active_base_revision = historical_observations + len(transitions)
-                if (type(event_revision) is not int or event_revision < 1
-                        or event_revision > revision
-                        or (reason == "LOSS" and (
-                            first_breach is None
-                            or event_receipt != first_breach[0]
-                            or event_revision != active_base_revision + first_breach[1]))
-                        or (reason == "MANUAL" and (
-                            event_receipt is not None
-                            or not (active_base_revision + 1 <= event_revision
-                                    <= active_base_revision + observations + 1)
-                            # Once a loss is observed its LOSS witness already
-                            # exists. A MANUAL witness must predate that mark.
-                            or (first_breach is not None and
-                                event_revision > active_base_revision
-                                + first_breach[1])))
-                        or reason not in ("LOSS", "MANUAL")):
-                    raise ValueError("SESSION_CHECKPOINT_CORRUPT")
-            # A valid revision is exactly the number of immutable mutations:
-            # all observed marks, all rollovers, plus one optional manual
-            # halt. A LOSS halt is part of its triggering mark, not an
-            # additional revision. Otherwise corrupt revision bumps can
-            # spoof optimistic concurrency or replay state after restart.
-            manual_halts = int(bool(halt_rows) and halt_rows[0][1] == "MANUAL")
-            # Each immutable mark is bound to its global revision. A MANUAL
-            # halt consumes one separate revision; marks before it have no
-            # gap, while marks after it must have exactly one. This rejects
-            # a backdated halt witness even if its local trigger was removed.
-            manual_revision = halt_rows[0][2] if manual_halts else None
             active_base_revision = historical_observations + len(transitions)
+            permanent_reason = None
+            permanent_revision = None
+            loss_revision = None
+            for _, reason, event_revision, event_receipt in halt_rows:
+                if (type(event_revision) is not int
+                        or not active_base_revision < event_revision <= revision):
+                    raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                if reason == "LOSS":
+                    if (first_breach is None or event_receipt != first_breach[0]
+                            or event_revision != active_base_revision + first_breach[1]
+                            or loss_revision is not None or permanent_reason is not None):
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    loss_revision = event_revision
+                elif reason in ("MANUAL", "FATAL"):
+                    if (permanent_reason is not None or event_receipt is not None
+                            or event_revision > active_base_revision + observations + 1
+                            or (loss_revision is not None and event_revision <= loss_revision)
+                            or (loss_revision is None and first_breach is not None
+                                and event_revision > active_base_revision + first_breach[1])):
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    permanent_reason, permanent_revision = reason, event_revision
+                else:
+                    raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            # A permanent veto consumes one revision, irrespective of whether
+            # LOSS had already latched. Mark revisions must skip precisely
+            # that revision. The triggering LOSS itself consumes no extra one.
             for number, mark_revision in enumerate(active_mark_revisions, start=1):
                 expected_mark_revision = active_base_revision + number
-                if (manual_revision is not None
-                        and manual_revision <= expected_mark_revision):
+                if (permanent_revision is not None
+                        and permanent_revision <= expected_mark_revision):
                     expected_mark_revision += 1
                 if mark_revision != expected_mark_revision:
                     raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             if revision != (historical_observations + observations
-                            + len(transitions) + manual_halts):
+                            + len(transitions) + int(permanent_reason is not None)):
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             return SessionEquityState(sid, opening, last, opening_hash,
                                       mark_hash, revision, observations, bool(halted),
-                                      effective, policy_hash)
+                                      effective, policy_hash, permanent_reason,
+                                      permanent_revision)
         except (sqlite3.Error, TypeError, ValueError, ArithmeticError) as exc:
             raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
@@ -629,24 +627,34 @@ class SessionEquityCheckpoint:
                           opening_receipt, old.revision + 1))
         return self._read()
 
-    def halt(self):
-        """Manual/FATAL permanent veto; no clear method exists."""
+    def halt(self, *, reason="MANUAL"):
+        """Persist the first permanent veto; no clear method exists.
+
+        The reason is a trusted internal classification, not external evidence.
+        Existing prototype databases with the old single-row halt schema
+        require a separately reviewed migration before recording LOSS->veto.
+        Never silently report a successful second witness on those databases.
+        """
         with self._atomic():
-            return self._halt_in_transaction()
+            return self._halt_in_transaction(reason=reason)
 
-    def _halt_in_transaction(self):
-        """Internal provisional sticky halt; trusted owner apply only.
+    def _halt_in_transaction(self, *, reason="MANUAL"):
+        """Internal provisional permanent veto; trusted owner apply only.
 
-        Existing first-halt witness semantics are preserved. An independent
-        permanent-veto witness after a LOSS still requires its own contract.
+        A first permanent veto is independent of a prior LOSS. Repeated
+        permanent requests retain the first witness, not a full incident log.
+        Fatal discovery outside a committed owner transaction still requires
+        a durable reconciliation guard; rollback here is not acknowledgement.
         """
         self._require_owner_transaction()
+        if type(reason) is not str or reason not in ("MANUAL", "FATAL"):
+            raise ValueError("INVALID_PERMANENT_HALT_REASON")
         old = self._read()
-        if not old.halted:
+        if old.permanent_veto_reason is None:
             self._db.execute(
                 "INSERT INTO session_equity_halt_events "
                 "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
-                (old.session_id, "MANUAL", old.revision + 1))
+                (old.session_id, reason, old.revision + 1))
             self._db.execute("UPDATE session_equity_checkpoint "
                              "SET halted=1,revision=? WHERE id=1",
                              (old.revision + 1,))

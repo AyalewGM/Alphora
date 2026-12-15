@@ -1018,6 +1018,80 @@ class SessionEquityCheckpointTests(unittest.TestCase):
                     self.assertEqual(str(exc), "PERSISTED_SAFETY_HALT")
         self.assertEqual(self.store.snapshot(), halted)
 
+    def test_loss_then_permanent_veto_owner_rollback_replay_and_restart(self):
+        self.initial()
+        loss = self.mark("98000")
+        self.assertTrue(loss.halted)
+        self.assertIsNone(loss.permanent_veto_reason)
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": self.store._snapshot_in_transaction,
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_halt_events"),
+            "book": ("fixture_book",),
+        }
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                provisional = tx.apply("checkpoint", self.store._halt_in_transaction,
+                                       reason="FATAL")
+                self.assertEqual(provisional.permanent_veto_reason, "FATAL")
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                try:
+                    tx.apply("checkpoint", self.store._halt_in_transaction,
+                             reason="INVALID")
+                except ValueError:
+                    pass
+        self.assertEqual(self.store.snapshot(), loss)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            fatal = tx.apply("checkpoint", self.store._halt_in_transaction, reason="FATAL")
+            self.assertEqual(fatal.revision, loss.revision + 1)
+            self.assertEqual(fatal.permanent_veto_revision, fatal.revision)
+            self.assertEqual(tx.apply("checkpoint", self.store._halt_in_transaction,
+                                      reason="FATAL"), fatal)
+        recovered = self.mark("105000", C)
+        self.assertTrue(recovered.halted)
+        self.assertEqual(recovered.permanent_veto_reason, "FATAL")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), recovered)
+        self.assertEqual(self.store.halt(), recovered)
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision,mark_receipt FROM session_equity_halt_events "
+            "ORDER BY revision").fetchall(),
+            [("LOSS", loss.revision, B), ("FATAL", fatal.revision, None)])
+        with self.assertRaisesRegex(ValueError, "PERSISTED_SAFETY_HALT"):
+            self.rollover("105000")
+        # Even without the append-only trigger, a removed permanent witness
+        # leaves a revision gap and must fail closed.
+        self.conn.execute("DROP TRIGGER session_equity_halts_no_delete")
+        self.conn.execute("DELETE FROM session_equity_halt_events WHERE reason='FATAL'")
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+            self.store.snapshot()
+
+    def test_loss_then_manual_veto_and_fatal_first_are_distinct(self):
+        self.initial()
+        loss = self.mark("98000")
+        manual = self.store.halt()
+        self.assertEqual(manual.permanent_veto_reason, "MANUAL")
+        self.assertEqual(manual.permanent_veto_revision, loss.revision + 1)
+        self.assertEqual(self.store.halt(), manual)
+        self.conn.close()
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.initial()
+        fatal = self.store.halt(reason="FATAL")
+        self.assertEqual(fatal.permanent_veto_reason, "FATAL")
+        self.assertEqual(fatal.permanent_veto_revision, 1)
+        observed = self.mark("98000")
+        self.assertTrue(observed.halted)
+        self.assertEqual(observed.permanent_veto_revision, 1)
+        self.assertEqual(observed.revision, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
