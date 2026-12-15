@@ -65,6 +65,17 @@ def _cent_average(total, qty):
         return _cents(total / qty)
 
 
+def _allocated_cost(cost, qty, held):
+    """Exact rational proportional cost, rounded once to cents, HALF_EVEN."""
+    numerator, denominator = cost.as_integer_ratio()
+    divisor = denominator * held
+    quotient, remainder = divmod(numerator * qty * 100, divisor)
+    if remainder * 2 > divisor or (remainder * 2 == divisor and quotient % 2):
+        quotient += 1
+    whole, cents = divmod(quotient, 100)
+    return D(f"{whole}.{cents:02d}")
+
+
 def _money(value, *, positive=True):
     return isinstance(value, D) and value.is_finite() and (value > 0 if positive else value >= 0)
 
@@ -369,7 +380,11 @@ class PaperBrokerAdapter:
         staged._marks = self._marks.copy()
         staged._mark_times = self._mark_times.copy()
         staged._events = {ident: list(events) for ident, events in self._events.items()}
-        events = staged._apply_advance(clean_marks, at=at)
+        try:
+            events = staged._apply_advance(clean_marks, at=at)
+        except DecimalException as exc:
+            # Unsupported exact arithmetic cannot publish a partial batch.
+            raise ValueError("INEXACT_PAPER_SETTLEMENT") from exc
         # No financial calculation or receipt construction remains here.
         # This is all-or-none for a synchronous call, not a concurrent or
         # durable transaction protocol.
@@ -411,23 +426,26 @@ class PaperBrokerAdapter:
                         continue
                 self._release(order)
                 qty, fee = order.qty, self._fee
-                if order.side == "BUY":
-                    self._cash -= qty * price + fee
+                # Only fill-price rounding and proportional cost allocation
+                # are intentional. Cash, position cost and fill value must
+                # be exact or the entire staged batch is discarded.
+                with localcontext(_venue_arithmetic_context(exact=True)):
+                    fill_value = qty * price
                     held, cost = self._position(order.symbol)
-                    self._positions[order.symbol] = [held + qty,
-                                                     cost + qty * price + fee]
-                else:
-                    self._cash += qty * price - fee
-                    held, cost = self._position(order.symbol)
-                    with localcontext(_venue_arithmetic_context()):
-                        cost -= cost if qty == held else _cents(cost * qty / held)
-                    left = held - qty
-                    if left:
-                        self._positions[order.symbol] = [left, cost]
+                    if order.side == "BUY":
+                        self._cash -= fill_value + fee
+                        self._positions[order.symbol] = [held + qty,
+                                                         cost + fill_value + fee]
                     else:
-                        self._positions.pop(order.symbol, None)
+                        self._cash += fill_value - fee
+                        cost -= cost if qty == held else _allocated_cost(cost, qty, held)
+                        left = held - qty
+                        if left:
+                            self._positions[order.symbol] = [left, cost]
+                        else:
+                            self._positions.pop(order.symbol, None)
+                    order.fill_value = fill_value
                 order.filled = qty
-                order.fill_value = qty * price
                 order.status = "FILLED"
                 event = FillEvent(f"{ident}-fill-1", ident, order.client_order_id,
                                   order.symbol, order.side, qty, price, fee, at)

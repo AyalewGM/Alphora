@@ -140,6 +140,43 @@ class LocalVenueConfigurationTests(unittest.TestCase):
                 ctx.traps[signal] = True
             self.assertEqual(exercise(equivalent), baseline)
 
+    def test_exact_settlement_overflow_discards_entire_staged_batch(self):
+        # Legal 48-digit genesis. A sale profit would require 51 digits
+        # including cents, outside the v1 exact context. Never round cash.
+        genesis = D("9" * 48 + ".99")
+        venue = PaperBrokerAdapter(starting_cash=genesis)
+        at = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+        buy = venue.dispatch(DispatchRequest("SPY", "BUY", 1, D("1")),
+                             client_order_id="seed-buy")
+        self.assertTrue(buy.accepted)
+        self.assertEqual(len(venue.advance({"SPY": D("1")}, at=at)), 1)
+        sell = venue.dispatch(DispatchRequest("SPY", "SELL", 1, D("1")),
+                              client_order_id="overflow-sale")
+        self.assertTrue(sell.accepted)
+        before = (venue.account_snapshot(), venue.positions(), venue.open_orders(),
+                  venue.fills(sell.broker_order_id))
+        with self.assertRaisesRegex(ValueError, "INEXACT_PAPER_SETTLEMENT"):
+            venue.advance({"SPY": D("2")}, at=at)
+        self.assertEqual((venue.account_snapshot(), venue.positions(), venue.open_orders(),
+                          venue.fills(sell.broker_order_id)), before)
+        # A supported price still settles exactly without losing the accepted intent.
+        self.assertEqual(len(venue.advance({"SPY": D("1")}, at=at)), 1)
+        self.assertEqual(venue.account_snapshot().cash, genesis)
+        self.assertEqual(venue.account_snapshot().day_pnl, D("0"))
+
+    def test_partial_cost_allocation_uses_single_half_even_rounding(self):
+        from alphora.broker.paper import _allocated_cost
+        for cost, qty, held, expected in (
+            ("0.01", 1, 2, "0.00"), ("0.03", 1, 2, "0.02"),
+            ("0.05", 1, 2, "0.02"), ("0.07", 1, 2, "0.04"),
+            ("100.00", 1, 3, "33.33"),
+        ):
+            with self.subTest(cost=cost, qty=qty, held=held):
+                with localcontext() as ctx:
+                    ctx.prec = 3
+                    ctx.traps[Inexact] = True
+                    self.assertEqual(_allocated_cost(D(cost), qty, held), D(expected))
+
     def test_failed_transaction_and_invalid_config(self):
         with self.assertRaisesRegex(RuntimeError, "abort"):
             with self.writer() as tx:
