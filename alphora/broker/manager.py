@@ -462,7 +462,9 @@ class PaperOrderManager:
                 actions.append(f"EXPIRED:{view.client_order_id}")
         return tuple(actions)
 
-    def _validated_sync_receipts(self, view, venue):
+    def _validated_sync_receipts(self, view, venue, *,
+                                 order_error="SYNC_RECEIPT_DIVERGENCE",
+                                 fill_error="SYNC_RECEIPT_DIVERGENCE"):
         """Preflight a complete asserted local order/fill batch before posting.
 
         Compare existing immutable ledger receipts without changing their
@@ -470,9 +472,9 @@ class PaperOrderManager:
         version, or the common financial transaction owner. A mismatch
         latches the existing FATAL guard before returning an error.
         """
-        def diverged():
+        def diverged(error=fill_error):
             self._book.finish_reconciliation(None, fatal=True)
-            raise RuntimeError("SYNC_RECEIPT_DIVERGENCE")
+            raise RuntimeError(error)
 
         if (not isinstance(venue, BrokerOrderView)
                 or view.status == "CREATED"
@@ -493,7 +495,7 @@ class PaperOrderManager:
                 or (venue.status == "PARTIALLY_FILLED" and venue.filled == 0)
                 or (venue.status == "REJECTED"
                     and view.status not in ("SENT", "ACKED"))):
-            diverged()
+            diverged(order_error)
 
         receipts = self._adapter.fills(venue.broker_order_id)
         if type(receipts) is not tuple or len(receipts) > view.qty:
@@ -509,13 +511,16 @@ class PaperOrderManager:
                     or type(fill.qty) is not int or not 0 < fill.qty <= view.qty
                     or not _money(fill.price)
                     or not isinstance(fill.fee, D) or not fill.fee.is_finite()
-                    or fill.fee < 0 or not _aware(fill.occurred_at)
+                    or fill.fee < 0
                     or (view.side == "BUY" and fill.price > view.limit_price)
                     or (view.side == "SELL" and fill.price < view.limit_price)):
                 diverged()
             try:
-                fill.occurred_at.astimezone(timezone.utc)
-            except (OverflowError, ValueError):
+                valid_time = (_aware(fill.occurred_at)
+                              and fill.occurred_at.astimezone(timezone.utc) is not None)
+            except (OverflowError, ValueError, TypeError):
+                valid_time = False
+            if not valid_time:
                 diverged()
             by_id[fill.fill_id] = fill
         if sum(fill.qty for fill in receipts) != venue.filled:
@@ -571,33 +576,18 @@ class PaperOrderManager:
                 continue
             venue = (self._adapter.order_status(view.broker_order_id)
                      if view.broker_order_id else None)
-            if (venue is None or venue.status != "FILLED"
-                    or venue.broker_order_id != view.broker_order_id
-                    or venue.client_order_id != view.client_order_id
-                    or venue.symbol != view.symbol or venue.side != view.side
-                    or venue.qty != view.qty or venue.filled != view.qty
-                    or venue.limit_price != view.limit_price):
+            if (not isinstance(venue, BrokerOrderView)
+                    or venue.status != "FILLED"
+                    or view.broker_order_id is None):
                 self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("TERMINAL_BUY_ORDER_DIVERGENCE")
+            # Use exactly the same typed, bounded preflight as open-order
+            # synchronization. For a terminal BUY, view.filled == view.qty;
+            # complete recorded receipts must match all asserted quantities.
+            self._validated_sync_receipts(
+                view, venue, order_error="TERMINAL_BUY_ORDER_DIVERGENCE",
+                fill_error="TERMINAL_BUY_FILL_DIVERGENCE")
             recorded = self._ledger.fills(view.client_order_id)
-            asserted = self._adapter.fills(view.broker_order_id)
-            by_id = {fill.fill_id: fill for fill in asserted}
-            if (len(by_id) != len(asserted) or len(by_id) != len(recorded)
-                    or not recorded or sum(f.qty for f in recorded) != view.qty):
-                self._book.finish_reconciliation(None, fatal=True)
-                raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
-            for receipt in recorded:
-                fill = by_id.get(receipt.fill_id)
-                if (fill is None or fill.client_order_id != view.client_order_id
-                        or fill.broker_order_id != view.broker_order_id
-                        or fill.symbol != view.symbol or fill.side != view.side
-                        or fill.qty != receipt.qty or fill.price != receipt.price
-                        or fill.fee != receipt.fee
-                        or not _aware(fill.occurred_at)
-                        or fill.occurred_at.astimezone(timezone.utc)
-                           != receipt.occurred_at.astimezone(timezone.utc)):
-                    self._book.finish_reconciliation(None, fatal=True)
-                    raise RuntimeError("TERMINAL_BUY_FILL_DIVERGENCE")
             # All receipts were checked before any write. Existing receipts
             # are harmless replays; an unapplied receipt consumes its hold.
             for receipt in recorded:

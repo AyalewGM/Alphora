@@ -983,6 +983,80 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.orders(), orders)
         self.assertEqual(self.ledger.fills(KEY), receipts)
 
+    def _assert_malformed_terminal_recovery(self, mutate, *, order=False):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(qty="1"), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        view = self.ledger.get(KEY)
+        self.assertEqual(view.status, "FILLED")
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        receipts = self.ledger.fills(KEY)
+        self.assertTrue(before.pending)
+        self.assertFalse(before.halted)
+        self.assertFalse(self.book.reconciliation_guarded())
+        asserted = (self.venue.order_status(view.broker_order_id) if order
+                    else self.venue.fills(view.broker_order_id))
+        self.reopen()
+        method = "order_status" if order else "fills"
+        error = ("TERMINAL_BUY_ORDER_DIVERGENCE" if order
+                 else "TERMINAL_BUY_FILL_DIVERGENCE")
+        with patch.object(self.venue, method, return_value=mutate(asserted)):
+            with self.assertRaisesRegex(RuntimeError, error):
+                self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertTrue(self.book.snapshot().halted)
+        for now in (at(3), at(4)):
+            self.mgr.sync(now=now)
+        self.assertEqual(self.book.snapshot().cash, D("99951"))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 1, D("49")),))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
+
+    def test_terminal_recovery_rejects_null_receipt_container(self):
+        self._assert_malformed_terminal_recovery(lambda _: None)
+
+    def test_terminal_recovery_rejects_list_receipt_container(self):
+        self._assert_malformed_terminal_recovery(list)
+
+    def test_terminal_recovery_rejects_null_receipt_member(self):
+        self._assert_malformed_terminal_recovery(lambda _: (None,))
+
+    def test_terminal_recovery_rejects_unhashable_receipt_id(self):
+        self._assert_malformed_terminal_recovery(
+            lambda rs: (replace(rs[0], fill_id=[]),))
+
+    def test_terminal_recovery_rejects_boolean_receipt_quantity(self):
+        self._assert_malformed_terminal_recovery(
+            lambda rs: (replace(rs[0], qty=True),))
+
+    def test_terminal_recovery_rejects_float_receipt_price(self):
+        self._assert_malformed_terminal_recovery(
+            lambda rs: (replace(rs[0], price=float(rs[0].price)),))
+
+    def test_terminal_recovery_rejects_utc_underflow(self):
+        self._assert_malformed_terminal_recovery(
+            lambda rs: (replace(rs[0], occurred_at=datetime.min.replace(
+                tzinfo=timezone(timedelta(hours=1)))),))
+
+    def test_terminal_recovery_rejects_boolean_order_quantity(self):
+        self._assert_malformed_terminal_recovery(
+            lambda order: replace(order, qty=True), order=True)
+
+    def test_terminal_recovery_rejects_untyped_order(self):
+        self._assert_malformed_terminal_recovery(lambda _: object(), order=True)
+
     def _assert_terminal_buy_reservation_divergence(self, field, value):
         import sqlite3
         from contextlib import closing
