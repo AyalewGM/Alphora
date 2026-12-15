@@ -8,7 +8,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from alphora.broker.base import DispatchAck, DispatchRequest
-from alphora.broker.manager import PaperOrderManager
+from alphora.broker.manager import (PaperOrderManager,
+                                    VenueInspectionGuardPersistenceError)
 from alphora.broker.paper import PaperBrokerAdapter
 from alphora.decision import (EntryCandidate, EntryPlan, ExitPlan, propose_entry,
                               verified_entry_observation)
@@ -1012,6 +1013,74 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
         self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_sync_read_and_guard_write_failures_preserve_both_causes(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.venue.advance({"SPY": D("49")}, at=at(1))
+        # Establish CHECKING explicitly. Production owner-bound admission
+        # before all venue reads is a separate integration requirement.
+        self.assertIsNotNone(self.book.begin_reconciliation())
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        read_error = OSError("injected local read failure")
+        self.book._db.execute("PRAGMA busy_timeout=20")
+        writer = sqlite3.connect(str(Path(self.tmp.name) / "book.sqlite"),
+                                 isolation_level=None)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch.object(self.venue, "order_status",
+                              side_effect=read_error):
+                with self.assertRaisesRegex(
+                        VenueInspectionGuardPersistenceError,
+                        "VENUE_INSPECTION_GUARD_PERSISTENCE_FAILED") as raised:
+                    self.mgr.sync(now=at(2))
+            error = raised.exception
+            self.assertIs(error.read_error, read_error)
+            self.assertIsInstance(error.persistence_error,
+                                  sqlite3.OperationalError)
+            self.assertIs(error.__cause__, error.persistence_error)
+            self.assertIs(error.persistence_error.__context__, read_error)
+        finally:
+            if writer.in_transaction:
+                writer.rollback()
+            writer.close()
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), ())
+        # Once storage is available, preserve the veto and account for the
+        # incurred fill; this is not a new dispatch or an automatic retry.
+        self.book.finish_reconciliation(None, fatal=True)
+        for now in (at(3), at(4)):
+            self.mgr.sync(now=now)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_sync_interruption_is_not_translated_to_venue_verdict(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.assertIsNotNone(self.book.begin_reconciliation())
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        with patch.object(self.venue, "order_status",
+                          side_effect=KeyboardInterrupt):
+            with patch.object(self.book, "finish_reconciliation") as finish:
+                with self.assertRaises(KeyboardInterrupt):
+                    self.mgr.sync(now=at(1))
+                finish.assert_not_called()
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.ledger.orders(), orders)
 
     def test_sync_adapter_read_failure_does_not_resolve_missing_sent(self):
         from unittest.mock import patch

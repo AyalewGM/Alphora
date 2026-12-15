@@ -58,6 +58,15 @@ def _cent_price(value):
         return False
 
 
+class VenueInspectionGuardPersistenceError(RuntimeError):
+    """Venue inspection failed and durable quarantine could not be confirmed."""
+
+    def __init__(self, read_error, persistence_error):
+        super().__init__("VENUE_INSPECTION_GUARD_PERSISTENCE_FAILED")
+        self.read_error = read_error
+        self.persistence_error = persistence_error
+
+
 class PaperOrderManager:
     """Drives paper order intents through book, ledger and venue."""
 
@@ -345,7 +354,14 @@ class PaperOrderManager:
         try:
             return read(*args)
         except Exception as exc:
-            self._book.finish_reconciliation(None, fatal=True)
+            try:
+                self._book.finish_reconciliation(None, fatal=True)
+            except Exception as persistence_error:
+                # Distinguish an unconfirmed quarantine from a committed
+                # FATAL latch. Preserve both original failures for recovery.
+                # Do not retry indefinitely or catch process interruptions.
+                raise VenueInspectionGuardPersistenceError(
+                    exc, persistence_error) from persistence_error
             raise RuntimeError("VENUE_INSPECTION_FAILED") from exc
 
     def _release_proven_local_rejection(self, view):
