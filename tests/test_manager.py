@@ -923,10 +923,13 @@ class ManagerTests(unittest.TestCase):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(), reconciled=True)
         self.mgr.advance({"SPY": D("49")}, at=at(1))
-        second = self.entry(key="b" * 64, qty="10", symbol="QQQ")
-        view = self.mgr.execute_entry(second, self.account(),
-                                      recon=self.recon(at(2)), now=at(2),
-                                      reconciled=True)
+        # An ACKED reducing intent with a genuine prior filled position.
+        # Do not bypass the held-instrument mark receipt gate for a new BUY.
+        exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT", D("10"),
+                             "b" * 64, "SPY")
+        view = self.mgr.execute_exit(exit_plan, symbol="SPY",
+                                     limit_price=D("50"),
+                                     recon=self.recon(at(2)), now=at(2))
         before = self.book.snapshot()
         orders = self.ledger.orders()
         receipts = self.ledger.fills(KEY)
