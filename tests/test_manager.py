@@ -1033,6 +1033,61 @@ class ManagerTests(unittest.TestCase):
                                          recon=self.recon(at(2)), now=at(2))
         self.assertEqual(accepted.status, "ACKED")
 
+    def test_legacy_exit_fee_deficit_contained_before_any_intent(self):
+        self.venue = PaperBrokerAdapter(fee_per_order=D("10"))
+        self.mgr = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                     adapter=self.venue)
+        self.mgr.execute_entry(self.entry(), self.account(), fee_budget=D("10"),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.book.halt()
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.account_snapshot(), self.venue.positions())
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("1"),
+                        "b" * 64, "SPY")
+        for limit in (D("0.01"), D("9.98"), D("9.99")):
+            with self.subTest(limit=limit):
+                with self.assertRaisesRegex(
+                        ValueError, "SELL_FEE_HOLD_REQUIRES_DURABLE_OWNER"):
+                    self.mgr.execute_exit(plan, symbol="SPY", limit_price=limit,
+                                          fee_budget=D("10"),
+                                          recon=self.recon(at(2)), now=at(2))
+                self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                                  self.venue.account_snapshot(),
+                                  self.venue.positions()), before)
+                self.assertIsNone(self.venue.order_by_client(plan.intent_key))
+        # Zero net proceeds is representable by the legacy book. A loss
+        # halt must not prevent this supported reducing exit.
+        view = self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("10"),
+                                     fee_budget=D("10"),
+                                     recon=self.recon(at(2)), now=at(2))
+        self.assertEqual(view.status, "ACKED")
+        self.mgr.advance({"SPY": D("10")}, at=at(3))
+        self.assertEqual(self.ledger.get(plan.intent_key).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, before[0].cash)
+        self.assertEqual(self.venue.account_snapshot().cash, before[0].cash)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.mgr.sync(now=at(4)), ())
+        self.reopen()
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().cash, before[0].cash)
+
+    def test_legacy_created_fee_deficit_never_claims_sent_slot(self):
+        self.venue = PaperBrokerAdapter(fee_per_order=D("10"))
+        self.mgr = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                     adapter=self.venue)
+        key = "b" * 64
+        created = self.ledger.create(key, symbol="SPY", side="SELL", qty=1,
+                                     limit_price=D("9.99"), stop_price=None,
+                                     now=at())
+        before = self.book.snapshot()
+        with self.assertRaisesRegex(
+                ValueError, "SELL_FEE_HOLD_REQUIRES_DURABLE_OWNER"):
+            self.mgr._send(created, now=at(1))
+        self.assertEqual(self.ledger.get(key), created)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertIsNone(self.venue.order_by_client(key))
+
     def test_daily_loss_halt_allows_only_reducing_sell(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(), reconciled=True)

@@ -27,7 +27,7 @@ from ..reservations import OfflineReservations
 from ..risk import PaperAccount, validate_buy
 from .base import (BrokerAdapter, BrokerOrderView, DispatchRequest, FillEvent,
                    VENUE_STATUSES)
-from .paper import PaperBrokerAdapter
+from .paper import PaperBrokerAdapter, _venue_arithmetic_context
 
 MAX_RECON_AGE_SECONDS = 120
 _RECEIPT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
@@ -202,6 +202,25 @@ class PaperOrderManager:
 
     # ---- order exit --------------------------------------------------------
 
+    def _require_legacy_sell_accountable(self, qty, limit_price):
+        """Contain new SELLs the legacy book cannot represent.
+
+        The venue supports a cash hold for a potential fee deficit, but this
+        manager's book and reconciliation do not. Never create a new such
+        liability on the legacy path. This is not a fee-policy change or a
+        recovery veto: already incurred evidence must still be reconciled.
+        The durable owner must replace this containment before admission.
+        """
+        if not isinstance(self._adapter, PaperBrokerAdapter):
+            raise ValueError("UNSUPPORTED_OFFLINE_ADAPTER")
+        try:
+            with localcontext(_venue_arithmetic_context(exact=True)):
+                hold = self._adapter._cash_hold("SELL", qty, limit_price)
+        except DecimalException as exc:
+            raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+        if hold != 0:
+            raise ValueError("SELL_FEE_HOLD_REQUIRES_DURABLE_OWNER")
+
     def execute_exit(self, plan: ExitPlan, *, symbol, limit_price, recon,
                      fee_budget=D(0), now,
                      max_recon_age_seconds=MAX_RECON_AGE_SECONDS):
@@ -249,6 +268,9 @@ class PaperOrderManager:
         if not callable(checker):
             raise ValueError("UNVERIFIED_OR_STALE_MARK")
         checker(symbol, at=now)
+        existing = self._ledger.get(plan.intent_key)
+        if existing is None or existing.status == "CREATED":
+            self._require_legacy_sell_accountable(qty, limit_price)
         view = self._ledger.create(
             plan.intent_key, symbol=symbol, side="SELL", qty=qty,
             limit_price=limit_price, stop_price=None, now=now)
@@ -270,6 +292,8 @@ class PaperOrderManager:
             # This fence is for the existing synchronous local simulator only.
             if not isinstance(self._adapter, PaperBrokerAdapter):
                 raise ValueError("UNSUPPORTED_OFFLINE_ADAPTER")
+            if view.side == "SELL":
+                self._require_legacy_sell_accountable(view.qty, view.limit_price)
             view = self._ledger.mark_sent(
                 view.client_order_id, now=now, require_dispatch_slot=True)
         if view.status != "SENT":
