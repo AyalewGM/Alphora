@@ -391,12 +391,13 @@ class PaperSessionRunner:
                            for e in self._mgr.advance(marks, at=now))
             self._mgr.sync(now=now)
             # A pre-exit certificate cannot attest the post-exit state.
-            # Recheck after settlement before any new BUY decisions.
+            # Capture the book before reconciling; the observer must compare
+            # that same state under its writer, rather than trust equal cash.
+            snap = self._book.snapshot()
             recon = self._reconcile_observed(at=now)
             # Exits settle first, THEN the daily mark is observed as a real
             # equity mark: risk-reducing liquidation is never blocked by the
             # one-way loss halt it may arm. New intents face the armed halt.
-            snap = self._book.snapshot()
             account = self._account(snap, marks)
             # WARN may include unsettled fills and FATAL may indicate cash
             # or position divergence. Neither certifies this account mark.
@@ -404,7 +405,8 @@ class PaperSessionRunner:
             entry_mark_verified = (
                 recon.status == "CLEAN" and not self._fatal_recon_seen)
             if entry_mark_verified:
-                self._book.observe_daily_loss(account, reconciled=True)
+                self._book.observe_daily_loss(
+                    account, reconciled=True, expected_snapshot=snap)
             # Entries: only signals the caller marked eligible.
             for sym, signal in sorted(day.signals.items()):
                 if sym not in marks:
@@ -466,13 +468,17 @@ class PaperSessionRunner:
             # as the final portfolio reconciliation.
             final_recon = self._reconcile_observed(at=now)
             if final_recon.status == "CLEAN" and not self._fatal_recon_seen:
-                self._book.observe_daily_loss(settled_account, reconciled=True)
+                final = self._book.observe_daily_loss(
+                    settled_account, reconciled=True, expected_snapshot=final)
             else:
                 # A FATAL encountered earlier is not cleared merely because
                 # the venue auto-expired its unknown order. Settle already
                 # accepted fills first; then durably latch the one-way pause.
                 self._book.halt()
-            final = self._book.snapshot()
+                final = self._book.snapshot()
+            # Report equity, cash and positions from one immutable book
+            # snapshot, not a fresh read mixed with a prior valuation.
+            settled_account = self._account(final, marks)
             reports.append(DayReport(
                 day.day, settled_account.equity, final.cash, final.positions,
                 len(self._ledger.open_orders()), tuple(actions),

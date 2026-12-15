@@ -544,6 +544,45 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(report.days[0].halted)
         self.assertTrue(self.book.snapshot().halted)
 
+    def test_terminal_loss_observation_rejects_changed_book_after_reconciliation(self):
+        from unittest.mock import patch
+        from alphora.risk import BuyProposal
+
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        ready = []
+        original_expire = self.runner._mgr.expire_session
+        original_reconcile = self.runner._reconcile_observed
+
+        def expire(*args, **kwargs):
+            result = original_expire(*args, **kwargs)
+            ready.append(True)
+            return result
+
+        def reconcile(*args, **kwargs):
+            result = original_reconcile(*args, **kwargs)
+            if ready:
+                self.assertEqual(result.status, "CLEAN")
+                snap = other.snapshot()
+                other.reserve_buy(
+                    "competing-hold", self.runner._account(snap, {"SPY": D("50")}),
+                    BuyProposal("SPY", D("1"), D("50"), D("48"), D("0")),
+                    reconciled=True)
+            return result
+
+        try:
+            with patch.object(self.runner._mgr, "expire_session", side_effect=expire), \
+                    patch.object(self.runner, "_reconcile_observed", side_effect=reconcile):
+                with self.assertRaisesRegex(ValueError, "STALE_RECONCILED_BOOK_SNAPSHOT"):
+                    self.runner.run((day(2, "50"),))
+            self.assertEqual(other.snapshot().cash, D("100000"))
+            self.assertEqual(other.snapshot().pending,
+                             (("competing-hold", "SPY", 1, D("50")),))
+            self.assertFalse(self.ledger.orders())
+            self.assertFalse(other.snapshot().halted)
+        finally:
+            other.close()
+
     def test_clean_terminal_reconciliation_allows_precise_fee_loss_observation(self):
         # The paper report must value settled positions and the order fee,
         # then independently attest its terminal portfolio state.
