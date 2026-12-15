@@ -235,6 +235,65 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(self.book.snapshot().halted)
         self.assertEqual(self.ledger.orders(), original_orders)
 
+    def test_startup_nonowner_never_inspects_or_advances_venue(self):
+        from unittest.mock import patch
+        root = Path(self.tmp.name)
+        # Distinct SQLite connections and runner/manager instances, not
+        # a stubbed begin_reconciliation() result. Preserve the existing
+        # owner's token and the irreversible FATAL state.
+        for fatal in (False, True):
+            with self.subTest(fatal=fatal):
+                token = self.book.begin_reconciliation()
+                self.assertIsNotNone(token)
+                if fatal:
+                    self.assertTrue(self.book.finish_reconciliation(
+                        token, fatal=True))
+                before = self.book.snapshot()
+                orders = self.ledger.orders()
+                venue_orders = self.venue.open_orders()
+                venue_positions = self.venue.positions()
+                venue_account = self.venue.account_snapshot()
+                other_book = OfflineReservations(
+                    root / "book.sqlite", session_id="2026-11-02")
+                other_ledger = OrderLedger(
+                    root / "orders.sqlite", session_id="2026-11-02")
+                try:
+                    runner = PaperSessionRunner(
+                        book=other_book, ledger=other_ledger, adapter=self.venue)
+                    with patch("alphora.runner.reconcile",
+                               side_effect=AssertionError("non-owner inspection")) as inspect, \
+                         patch.object(runner._mgr, "advance",
+                                      side_effect=AssertionError("non-owner advance")) as advance, \
+                         patch.object(runner._mgr, "sync",
+                                      side_effect=AssertionError("non-owner sync")) as sync, \
+                         patch.object(runner._mgr, "expire_session",
+                                      side_effect=AssertionError("non-owner expire")) as expire:
+                        result = runner.run((day(2, "50", {"SPY": WATCH}),))
+                        inspect.assert_not_called()
+                        advance.assert_not_called()
+                        sync.assert_not_called()
+                        expire.assert_not_called()
+                    self.assertTrue(result.halted)
+                    self.assertEqual(result.days[0].recon_status, "FATAL")
+                    self.assertEqual(result.days[0].actions,
+                                     ("ENTRY_VETO:SPY:FATAL_RECONCILIATION",))
+                    self.assertEqual(other_book.snapshot(), before)
+                    self.assertEqual(other_ledger.orders(), orders)
+                    self.assertEqual(self.venue.open_orders(), venue_orders)
+                    self.assertEqual(self.venue.positions(), venue_positions)
+                    self.assertEqual(self.venue.account_snapshot(), venue_account)
+                    self.assertTrue(other_book.reconciliation_guarded())
+                finally:
+                    other_ledger.close()
+                    other_book.close()
+                if not fatal:
+                    # Only the original token may finish the held check.
+                    self.assertFalse(self.book.finish_reconciliation(
+                        token, fatal=False))
+                    self.assertFalse(self.book.reconciliation_guarded())
+                else:
+                    self.assertTrue(self.book.reconciliation_guarded())
+
     def test_first_entry_uses_reconciliation_after_exit_sync(self):
         # No historical pre-exit certificate may be reused after settlement.
         import alphora.runner as runner_mod
