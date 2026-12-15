@@ -1093,5 +1093,97 @@ class SessionEquityCheckpointTests(unittest.TestCase):
         self.assertEqual(observed.revision, 2)
 
 
+    def _legacy_halt_schema(self):
+        # Independent literal v1 DDL, preserving the existing witness.
+        rows = self.conn.execute(
+            "SELECT session_id,reason,revision,mark_receipt "
+            "FROM session_equity_halt_events").fetchall()
+        self.conn.execute("DROP TABLE session_equity_halt_events")
+        self.conn.execute("""CREATE TABLE session_equity_halt_events (
+                session_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL')),
+                revision INTEGER NOT NULL CHECK(revision >= 1),
+                mark_receipt TEXT
+            )""")
+        self.conn.executemany("INSERT INTO session_equity_halt_events VALUES(?,?,?,?)", rows)
+        self.conn.execute("""CREATE TRIGGER session_equity_halts_no_update
+                BEFORE UPDATE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+        self.conn.execute("""CREATE TRIGGER session_equity_halts_no_delete
+                BEFORE DELETE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+
+    def test_explicit_halt_schema_migration_preserves_witnesses(self):
+        for mode in ("DELETE", "WAL"):
+            for prior in (None, "LOSS", "MANUAL"):
+                with self.subTest(mode=mode, prior=prior):
+                    self.conn.close()
+                    path = str(Path(self.tmp.name) / f"{mode}-{prior}.sqlite")
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.conn.execute(f"PRAGMA journal_mode={mode}")
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.initial()
+                    if prior == "LOSS":
+                        self.mark("98000")
+                    elif prior == "MANUAL":
+                        self.store.halt()
+                    before = self.store.snapshot()
+                    self._legacy_halt_schema()
+                    for call in (self.store.snapshot, self.store.halt):
+                        with self.assertRaisesRegex(ValueError, "SCHEMA_MIGRATION_REQUIRED"):
+                            call()
+                    self.assertEqual(self.store.migrate_halt_schema(), before)
+                    self.conn.close()
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.assertEqual(self.store.snapshot(), before)
+                    self.assertEqual(self.store.migrate_halt_schema(), before)
+                    fatal = self.store.halt(reason="FATAL")
+                    self.assertTrue(fatal.halted)
+                    self.assertEqual(fatal.permanent_veto_reason,
+                                     "MANUAL" if prior == "MANUAL" else "FATAL")
+                    self.assertEqual(fatal.revision,
+                                     before.revision + int(prior != "MANUAL"))
+                    with self.assertRaisesRegex(sqlite3.IntegrityError,
+                                                "IMMUTABLE_SESSION_HALT"):
+                        self.conn.execute("DELETE FROM session_equity_halt_events")
+                    self.assertEqual(self.conn.execute("PRAGMA integrity_check").fetchone(),
+                                     ("ok",))
+
+    def test_halt_schema_migration_rolls_back_and_rejects_unknown(self):
+        self.initial()
+        before = self.mark("98000")
+        self._legacy_halt_schema()
+        original = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='session_equity_halt_events'"
+        ).fetchone()
+        with patch.object(self.store, "_read", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.store.migrate_halt_schema()
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='session_equity_halt_events'"
+        ).fetchone(), original)
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision FROM session_equity_halt_events"
+        ).fetchall(), [("LOSS", before.revision)])
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaisesRegex(ValueError, "MAINTENANCE_TRANSACTION_REQUIRED"):
+                self.store.migrate_halt_schema()
+        finally:
+            self.conn.execute("ROLLBACK")
+        self.conn.execute("DROP TRIGGER session_equity_halts_no_delete")
+        with self.assertRaisesRegex(ValueError, "SCHEMA_UNKNOWN"):
+            self.store.migrate_halt_schema()
+        self.conn.execute("DROP TABLE session_equity_halt_events")
+        self.conn.execute("CREATE TABLE session_equity_halt_events (unknown TEXT)")
+        for call in (self.store.snapshot, self.store.migrate_halt_schema):
+            with self.assertRaisesRegex(ValueError, "SCHEMA_UNKNOWN"):
+                call()
+
+
 if __name__ == "__main__":
     unittest.main()

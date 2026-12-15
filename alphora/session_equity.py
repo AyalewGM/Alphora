@@ -28,6 +28,36 @@ _CHECKPOINT_CONTEXT = Context(prec=80, rounding=ROUND_HALF_EVEN,
                               traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
 
 
+# The exact released prototype DDL is the version discriminator. Do not
+# infer write capability from a readable row or the global PRAGMA user_version.
+_HALT_SCHEMA_V1 = """CREATE TABLE session_equity_halt_events (
+                session_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL')),
+                revision INTEGER NOT NULL CHECK(revision >= 1),
+                mark_receipt TEXT
+            )"""
+_HALT_SCHEMA_V2 = """CREATE TABLE session_equity_halt_events (
+                session_id TEXT NOT NULL,
+                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL','FATAL')),
+                revision INTEGER NOT NULL CHECK(revision >= 1),
+                mark_receipt TEXT,
+                PRIMARY KEY (session_id, reason)
+            )"""
+_HALT_TRIGGERS = (
+    """CREATE TRIGGER session_equity_halts_no_update
+                BEFORE UPDATE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""",
+    """CREATE TRIGGER session_equity_halts_no_delete
+                BEFORE DELETE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""",
+)
+
+
+def _schema_sql(sql):
+    # Normalize formatting only; unknown constraints/columns remain unknown.
+    return " ".join(sql.split()) if type(sql) is str else None
+
+
 def _session(value):
     if type(value) is not str or len(value) != 10:
         raise ValueError("INVALID_EXCHANGE_SESSION")
@@ -234,26 +264,81 @@ class SessionEquityCheckpoint:
                              (session_id, str(opening_equity), opening_receipt))
             # First loss and first permanent veto are distinct witnesses.
             # A later permanent veto must not be lost behind an earlier LOSS.
-            self._db.execute("""CREATE TABLE session_equity_halt_events (
-                session_id TEXT NOT NULL,
-                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL','FATAL')),
-                revision INTEGER NOT NULL CHECK(revision >= 1),
-                mark_receipt TEXT,
-                PRIMARY KEY (session_id, reason)
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_halts_no_update
-                BEFORE UPDATE ON session_equity_halt_events
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_halts_no_delete
-                BEFORE DELETE ON session_equity_halt_events
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+            self._db.execute(_HALT_SCHEMA_V2)
+            for trigger in _HALT_TRIGGERS:
+                self._db.execute(trigger)
             self._db.execute("INSERT INTO session_equity_checkpoint VALUES"
                              "(1,?,?,?,?,NULL,0,0,0,?,?)",
                              (session_id, str(opening_equity), str(opening_equity),
                               opening_receipt, policy_text, policy_hash))
             return self._read()
 
+    def _halt_schema_version(self):
+        row = self._db.execute(
+            "SELECT sql FROM main.sqlite_master "
+            "WHERE type='table' AND name='session_equity_halt_events'"
+        ).fetchone()
+        actual = _schema_sql(row[0]) if row else None
+        if actual == _schema_sql(_HALT_SCHEMA_V2):
+            return 2
+        if actual == _schema_sql(_HALT_SCHEMA_V1):
+            return 1
+        raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN")
+
+    def _require_halt_schema(self):
+        if self._halt_schema_version() != 2:
+            raise ValueError("SESSION_CHECKPOINT_SCHEMA_MIGRATION_REQUIRED")
+
+    def migrate_halt_schema(self):
+        """Explicit offline maintenance for the known v1 checkpoint only.
+
+        No implicit bootstrap or upgrade on read. The trusted maintenance
+        owner must exclusively own the connection and quiesce all OMS users.
+        Not an authorization, dispatch operation or recovery of missing vetoes.
+        """
+        if self._db.in_transaction:
+            raise ValueError("SESSION_SCHEMA_MAINTENANCE_TRANSACTION_REQUIRED")
+        with self._atomic():
+            version = self._halt_schema_version()
+            actual_triggers = {
+                _schema_sql(row[0]) for row in self._db.execute(
+                    "SELECT sql FROM main.sqlite_master WHERE type='trigger' "
+                    "AND tbl_name='session_equity_halt_events'")
+            }
+            if actual_triggers != {_schema_sql(sql) for sql in _HALT_TRIGGERS}:
+                raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN")
+            # Refuse custom indexes rather than silently discard their semantics.
+            if self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='index' "
+                    "AND tbl_name='session_equity_halt_events' AND sql IS NOT NULL"
+            ).fetchone():
+                raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN")
+            with localcontext(_CHECKPOINT_CONTEXT):
+                before = self._read_evidence()
+            if version == 2:
+                return before
+            rows = self._db.execute(
+                "SELECT session_id,reason,revision,mark_receipt "
+                "FROM main.session_equity_halt_events"
+            ).fetchall()
+            # v1 could only have one first witness, never a FATAL. Do not
+            # invent a missing permanent incident or alter the old revision.
+            if len(rows) > 1 or any(row[1] not in ("LOSS", "MANUAL") for row in rows):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            self._db.execute("DROP TABLE main.session_equity_halt_events")
+            self._db.execute(_HALT_SCHEMA_V2)
+            self._db.executemany(
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)", rows)
+            for trigger in _HALT_TRIGGERS:
+                self._db.execute(trigger)
+            after = self._read()
+            if after != before:
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            return after
+
     def _read(self):
+        self._require_halt_schema()
         # Policy decoding also uses Decimal operations; isolate the whole read.
         with localcontext(_CHECKPOINT_CONTEXT):
             return self._read_evidence()
