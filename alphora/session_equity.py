@@ -306,6 +306,11 @@ class SessionEquityCheckpoint:
             raise ValueError("SESSION_SCHEMA_MAINTENANCE_TRANSACTION_REQUIRED")
         with self._atomic():
             version = self._halt_schema_version()
+            # Maintenance is deliberately closed to TEMP objects: they can
+            # shadow unqualified evidence reads or add connection-local
+            # triggers against main tables. Do not touch such connections.
+            if self._db.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone():
+                raise ValueError("SESSION_SCHEMA_MAINTENANCE_TEMP_OBJECTS")
             actual_triggers = {
                 _schema_sql(row[0]) for row in self._db.execute(
                     "SELECT sql FROM main.sqlite_master WHERE type='trigger' "
@@ -323,6 +328,22 @@ class SessionEquityCheckpoint:
                 before = self._read_evidence()
             if version == 2:
                 return before
+            # DROP TABLE may implicitly DELETE rows and cascade to child
+            # tables. Reject every incoming FK, including when enforcement
+            # is disabled and when the reference uses different identifier case.
+            # The v2 composite key also cannot preserve arbitrary v1 child keys.
+            try:
+                incoming = self._db.execute(
+                    'SELECT m.name FROM main.sqlite_master AS m '
+                    "JOIN pragma_foreign_key_list(m.name, 'main') AS f "
+                    'WHERE m.type=\'table\' AND f."table" = ? COLLATE NOCASE LIMIT 1',
+                    ("session_equity_halt_events",)
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN") from exc
+            if incoming:
+                raise ValueError("SESSION_SCHEMA_MAINTENANCE_INCOMING_FK")
+            self._verify_maintenance_integrity()
             rows = self._db.execute(
                 "SELECT session_id,reason,revision,mark_receipt "
                 "FROM main.session_equity_halt_events"
@@ -341,7 +362,19 @@ class SessionEquityCheckpoint:
             after = self._read()
             if after != before:
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            self._verify_maintenance_integrity()
             return after
+
+    def _verify_maintenance_integrity(self):
+        # Whole-main database checks are offline maintenance only, never part
+        # of the order admission hot path. Do not toggle FK enforcement.
+        try:
+            if (self._db.execute("PRAGMA main.foreign_key_check").fetchone()
+                    or self._db.execute("PRAGMA main.integrity_check").fetchall()
+                    != [("ok",)]):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+        except sqlite3.Error as exc:
+            raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
     def _read(self):
         self._require_halt_schema()

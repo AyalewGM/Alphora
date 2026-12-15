@@ -1185,5 +1185,71 @@ class SessionEquityCheckpointTests(unittest.TestCase):
                 call()
 
 
+    def test_halt_migration_refuses_incoming_fk_before_any_mutation(self):
+        for mode in ("DELETE", "WAL"):
+            for enforce in (0, 1):
+                with self.subTest(mode=mode, enforce=enforce):
+                    self.conn.close()
+                    path = str(Path(self.tmp.name) / f"fk-{mode}-{enforce}.sqlite")
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.conn.execute(f"PRAGMA journal_mode={mode}")
+                    self.conn.execute(f"PRAGMA foreign_keys={enforce}")
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.initial()
+                    before = self.mark("98000")
+                    self._legacy_halt_schema()
+                    # Mixed-case referenced identifier and quoted child name.
+                    self.conn.execute(
+                        'CREATE TABLE "dependent audit" (session_id TEXT '
+                        'REFERENCES SESSION_EQUITY_HALT_EVENTS(session_id) ON DELETE CASCADE)')
+                    self.conn.execute('INSERT INTO "dependent audit" VALUES (?)',
+                                      (before.session_id,))
+                    schema = self.conn.execute(
+                        "SELECT sql FROM main.sqlite_master ORDER BY name").fetchall()
+                    with self.assertRaisesRegex(ValueError, "MAINTENANCE_INCOMING_FK"):
+                        self.store.migrate_halt_schema()
+                    self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(),
+                                     (enforce,))
+                    self.conn.close()
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.assertEqual(self.conn.execute(
+                        "SELECT sql FROM main.sqlite_master ORDER BY name").fetchall(), schema)
+                    self.assertEqual(self.conn.execute(
+                        'SELECT session_id FROM "dependent audit"').fetchall(),
+                        [(before.session_id,)])
+                    self.assertEqual(self.conn.execute(
+                        "SELECT reason,revision FROM main.session_equity_halt_events"
+                    ).fetchall(), [("LOSS", before.revision)])
+                    self.assertEqual(self.conn.execute(
+                        "PRAGMA main.foreign_key_check").fetchall(), [])
+                    with self.assertRaisesRegex(ValueError, "SCHEMA_MIGRATION_REQUIRED"):
+                        self.store.snapshot()
+
+    def test_halt_migration_refuses_temp_shadow_and_preserves_unrelated_rows(self):
+        self.initial()
+        before = self.store.halt()
+        self._legacy_halt_schema()
+        self.conn.execute("CREATE TABLE unrelated_audit(id INTEGER PRIMARY KEY, note TEXT)")
+        self.conn.execute("INSERT INTO unrelated_audit VALUES (1,'preserve')")
+        self.conn.execute("CREATE TEMP TABLE session_equity_checkpoint (bogus TEXT)")
+        with self.assertRaisesRegex(ValueError, "MAINTENANCE_TEMP_OBJECTS"):
+            self.store.migrate_halt_schema()
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision FROM main.session_equity_halt_events"
+        ).fetchall(), [("MANUAL", before.revision)])
+        self.conn.execute("DROP TABLE temp.session_equity_checkpoint")
+        self.assertEqual(self.store.migrate_halt_schema(), before)
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(self.conn.execute("SELECT * FROM unrelated_audit").fetchall(),
+                         [(1, "preserve")])
+        self.assertEqual(self.conn.execute("PRAGMA main.foreign_key_check").fetchall(), [])
+        self.assertEqual(self.conn.execute("PRAGMA main.integrity_check").fetchall(),
+                         [("ok",)])
+
+
 if __name__ == "__main__":
     unittest.main()
