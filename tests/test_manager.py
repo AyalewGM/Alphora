@@ -1088,6 +1088,75 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), before)
         self.assertIsNone(self.venue.order_by_client(key))
 
+    def test_blocked_created_sell_reopen_cancel_then_reducing_exit(self):
+        # Reopen the persistent book and ledger, retaining the same offline
+        # venue. This is not a cold venue restart or an incurred-fill recovery.
+        self.venue = PaperBrokerAdapter(fee_per_order=D("10"))
+        self.mgr = PaperOrderManager(book=self.book, ledger=self.ledger,
+                                     adapter=self.venue)
+        self.mgr.execute_entry(self.entry(), self.account(), fee_budget=D("10"),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.book.halt()
+        key = "b" * 64
+        created = self.ledger.create(key, symbol="SPY", side="SELL", qty=1,
+                                     limit_price=D("9.99"), stop_price=None,
+                                     now=at(2))
+        before = (self.book.snapshot(), self.venue.account_snapshot(),
+                  self.venue.positions())
+        self.reopen()
+        self.assertEqual(self.ledger.get(key), created)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertIsNone(self.venue.order_by_client(key))
+        warned = self.recon(at(2))
+        self.assertEqual(warned.status, "WARN")
+        self.assertIn(("UNDELIVERED_INTENT", key),
+                      {(d.kind, d.detail) for d in warned.diffs})
+        with self.assertRaisesRegex(
+                ValueError, "SELL_FEE_HOLD_REQUIRES_DURABLE_OWNER"):
+            self.mgr._send(created, now=at(2))
+        self.assertEqual(self.mgr.sync(now=at(2)), ())
+        self.assertEqual(self.ledger.get(key), created)
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("1"),
+                        "c" * 64, "SPY")
+        with self.assertRaisesRegex(
+                ValueError, "STALE_OR_UNCLEAN_RECONCILIATION"):
+            self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("10"),
+                                  fee_budget=D("10"), recon=warned, now=at(2))
+        self.assertIsNone(self.ledger.get(plan.intent_key))
+        cancelled = self.mgr.cancel(key, now=at(3))
+        self.assertEqual(cancelled.status, "CANCELLED")
+        self.assertEqual(cancelled.filled, 0)
+        self.assertIsNone(cancelled.broker_order_id)
+        self.assertEqual(self.mgr.cancel(key, now=at(3)), cancelled)
+        self.assertEqual(self.ledger.fills(key), ())
+        self.assertIsNone(self.venue.order_by_client(key))
+        self.assertEqual((self.book.snapshot(), self.venue.account_snapshot(),
+                          self.venue.positions()), before)
+        self.reopen()
+        self.assertEqual(self.ledger.get(key), cancelled)
+        clean = self.recon(at(4))
+        self.assertEqual(clean.status, "CLEAN")
+        exit_view = self.mgr.execute_exit(
+            plan, symbol="SPY", limit_price=D("10"), fee_budget=D("10"),
+            recon=clean, now=at(4))
+        self.assertEqual(exit_view.status, "ACKED")
+        events = self.mgr.advance({"SPY": D("10")}, at=at(5))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(self.ledger.get(plan.intent_key).status, "FILLED")
+        self.assertEqual(len(self.ledger.fills(plan.intent_key)), 1)
+        self.assertEqual(self.book.snapshot().cash, before[0].cash)
+        self.assertEqual(self.venue.account_snapshot().cash, before[0].cash)
+        self.assertEqual(self.book.snapshot().positions[0][1], 99)
+        self.assertEqual(self.venue.positions()[0].qty, 99)
+        self.assertTrue(self.book.snapshot().halted)
+        self.reopen()
+        self.assertEqual(self.mgr.sync(now=at(6)), ())
+        self.assertEqual(len(self.ledger.fills(plan.intent_key)), 1)
+        self.assertEqual(self.ledger.get(key), cancelled)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.recon(at(6)).status, "CLEAN")
+
     def test_daily_loss_halt_allows_only_reducing_sell(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(), reconciled=True)
