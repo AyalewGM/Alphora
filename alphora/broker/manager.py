@@ -334,9 +334,24 @@ class PaperOrderManager:
         else:
             self._release_reservation(rejected)
 
+    def _inspect_venue(self, read, *args):
+        """Contain a failed local venue read without inventing a verdict.
+
+        A read exception is not a rejection, cancellation or proof of absence.
+        Latch the existing persistent dispatch veto and retain all obligations.
+        Successful later evidence can still settle already accepted fills.
+        This is exception containment, not pre-inspection owner fencing.
+        """
+        try:
+            return read(*args)
+        except Exception as exc:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("VENUE_INSPECTION_FAILED") from exc
+
     def _release_proven_local_rejection(self, view):
         receipt = self._ledger.local_rejection_receipt(view.client_order_id)
-        if receipt != view or self._adapter.order_by_client(view.client_order_id) is not None:
+        if (receipt != view or self._inspect_venue(
+                self._adapter.order_by_client, view.client_order_id) is not None):
             self._book.finish_reconciliation(None, fatal=True)
             raise RuntimeError("LOCAL_REJECTION_DIVERGENCE")
         try:
@@ -414,9 +429,11 @@ class PaperOrderManager:
         self._recover_terminal_buy_fills()
         self._recover_local_rejection_holds()
         for view in self._ledger.open_orders():
-            venue = (self._adapter.order_status(view.broker_order_id)
+            venue = (self._inspect_venue(self._adapter.order_status,
+                                         view.broker_order_id)
                      if view.broker_order_id else
-                     self._adapter.order_by_client(view.client_order_id))
+                     self._inspect_venue(self._adapter.order_by_client,
+                                         view.client_order_id))
             if venue is None:
                 if view.status == "SENT":
                     # SENT precedes adapter.dispatch. A concurrent lookup
@@ -497,7 +514,7 @@ class PaperOrderManager:
                     and view.status not in ("SENT", "ACKED"))):
             diverged(order_error)
 
-        receipts = self._adapter.fills(venue.broker_order_id)
+        receipts = self._inspect_venue(self._adapter.fills, venue.broker_order_id)
         if type(receipts) is not tuple or len(receipts) > view.qty:
             diverged()
         by_id = {}
@@ -574,7 +591,8 @@ class PaperOrderManager:
                 continue
             if view.client_order_id not in pending:
                 continue
-            venue = (self._adapter.order_status(view.broker_order_id)
+            venue = (self._inspect_venue(self._adapter.order_status,
+                                         view.broker_order_id)
                      if view.broker_order_id else None)
             if (not isinstance(venue, BrokerOrderView)
                     or venue.status != "FILLED"

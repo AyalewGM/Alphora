@@ -983,6 +983,112 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.orders(), orders)
         self.assertEqual(self.ledger.fills(KEY), receipts)
 
+    def test_sync_adapter_read_failure_preserves_acked_buy_and_replays(self):
+        from unittest.mock import patch
+
+        view = self.mgr.execute_entry(self.entry(), self.account(),
+                                      recon=self.recon(), now=at(),
+                                      reconciled=True)
+        self.assertEqual(view.status, "ACKED")
+        self.venue.advance({"SPY": D("49")}, at=at(1))
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        for method in ("order_status", "fills"):
+            with self.subTest(method=method):
+                with patch.object(self.venue, method,
+                                  side_effect=OSError("injected local read failure")):
+                    with self.assertRaisesRegex(RuntimeError, "VENUE_INSPECTION_FAILED") as raised:
+                        self.mgr.sync(now=at(2))
+                self.assertIsInstance(raised.exception.__cause__, OSError)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.ledger.orders(), orders)
+                self.assertEqual(self.ledger.fills(KEY), ())
+                self.reopen()
+                self.assertTrue(self.book.reconciliation_guarded())
+        for now in (at(3), at(4)):
+            self.mgr.sync(now=now)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D("4900")),))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_sync_adapter_read_failure_does_not_resolve_missing_sent(self):
+        from unittest.mock import patch
+
+        self._created_for_local_rejection()
+        self.ledger.mark_sent(KEY, now=at(1))
+        before = self.book.snapshot()
+        order = self.ledger.get(KEY)
+        with patch.object(self.venue, "order_by_client",
+                          side_effect=OSError("injected local read failure")):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_INSPECTION_FAILED"):
+                self.mgr.sync(now=at(2))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.get(KEY), order)
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.mgr.sync(now=at(3)),
+                         (f"UNRESOLVED_DISPATCH:{KEY}",))
+        self.assertEqual(self.ledger.get(KEY), order)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+
+    def test_terminal_recovery_adapter_read_failure_preserves_accepted_fill(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        before = self.book.snapshot()
+        orders = self.ledger.orders()
+        receipts = self.ledger.fills(KEY)
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        for method in ("order_status", "fills"):
+            with self.subTest(method=method):
+                with patch.object(self.venue, method,
+                                  side_effect=OSError("injected local read failure")):
+                    with self.assertRaisesRegex(RuntimeError, "VENUE_INSPECTION_FAILED"):
+                        self.mgr.sync(now=at(2))
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.ledger.orders(), orders)
+                self.assertEqual(self.ledger.fills(KEY), receipts)
+                self.reopen()
+                self.assertTrue(self.book.reconciliation_guarded())
+        for now in (at(3), at(4)):
+            self.mgr.sync(now=now)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D("4900")),))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.ledger.fills(KEY), receipts)
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_local_rejection_adapter_read_failure_keeps_hold_until_proof(self):
+        from unittest.mock import patch
+
+        created = self._created_for_local_rejection()
+        before = self.book.snapshot()
+        with patch.object(self.venue, "order_by_client",
+                          side_effect=OSError("injected local read failure")):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_INSPECTION_FAILED"):
+                self.mgr._settle_local_reject(created, "RISK_VETO", at(1))
+        rejected = self.ledger.get(KEY)
+        self.assertEqual(rejected.status, "REJECTED")
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(self.ledger.get(KEY), rejected)
+        for now in (at(2), at(3)):
+            self.mgr.sync(now=now)
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.ledger.get(KEY), rejected)
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def _assert_malformed_terminal_recovery(self, mutate, *, order=False):
         from unittest.mock import patch
 
