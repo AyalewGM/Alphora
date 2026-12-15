@@ -8,7 +8,9 @@ No public API, broker access, or unattended multi-session execution.
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal as D, DecimalException, Inexact, localcontext
+from decimal import (Decimal as D, Context, DecimalException, DivisionByZero,
+                     Inexact, InvalidOperation, Overflow, ROUND_HALF_EVEN,
+                     localcontext)
 from itertools import count
 import json
 import re
@@ -20,6 +22,10 @@ from .risk import DAILY_LOSS_FRACTION
 _RECEIPT = re.compile(r"[a-f0-9]{64}\Z")
 _CENT = D("0.01")
 _SAVEPOINT_SEQUENCE = count()
+# Never inherit caller traps, exponent limits or rounding for persisted evidence.
+_CHECKPOINT_CONTEXT = Context(prec=80, rounding=ROUND_HALF_EVEN,
+                              Emin=-999999, Emax=999999, clamp=0,
+                              traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
 
 
 def _session(value):
@@ -38,9 +44,7 @@ def _amount(value, *, positive=False):
     if type(value) is not D or not value.is_finite():
         raise ValueError("INVALID_SESSION_EQUITY")
     try:
-        with localcontext() as ctx:
-            ctx.prec = 80
-            ctx.traps[Inexact] = True
+        with localcontext(_CHECKPOINT_CONTEXT):
             if value < 0 or (positive and value <= 0) or value != value.quantize(_CENT):
                 raise ValueError("INVALID_SESSION_EQUITY")
     except DecimalException as exc:
@@ -154,8 +158,9 @@ class SessionEquityCheckpoint:
         # The approved $100k/2% settings remain defaults. A *new* paper
         # portfolio may request tighter limits or different starting capital;
         # neither setting can silently reconfigure an existing SQLite book.
-        policy_text, policy_hash, checked = _policy_record(
-            PaperRiskConfig() if policy is None else policy)
+        with localcontext(_CHECKPOINT_CONTEXT):
+            policy_text, policy_hash, checked = _policy_record(
+                PaperRiskConfig() if policy is None else policy)
         if opening_equity != checked.starting_equity_usd:
             raise ValueError("INVALID_SESSION_STARTING_EQUITY")
         if proven_new_book is not True:
@@ -247,6 +252,11 @@ class SessionEquityCheckpoint:
             return self._read()
 
     def _read(self):
+        # Policy decoding also uses Decimal operations; isolate the whole read.
+        with localcontext(_CHECKPOINT_CONTEXT):
+            return self._read_evidence()
+
+    def _read_evidence(self):
         try:
             rows = self._db.execute("SELECT * FROM session_equity_checkpoint").fetchall()
             if len(rows) != 1:
@@ -282,9 +292,7 @@ class SessionEquityCheckpoint:
             # No observation may change the opening mark. Once a verified mark
             # reaches the inclusive 2% loss floor, the halt must be durable;
             # a stored unhalted row below that floor is never trusted.
-            with localcontext() as ctx:
-                ctx.prec = 80
-                ctx.traps[Inexact] = True
+            with localcontext(_CHECKPOINT_CONTEXT):
                 floor = opening * (D(1) - effective.daily_loss_fraction)
             if ((observations == 0 and last != opening)
                     or (observations > 0 and last <= floor and halted == 0)):
@@ -359,9 +367,7 @@ class SessionEquityCheckpoint:
                     "ORDER BY observation_number", (previous,)).fetchall()
                 if not prior_marks:
                     raise ValueError("SESSION_CHECKPOINT_CORRUPT")
-                with localcontext() as ctx:
-                    ctx.prec = 80
-                    ctx.traps[Inexact] = True
+                with localcontext(_CHECKPOINT_CONTEXT):
                     previous_floor = chain_opening * (
                         D(1) - effective.daily_loss_fraction)
                 for mark_index, (prior_receipt, prior_equity_text, number,
@@ -471,6 +477,15 @@ class SessionEquityCheckpoint:
         with self._atomic():
             return self._read()
 
+    def _require_owner_transaction(self):
+        if not self._db.in_transaction:
+            raise ValueError("SESSION_OWNER_TRANSACTION_REQUIRED")
+
+    def _snapshot_in_transaction(self):
+        """Trusted owner snapshot; no transaction-control SQL or mutation."""
+        self._require_owner_transaction()
+        return self._read()
+
     def observe(self, *, session_id, equity, receipt, expected_revision,
                 reconciled=False, marks_verified=False):
         """One-way 2% halt; exact boundary counts, no recovery on price rebound.
@@ -478,48 +493,61 @@ class SessionEquityCheckpoint:
         Verified flags must come from a trusted future integration, never UI.
         Missing/stale marks are a veto, not a fabricated zero-loss observation.
         """
+        with self._atomic():
+            return self._observe_in_transaction(
+                session_id=session_id, equity=equity, receipt=receipt,
+                expected_revision=expected_revision, reconciled=reconciled,
+                marks_verified=marks_verified)
+
+    def _observe_in_transaction(self, *, session_id, equity, receipt,
+                                expected_revision, reconciled=False,
+                                marks_verified=False):
+        """Internal primitive: invoke only via the owning financial tx.apply.
+
+        No savepoint or commit. The owner MUST poison/rollback on failure;
+        a caller's transaction alone is not proof of financial authority.
+        All returned state is provisional until the owner commits.
+        """
+        self._require_owner_transaction()
         _session(session_id)
         _amount(equity)
         _receipt(receipt)
         if reconciled is not True or marks_verified is not True:
             raise ValueError("UNVERIFIED_SESSION_MARK")
-        with self._atomic():
-            old = self._read()
-            if old.session_id != session_id:
-                raise ValueError("SESSION_MISMATCH")
-            # Non-adjacent replay is idempotent, not a new observation.
-            # Compare every previous receipt in this exchange session.
-            prior = self._db.execute(
-                "SELECT equity FROM session_equity_marks WHERE session_id=? AND receipt=?",
-                (session_id, receipt)).fetchone()
-            if prior is not None:
-                if _amount(D(prior[0])) != equity:
-                    raise ValueError("CONFLICTING_SESSION_MARK_REPLAY")
-                return old
-            if type(expected_revision) is not int or expected_revision != old.revision:
-                raise ValueError("STALE_SESSION_REVISION")
-            with localcontext() as ctx:
-                ctx.prec = 80
-                ctx.traps[Inexact] = True
-                floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
-                halted = old.halted or equity <= floor
+        old = self._read()
+        if old.session_id != session_id:
+            raise ValueError("SESSION_MISMATCH")
+        # Non-adjacent replay is idempotent, not a new observation.
+        # Compare every previous receipt in this exchange session.
+        prior = self._db.execute(
+            "SELECT equity FROM session_equity_marks WHERE session_id=? AND receipt=?",
+            (session_id, receipt)).fetchone()
+        if prior is not None:
+            if _amount(D(prior[0])) != equity:
+                raise ValueError("CONFLICTING_SESSION_MARK_REPLAY")
+            return old
+        if type(expected_revision) is not int or expected_revision != old.revision:
+            raise ValueError("STALE_SESSION_REVISION")
+        with localcontext(_CHECKPOINT_CONTEXT):
+            floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
+            halted = old.halted or equity <= floor
+        self._db.execute(
+            "INSERT INTO session_equity_marks "
+            "(session_id,receipt,equity,observation_number,revision) "
+            "VALUES (?,?,?,?,?)",
+            (session_id, receipt, str(equity), old.observations + 1,
+             old.revision + 1))
+        if halted and not old.halted:
             self._db.execute(
-                "INSERT INTO session_equity_marks "
-                "(session_id,receipt,equity,observation_number,revision) "
-                "VALUES (?,?,?,?,?)",
-                (session_id, receipt, str(equity), old.observations + 1,
-                 old.revision + 1))
-            if halted and not old.halted:
-                self._db.execute(
-                    "INSERT INTO session_equity_halt_events "
-                    "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)",
-                    (session_id, "LOSS", old.revision + 1, receipt))
-            self._db.execute("UPDATE session_equity_checkpoint SET "
-                             "last_equity=?,last_mark_receipt=?,revision=?,"
-                             "observations=?,halted=? WHERE id=1",
-                             (str(equity), receipt, old.revision + 1,
-                              old.observations + 1, int(halted)))
-            return self._read()
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)",
+                (session_id, "LOSS", old.revision + 1, receipt))
+        self._db.execute("UPDATE session_equity_checkpoint SET "
+                         "last_equity=?,last_mark_receipt=?,revision=?,"
+                         "observations=?,halted=? WHERE id=1",
+                         (str(equity), receipt, old.revision + 1,
+                          old.observations + 1, int(halted)))
+        return self._read()
 
     def rollover(self, *, previous_session, next_session, opening_equity,
                  opening_receipt, expected_revision, reconciled=False,

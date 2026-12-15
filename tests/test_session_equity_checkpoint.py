@@ -2,12 +2,14 @@
 import sqlite3
 import tempfile
 import unittest
-from decimal import Decimal as D, localcontext
+from decimal import Decimal as D, Rounded, localcontext
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 from alphora.session_equity import SessionEquityCheckpoint
+from alphora._financial_transaction import FinancialTransactionError
+from alphora._scoped_financial_transaction import _scoped_financial_write
 
 A = "a" * 64
 B = "b" * 64
@@ -851,6 +853,85 @@ class SessionEquityCheckpointTests(unittest.TestCase):
             with self.subTest(sid=sid):
                 with self.assertRaisesRegex(ValueError, "INVALID_EXCHANGE_SESSION"):
                     self.store.bootstrap(sid, D("100000"), A, proven_new_book=True)
+
+
+    def test_padded_equity_cold_restart_with_hostile_decimal_context(self):
+        self.store.bootstrap("2026-11-02", D("100000.000"), A,
+                             proven_new_book=True)
+        self.mark("105000.000")
+        self.rollover("105000.000")
+        self.mark("102900.000", "d" * 64)
+        expected = self.store.snapshot()
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        with localcontext() as ctx:
+            ctx.prec = 3
+            ctx.Emax = 2
+            ctx.Emin = -2
+            ctx.traps[Rounded] = True
+            self.assertEqual(self.store.snapshot(), expected)
+            self.assertTrue(self.mark("105000.000", "e" * 64).halted)
+            replay = self.mark("102900.0000", "d" * 64)
+            self.assertTrue(replay.halted)
+            self.assertEqual(replay.observations, 2)
+            with self.assertRaisesRegex(ValueError, "INVALID_SESSION_EQUITY"):
+                self.mark("102900.001", "f" * 64)
+
+    def test_scoped_owner_checkpoint_observe_and_rollback(self):
+        self.reach_next_open("105000")
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": self.store._snapshot_in_transaction,
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_marks",
+                           "session_equity_halt_events"),
+            "book": ("fixture_book",),
+        }
+        before = self.store.snapshot()
+        args = dict(session_id=before.session_id, equity=D("102900.00"),
+                    receipt="d" * 64, expected_revision=before.revision,
+                    reconciled=True, marks_verified=True)
+        with self.assertRaisesRegex(ValueError, "SESSION_OWNER_TRANSACTION_REQUIRED"):
+            self.store._snapshot_in_transaction()
+        with self.assertRaisesRegex(ValueError, "SESSION_OWNER_TRANSACTION_REQUIRED"):
+            self.store._observe_in_transaction(**args)
+        # Even a caught legacy nested-savepoint denial must poison all writes.
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                try:
+                    tx.check(self.store.snapshot)
+                except (sqlite3.DatabaseError, FinancialTransactionError):
+                    pass
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        # A caught application validation failure likewise poisons the owner.
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                tx.apply("checkpoint", self.store._observe_in_transaction, **args)
+                try:
+                    tx.apply("checkpoint", self.store._observe_in_transaction,
+                             **dict(args, equity=D("102900.01")))
+                except ValueError:
+                    pass
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            self.assertEqual(tx.check(self.store._snapshot_in_transaction), before)
+            result = tx.apply("checkpoint", self.store._observe_in_transaction, **args)
+            self.assertTrue(result.halted)
+            tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), result)
+        self.assertEqual(self.conn.execute("SELECT value FROM fixture_book").fetchone(), (1,))
+        self.assertTrue(result.halted)
 
 
 if __name__ == "__main__":
