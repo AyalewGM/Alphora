@@ -511,9 +511,24 @@ class OrderLedger:
         with self._write():
             self._verify()
             view = self._order_row(client_order_id)
-            if view.status == "ACKED":
+            if view.broker_order_id is not None:
+                # A positive ACK can arrive again after another recovery
+                # owner has advanced this order. Never regress its state,
+                # invent an ACK from a local terminal state, or append a
+                # second ACK event. Require the durable original receipt.
                 if view.broker_order_id != broker_order_id:
                     raise ValueError("CONFLICTING_BROKER_ACK")
+                receipts = [
+                    event["detail"]
+                    for (canonical,) in self._db.execute(
+                        "SELECT canonical FROM order_events "
+                        "WHERE client_order_id=? ORDER BY sequence",
+                        (client_order_id,))
+                    for event in (json.loads(canonical),)
+                    if event["kind"] == "ACKED"
+                ]
+                if receipts != [{"broker_order_id": broker_order_id}]:
+                    raise LedgerIntegrityError("ACK_RECEIPT_DIVERGENCE")
                 return view
             return self._transition(
                 view, "ACKED", now, kind="ACKED",
