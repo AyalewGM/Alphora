@@ -191,9 +191,9 @@ class PaperOrderManager:
             raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
         # Atomic cash hold with the book's own risk recheck; vetoes propagate
         # before any ledger record exists. Idempotent retry is a no-op.
-        self._book.reserve_buy(plan.intent_key, account, proposal,
-                               fee_budget=fee_budget, reconciled=True,
-                               expected_snapshot=expected_snapshot)
+        reserved_snapshot = self._book.reserve_buy(
+            plan.intent_key, account, proposal, fee_budget=fee_budget,
+            reconciled=True, expected_snapshot=expected_snapshot)
         view = self._ledger.create(
             plan.intent_key, symbol=proposal.symbol, side="BUY",
             qty=int(proposal.quantity), limit_price=proposal.price,
@@ -211,7 +211,8 @@ class PaperOrderManager:
         if self._book.snapshot().halted:
             self._settle_local_reject(view, "PAPER_BOOK_HALTED", now)
             raise ValueError("PAPER_BOOK_HALTED")
-        return self._send(view, now=now)
+        return self._send(view, now=now,
+                          reserved_snapshot=reserved_snapshot)
 
     # ---- order exit --------------------------------------------------------
 
@@ -292,35 +293,34 @@ class PaperOrderManager:
 
     # ---- shared send path --------------------------------------------------
 
-    def _send(self, view, *, now):
-        """mark_sent -> adapter.dispatch -> ack/reject, crash-safe.
+    def _send(self, view, *, now, reserved_snapshot=None):
+        """Fence local admission before claiming SENT; recover only by evidence.
 
-        CREATED orders claim the durable SENT slot immediately before
-        dispatch. A crash after that claim requires positive reconciliation
-        evidence; retry cannot claim an ambiguous SENT a second time.
+        The book writer protects the post-reservation snapshot and quarantine
+        through the ledger claim and synchronous local venue dispatch. This
+        is not a cross-store atomic commit or an ABA-safe receipt.
         """
         if view.status == "SENT":
             raise ValueError("UNRESOLVED_DISPATCH")
-        if view.status == "CREATED":
-            # This fence is for the existing synchronous local simulator only.
-            if not isinstance(self._adapter, PaperBrokerAdapter):
-                raise ValueError("UNSUPPORTED_OFFLINE_ADAPTER")
-            if view.side == "SELL":
-                self._require_legacy_sell_accountable(view.qty, view.limit_price)
-            view = self._ledger.mark_sent(
-                view.client_order_id, now=now, require_dispatch_slot=True)
-        if view.status != "SENT":
+        if view.status != "CREATED":
             # Already dispatched (or terminal) on an earlier attempt.
             self.sync(now=now)
             return self._ledger.get(view.client_order_id)
-        # The halt file is checked immediately before venue exposure too —
-        # it may have appeared between the entry checks and this dispatch.
-        self._assert_dispatchable(reduce_only=(view.side == "SELL"))
-        # Recheck under the same writer lock used by begin/finish
-        # reconciliation and daily-loss observation. Both BUY and SELL
-        # must be fenced by quarantine; only a daily loss allows exits.
-        with self._book.local_dispatch_fence(reduce_only=(view.side == "SELL")):
-            self._assert_dispatchable(reduce_only=(view.side == "SELL"))
+        if not isinstance(self._adapter, PaperBrokerAdapter):
+            raise ValueError("UNSUPPORTED_OFFLINE_ADAPTER")
+        if view.side == "SELL":
+            self._require_legacy_sell_accountable(view.qty, view.limit_price)
+        reduce_only = view.side == "SELL"
+        self._assert_dispatchable(reduce_only=reduce_only)
+        # A stale observation or quarantine must refuse before the durable
+        # SENT claim; retain the CREATED intent and existing obligations.
+        with self._book.local_dispatch_fence(reduce_only=reduce_only):
+            self._assert_dispatchable(reduce_only=reduce_only)
+            if (reserved_snapshot is not None
+                    and self._book.snapshot() != reserved_snapshot):
+                raise ValueError("STALE_POST_RESERVATION_SNAPSHOT")
+            view = self._ledger.mark_sent(
+                view.client_order_id, now=now, require_dispatch_slot=True)
             ack = self._adapter.dispatch(
                 DispatchRequest(view.symbol, view.side, view.qty,
                                 view.limit_price),

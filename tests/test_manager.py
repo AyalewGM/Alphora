@@ -126,6 +126,41 @@ class ManagerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def test_changed_post_reservation_snapshot_refuses_before_sent_claim(self):
+        from unittest.mock import patch
+
+        account = self.account()
+        original = self.book.snapshot()
+        certificate = self.recon()
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        create = self.ledger.create
+
+        def interleave(*args, **kwargs):
+            view = create(*args, **kwargs)
+            other.reserve_buy("competing", account,
+                              BuyProposal("QQQ", D("1"), D("50"), D("48")),
+                              reconciled=True)
+            return view
+
+        try:
+            with patch.object(self.ledger, "create", side_effect=interleave):
+                with self.assertRaisesRegex(
+                        ValueError, "^STALE_POST_RESERVATION_SNAPSHOT$"):
+                    self.mgr.execute_entry(
+                        self.entry(), account, recon=certificate, now=at(),
+                        reconciled=True, expected_snapshot=original)
+            self.assertEqual(self.ledger.get(KEY).status, "CREATED")
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5050"))
+            self.assertEqual(self.book.snapshot().cash, D("100000"))
+            self.assertEqual(self.venue.open_orders(), ())
+            self.reopen()
+            self.assertEqual(self.ledger.get(KEY).status, "CREATED")
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5050"))
+            self.assertEqual(self.venue.open_orders(), ())
+        finally:
+            other.close()
+
     def test_entry_retry_is_idempotent_through_dispatch(self):
         plan = self.entry()
         first = self.mgr.execute_entry(plan, self.account(),
@@ -690,7 +725,9 @@ class ManagerTests(unittest.TestCase):
         other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
                                     session_id="2026-11-02")
         other._db.execute("PRAGMA busy_timeout=0")
-        original = self.mgr._assert_dispatchable
+        from contextlib import contextmanager
+
+        original = self.book.local_dispatch_fence
         dispatch = self.venue.dispatch
         committed = []
 
@@ -702,12 +739,14 @@ class ManagerTests(unittest.TestCase):
             self.assertTrue(other.reconciliation_guarded())
             committed.append(guard)
 
+        @contextmanager
         def interleave(**kwargs):
-            original(**kwargs)
-            order = self.ledger.get(key)
-            if guard_wins and order is not None and order.status == "SENT":
+            if guard_wins:
+                self.assertEqual(self.ledger.get(key).status, "CREATED")
                 self.assertFalse(committed)
                 commit_guard()
+            with original(**kwargs):
+                yield
 
         def observe_dispatch(request, *, client_order_id):
             self.assertFalse(guard_wins)
@@ -722,7 +761,7 @@ class ManagerTests(unittest.TestCase):
             return dispatch(request, client_order_id=client_order_id)
 
         try:
-            with patch.object(self.mgr, "_assert_dispatchable",
+            with patch.object(self.book, "local_dispatch_fence",
                               side_effect=interleave), patch.object(
                     self.venue, "dispatch", side_effect=observe_dispatch) as send:
                 def execute():
@@ -739,7 +778,7 @@ class ManagerTests(unittest.TestCase):
                         execute()
                     send.assert_not_called()
                     self.assertIsNone(self.venue.order_by_client(key))
-                    expected = "SENT"
+                    expected = "CREATED"
                 else:
                     result = execute()
                     send.assert_called_once()
