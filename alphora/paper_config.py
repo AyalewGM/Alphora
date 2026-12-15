@@ -5,7 +5,7 @@ dispatch. The paper execution engine must explicitly opt in through a separate,
 reviewed migration after the durable session-loss gate is accepted (#42).
 """
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal
 import hashlib
 import json
 import re
@@ -16,7 +16,6 @@ from .risk import (
 )
 
 _ALLOWED_CADENCES = frozenset(("daily", "weekly", "manual"))
-_CENT = Decimal("0.01")
 _SCHEMA = "paper-risk-proposal-v1"
 _DECIMAL_TEXT = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _DECIMAL_FIELDS = ("starting_equity_usd", "risk_per_trade_fraction",
@@ -69,17 +68,16 @@ class PaperRiskConfig:
 
     def __post_init__(self) -> None:
         equity = self.starting_equity_usd
-        # Check the cent quantum exactly even under a low ambient Decimal
-        # precision. Reject pathological inputs rather than raising an
-        # unexpected decimal exception.
+        # Check cent representability without Decimal arithmetic: quantize
+        # inherits caller traps/exponent limits, and its required precision
+        # depends on the expanded amount rather than just coefficient length.
+        # The existing wire-domain check bounds the tuple before inspection.
         valid_equity = False
         if _fits_wire_decimal(equity):
-            try:
-                with localcontext() as ctx:
-                    ctx.prec = max(28, len(equity.as_tuple().digits) + 2)
-                    valid_equity = equity == equity.quantize(_CENT)
-            except (InvalidOperation, OverflowError):
-                valid_equity = False
+            parts = equity.as_tuple()
+            fractional_excess = -2 - parts.exponent
+            valid_equity = (fractional_excess <= 0
+                            or not any(parts.digits[-fractional_excess:]))
         if (not valid_equity
                 or not _fraction(self.risk_per_trade_fraction, RISK_FRACTION)
                 or not _fraction(self.max_instrument_fraction, MAX_INSTRUMENT_FRACTION)
