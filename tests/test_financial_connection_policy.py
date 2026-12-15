@@ -44,6 +44,29 @@ class FinancialConnectionPolicyTests(unittest.TestCase):
                 self.db.execute(f"PRAGMA {name}={good}")
                 verify_financial_connection(self.db)
 
+    def test_query_only_rejected_before_owner_admission(self):
+        for journal in ("DELETE", "WAL"):
+            self.db.execute("PRAGMA journal_mode=" + journal)
+            for competitor in (False, True):
+                with self.subTest(journal=journal, competitor=competitor):
+                    other = sqlite3.connect(
+                        Path(self.root.name) / "financial.db", isolation_level=None)
+                    try:
+                        before = tuple(self.db.iterdump())
+                        if competitor:
+                            other.execute("BEGIN IMMEDIATE")
+                        self.db.execute("PRAGMA query_only=ON")
+                        with self.assertRaisesRegex(FinancialConnectionPolicyError,
+                                                    "UNSAFE:query_only"):
+                            verify_financial_connection(self.db)
+                        self.assertEqual(self.db.execute("PRAGMA query_only").fetchone(), (1,))
+                        self.assertFalse(self.db.in_transaction)
+                        self.assertEqual(tuple(self.db.iterdump()), before)
+                    finally:
+                        other.close()
+                        self.db.execute("PRAGMA query_only=OFF")
+                    verify_financial_connection(self.db)
+
     def test_writable_schema_rejected_in_both_journal_modes(self):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal):
