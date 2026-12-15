@@ -398,7 +398,13 @@ class PaperSessionRunner:
             # one-way loss halt it may arm. New intents face the armed halt.
             snap = self._book.snapshot()
             account = self._account(snap, marks)
-            self._book.observe_daily_loss(account, reconciled=True)
+            # WARN may include unsettled fills and FATAL may indicate cash
+            # or position divergence. Neither certifies this account mark.
+            # Do not assert reconciled=True or admit new BUYs on that basis.
+            entry_mark_verified = (
+                recon.status == "CLEAN" and not self._fatal_recon_seen)
+            if entry_mark_verified:
+                self._book.observe_daily_loss(account, reconciled=True)
             # Entries: only signals the caller marked eligible.
             for sym, signal in sorted(day.signals.items()):
                 if sym not in marks:
@@ -406,6 +412,9 @@ class PaperSessionRunner:
                 snap = self._book.snapshot()
                 if self._fatal_recon_seen:
                     actions.append(f"ENTRY_VETO:{sym}:FATAL_RECONCILIATION")
+                    break
+                if not entry_mark_verified:
+                    actions.append(f"ENTRY_VETO:{sym}:UNRECONCILED_ACCOUNT_MARK")
                     break
                 if snap.halted:
                     actions.append(f"ENTRY_VETO:{sym}:PAPER_BOOK_HALTED")
