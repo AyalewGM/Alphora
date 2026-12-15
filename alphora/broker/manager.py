@@ -131,7 +131,8 @@ class PaperOrderManager:
 
     def execute_entry(self, plan: EntryPlan, account: PaperAccount, *,
                       recon, fee_budget=D(0), now, reconciled=False,
-                      max_recon_age_seconds=MAX_RECON_AGE_SECONDS):
+                      max_recon_age_seconds=MAX_RECON_AGE_SECONDS,
+                      expected_snapshot=None):
         """Reserve cash, journal, risk-check and dispatch a BUY intent.
 
         Idempotent across crashes: the same permitted plan always resumes the
@@ -186,10 +187,13 @@ class PaperOrderManager:
         snap0 = self._book.snapshot()
         if snap0.halted:
             raise ValueError("PAPER_BOOK_HALTED")
+        if expected_snapshot is not None and snap0 != expected_snapshot:
+            raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
         # Atomic cash hold with the book's own risk recheck; vetoes propagate
         # before any ledger record exists. Idempotent retry is a no-op.
         self._book.reserve_buy(plan.intent_key, account, proposal,
-                               fee_budget=fee_budget, reconciled=True)
+                               fee_budget=fee_budget, reconciled=True,
+                               expected_snapshot=expected_snapshot)
         view = self._ledger.create(
             plan.intent_key, symbol=proposal.symbol, side="BUY",
             qty=int(proposal.quantity), limit_price=proposal.price,

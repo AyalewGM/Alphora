@@ -103,6 +103,29 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(venue_pos[0].qty, 100)
         self.assertEqual(venue_pos[0].avg_price, D("49"))
 
+    def test_snapshot_bound_entry_refuses_changed_book_before_ledger_or_venue(self):
+        original = self.book.snapshot()
+        account = self.account()
+        certificate = self.recon()
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        try:
+            other.reserve_buy("competing", account,
+                              BuyProposal("QQQ", D("1"), D("50"), D("48")),
+                              reconciled=True)
+            changed = other.snapshot()
+            self.assertEqual(original.cash, changed.cash)
+            with self.assertRaisesRegex(
+                    ValueError, "^STALE_RECONCILED_BOOK_SNAPSHOT$"):
+                self.mgr.execute_entry(self.entry(), account, recon=certificate,
+                                       now=at(), reconciled=True,
+                                       expected_snapshot=original)
+            self.assertEqual(self.book.snapshot(), changed)
+            self.assertEqual(self.ledger.orders(), ())
+            self.assertEqual(self.venue.open_orders(), ())
+        finally:
+            other.close()
+
     def test_entry_retry_is_idempotent_through_dispatch(self):
         plan = self.entry()
         first = self.mgr.execute_entry(plan, self.account(),
