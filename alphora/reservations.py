@@ -467,10 +467,25 @@ class OfflineReservations:
             self._db.execute("ROLLBACK")
             raise
 
+    def _persist_halt_in_transaction(self):
+        # The public snapshot also reports CHECKING/FATAL as halted. Verify
+        # the actual persisted flag, including an idempotent update of 1.
+        # A successful SQL return alone does not prove that a trigger did
+        # not suppress or reverse this write. Failure must unwind the
+        # caller's transaction; full schema admission is a separate gate.
+        if not self._db.in_transaction:
+            raise ValueError("HALT_POSTCONDITION_FAILED")
+        cursor = self._db.execute(
+            "UPDATE main.book_meta SET value='1' WHERE key='halted'")
+        if (cursor.rowcount != 1 or self._db.execute(
+                "SELECT value FROM main.book_meta WHERE key='halted'"
+        ).fetchall() != [("1",)]):
+            raise ValueError("HALT_POSTCONDITION_FAILED")
+
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
         with self._write():
-            self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+            self._persist_halt_in_transaction()
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False,
                            expected_snapshot: PaperBookSnapshot | None = None):
@@ -524,7 +539,7 @@ class OfflineReservations:
             # the one-way halt is persisted inside this SQLite transaction.
             if (account.halted or account.day_pnl <= loss_floor
                     or account.equity <= equity_floor):
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+                self._persist_halt_in_transaction()
                 return self._snapshot()
             # A finite Decimal can still overflow the active arithmetic
             # context, or round a near-boundary P&L comparison. Such marks
@@ -698,7 +713,7 @@ class OfflineReservations:
                 # not merely a rejection of this particular proposal.
                 # Commit the halt in the same transaction as the risk check;
                 # raising inside _write() would roll back the shutdown.
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+                self._persist_halt_in_transaction()
             else:
                 # A maximum synthetic fee is potential loss at the stop.
                 # The pre-trade guard checks price-to-stop risk alone, so
