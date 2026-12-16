@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal as D, DecimalException, Inexact, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
+import os
 import re
 import sqlite3
 from uuid import uuid4
@@ -88,8 +89,20 @@ class OfflineReservations:
         # pre-existing unversioned database is ambiguous: even a flat book
         # may have seen FATAL before this guard schema was introduced.
         # Never infer a safe prior reconciliation from empty positions.
-        fresh_storage = not Path(path).exists()
-        self._db = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+        # Claim creation atomically instead of trusting a stale path-exists
+        # observation. An interrupted claim leaves an ambiguous file; never
+        # remove it or seed it as CLEAR on a later open. This assumes a trusted
+        # directory (not protection against hostile inode/path replacement).
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            fresh_storage = False
+        else:
+            os.close(fd)
+            fresh_storage = True
+        # Do not let SQLite silently recreate a file that vanished after claim.
+        self._db = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=rw",
+                                   uri=True, timeout=5, isolation_level=None)
         try:
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
