@@ -198,6 +198,7 @@ class SessionEquityCheckpoint:
         if proven_new_book is not True:
             raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
         with self._atomic():
+            self._require_no_temp_objects()
             if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                 "AND name='session_equity_checkpoint'").fetchone():
                 raise ValueError("SESSION_CHECKPOINT_EXISTS")
@@ -376,7 +377,14 @@ class SessionEquityCheckpoint:
         except sqlite3.Error as exc:
             raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
+    def _require_no_temp_objects(self):
+        # Unqualified evidence SQL must never resolve to connection-local
+        # shadow tables, views or triggers. Match the maintenance restriction.
+        if self._db.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone():
+            raise ValueError("SESSION_CHECKPOINT_TEMP_OBJECTS")
+
     def _read(self):
+        self._require_no_temp_objects()
         self._require_halt_schema()
         # Policy decoding also uses Decimal operations; isolate the whole read.
         with localcontext(_CHECKPOINT_CONTEXT):
