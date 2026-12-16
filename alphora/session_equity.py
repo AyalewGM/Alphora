@@ -380,8 +380,11 @@ class SessionEquityCheckpoint:
     def _require_no_temp_objects(self):
         # Unqualified evidence SQL must never resolve to connection-local
         # shadow tables, views or triggers. Match the maintenance restriction.
-        if self._db.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone():
-            raise ValueError("SESSION_CHECKPOINT_TEMP_OBJECTS")
+        # Reading temp.sqlite_master itself initializes a TEMP database on a
+        # clean connection. Avoid changing connection state during verification.
+        if any(row[1] == "temp" for row in self._db.execute("PRAGMA database_list")):
+            if self._db.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone():
+                raise ValueError("SESSION_CHECKPOINT_TEMP_OBJECTS")
 
     def _read(self):
         self._require_no_temp_objects()
