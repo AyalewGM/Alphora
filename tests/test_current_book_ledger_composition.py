@@ -15,7 +15,7 @@ from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._financial_transaction import FinancialTransactionError
 from alphora.orders import FillView, OrderLedger
 from alphora._local_fill_evidence import _read_lifecycle_full_fill_locked
-from alphora.broker._local_venue_events import _install_local_venue_events
+from alphora.broker._local_venue_events import _install_local_venue_events, _money
 from alphora.broker._local_venue_lifecycle import (
     LIFECYCLE_TABLES, _LocalVenueLifecycle, _install_local_venue_lifecycle,
 )
@@ -336,3 +336,35 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
                          expected_session=self.session,
                          expected_policy_revision="different")
         self.assertEqual(self.rows(), before)
+
+    def test_durable_venue_refuses_changed_persisted_price_or_fee_before_posting(self):
+        venue, receipt = self._seed_durable_venue()
+        db = self.book._db
+        for column, value in (("price", D(48)), ("fee", D(0))):
+            with self.subTest(column=column):
+                original = db.execute("SELECT " + column + " FROM local_venue_fill_v1").fetchone()[0]
+                db.execute("UPDATE local_venue_fill_v1 SET " + column + "=?",
+                           (_money(value, positive=column == "price"),))
+                forged = FillView(receipt.fill_id, self.oid, 100,
+                                  value if column == "price" else receipt.price,
+                                  value if column == "fee" else receipt.fee,
+                                  receipt.occurred_at)
+                before = self.rows()
+                try:
+                    with self.assertRaises(FinancialTransactionError):
+                        self._post_paired_buy_fixture(forged, now=forged.occurred_at,
+                                                      venue=venue)
+                    self.assertEqual(self.rows(), before)
+                    self.assertEqual(self.ledger.get(self.oid).filled, 0)
+                    self.assertEqual(self.book.snapshot().cash, D(100000))
+                finally:
+                    db.execute("UPDATE local_venue_fill_v1 SET " + column + "=?", (original,))
+        order, state = self._post_paired_buy_fixture(receipt, now=receipt.occurred_at,
+                                                      venue=venue)
+        self.assertEqual((order.filled, state.cash), (100, D(95099)))
+        db.execute("UPDATE local_venue_fill_v1 SET price=?", (_money(D(48), positive=True),))
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._post_paired_buy_fixture(receipt, now=receipt.occurred_at, venue=venue)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.book.snapshot().cash, D(95099))
