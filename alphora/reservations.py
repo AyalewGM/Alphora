@@ -119,6 +119,19 @@ class OfflineReservations:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
+                schema_version = self._db.execute("PRAGMA user_version").fetchone()[0]
+                if schema_version not in (0, 1):
+                    raise ValueError("BOOK_STATE_CORRUPT")
+                if schema_version == 1:
+                    # A versioned book must already have all of its durable
+                    # financial tables, even when they would contain no rows.
+                    # Never silently repair missing evidence on reopen.
+                    required = {"book_meta", "buy_intents", "hypothetical_fills",
+                                "hypothetical_sells", "reconciliation_guard"}
+                    actual = {row[0] for row in self._db.execute(
+                        "SELECT name FROM main.sqlite_master WHERE type='table'")}
+                    if not required.issubset(actual):
+                        raise ValueError("BOOK_STATE_CORRUPT")
                 self._db.execute("CREATE TABLE IF NOT EXISTS book_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 self._db.execute("""CREATE TABLE IF NOT EXISTS buy_intents (
                     id TEXT PRIMARY KEY, symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
@@ -164,7 +177,6 @@ class OfflineReservations:
                 # Migration of legacy single-session books. Do not silently
                 # recreate a missing guard on a versioned book: losing that
                 # row could otherwise erase an interrupted/FATAL observation.
-                schema_version = self._db.execute("PRAGMA user_version").fetchone()[0]
                 self._db.execute("""CREATE TABLE IF NOT EXISTS reconciliation_guard (
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     state TEXT NOT NULL CHECK(state IN ('CLEAR','CHECKING','FATAL')),
