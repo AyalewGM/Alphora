@@ -8,6 +8,7 @@ No partial fills, halt recovery of unposted fills, migration or dispatch.
 from decimal import Decimal as D, localcontext
 
 from ._financial_transaction import FinancialTransactionError
+from ._financial_connection_policy import verify_financial_connection
 from ._scoped_financial_transaction import _scoped_financial_write
 from ._local_fill_evidence import _read_lifecycle_full_fill_locked
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
@@ -33,6 +34,9 @@ def _post_local_full_sell(book, ledger, venue, order_id, *,
              and ledger._db is book._db and venue._db is book._db
              and order_id != buy_order_id and _aware(now))
     db = book._db
+    # Require the existing owner connection policy before acquiring a writer.
+    # Never silently repair unsafe settings or admit a partially owned database.
+    verify_financial_connection(db)
     reads = {"book": book._transaction_rows, "ledger": ledger._transaction_rows,
              "venue": venue.snapshot}
     tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",

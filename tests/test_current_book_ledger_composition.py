@@ -13,6 +13,7 @@ from pathlib import Path
 
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._financial_transaction import FinancialTransactionError
+from alphora._financial_connection_policy import FinancialConnectionPolicyError
 from alphora.orders import FillView, OrderLedger
 from alphora._local_fill_evidence import _read_lifecycle_full_fill_locked
 from alphora._local_full_buy import _paired_buy_state, _post_local_full_buy
@@ -241,6 +242,7 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
     def _seed_durable_venue(self, *, acceptance_delay=0):
         db = self.book._db
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA recursive_triggers=ON")
         db.execute("BEGIN IMMEDIATE")
         try:
             _install_local_venue_events(db)
@@ -506,3 +508,53 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         self.assertEqual(self.rows(), before)
         self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
         self.assertEqual(self.book.snapshot().cash, D(95099))
+
+    def _assert_unsafe_posting_rejected(self, post):
+        db = self.book._db
+        for name, unsafe, safe in (("foreign_keys", 0, 1),
+                                   ("recursive_triggers", 0, 1),
+                                   ("ignore_check_constraints", 1, 0),
+                                   ("synchronous", 1, 2)):
+            with self.subTest(pragma=name):
+                before = self.rows()
+                db.execute(f"PRAGMA {name}={unsafe}")
+                try:
+                    with self.assertRaisesRegex(FinancialConnectionPolicyError,
+                                                "UNSAFE:" + name):
+                        post()
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(db.execute(f"PRAGMA {name}").fetchone(),
+                                     (unsafe,))
+                    self.assertEqual(self.rows(), before)
+                finally:
+                    db.execute(f"PRAGMA {name}={safe}")
+
+    def test_durable_buy_requires_safe_connection_for_post_and_replay(self):
+        venue, receipt = self._seed_durable_venue()
+
+        def post():
+            return self._post_paired_buy_fixture(
+                receipt, now=receipt.occurred_at, venue=venue)
+
+        self._assert_unsafe_posting_rejected(post)
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+        result = post()
+        self.assertEqual((result[0].filled, result[1].cash), (100, D(95099)))
+        self._assert_unsafe_posting_rejected(post)
+        self.assertEqual(post(), result)
+
+    def test_durable_sell_requires_safe_connection_for_post_and_replay(self):
+        from alphora._local_full_sell import _post_local_full_sell
+        venue, sell_id, args = self._stage_current_full_sell()
+
+        def post():
+            return _post_local_full_sell(self.book, self.ledger, venue,
+                                         sell_id, **args)
+
+        self._assert_unsafe_posting_rejected(post)
+        self.assertEqual(self.book.snapshot().cash, D(95099))
+        result = post()
+        self.assertEqual((result[0].filled, result[1].cash,
+                          result[1].realized_pnl), (100, D(100598), D(598)))
+        self._assert_unsafe_posting_rejected(post)
+        self.assertEqual(post(), result)

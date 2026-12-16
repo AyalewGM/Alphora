@@ -8,6 +8,7 @@ No dispatch, recovery during a halt, migration, SELL or partial fill support.
 from decimal import Decimal as D
 
 from ._financial_transaction import FinancialTransactionError
+from ._financial_connection_policy import verify_financial_connection
 from ._scoped_financial_transaction import _scoped_financial_write
 from ._local_fill_evidence import _read_lifecycle_full_fill_locked
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
@@ -73,6 +74,9 @@ def _post_local_full_buy(book, ledger, venue, order_id, *, terminal_event_id,
             or ledger._db is not book._db or venue._db is not book._db):
         raise FinancialTransactionError("LOCAL_FULL_BUY_COMPONENT_MISMATCH")
     db = book._db
+    # Require the existing owner connection policy before acquiring a writer.
+    # Never silently repair unsafe settings or admit a partially owned database.
+    verify_financial_connection(db)
     reads = {"book": book._transaction_rows, "ledger": ledger._transaction_rows,
              "venue": venue.snapshot}
     tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
