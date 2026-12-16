@@ -35,6 +35,37 @@ class OfflineReservationTests(unittest.TestCase):
         return self.book.reserve_buy(ident, self.account(), proposal or self.proposal(),
                                      reconciled=True, **kw)
 
+    def test_stale_absence_observation_cannot_bootstrap_existing_empty_file(self):
+        from unittest.mock import patch
+
+        path = Path(self.tmp.name) / "ambiguous.sqlite"
+        path.touch()
+        # Model the old check/open interleaving: a competing creator has
+        # installed an empty path after an observer saw it as absent.
+        with patch.object(Path, "exists", return_value=False):
+            with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                OfflineReservations(path, session_id="2026-11-02")
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+            self.assertEqual(db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+
+    def test_disappearing_claimed_path_is_not_silently_recreated(self):
+        from unittest.mock import patch
+
+        path = Path(self.tmp.name) / "disappeared.sqlite"
+        real_connect = sqlite3.connect
+
+        def remove_before_connect(*args, **kwargs):
+            path.unlink(missing_ok=True)
+            return real_connect(*args, **kwargs)
+
+        with patch("alphora.reservations.sqlite3.connect",
+                   side_effect=remove_before_connect):
+            with self.assertRaises(sqlite3.OperationalError):
+                OfflineReservations(path, session_id="2026-11-02")
+        self.assertFalse(path.exists())
+
     def test_initial_zero_reservations_and_defaults(self):
         state = self.book.snapshot()
         self.assertEqual(state.cash, INITIAL_EQUITY)
