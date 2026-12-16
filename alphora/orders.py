@@ -277,6 +277,7 @@ class OrderLedger:
         if set(meta) != {"session_id"} or not _session_date(meta["session_id"]):
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         orders = {}
+        unmatched_created = {}
         for row in self._db.execute(
             "SELECT client_order_id,symbol,side,qty,order_type,limit_price,"
             "stop_price,time_in_force,status,filled,broker_order_id,"
@@ -306,6 +307,13 @@ class OrderLedger:
                         and view.status != "REJECTED")):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             orders[view.client_order_id] = view
+            # Bind the immutable order identity to the original local receipt,
+            # using the same persisted representations as create().
+            unmatched_created[view.client_order_id] = ({
+                "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                "limit_price": row[5], "stop_price": row[6],
+                "time_in_force": view.time_in_force,
+            }, row[14])
         fill_totals = {}
         # Every materialized fill must correspond to exactly one canonical
         # FILL event. Retain its persisted textual amounts and occurrence
@@ -359,6 +367,16 @@ class OrderLedger:
             if (not valid or sequence != expected or prev != previous
                     or digest != _digest(previous, canonical)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            if order_id in unmatched_created:
+                # The first event for every order must be its unique CREATED.
+                # LIMIT, paper mode and session are enforced by row validation.
+                if (obj["kind"] != "CREATED"
+                        or type(obj["detail"].get("qty")) is not int
+                        or unmatched_created.pop(order_id) !=
+                        (obj["detail"], obj["occurred_at"])):
+                    raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            elif obj["kind"] == "CREATED":
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             if obj["kind"] == "FILL":
                 detail = obj["detail"]
                 fill_id = detail.get("fill_id")
@@ -366,7 +384,7 @@ class OrderLedger:
                         or unmatched_fills.pop(fill_id, None) != (order_id, detail)):
                     raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             previous = digest
-        if unmatched_fills:
+        if unmatched_fills or unmatched_created:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders
 
