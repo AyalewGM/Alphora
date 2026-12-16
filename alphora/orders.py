@@ -278,6 +278,7 @@ class OrderLedger:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         orders = {}
         unmatched_created = {}
+        replayed = {}
         for row in self._db.execute(
             "SELECT client_order_id,symbol,side,qty,order_type,limit_price,"
             "stop_price,time_in_force,status,filled,broker_order_id,"
@@ -383,10 +384,70 @@ class OrderLedger:
                 if (type(fill_id) is not str or type(detail.get("qty")) is not int
                         or unmatched_fills.pop(fill_id, None) != (order_id, detail)):
                     raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            if obj["kind"] == "CREATED":
+                replayed[order_id] = replace(
+                    orders[order_id], status="CREATED", filled=0,
+                    broker_order_id=None, terminal_reason=None,
+                    updated_at=orders[order_id].created_at)
+            else:
+                replayed[order_id] = self._replay_lifecycle(replayed[order_id], obj)
             previous = digest
-        if unmatched_fills or unmatched_created:
+        if unmatched_fills or unmatched_created or replayed != orders:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders
+
+    @staticmethod
+    def _replay_lifecycle(view, event):
+        """Derive the materialized state from the writer's legal event sequence.
+
+        Receipt sequence, not venue occurrence time, defines lifecycle order.
+        Delayed fills and idempotent acknowledgments need not introduce new
+        events; no historical receipt may be used to rewind materialized state.
+        """
+        kind, detail = event["kind"], event["detail"]
+        now = _parse_dt(event["occurred_at"])
+        target, filled = kind, view.filled
+        broker_id, reason = view.broker_order_id, view.terminal_reason
+        valid = now >= view.created_at
+        if kind in ("SENT", "EXPIRED", "CANCEL_REQUESTED"):
+            valid = valid and detail == {}
+            if kind == "CANCEL_REQUESTED":
+                target = "CANCEL_PENDING"
+        elif kind == "ACKED":
+            broker_id = detail.get("broker_order_id")
+            valid = (valid and set(detail) == {"broker_order_id"}
+                     and isinstance(broker_id, str) and _ID.fullmatch(broker_id))
+        elif kind == "REJECTED":
+            reason = detail.get("reason")
+            valid = (valid and isinstance(reason, str) and bool(reason.strip())
+                     and len(reason) <= 256
+                     and (set(detail) == {"reason"}
+                          or (set(detail) == {"reason", "local_created_veto"}
+                              and detail["local_created_veto"] is True
+                              and view.status == "CREATED")))
+        elif kind == "CANCELLED":
+            valid = (valid and (
+                (detail == {"venue": "local"} and view.status == "CREATED")
+                or (set(detail) == {"confirmed_absent"}
+                    and type(detail["confirmed_absent"]) is bool
+                    and (view.status != "SENT" or detail["confirmed_absent"]))))
+        elif kind == "FILL":
+            # Quantity, price, fee and identity already bind to the unique
+            # materialized receipt in _verify, prior to lifecycle replay.
+            filled += detail["qty"]
+            valid = valid and view.status in _FILLABLE and filled <= view.qty
+            target = ("FILLED" if filled == view.qty else
+                      "CANCEL_PENDING" if view.status == "CANCEL_PENDING" else
+                      "PARTIALLY_FILLED")
+        else:
+            valid = False
+        pending_partial = (kind == "FILL" and view.status == "CANCEL_PENDING"
+                           and target == "CANCEL_PENDING")
+        if not valid or (not pending_partial and target not in _TRANSITIONS[view.status]):
+            raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+        return replace(view, status=target, filled=filled,
+                       broker_order_id=broker_id, terminal_reason=reason,
+                       updated_at=now)
 
     def _row_view(self, row):
         (order_id, symbol, side, qty, order_type, limit, stop, tif, status,
@@ -486,6 +547,8 @@ class OrderLedger:
                     set_broker=False, set_reason=False):
         if target not in _TRANSITIONS[view.status]:
             raise ValueError("INVALID_TRANSITION")
+        if now < view.created_at:
+            raise ValueError("INVALID_TIMESTAMP")
         fields, values = ["status=?", "updated_at=?"], [target, _iso(now)]
         if set_broker:
             fields.append("broker_order_id=?")
