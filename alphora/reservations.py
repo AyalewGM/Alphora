@@ -280,11 +280,18 @@ class OfflineReservations:
         """Verify the durable guard transition before allowing publication."""
         if not self._db.in_transaction:
             raise ValueError("GUARD_POSTCONDITION_FAILED")
+        # SQLite rowcount counts the direct UPDATE, not trigger side effects.
+        # Reject additional counted writes, including no-op updates. This is a
+        # narrow postcondition, not a substitute for trusted schema/connection
+        # admission or independent durable quarantine after a failed write.
+        changes_before = self._db.total_changes
         cursor = self._db.execute(
             "UPDATE main.reconciliation_guard SET state=?,token=? "
             "WHERE id=1 AND state=? AND token IS ?",
             (state, token, previous_state, previous_token))
-        if (cursor.rowcount != 1 or self._db.execute(
+        if (cursor.rowcount != 1
+                or self._db.total_changes - changes_before != 1
+                or self._db.execute(
                 "SELECT id,state,token FROM main.reconciliation_guard"
         ).fetchall() != [(1, state, token)]):
             raise ValueError("GUARD_POSTCONDITION_FAILED")
