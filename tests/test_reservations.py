@@ -147,6 +147,55 @@ class OfflineReservationTests(unittest.TestCase):
                             "SELECT type,name,sql FROM sqlite_master ORDER BY name"
                         ).fetchall(), before)
 
+    def test_versioned_book_rejects_same_name_weakened_schema(self):
+        # A table name alone does not attest receipt identity or constraints.
+        cases = (
+            ("book_meta", "key TEXT PRIMARY KEY", "key TEXT"),
+            ("buy_intents", "id TEXT PRIMARY KEY", "id TEXT"),
+            ("hypothetical_fills", "id TEXT PRIMARY KEY", "id TEXT"),
+            ("hypothetical_fills", " REFERENCES buy_intents(id)", ""),
+            ("hypothetical_sells", " NOT NULL UNIQUE", " NOT NULL"),
+            ("reconciliation_guard", " CHECK(id=1)", ""),
+        )
+        for index, (table, original, replacement) in enumerate(cases):
+            for mode in (None, "reopen"):
+                with self.subTest(table=table, constraint=original, mode=mode):
+                    path = Path(self.tmp.name) / f"weakened-{index}-{mode}.sqlite"
+                    book = OfflineReservations(path, session_id="2026-11-02",
+                                               storage_mode="create")
+                    book.finish_reconciliation(book.begin_reconciliation(), fatal=True)
+                    book.close()
+                    with sqlite3.connect(path) as db:
+                        ddl = db.execute(
+                            "SELECT sql FROM sqlite_master WHERE name=?", (table,)
+                        ).fetchone()[0]
+                        self.assertIn(original, ddl)
+                        rows = db.execute(f"SELECT * FROM {table}").fetchall()
+                        db.execute(f"DROP TABLE {table}")
+                        db.execute(ddl.replace(original, replacement, 1))
+                        if rows:
+                            placeholders = ",".join("?" for _ in rows[0])
+                            db.executemany(f"INSERT INTO {table} VALUES({placeholders})", rows)
+                        before = db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall()
+                        metadata = db.execute("SELECT * FROM book_meta ORDER BY key").fetchall()
+                        guard = db.execute("SELECT * FROM reconciliation_guard").fetchall()
+                    # Close any unexpectedly admitted book even on baseline.
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        reopened = OfflineReservations(path, session_id="2026-11-02",
+                                                       storage_mode=mode)
+                        reopened.close()
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+                        self.assertEqual(db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall(), before)
+                        self.assertEqual(db.execute(
+                            "SELECT * FROM book_meta ORDER BY key").fetchall(), metadata)
+                        self.assertEqual(db.execute(
+                            "SELECT * FROM reconciliation_guard").fetchall(), guard)
+
     def test_initial_zero_reservations_and_defaults(self):
         state = self.book.snapshot()
         self.assertEqual(state.cash, INITIAL_EQUITY)
