@@ -122,6 +122,31 @@ class OfflineReservationTests(unittest.TestCase):
                                     storage_mode=mode)
             self.assertFalse(invalid_path.exists())
 
+    def test_versioned_book_missing_table_is_not_recreated_on_reopen(self):
+        # An empty table is still part of the durable financial schema.
+        # Its absence is corruption, not evidence that history was empty.
+        for table in ("book_meta", "buy_intents", "hypothetical_fills",
+                      "hypothetical_sells", "reconciliation_guard"):
+            for mode in (None, "reopen"):
+                with self.subTest(table=table, mode=mode):
+                    path = Path(self.tmp.name) / f"missing-{table}-{mode}.sqlite"
+                    book = OfflineReservations(path, session_id="2026-11-02",
+                                               storage_mode="create")
+                    book.close()
+                    with sqlite3.connect(path) as db:
+                        db.execute(f"DROP TABLE {table}")
+                        before = db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall()
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        OfflineReservations(path, session_id="2026-11-02",
+                                            storage_mode=mode)
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+                        self.assertEqual(db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall(), before)
+
     def test_initial_zero_reservations_and_defaults(self):
         state = self.book.snapshot()
         self.assertEqual(state.cash, INITIAL_EQUITY)
