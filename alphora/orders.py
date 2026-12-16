@@ -392,6 +392,9 @@ class OrderLedger:
             else:
                 replayed[order_id] = self._replay_lifecycle(replayed[order_id], obj)
             previous = digest
+        if any(replayed[key].broker_order_id != view.broker_order_id
+               for key, view in orders.items() if key in replayed):
+            raise LedgerIntegrityError("ACK_RECEIPT_DIVERGENCE")
         if unmatched_fills or unmatched_created or replayed != orders:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders

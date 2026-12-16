@@ -53,6 +53,9 @@ class LifecycleReplayTests(unittest.TestCase):
                         with sqlite3.connect(path) as db:
                             db.execute("UPDATE orders SET " + update + " WHERE client_order_id=?", (OID,))
                         before = dump(path)
+                        expected_error = ("ACK_RECEIPT_DIVERGENCE"
+                                          if "broker_order_id" in update
+                                          else "LEDGER_STATE_CORRUPT")
                         for action in (
                             lambda: ledger.get(OID),
                             ledger.orders, ledger.open_orders, ledger.pending_reconcile,
@@ -62,12 +65,12 @@ class LifecycleReplayTests(unittest.TestCase):
                             lambda: ledger.record_fill(OID, "next", 1, D("50"),
                                                        occurred_at=at(5), now=at(6)),
                         ):
-                            with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+                            with self.assertRaisesRegex(LedgerIntegrityError, "^" + expected_error + "$"):
                                 action()
                             self.assertEqual(dump(path), before)
                     finally:
                         ledger.close()
-                    with self.assertRaisesRegex(LedgerIntegrityError, "LEDGER_STATE_CORRUPT"):
+                    with self.assertRaisesRegex(LedgerIntegrityError, "^" + expected_error + "$"):
                         OrderLedger(path, session_id=SESSION).close()
                     self.assertEqual(dump(path), before)
 
