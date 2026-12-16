@@ -15,6 +15,7 @@ from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._financial_transaction import FinancialTransactionError
 from alphora.orders import FillView, OrderLedger
 from alphora._local_fill_evidence import _read_lifecycle_full_fill_locked
+from alphora._local_full_buy import _paired_buy_state, _post_local_full_buy
 from alphora.broker._local_venue_events import _install_local_venue_events, _money
 from alphora.broker._local_venue_lifecycle import (
     LIFECYCLE_TABLES, _LocalVenueLifecycle, _install_local_venue_lifecycle,
@@ -122,43 +123,8 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         self.assertEqual(book.cash, D("98039.60"))
 
     def _paired_buy_state(self, receipt):
-        # Same scoped transaction, validated component snapshots and complete
-        # receipt equality for this single-order synthetic fixture.
-        self.ledger._verify()
-        state = self.book._snapshot()
-        order = self.ledger._order_row(receipt.client_order_id)
-        def require(ok):
-            if not ok:
-                raise FinancialTransactionError("SYNTHETIC_BUY_PAIR_MISMATCH")
-        require(type(receipt) is FillView and
-                order.client_order_id == self.oid and order.side == "BUY" and
-                order.mode == "paper" and order.broker_order_id is not None and
-                order.session_id == self.ledger.session_id ==
-                self.book._meta("session_id") == self.session and
-                order.status in ("ACKED", "PARTIALLY_FILLED", "FILLED"))
-        db = self.book._db
-        require(db.execute("SELECT client_order_id FROM orders").fetchall()
-                == [(self.oid,)] and
-                not db.execute("SELECT 1 FROM hypothetical_sells").fetchone())
-        intents = db.execute(
-            "SELECT id,symbol,qty,limit_price,stop_price,filled,status "
-            "FROM buy_intents").fetchall()
-        require(len(intents) == 1)
-        ident, symbol, qty, limit, stop, filled, status = intents[0]
-        require((ident, symbol, qty, D(limit), D(stop), filled, status) ==
-                (self.oid, order.symbol, order.qty, order.limit_price,
-                 order.stop_price, order.filled,
-                 "FILLED" if order.status == "FILLED" else "OPEN"))
-        def normalized(rows):
-            return {row[0]: (row[1], row[2], D(row[3]), D(row[4]))
-                    for row in rows}
-        ledger = normalized(db.execute(
-            "SELECT fill_id,client_order_id,qty,price,fee FROM order_fills"))
-        book = normalized(db.execute(
-            "SELECT id,intent_id,qty,price,fee FROM hypothetical_fills"))
-        require(ledger == book and sum(row[1] for row in ledger.values())
-                == order.filled)
-        return order, state, ledger
+        return _paired_buy_state(self.book, self.ledger, self.oid,
+                                 self.session, receipt)
 
     def _post_paired_buy_fixture(self, receipt, *, now, venue=None):
         """Typed, caller-asserted synthetic receipt; not venue authorization.
@@ -166,16 +132,12 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         Adapt the restricted paired-posting pattern from #159. No raw owner
         handle escapes and no successful result is returned before commit.
         """
-        with self.owner(venue) as tx:
-            if venue is not None:
-                actual = tx.check(
-                    _read_lifecycle_full_fill_locked, self.book._db,
-                    self.ledger, venue, self.oid, terminal_event_id="terminal-a",
-                    expected_session=self.session, expected_policy_revision="r1")
-                def require_receipt():
-                    if actual != receipt:
-                        raise FinancialTransactionError("SYNTHETIC_VENUE_RECEIPT_MISMATCH")
-                tx.check(require_receipt)
+        if venue is not None:
+            return _post_local_full_buy(
+                self.book, self.ledger, venue, self.oid,
+                terminal_event_id="terminal-a", expected_session=self.session,
+                expected_policy_revision="r1", expected_receipt=receipt, now=now)
+        with self.owner() as tx:
             order, state, before = tx.check(self._paired_buy_state, receipt)
             result = tx.apply(
                 "ledger", self.ledger._record_fill_locked,
@@ -368,3 +330,21 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             self._post_paired_buy_fixture(receipt, now=receipt.occurred_at, venue=venue)
         self.assertEqual(self.rows(), before)
         self.assertEqual(self.book.snapshot().cash, D(95099))
+
+    def test_durable_typed_buy_requires_venue_and_rolls_back_missing_book_leg(self):
+        venue, receipt = self._seed_durable_venue()
+        kwargs = dict(terminal_event_id="terminal-a", expected_session=self.session,
+                      expected_policy_revision="r1", expected_receipt=receipt,
+                      now=receipt.occurred_at)
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            _post_local_full_buy(self.book, self.ledger, None, self.oid, **kwargs)
+        self.assertEqual(self.rows(), before)
+        with patch.object(self.book, "_record_checked_buy_fill_locked",
+                          return_value=self.book.snapshot()):
+            with self.assertRaises(FinancialTransactionError):
+                _post_local_full_buy(self.book, self.ledger, venue, self.oid, **kwargs)
+        self.assertEqual(self.rows(), before)
+        order, state = _post_local_full_buy(
+            self.book, self.ledger, venue, self.oid, **kwargs)
+        self.assertEqual((order.filled, state.cash), (100, D(95099)))
