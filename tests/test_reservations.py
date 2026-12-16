@@ -66,6 +66,62 @@ class OfflineReservationTests(unittest.TestCase):
                 OfflineReservations(path, session_id="2026-11-02")
         self.assertFalse(path.exists())
 
+    def test_explicit_reopen_missing_halted_book_never_bootstraps(self):
+        path = Path(self.tmp.name) / "expected.sqlite"
+        book = OfflineReservations(path, session_id="2026-11-02",
+                                   storage_mode="create")
+        try:
+            token = book.begin_reconciliation()
+            book.finish_reconciliation(token, fatal=True)
+            self.assertTrue(book.reconciliation_guarded())
+        finally:
+            book.close()
+        path.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            OfflineReservations(path, session_id="2026-11-02",
+                                storage_mode="reopen")
+        self.assertFalse(path.exists())
+
+    def test_explicit_create_refuses_existing_book_and_reopen_preserves_fatal(self):
+        path = Path(self.tmp.name) / "existing.sqlite"
+        book = OfflineReservations(path, session_id="2026-11-02",
+                                   storage_mode="create")
+        try:
+            token = book.begin_reconciliation()
+            book.finish_reconciliation(token, fatal=True)
+            before = book.snapshot()
+            self.assertTrue(before.halted)
+        finally:
+            book.close()
+        with self.assertRaises(FileExistsError):
+            OfflineReservations(path, session_id="2026-11-02",
+                                storage_mode="create")
+        reopened = OfflineReservations(path, session_id="2026-11-02",
+                                       storage_mode="reopen")
+        try:
+            self.assertEqual(reopened.snapshot(), before)
+            self.assertTrue(reopened.reconciliation_guarded())
+        finally:
+            reopened.close()
+
+    def test_explicit_reopen_rejects_interrupted_claim_and_invalid_mode(self):
+        path = Path(self.tmp.name) / "interrupted.sqlite"
+        path.touch()
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(path, session_id="2026-11-02",
+                                storage_mode="reopen")
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+            self.assertEqual(db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+        invalid_path = Path(self.tmp.name) / "invalid.sqlite"
+        for mode in ("auto", "", True, 1):
+            with self.subTest(mode=mode), self.assertRaisesRegex(
+                    ValueError, "INVALID_BOOK_STORAGE_MODE"):
+                OfflineReservations(invalid_path, session_id="2026-11-02",
+                                    storage_mode=mode)
+            self.assertFalse(invalid_path.exists())
+
     def test_initial_zero_reservations_and_defaults(self):
         state = self.book.snapshot()
         self.assertEqual(state.cash, INITIAL_EQUITY)
