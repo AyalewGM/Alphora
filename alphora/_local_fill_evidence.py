@@ -11,7 +11,7 @@ import json
 
 from ._financial_transaction import FinancialTransactionError
 from .broker._local_venue_events import _LocalOrderBinding, _ident, _instant, _money
-from .broker._local_venue_lifecycle import _LocalVenueLifecycle
+from .broker._local_venue_lifecycle import _LocalVenueLifecycle, _full_fill_digest
 from .orders import FillView, OrderLedger
 
 
@@ -54,7 +54,9 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
     lifecycle = [row for row in events if row[2] == order.broker_order_id]
     _require(len(lifecycle) == 2)
     accepted, terminal = lifecycle
+    _require(len(accepted) == len(terminal) == 7)
     _require(accepted[3] == "ACCEPTED" and accepted[5] is None
+             and accepted[6] is None
              and order.broker_order_id == f"paper-{accepted[0]:08d}"
              and terminal[3] == "FILLED" and terminal[1] == terminal_event_id
              and terminal[0] > accepted[0] and terminal[5] is not None)
@@ -62,6 +64,7 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
            or row[2] == order_id or row[0] == terminal[5]]
     _require(len(raw) == 1)
     row = raw[0]
+    _require(terminal[6] == _full_fill_digest(row))
     fill_id, broker_id, client_id, session, policy, symbol, side, qty, price, fee, at, version = row
     price, fee = D(price), D(fee)
     stamp = datetime.fromisoformat(at)
