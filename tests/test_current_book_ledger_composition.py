@@ -27,6 +27,9 @@ from alphora.risk import BuyProposal, PaperAccount
 
 class CurrentBookLedgerCompositionTests(unittest.TestCase):
     def setUp(self):
+        self._open_fixture()
+
+    def _open_fixture(self, *, ack_delay=0):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.path = Path(root.name) / "common.sqlite"
@@ -46,7 +49,8 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             self.ledger.create(self.oid, symbol="SPY", side="BUY", qty=100,
                                limit_price=D(50), stop_price=D(48), now=self.now)
             self.ledger.mark_sent(self.oid, now=self.now)
-            self.ledger.mark_acked(self.oid, "paper-00000001", now=self.now)
+            self.ledger.mark_acked(self.oid, "paper-00000001",
+                                   now=self.now + timedelta(seconds=ack_delay))
         finally:
             self.ledger.close()
         self.ledger._db = self.book._db
@@ -348,3 +352,51 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         order, state = _post_local_full_buy(
             self.book, self.ledger, venue, self.oid, **kwargs)
         self.assertEqual((order.filled, state.cash), (100, D(95099)))
+
+    def test_durable_buy_rejects_posting_before_execution(self):
+        venue, receipt = self._seed_durable_venue()
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._post_paired_buy_fixture(
+                receipt, now=receipt.occurred_at - timedelta(microseconds=1),
+                venue=venue)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(self.oid).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+        order, state = self._post_paired_buy_fixture(
+            receipt, now=receipt.occurred_at, venue=venue)
+        self.assertEqual((order.updated_at, state.cash),
+                         (receipt.occurred_at, D(95099)))
+
+    def test_durable_buy_late_ack_requires_causal_posting_time(self):
+        self._open_fixture(ack_delay=3)
+        venue, receipt = self._seed_durable_venue()
+        ack_at = self.now + timedelta(seconds=3)
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._post_paired_buy_fixture(
+                receipt, now=ack_at - timedelta(microseconds=1), venue=venue)
+        self.assertEqual(self.rows(), before)
+        order, state = self._post_paired_buy_fixture(
+            receipt, now=ack_at, venue=venue)
+        self.assertEqual((order.updated_at, state.cash), (ack_at, D(95099)))
+        self.assertEqual(self.book._db.execute(
+            "SELECT occurred_at FROM order_fills WHERE fill_id=?",
+            (receipt.fill_id,)).fetchone()[0], receipt.occurred_at.isoformat())
+
+    def test_durable_buy_replay_rejects_backwards_observation_without_rewriting(self):
+        venue, receipt = self._seed_durable_venue()
+        posted_at = receipt.occurred_at + timedelta(seconds=4)
+        result = self._post_paired_buy_fixture(
+            receipt, now=posted_at, venue=venue)
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._post_paired_buy_fixture(
+                receipt, now=posted_at - timedelta(microseconds=1), venue=venue)
+        self.assertEqual(self.rows(), before)
+        for now in (posted_at, posted_at + timedelta(seconds=10)):
+            with self.subTest(now=now):
+                self.assertEqual(self._post_paired_buy_fixture(
+                    receipt, now=now, venue=venue), result)
+                self.assertEqual(self.rows(), before)
+        self.assertEqual(result[0].updated_at, posted_at)
