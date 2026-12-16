@@ -144,7 +144,8 @@ class SyncGenerationCharacterizationTests(unittest.TestCase):
                             manager_a.sync(now=later)
                     self.assertEqual(guard(), "FATAL")
                     self.assertEqual((ledger_a.get(KEY), book_a.snapshot(),
-                                      journal()), before)
+                                      journal()), (before[0],
+                                      replace(before[1], halted=True), before[2]))
                     self.assertEqual(ledger_a.fills(KEY), ())
                     self.assertEqual(book_a.snapshot().reserved_cash, D("5000"))
                     # Genuine receipts remain recoverable; a FATAL latch
@@ -158,11 +159,14 @@ class SyncGenerationCharacterizationTests(unittest.TestCase):
             if scenario in ("venue", "ledger"):
                 self.assertEqual(len(observed), 1)
                 self.assertEqual((ledger_a.get(KEY), book_a.snapshot(),
-                                  ledger_a.fills(KEY), journal()), observed[0])
+                                  ledger_a.fills(KEY), journal()), (
+                                  observed[0][0], replace(observed[0][1], halted=True),
+                                  observed[0][2], observed[0][3]))
             expected_guard = "CLEAR" if scenario == "stable" else "FATAL"
             self.assertEqual(guard(), expected_guard)
             self.assertEqual(ledger_a.get(KEY).status, "FILLED")
             snapshot = book_a.snapshot()
+            self.assertEqual(snapshot.halted, scenario != "stable")
             self.assertEqual(snapshot.cash, D("95100"))
             self.assertEqual(snapshot.reserved_cash, D(0))
             self.assertEqual(snapshot.positions, (("SPY", 100, D("4900")),))
