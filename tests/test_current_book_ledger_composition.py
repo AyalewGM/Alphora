@@ -514,7 +514,7 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         for name, unsafe, safe in (("foreign_keys", 0, 1),
                                    ("recursive_triggers", 0, 1),
                                    ("ignore_check_constraints", 1, 0),
-                                   ("synchronous", 1, 2)):
+                                   ("main.synchronous", 1, 2)):
             with self.subTest(pragma=name):
                 before = self.rows()
                 db.execute(f"PRAGMA {name}={unsafe}")
