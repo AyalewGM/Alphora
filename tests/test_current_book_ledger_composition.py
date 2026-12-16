@@ -400,3 +400,85 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
                     receipt, now=now, venue=venue), result)
                 self.assertEqual(self.rows(), before)
         self.assertEqual(result[0].updated_at, posted_at)
+
+    def _stage_current_full_sell(self):
+        venue, buy = self._seed_durable_venue()
+        self._post_paired_buy_fixture(buy, now=buy.occurred_at, venue=venue)
+        sell_id = "b" * 64
+        created = self.now + timedelta(seconds=2)
+        accepted = created + timedelta(seconds=1)
+        occurred = accepted + timedelta(seconds=1)
+        posted = occurred + timedelta(seconds=1)
+        self.ledger.create(sell_id, symbol="SPY", side="SELL", qty=100,
+                           limit_price=D(54), now=created)
+        self.ledger.mark_sent(sell_id, now=created)
+        with _scoped_financial_write(
+                self.book._db, {"venue": venue.snapshot},
+                {"venue": LIFECYCLE_TABLES}) as tx:
+            binding = tx.apply(
+                "venue", venue.accept, event_id="accept-b",
+                client_order_id=sell_id, session_id=self.session,
+                policy_revision="r1", symbol="SPY", side="SELL",
+                quantity=100, limit_price=D(54), at=accepted)
+            fill = FillEvent("venue-sell", binding.broker_order_id,
+                             sell_id, "SPY", "SELL", 100,
+                             D(55), D(1), occurred)
+            tx.apply("venue", venue.terminate, binding,
+                     event_id="terminal-b", kind="FILLED", at=occurred, fill=fill)
+        self.ledger.mark_acked(sell_id, binding.broker_order_id, now=posted)
+        receipt = FillView("venue-sell", sell_id, 100, D(55), D(1), occurred)
+        args = dict(terminal_event_id="terminal-b", expected_session=self.session,
+                    expected_policy_revision="r1", expected_receipt=receipt,
+                    now=posted, buy_order_id=self.oid,
+                    buy_terminal_event_id="terminal-a", expected_buy_receipt=buy)
+        return venue, sell_id, args
+
+    def test_current_full_sell_pair_and_read_only_replay(self):
+        from alphora._local_full_sell import _post_local_full_sell
+        venue, sell_id, args = self._stage_current_full_sell()
+        evidence = venue.snapshot()
+        result, state = _post_local_full_sell(self.book, self.ledger, venue,
+                                             sell_id, **args)
+        self.assertEqual((result.status, result.filled), ("FILLED", 100))
+        self.assertEqual((state.cash, state.realized_pnl, state.positions,
+                          state.reserved_cash), (D(100598), D(598), (), D(0)))
+        self.assertEqual(venue.snapshot(), evidence)
+        before = self.rows()
+        self.assertEqual(_post_local_full_sell(
+            self.book, self.ledger, venue, sell_id,
+            **dict(args, now=args["now"] + timedelta(seconds=1))), (result, state))
+        self.assertEqual(self.rows(), before)
+        with self.assertRaises(FinancialTransactionError):
+            _post_local_full_sell(self.book, self.ledger, venue, sell_id,
+                                  **dict(args, now=args["now"] - timedelta(microseconds=1)))
+        self.assertEqual(self.rows(), before)
+
+    def test_current_full_sell_refuses_forged_evidence_and_missing_leg(self):
+        from alphora._local_full_sell import _post_local_full_sell
+        venue, sell_id, args = self._stage_current_full_sell()
+        before = self.rows()
+        receipt = args["expected_receipt"]
+        forged = FillView(receipt.fill_id, sell_id, 100, D(56), D(1),
+                          receipt.occurred_at)
+        with self.assertRaises(FinancialTransactionError):
+            _post_local_full_sell(self.book, self.ledger, venue, sell_id,
+                                  **dict(args, expected_receipt=forged))
+        self.assertEqual(self.rows(), before)
+        with patch.object(self.book, "_record_checked_sell_fill_locked",
+                          side_effect=lambda *a, **k: self.book._snapshot()):
+            with self.assertRaises(FinancialTransactionError):
+                _post_local_full_sell(self.book, self.ledger, venue, sell_id, **args)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(95099))
+
+    def test_current_full_sell_unposted_halt_preserves_venue_evidence(self):
+        from alphora._local_full_sell import _post_local_full_sell
+        venue, sell_id, args = self._stage_current_full_sell()
+        self.book.halt()
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            _post_local_full_sell(self.book, self.ledger, venue, sell_id, **args)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(95099))
