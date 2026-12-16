@@ -88,7 +88,10 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
         kinds.append("FILL")
     _require([record["kind"] for record in journal] == kinds)
     sent_at = datetime.fromisoformat(journal[1]["occurred_at"])
-    _require(order.created_at <= sent_at <= accepted_at)
+    ack_at = datetime.fromisoformat(journal[2]["occurred_at"])
+    # ACK is an observation of venue acceptance, not an event that can
+    # precede acceptance. It may legitimately arrive after execution.
+    _require(order.created_at <= sent_at <= accepted_at <= ack_at)
     recorded = db.execute(
         "SELECT fill_id,client_order_id,qty,price,fee,occurred_at "
         "FROM order_fills WHERE client_order_id=?", (order_id,)).fetchall()

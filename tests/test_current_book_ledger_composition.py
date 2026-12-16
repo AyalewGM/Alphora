@@ -238,7 +238,7 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             self._post_paired_buy_fixture(receipt, now=receipt.occurred_at)
         self.assertEqual(self.rows(), before)
 
-    def _seed_durable_venue(self):
+    def _seed_durable_venue(self, *, acceptance_delay=0):
         db = self.book._db
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
@@ -250,14 +250,15 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             db.execute("ROLLBACK")
             raise
         venue = _LocalVenueLifecycle(db)
-        stamp = self.now + timedelta(seconds=1)
+        accepted_at = self.now + timedelta(seconds=acceptance_delay)
+        stamp = accepted_at + timedelta(seconds=1)
         with _scoped_financial_write(db, {"venue": venue.snapshot},
                                      {"venue": LIFECYCLE_TABLES}) as tx:
             binding = tx.apply(
                 "venue", venue.accept, event_id="accept-a",
                 client_order_id=self.oid, session_id=self.session,
                 policy_revision="r1", symbol="SPY", side="BUY",
-                quantity=100, limit_price=D(50), at=self.now)
+                quantity=100, limit_price=D(50), at=accepted_at)
             fill = FillEvent("venue-fill", binding.broker_order_id,
                              self.oid, "SPY", "BUY", 100,
                              D(49), D(1), stamp)
@@ -401,7 +402,18 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
                 self.assertEqual(self.rows(), before)
         self.assertEqual(result[0].updated_at, posted_at)
 
-    def _stage_current_full_sell(self):
+    def test_durable_buy_refuses_ack_before_venue_acceptance(self):
+        venue, receipt = self._seed_durable_venue(acceptance_delay=1)
+        before = self.rows()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FULL_FILL_EVIDENCE_MISMATCH"):
+            self._post_paired_buy_fixture(
+                receipt, now=receipt.occurred_at, venue=venue)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(self.oid).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+
+    def _stage_current_full_sell(self, *, early_ack=False):
         venue, buy = self._seed_durable_venue()
         self._post_paired_buy_fixture(buy, now=buy.occurred_at, venue=venue)
         sell_id = "b" * 64
@@ -425,13 +437,25 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
                              D(55), D(1), occurred)
             tx.apply("venue", venue.terminate, binding,
                      event_id="terminal-b", kind="FILLED", at=occurred, fill=fill)
-        self.ledger.mark_acked(sell_id, binding.broker_order_id, now=posted)
+        self.ledger.mark_acked(sell_id, binding.broker_order_id,
+                               now=created if early_ack else posted)
         receipt = FillView("venue-sell", sell_id, 100, D(55), D(1), occurred)
         args = dict(terminal_event_id="terminal-b", expected_session=self.session,
                     expected_policy_revision="r1", expected_receipt=receipt,
                     now=posted, buy_order_id=self.oid,
                     buy_terminal_event_id="terminal-a", expected_buy_receipt=buy)
         return venue, sell_id, args
+
+    def test_durable_sell_refuses_ack_before_venue_acceptance(self):
+        from alphora._local_full_sell import _post_local_full_sell
+        venue, sell_id, args = self._stage_current_full_sell(early_ack=True)
+        before = self.rows()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FULL_FILL_EVIDENCE_MISMATCH"):
+            _post_local_full_sell(self.book, self.ledger, venue, sell_id, **args)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(95099))
 
     def test_current_full_sell_pair_and_read_only_replay(self):
         from alphora._local_full_sell import _post_local_full_sell
