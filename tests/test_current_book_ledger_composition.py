@@ -14,6 +14,12 @@ from pathlib import Path
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._financial_transaction import FinancialTransactionError
 from alphora.orders import FillView, OrderLedger
+from alphora._local_fill_evidence import _read_lifecycle_full_fill_locked
+from alphora.broker._local_venue_events import _install_local_venue_events
+from alphora.broker._local_venue_lifecycle import (
+    LIFECYCLE_TABLES, _LocalVenueLifecycle, _install_local_venue_lifecycle,
+)
+from alphora.broker.base import FillEvent
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 
@@ -39,19 +45,21 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             self.ledger.create(self.oid, symbol="SPY", side="BUY", qty=100,
                                limit_price=D(50), stop_price=D(48), now=self.now)
             self.ledger.mark_sent(self.oid, now=self.now)
-            self.ledger.mark_acked(self.oid, "synthetic-ack", now=self.now)
+            self.ledger.mark_acked(self.oid, "paper-00000001", now=self.now)
         finally:
             self.ledger.close()
         self.ledger._db = self.book._db
 
-    def owner(self):
-        return _scoped_financial_write(
-            self.book._db,
-            {"book": self.book._transaction_rows,
-             "ledger": self.ledger._transaction_rows},
-            {"book": ("book_meta", "buy_intents", "hypothetical_fills",
-                      "hypothetical_sells", "reconciliation_guard"),
-             "ledger": ("orders", "order_events", "order_fills", "ledger_meta")})
+    def owner(self, venue=None):
+        reads = {"book": self.book._transaction_rows,
+                 "ledger": self.ledger._transaction_rows}
+        tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
+                           "hypothetical_sells", "reconciliation_guard"),
+                  "ledger": ("orders", "order_events", "order_fills", "ledger_meta")}
+        if venue is not None:
+            reads["venue"] = venue.snapshot
+            tables["venue"] = ()
+        return _scoped_financial_write(self.book._db, reads, tables)
 
     def rows(self):
         return tuple(self.book._db.iterdump())
@@ -152,13 +160,22 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
                 == order.filled)
         return order, state, ledger
 
-    def _post_paired_buy_fixture(self, receipt, *, now):
+    def _post_paired_buy_fixture(self, receipt, *, now, venue=None):
         """Typed, caller-asserted synthetic receipt; not venue authorization.
 
         Adapt the restricted paired-posting pattern from #159. No raw owner
         handle escapes and no successful result is returned before commit.
         """
-        with self.owner() as tx:
+        with self.owner(venue) as tx:
+            if venue is not None:
+                actual = tx.check(
+                    _read_lifecycle_full_fill_locked, self.book._db,
+                    self.ledger, venue, self.oid, terminal_event_id="terminal-a",
+                    expected_session=self.session, expected_policy_revision="r1")
+                def require_receipt():
+                    if actual != receipt:
+                        raise FinancialTransactionError("SYNTHETIC_VENUE_RECEIPT_MISMATCH")
+                tx.check(require_receipt)
             order, state, before = tx.check(self._paired_buy_state, receipt)
             result = tx.apply(
                 "ledger", self.ledger._record_fill_locked,
@@ -253,4 +270,69 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         before = self.rows()
         with self.assertRaises(FinancialTransactionError):
             self._post_paired_buy_fixture(receipt, now=receipt.occurred_at)
+        self.assertEqual(self.rows(), before)
+
+    def _seed_durable_venue(self):
+        db = self.book._db
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _install_local_venue_events(db)
+            _install_local_venue_lifecycle(db)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        venue = _LocalVenueLifecycle(db)
+        stamp = self.now + timedelta(seconds=1)
+        with _scoped_financial_write(db, {"venue": venue.snapshot},
+                                     {"venue": LIFECYCLE_TABLES}) as tx:
+            binding = tx.apply(
+                "venue", venue.accept, event_id="accept-a",
+                client_order_id=self.oid, session_id=self.session,
+                policy_revision="r1", symbol="SPY", side="BUY",
+                quantity=100, limit_price=D(50), at=self.now)
+            fill = FillEvent("venue-fill", binding.broker_order_id,
+                             self.oid, "SPY", "BUY", 100,
+                             D(49), D(1), stamp)
+            tx.apply("venue", venue.terminate, binding,
+                     event_id="terminal-a", kind="FILLED", at=stamp, fill=fill)
+        return venue, FillView("venue-fill", self.oid, 100, D(49), D(1), stamp)
+
+    def test_durable_venue_full_buy_pair_and_exact_replay(self):
+        venue, receipt = self._seed_durable_venue()
+        evidence = venue.snapshot()
+        order, state = self._post_paired_buy_fixture(
+            receipt, now=receipt.occurred_at, venue=venue)
+        self.assertEqual((order.status, order.filled, state.cash, state.reserved_cash),
+                         ("FILLED", 100, D(95099), D(0)))
+        self.assertEqual(state.positions, (("SPY", 100, D(4901)),))
+        self.assertEqual(venue.snapshot(), evidence)
+        before = self.rows()
+        self.assertEqual(self._post_paired_buy_fixture(
+            receipt, now=receipt.occurred_at, venue=venue), (order, state))
+        self.assertEqual(self.rows(), before)
+
+    def test_durable_venue_refuses_forged_caller_price(self):
+        venue, receipt = self._seed_durable_venue()
+        forged = FillView(receipt.fill_id, self.oid, 100,
+                          D(48), D(1), receipt.occurred_at)
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._post_paired_buy_fixture(forged, now=forged.occurred_at,
+                                          venue=venue)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(self.oid).filled, 0)
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+
+    def test_durable_venue_refuses_conflicting_policy_pin(self):
+        venue, receipt = self._seed_durable_venue()
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner(venue) as tx:
+                tx.check(_read_lifecycle_full_fill_locked, self.book._db,
+                         self.ledger, venue, self.oid,
+                         terminal_event_id="terminal-a",
+                         expected_session=self.session,
+                         expected_policy_revision="different")
         self.assertEqual(self.rows(), before)
