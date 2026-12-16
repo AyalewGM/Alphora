@@ -20,6 +20,37 @@ _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z")
 
 
+# Pin the version-1 definitions to the exact historical CREATE statements.
+# SQLite stores these without the leading IF NOT EXISTS. Strict equality is
+# intentional: an unrecognized definition requires a reviewed migration, not
+# automatic acceptance of an equivalent-looking schema. Keep formatting in
+# these literals stable for existing books.
+_BOOK_TABLE_DDL = {
+    "book_meta": """CREATE TABLE IF NOT EXISTS book_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+    "buy_intents": """CREATE TABLE IF NOT EXISTS buy_intents (
+                    id TEXT PRIMARY KEY, symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
+                    limit_price TEXT NOT NULL, stop_price TEXT NOT NULL,
+                    fee_budget TEXT NOT NULL, filled INTEGER NOT NULL DEFAULT 0,
+                    fees_paid TEXT NOT NULL DEFAULT '0', status TEXT NOT NULL DEFAULT 'OPEN'
+                )""",
+    "hypothetical_fills": """CREATE TABLE IF NOT EXISTS hypothetical_fills (
+                    id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES buy_intents(id),
+                    qty INTEGER NOT NULL CHECK(qty>0), price TEXT NOT NULL, fee TEXT NOT NULL
+                )""",
+    "hypothetical_sells": """CREATE TABLE IF NOT EXISTS hypothetical_sells (
+                    id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE,
+                    symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
+                    price TEXT NOT NULL, fee TEXT NOT NULL,
+                    basis_retired TEXT NOT NULL
+                )""",
+    "reconciliation_guard": """CREATE TABLE IF NOT EXISTS reconciliation_guard (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    state TEXT NOT NULL CHECK(state IN ('CLEAR','CHECKING','FATAL')),
+                    token TEXT
+                )""",
+}
+
+
 def _money(value, *, positive=False):
     return isinstance(value, D) and value.is_finite() and (value > 0 if positive else value >= 0)
 
@@ -126,29 +157,17 @@ class OfflineReservations:
                     # A versioned book must already have all of its durable
                     # financial tables, even when they would contain no rows.
                     # Never silently repair missing evidence on reopen.
-                    required = {"book_meta", "buy_intents", "hypothetical_fills",
-                                "hypothetical_sells", "reconciliation_guard"}
-                    actual = {row[0] for row in self._db.execute(
-                        "SELECT name FROM main.sqlite_master WHERE type='table'")}
-                    if not required.issubset(actual):
-                        raise ValueError("BOOK_STATE_CORRUPT")
-                self._db.execute("CREATE TABLE IF NOT EXISTS book_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS buy_intents (
-                    id TEXT PRIMARY KEY, symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
-                    limit_price TEXT NOT NULL, stop_price TEXT NOT NULL,
-                    fee_budget TEXT NOT NULL, filled INTEGER NOT NULL DEFAULT 0,
-                    fees_paid TEXT NOT NULL DEFAULT '0', status TEXT NOT NULL DEFAULT 'OPEN'
-                )""")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS hypothetical_fills (
-                    id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES buy_intents(id),
-                    qty INTEGER NOT NULL CHECK(qty>0), price TEXT NOT NULL, fee TEXT NOT NULL
-                )""")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS hypothetical_sells (
-                    id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE,
-                    symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
-                    price TEXT NOT NULL, fee TEXT NOT NULL,
-                    basis_retired TEXT NOT NULL
-                )""")
+                    actual = dict(self._db.execute(
+                        "SELECT name,sql FROM main.sqlite_master WHERE type='table'"))
+                    for name, ddl in _BOOK_TABLE_DDL.items():
+                        expected = ddl.replace("CREATE TABLE IF NOT EXISTS ",
+                                               "CREATE TABLE ", 1)
+                        if actual.get(name) != expected:
+                            raise ValueError("BOOK_STATE_CORRUPT")
+                self._db.execute(_BOOK_TABLE_DDL["book_meta"])
+                self._db.execute(_BOOK_TABLE_DDL["buy_intents"])
+                self._db.execute(_BOOK_TABLE_DDL["hypothetical_fills"])
+                self._db.execute(_BOOK_TABLE_DDL["hypothetical_sells"])
                 meta = dict(self._db.execute("SELECT key,value FROM book_meta"))
                 fresh_bootstrap = False
                 if storage_mode == "create" and meta:
@@ -177,11 +196,7 @@ class OfflineReservations:
                 # Migration of legacy single-session books. Do not silently
                 # recreate a missing guard on a versioned book: losing that
                 # row could otherwise erase an interrupted/FATAL observation.
-                self._db.execute("""CREATE TABLE IF NOT EXISTS reconciliation_guard (
-                    id INTEGER PRIMARY KEY CHECK(id=1),
-                    state TEXT NOT NULL CHECK(state IN ('CLEAR','CHECKING','FATAL')),
-                    token TEXT
-                )""")
+                self._db.execute(_BOOK_TABLE_DDL["reconciliation_guard"])
                 if schema_version == 0:
                     if self._db.execute(
                             "SELECT COUNT(*) FROM reconciliation_guard"
