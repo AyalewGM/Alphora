@@ -71,7 +71,14 @@ class OfflineReservations:
     """
 
     def __init__(self, path, *, session_id: str, starting_cash: D = INITIAL_EQUITY,
-                 policy: RiskPolicy = DEFAULT_RISK_POLICY):
+                 policy: RiskPolicy = DEFAULT_RISK_POLICY,
+                 storage_mode: str | None = None):
+        # None preserves the legacy fixture/open-or-create contract. A trusted
+        # runtime must supply explicit creation or reopening intent from its
+        # independent portfolio registration, never infer it from file absence.
+        if storage_mode is not None and (
+                type(storage_mode) is not str or storage_mode not in ("create", "reopen")):
+            raise ValueError("INVALID_BOOK_STORAGE_MODE")
         if (not isinstance(path, (str, Path)) or not str(path).strip()
                 or str(path).lower().startswith("file:")
                 or str(path) == ":memory:" or "\x00" in str(path)
@@ -93,13 +100,16 @@ class OfflineReservations:
         # observation. An interrupted claim leaves an ambiguous file; never
         # remove it or seed it as CLEAR on a later open. This assumes a trusted
         # directory (not protection against hostile inode/path replacement).
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            fresh_storage = False
-        else:
-            os.close(fd)
-            fresh_storage = True
+        fresh_storage = False
+        if storage_mode != "reopen":
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if storage_mode == "create":
+                    raise
+            else:
+                os.close(fd)
+                fresh_storage = True
         # Do not let SQLite silently recreate a file that vanished after claim.
         self._db = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=rw",
                                    uri=True, timeout=5, isolation_level=None)
@@ -128,6 +138,9 @@ class OfflineReservations:
                 )""")
                 meta = dict(self._db.execute("SELECT key,value FROM book_meta"))
                 fresh_bootstrap = False
+                if storage_mode == "create" and meta:
+                    # A newly claimed file must not contain another book.
+                    raise ValueError("BOOK_STATE_CORRUPT")
                 if not meta:
                     # Missing metadata in a pre-existing file could indicate
                     # deletion/corruption of the prior book, not a new one.
