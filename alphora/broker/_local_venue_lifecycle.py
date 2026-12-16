@@ -5,6 +5,9 @@ stage venue state and commit before publication; schema/FK checks on every
 connection and unresolved evidence quarantine remain integration requirements.
 Only full fills of the current offline simulator are represented here.
 """
+import hashlib
+import json
+
 from ._local_venue_events import (
     VENUE_EVENT_TABLES, _LocalOrderBinding, _LocalVenueEvents,
     _ident, _instant, _require_writer,
@@ -12,6 +15,12 @@ from ._local_venue_events import (
 from .base import FillEvent
 
 LIFECYCLE_TABLES = VENUE_EVENT_TABLES + ("local_venue_lifecycle_v1",)
+
+
+def _full_fill_digest(row):
+    """Bind canonical persisted receipt bytes, not authenticated provenance."""
+    canonical = json.dumps(tuple(row), ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(b"alphora-local-full-fill-v1\0" + canonical.encode("ascii")).hexdigest()
 
 
 def _install_local_venue_lifecycle(db):
@@ -28,8 +37,10 @@ def _install_local_venue_lifecycle(db):
         kind TEXT NOT NULL CHECK (kind IN ('ACCEPTED','FILLED','CANCELLED','EXPIRED')),
         occurred_at TEXT NOT NULL,
         fill_id TEXT UNIQUE REFERENCES local_venue_fill_v1(fill_id),
-        CHECK ((kind='FILLED' AND fill_id IS NOT NULL)
-            OR (kind!='FILLED' AND fill_id IS NULL))
+        fill_digest TEXT,
+        CHECK ((kind='FILLED' AND fill_id IS NOT NULL
+                    AND fill_digest IS NOT NULL AND length(fill_digest)=64)
+            OR (kind!='FILLED' AND fill_id IS NULL AND fill_digest IS NULL))
     )""")
 
 
@@ -58,7 +69,15 @@ class _LocalVenueLifecycle:
 
     def _append(self, row):
         self._db.execute(
-            "INSERT INTO local_venue_lifecycle_v1 VALUES (?,?,?,?,?,?)", row)
+            "INSERT INTO local_venue_lifecycle_v1 VALUES (?,?,?,?,?,?,?)", row)
+
+    def _receipt_digest(self, fill_id):
+        row = self._db.execute(
+            "SELECT * FROM local_venue_fill_v1 WHERE fill_id=?", (fill_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("LOCAL_VENUE_MISSING_COMMITTED_FILL")
+        return _full_fill_digest(row)
 
     def accept(self, *, event_id, client_order_id, session_id, policy_revision,
                symbol, side, quantity, limit_price, at):
@@ -71,7 +90,7 @@ class _LocalVenueLifecycle:
         binding = _LocalOrderBinding(broker_id, client_order_id, session_id,
                                      policy_revision, symbol, side, quantity,
                                      limit_price)
-        row = (seq, event_id, broker_id, "ACCEPTED", at, None)
+        row = (seq, event_id, broker_id, "ACCEPTED", at, None, None)
         if old is not None:
             if old != row or self._journal.bind_order(binding):
                 raise ValueError("LOCAL_VENUE_ACCEPT_REPLAY_CONFLICT")
@@ -108,10 +127,13 @@ class _LocalVenueLifecycle:
         seq = old[0] if old else self._next()
         row = (seq, event_id, order[0], kind, at, fill_id)
         if old is not None:
-            if old != row:
+            if old[:6] != row:
                 raise ValueError("LOCAL_VENUE_TRANSITION_REPLAY_CONFLICT")
             if fill is not None and self._journal.record_fill(binding, fill):
                 raise ValueError("LOCAL_VENUE_MISSING_COMMITTED_FILL")
+            digest = self._receipt_digest(fill_id) if fill is not None else None
+            if len(old) != 7 or old[6] != digest:
+                raise ValueError("LOCAL_VENUE_FILL_DIGEST_MISMATCH")
             return False
         latest = self._db.execute(
             "SELECT * FROM local_venue_lifecycle_v1 WHERE broker_order_id=? "
@@ -124,5 +146,6 @@ class _LocalVenueLifecycle:
             raise ValueError("LOCAL_VENUE_UNSEQUENCED_FILL")
         if fill is not None and not self._journal.record_fill(binding, fill):
             raise ValueError("LOCAL_VENUE_UNSEQUENCED_FILL")
-        self._append(row)
+        digest = self._receipt_digest(fill_id) if fill is not None else None
+        self._append(row + (digest,))
         return True
