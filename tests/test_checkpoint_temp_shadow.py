@@ -71,3 +71,11 @@ class CheckpointTempShadowTests(unittest.TestCase):
         self.assertTrue(durable.halted)
         self.assertEqual(durable.permanent_veto_reason, "FATAL")
         self.assertEqual(self.persistent_snapshot(), durable)
+
+    def test_clean_bootstrap_and_read_do_not_initialize_temp_database(self):
+        self.assertEqual([row[1] for row in self.db.execute("PRAGMA database_list")],
+                         ["main"])
+        self.store.snapshot()
+        self.store.halt(reason="FATAL")
+        self.assertEqual([row[1] for row in self.db.execute("PRAGMA database_list")],
+                         ["main"])
