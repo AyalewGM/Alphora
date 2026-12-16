@@ -1,0 +1,111 @@
+"""Restricted local full-BUY composition; no runtime admission authority.
+
+Reuse the checked ledger/book primitives and scoped owner. Only a trusted,
+exclusive common connection and a single synthetic acquisition are supported.
+Session/policy pins are caller assertions, not authenticated provenance.
+No dispatch, recovery during a halt, migration, SELL or partial fill support.
+"""
+from decimal import Decimal as D
+
+from ._financial_transaction import FinancialTransactionError
+from ._scoped_financial_transaction import _scoped_financial_write
+from ._local_fill_evidence import _read_lifecycle_full_fill_locked
+from .broker._local_venue_lifecycle import _LocalVenueLifecycle
+from .orders import FillView, OrderLedger
+from .reservations import OfflineReservations
+
+
+def _paired_buy_state(book, ledger, order_id, session, receipt):
+    # Same scoped transaction, validated component snapshots and complete
+    # receipt equality for this single-order synthetic fixture.
+    ledger._verify()
+    state = book._snapshot()
+    order = ledger._order_row(receipt.client_order_id)
+    def require(ok):
+        if not ok:
+            raise FinancialTransactionError("SYNTHETIC_BUY_PAIR_MISMATCH")
+    require(type(receipt) is FillView and
+            order.client_order_id == order_id and order.side == "BUY" and
+            order.mode == "paper" and order.broker_order_id is not None and
+            order.session_id == ledger.session_id ==
+            book._meta("session_id") == session and
+            order.status in ("ACKED", "PARTIALLY_FILLED", "FILLED"))
+    db = book._db
+    require(db.execute("SELECT client_order_id FROM orders").fetchall()
+            == [(order_id,)] and
+            not db.execute("SELECT 1 FROM hypothetical_sells").fetchone())
+    intents = db.execute(
+        "SELECT id,symbol,qty,limit_price,stop_price,filled,status "
+        "FROM buy_intents").fetchall()
+    require(len(intents) == 1)
+    ident, symbol, qty, limit, stop, filled, status = intents[0]
+    require((ident, symbol, qty, D(limit), D(stop), filled, status) ==
+            (order_id, order.symbol, order.qty, order.limit_price,
+             order.stop_price, order.filled,
+             "FILLED" if order.status == "FILLED" else "OPEN"))
+    def normalized(rows):
+        return {row[0]: (row[1], row[2], D(row[3]), D(row[4]))
+                for row in rows}
+    ledger_rows = normalized(db.execute(
+        "SELECT fill_id,client_order_id,qty,price,fee FROM order_fills"))
+    book_rows = normalized(db.execute(
+        "SELECT id,intent_id,qty,price,fee FROM hypothetical_fills"))
+    require(ledger_rows == book_rows and sum(row[1] for row in ledger_rows.values())
+            == order.filled)
+    return order, state, ledger_rows
+
+
+
+def _post_local_full_buy(book, ledger, venue, order_id, *, terminal_event_id,
+                         expected_session, expected_policy_revision,
+                         expected_receipt, now):
+    """Post or exactly replay one durable synthetic full BUY; return after commit.
+
+    No raw transaction handle escapes. Economics come from durable evidence,
+    not the caller. The expected receipt is an additional equality check.
+    Existing checked book operations retain their current safety vetoes.
+    """
+    if (type(book) is not OfflineReservations or type(ledger) is not OrderLedger
+            or type(venue) is not _LocalVenueLifecycle
+            or type(expected_receipt) is not FillView
+            or ledger._db is not book._db or venue._db is not book._db):
+        raise FinancialTransactionError("LOCAL_FULL_BUY_COMPONENT_MISMATCH")
+    db = book._db
+    reads = {"book": book._transaction_rows, "ledger": ledger._transaction_rows,
+             "venue": venue.snapshot}
+    tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
+                       "hypothetical_sells", "reconciliation_guard"),
+              "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
+              "venue": ()}
+
+    def require(ok):
+        if not ok:
+            raise FinancialTransactionError("LOCAL_FULL_BUY_PAIR_MISMATCH")
+
+    with _scoped_financial_write(db, reads, tables) as tx:
+        receipt = tx.check(
+            _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
+            terminal_event_id=terminal_event_id, expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision)
+        tx.check(require, receipt == expected_receipt)
+        order, _, before = tx.check(_paired_buy_state, book, ledger, order_id,
+                                    expected_session, receipt)
+        result = tx.apply("ledger", ledger._record_fill_locked, order_id,
+                          receipt.fill_id, receipt.qty, receipt.price,
+                          fee=receipt.fee, occurred_at=receipt.occurred_at, now=now)
+        state = tx.apply("book", book._record_checked_buy_fill_locked, order_id,
+                         receipt.fill_id, receipt.qty, receipt.price, fee=receipt.fee,
+                         expected_order=(order.symbol, order.qty, order.limit_price,
+                                         order.stop_price))
+        actual, snapshot, after = tx.check(_paired_buy_state, book, ledger,
+                                           order_id, expected_session, receipt)
+        expected = dict(before)
+        expected[receipt.fill_id] = (order_id, receipt.qty, receipt.price, receipt.fee)
+        tx.check(require, (actual, snapshot, after) == (result, state, expected)
+                 and actual.status == "FILLED" and actual.filled == actual.qty)
+        verified = tx.check(
+            _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
+            terminal_event_id=terminal_event_id, expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision)
+        tx.check(require, verified == receipt)
+    return result, state
