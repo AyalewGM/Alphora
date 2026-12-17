@@ -1,0 +1,185 @@
+"""Mounted production-build browser checks. Synthetic reference GETs only.
+
+Run from frontend: npm ci && npm run build
+python -m pip install playwright==1.57.0
+python -m playwright install chromium
+python -m unittest discover -s browser_tests -v
+No backend, broker, credentials, real account data or external browser traffic.
+"""
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+import unittest
+
+from playwright.sync_api import sync_playwright, expect
+
+DIST = Path(__file__).resolve().parents[1] / "dist"
+POLICY = {
+    "mode": "paper", "starting_virtual_equity": "100000",
+    "max_planned_trade_risk_fraction": "0.005",
+    "max_instrument_allocation_fraction": "0.10",
+    "daily_loss_shutdown_fraction": "0.02", "rebalance_frequency": "daily",
+}
+CAPABILITIES = {
+    "market": ["US_STOCKS", "US_ETFS"], "research_enabled": True,
+    "paper_orders_enabled": False, "live_orders_enabled": False,
+    "rebalance_frequency": "daily",
+}
+REFERENCES = {
+    "/v1/risk/policy": POLICY, "/v1/system/capabilities": CAPABILITIES,
+}
+
+
+class MountedPaperMonitor(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not (DIST / "index.html").is_file():
+            raise RuntimeError("Build the frontend first: npm run build")
+        cls.server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(DIST))
+        )
+        cls.addClassCleanup(cls.server.server_close)
+        cls.thread = Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.addClassCleanup(cls.thread.join, 5)
+        cls.addClassCleanup(cls.server.shutdown)
+        cls.origin = f"http://127.0.0.1:{cls.server.server_port}"
+        cls.playwright = sync_playwright().start()
+        cls.addClassCleanup(cls.playwright.stop)
+        cls.browser = cls.playwright.chromium.launch()
+        cls.addClassCleanup(cls.browser.close)
+
+    def open_app(self, width=1280, invalid_reference=False):
+        context = self.browser.new_context(
+            viewport={"width": width, "height": 900}, service_workers="block"
+        )
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        forbidden, reference_reads, errors = [], [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_request(route):
+            request = route.request
+            url = urlsplit(request.url)
+            origin = f"{url.scheme}://{url.netloc}"
+            if origin != self.origin or request.method != "GET":
+                forbidden.append((request.method, request.url))
+                route.abort()
+            elif url.path in REFERENCES:
+                reference_reads.append(url.path)
+                payload = dict(REFERENCES[url.path])
+                if invalid_reference and url.path == "/v1/system/capabilities":
+                    payload["paper_orders_enabled"] = True
+                route.fulfill(status=200, json=payload)
+            elif url.path == "/" or url.path.startswith("/assets/") or url.path == "/favicon.ico":
+                route.continue_()
+            else:
+                forbidden.append((request.method, request.url))
+                route.abort()
+
+        context.route("**/*", route_request)
+        page.goto(self.origin, wait_until="load")
+        status = ("Offline preview — reference GET endpoints unavailable or unverified"
+                  if invalid_reference else "Reference GET checks passed — portfolio unverified")
+        expect(page.get_by_text(status, exact=True)).to_be_visible()
+        self.assertEqual(set(reference_reads), set(REFERENCES))
+        self.addCleanup(lambda: self.assertEqual(errors, [], "Unhandled browser errors"))
+        self.addCleanup(lambda: self.assertEqual(forbidden, [], "Unexpected browser requests"))
+        return page, reference_reads
+
+    def assert_disconnected_monitor(self, page):
+        monitor = page.get_by_role("region", name="Paper portfolio monitor", exact=True)
+        expect(monitor).to_be_visible()
+        expect(page.get_by_role("heading", name="Unattended paper execution BLOCKED — P0 #42")).to_be_visible()
+        expect(monitor.get_by_text("NO VERIFIED ACCOUNT SNAPSHOT", exact=True)).to_be_visible()
+        expect(monitor.get_by_text("Unavailable", exact=True)).to_have_count(8)
+        for term, value in (
+            ("Emergency halt", "UNKNOWN — not attested"),
+            ("New-buy reconciliation guard", "UNKNOWN — not attested"),
+            ("Reconciliation", "NOT VERIFIED"),
+            ("Effective policy revision", "NOT AVAILABLE"),
+            ("Effective policy receipt", "NOT AVAILABLE"),
+            ("Session identity", "NOT VERIFIED"),
+            ("Account snapshot as-of", "NOT AVAILABLE"),
+        ):
+            row = monitor.locator("dl > div").filter(
+                has=page.get_by_text(term, exact=True)
+            )
+            expect(row.locator("dd")).to_have_text(value)
+        expect(monitor.get_by_text("UNAVAILABLE — NOT ZERO POSITIONS.", exact=True)).to_be_visible()
+        expect(monitor.get_by_text("NOT VERIFIED — NOT AN EMPTY JOURNAL.", exact=True)).to_be_visible()
+        return monitor
+
+    def test_reference_gets_cannot_attest_an_account_or_clear_halt(self):
+        page, _ = self.open_app()
+        self.assert_disconnected_monitor(page)
+        bad_page, _ = self.open_app(invalid_reference=True)
+        self.assert_disconnected_monitor(bad_page)
+
+    def test_monitor_mobile_and_keyboard_table_navigation(self):
+        for width in (320, 390, 768, 1024, 1280):
+            with self.subTest(width=width):
+                page, _ = self.open_app(width)
+                monitor = self.assert_disconnected_monitor(page)
+                self.assertTrue(monitor.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1"))
+                positions = monitor.get_by_role("region", name="Positions and pending exposure table, horizontally scrollable")
+                journal = monitor.get_by_role("region", name="Decision journal table, horizontally scrollable")
+                positions.focus()
+                expect(positions).to_be_focused()
+                if width <= 390:
+                    self.assertTrue(positions.evaluate("(el) => el.scrollWidth > el.clientWidth"))
+                    positions.press("ArrowRight")
+                    page.wait_for_function("(el) => el.scrollLeft > 0", arg=positions.element_handle())
+                page.keyboard.press("Tab")
+                expect(journal).to_be_focused()
+                if width <= 390:
+                    self.assertTrue(journal.evaluate("(el) => el.scrollWidth > el.clientWidth"))
+                    journal.press("ArrowRight")
+                    page.wait_for_function("(el) => el.scrollLeft > 0", arg=journal.element_handle())
+                # The settings preview has a separate pending reflow fix (#174).
+                # This check intentionally covers monitor containment, not whole-app WCAG conformance.
+
+    def test_local_proposal_rejects_looser_limits_and_never_applies(self):
+        page, reads = self.open_app()
+        initial_reads = len(reads)
+        settings = page.get_by_role("region", name="Draft paper-risk settings")
+        inputs = {
+            name: settings.locator(f'[name="{name}"]')
+            for name in ("startingEquityUsd", "perTradePct", "allocationPct", "dailyLossPct", "rebalanceFrequency")
+        }
+        for name, default in (("startingEquityUsd", "100000"), ("perTradePct", "0.5"),
+                              ("allocationPct", "10"), ("dailyLossPct", "2"),
+                              ("rebalanceFrequency", "daily")):
+            expect(inputs[name]).to_have_value(default)
+        validate = settings.get_by_role("button", name="Validate preview")
+        for name, rejected, default in (("perTradePct", "0.5001", "0.5"),
+                                        ("allocationPct", "10.0001", "10"),
+                                        ("dailyLossPct", "2.0001", "2")):
+            inputs[name].fill(rejected)
+            validate.click()
+            expect(settings.get_by_role("alert")).to_be_visible()
+            expect(inputs[name]).to_be_focused()
+            expect(inputs[name]).to_have_attribute("aria-invalid", "true")
+            expect(settings.get_by_text("Validated local preview — NOT APPLIED", exact=True)).to_have_count(0)
+            inputs[name].fill(default)
+        inputs["startingEquityUsd"].fill("120000")
+        inputs["perTradePct"].fill("0.25")
+        validate.click()
+        expect(settings.get_by_text("Validated local preview — NOT APPLIED", exact=True)).to_be_visible()
+        expect(settings.get_by_text("Local comparison only — NOT EFFECTIVE POLICY", exact=True)).to_be_visible()
+        expect(settings.get_by_text("Nothing was saved, sent, activated or scheduled.", exact=True)).to_be_visible()
+        self.assert_disconnected_monitor(page)
+        settings.get_by_role("button", name="Reset local draft inputs only").click()
+        expect(inputs["startingEquityUsd"]).to_have_value("100000")
+        expect(inputs["perTradePct"]).to_have_value("0.5")
+        expect(settings.get_by_text("Validated local preview — NOT APPLIED", exact=True)).to_have_count(0)
+        self.assertEqual(len(reads), initial_reads)
+        self.assertEqual(page.evaluate("() => [localStorage.length, sessionStorage.length]"), [0, 0])
+        self.assert_disconnected_monitor(page)
+
+
+if __name__ == "__main__":
+    unittest.main()
