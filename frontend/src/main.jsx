@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import "./styles.css";
 import { APPROVED_POLICY, loadLocalReadOnlyStatus } from "./api.js";
 import { parseLocalDailySnapshot } from "./local-bars.js";
@@ -87,11 +88,14 @@ function App() {
       setRiskDraftError("");
       setRiskDraftInvalidField(null);
     } catch (error) {
-      setRiskPreview(null);
-      setRiskDraftInvalidField(error.field ?? null);
-      setRiskDraftError(describeRiskDraftError(error));
-      // Move keyboard focus to the invalid control, without discarding input.
       const control = error.field && event.currentTarget.elements.namedItem(error.field);
+      // React batches event updates. Commit the error and its accessible
+      // association before focus so the focused control exposes the error.
+      flushSync(() => {
+        setRiskPreview(null);
+        setRiskDraftInvalidField(error.field ?? null);
+        setRiskDraftError(describeRiskDraftError(error));
+      });
       if (control && typeof control.focus === "function") control.focus();
     }
   }
