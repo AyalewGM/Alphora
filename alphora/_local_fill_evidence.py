@@ -109,3 +109,53 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
     else:
         _require(not recorded)
     return FillView(fill_id, order_id, qty, price, fee, stamp)
+
+
+def _require_posted_full_fill_concordance_locked(
+        db, ledger, venue, *, expected_session, expected_policy_revision):
+    """Check all observed full-fill receipts in one common-store snapshot.
+
+    This is a read-only readiness prerequisite, not an admission or recovery
+    decision. Pending orders, partial fills, trusted history continuity and
+    protected operation finalization remain separate requirements. Never
+    repair a missing receipt or infer settlement from aggregate balances.
+    """
+    _require(type(ledger) is OrderLedger and ledger._db is db
+             and type(venue) is _LocalVenueLifecycle and venue._db is db
+             and db.in_transaction and all(name == "main" for _, name, _
+                                           in db.execute("PRAGMA database_list")))
+    _ident(expected_session)
+    _ident(expected_policy_revision)
+    ledger._verify()
+    _, fills, events = venue.snapshot()
+    _require(all(type(row[0]) is int and row[0] == expected
+                 for expected, row in enumerate(events, 1)))
+    terminal = {row[5]: row[1] for row in events if row[3] == "FILLED"}
+    _require(len(terminal) == sum(row[3] == "FILLED" for row in events)
+             and set(terminal) == {row[0] for row in fills})
+    ledger_ids = {row[0] for row in db.execute(
+        "SELECT fill_id FROM main.order_fills")}
+    _require(ledger_ids == set(terminal))
+    expected_buys, expected_sells = {}, {}
+    for row in fills:
+        receipt = _read_lifecycle_full_fill_locked(
+            db, ledger, venue, row[2], terminal_event_id=terminal[row[0]],
+            expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision)
+        order = ledger._order_row(receipt.client_order_id)
+        _require(order.status == "FILLED")
+        economics = (receipt.qty, receipt.price, receipt.fee)
+        if order.side == "BUY":
+            expected_buys[receipt.fill_id] = (receipt.client_order_id,) + economics
+        else:
+            _require(order.side == "SELL")
+            # The legacy book's SELL receipt stores symbol, not order/time;
+            # those fields are checked by the canonical ledger/venue reader.
+            expected_sells[receipt.fill_id] = (order.symbol,) + economics
+    actual_buys = {ident: (intent, qty, D(price), D(fee))
+                   for ident, intent, qty, price, fee in db.execute(
+                       "SELECT id,intent_id,qty,price,fee FROM main.hypothetical_fills")}
+    actual_sells = {ident: (symbol, qty, D(price), D(fee))
+                    for ident, symbol, qty, price, fee in db.execute(
+                        "SELECT id,symbol,qty,price,fee FROM main.hypothetical_sells")}
+    _require(actual_buys == expected_buys and actual_sells == expected_sells)
