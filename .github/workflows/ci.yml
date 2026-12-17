@@ -79,28 +79,41 @@ jobs:
               with closing(sqlite3.connect(path)) as db:
                   if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                       raise RuntimeError("WAL unavailable")
+                  db.execute("PRAGMA wal_autocheckpoint=0")
                   db.execute("CREATE TABLE entries (writer INTEGER, seq INTEGER, cents INTEGER, PRIMARY KEY(writer, seq))")
                   db.commit()
-              barrier = Barrier(3, timeout=20)
-              def worker(writer):
-                  with closing(sqlite3.connect(path, timeout=15)) as conn:
-                      conn.execute("PRAGMA synchronous=FULL")
-                      barrier.wait()
-                      for seq in range(200):
-                          if writer == 2:
-                              conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                          else:
-                              conn.execute("INSERT INTO entries VALUES (?, ?, 100)", (writer, seq))
-                              conn.commit()
-              with ThreadPoolExecutor(max_workers=3) as pool:
-                  futures = [pool.submit(worker, n) for n in range(3)]
-                  for future in futures:
-                      future.result(timeout=60)
+                  ready = Barrier(3, timeout=20)
+                  done = Barrier(3, timeout=20)
+                  def worker(writer):
+                      observations = []
+                      with closing(sqlite3.connect(path, timeout=15)) as conn:
+                          conn.execute("PRAGMA synchronous=FULL")
+                          conn.execute("PRAGMA wal_autocheckpoint=0")
+                          for seq in range(200):
+                              if writer == 0:
+                                  conn.execute("INSERT INTO entries VALUES (?, ?, 100)", (writer, seq))
+                                  conn.commit()
+                              ready.wait()
+                              if writer == 1:
+                                  conn.execute("INSERT INTO entries VALUES (?, ?, 100)", (writer, seq))
+                                  conn.commit()
+                              elif writer == 2:
+                                  observations.append(conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
+                              done.wait()
+                      return observations
+                  with ThreadPoolExecutor(max_workers=3) as pool:
+                      futures = [pool.submit(worker, n) for n in range(3)]
+                      outcomes = [future.result(timeout=60) for future in futures]
+                  observations = outcomes[2]
+                  if len(observations) != 200 or any(busy != 0 or frames <= 0 or not 0 <= copied <= frames for busy, frames, copied in observations):
+                      raise RuntimeError(f"Invalid/nonempty WAL coverage: {observations}")
+                  full = sum(copied == frames for _, frames, copied in observations)
+                  partial = len(observations) - full
               with closing(sqlite3.connect(path)) as db:
                   actual = db.execute("SELECT writer, COUNT(*), SUM(cents) FROM entries GROUP BY writer ORDER BY writer").fetchall()
                   integrity = db.execute("PRAGMA integrity_check").fetchall()
                   if actual != [(0, 200, 20000), (1, 200, 20000)] or integrity != [("ok",)]:
                       raise RuntimeError(f"WAL smoke mismatch: {actual}, {integrity}")
-                  print("WAL smoke: 400 commits, 200 checkpoint attempts; exact totals and integrity_check OK")
+                  print(f"WAL smoke: 400 commits, 200 nonempty checkpoint observations; full={full}, partial={partial}; exact totals and integrity_check OK")
           print("Smoke is not deterministic WAL-reset reproduction or vendor patch attestation.")
           PY
