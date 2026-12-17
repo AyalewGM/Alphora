@@ -1,0 +1,75 @@
+"""Read-only preflight of a complete local financial store.
+
+No registration, repair, migration, continuity proof, manager capability or
+execution permission. Callers must not treat success as operational admission.
+"""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+
+from ._financial_genesis import _create_financial_store
+from .reservations import OfflineReservations
+from .orders import OrderLedger
+from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
+from .broker._local_venue_config import _LocalVenueConfiguration
+
+
+def _catalog(db):
+    return (
+        db.execute("PRAGMA main.user_version").fetchone(),
+        db.execute("PRAGMA main.application_id").fetchone(),
+        tuple(db.execute(
+            "SELECT type,name,tbl_name,sql FROM main.sqlite_master "
+            "ORDER BY type,name,tbl_name")),
+    )
+
+
+def _preflight_existing_financial_store(path, *, session_id, venue_config):
+    """Reject incomplete or incompatible stores without repairing target rows.
+
+    Compare the entire catalog to a fresh reference built by trusted current
+    code, never by the target's metadata. Read a single target snapshot.
+    A trusted directory and separately pinned identity/revision are still
+    required. SQLite may manage WAL/SHM sidecars; no target SQL writes.
+    """
+    if (not isinstance(path, (str, Path)) or not str(path).strip()
+            or str(path).lower().startswith("file:")
+            or str(path) == ":memory:" or "\x00" in str(path)):
+        raise ValueError("INVALID_FINANCIAL_PREFLIGHT_PATH")
+    target = Path(path).absolute().as_uri() + "?mode=ro"
+    with TemporaryDirectory() as directory:
+        reference = Path(directory) / "reference.db"
+        _create_financial_store(reference, session_id=session_id,
+                                venue_config=venue_config)
+        with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
+                                     uri=True)) as db:
+            expected = _catalog(db)
+    with closing(sqlite3.connect(target, uri=True, timeout=5,
+                                 isolation_level=None)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        if _catalog(db) != expected:
+            raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
+        if (db.execute("PRAGMA main.foreign_key_check").fetchall()
+                or db.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
+            raise ValueError("FINANCIAL_STORE_INTEGRITY_UNVERIFIED")
+        meta = dict(db.execute("SELECT key,value FROM main.book_meta"))
+        if (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+                or meta["session_id"] != session_id
+                or meta["starting_cash"] != str(INITIAL_EQUITY)
+                or meta["risk_policy"] != DEFAULT_RISK_POLICY.fingerprint()):
+            raise ValueError("FINANCIAL_STORE_BOOK_IDENTITY_MISMATCH")
+        book = OfflineReservations.__new__(OfflineReservations)
+        book._db = db
+        book._policy = DEFAULT_RISK_POLICY
+        book._dispatch_fence_active = False
+        book._guard_state()
+        book._snapshot()
+        ledger = OrderLedger.__new__(OrderLedger)
+        ledger._db = db
+        ledger._session = session_id
+        ledger._verify()
+        _LocalVenueConfiguration(db).require(venue_config)
+        db.execute("ROLLBACK")
