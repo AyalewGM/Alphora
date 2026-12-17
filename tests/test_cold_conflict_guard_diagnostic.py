@@ -29,6 +29,7 @@ SELL = "b" * 64
 
 CHILD = """
 import os, sqlite3, sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 from unittest.mock import patch
@@ -89,7 +90,7 @@ except RuntimeError as exc:
 else:
     raise AssertionError("expected conflict or failed guard publication")
 assert ledger.get(key).status == "SENT"
-assert book.snapshot() == before
+assert book.snapshot() == replace(before, halted=(fault == "no"))
 assert book.reconciliation_guarded() == (fault == "no")
 os._exit(73)
 """
@@ -122,6 +123,7 @@ class ColdConflictDiagnostics(unittest.TestCase):
                             self.assertIsNone(venue.order_by_client(key))
                             before = book.snapshot(), ledger.orders()
                             self.assertEqual(ledger.get(key).status, "SENT")
+                            self.assertEqual(before[0].halted, fault == "no")
                             self.assertEqual(before[0].cash, D("100000" if side == "BUY" else "95100"))
                             self.assertEqual(before[0].reserved_cash, D("5000" if side == "BUY" else "0"))
                             self.assertEqual(before[0].positions, () if side == "BUY" else (("SPY",100,D("4900")),))
