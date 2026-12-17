@@ -97,12 +97,14 @@ class FinancialPreflightTests(unittest.TestCase):
             self.check(path)
         self.assertEqual(self.dump(path), before)
 
-    def seed_full_fill_history(self, path, *, reverse_sells=False):
+    def seed_full_fill_history(self, path, *, reverse_sells=False,
+                               extra_buy_position=None):
         """Disconnected fixture: identical occurrence times and non-sorted IDs."""
         stamp = datetime(2026, 12, 16, 15, tzinfo=timezone.utc)
         buy_id = "a" * 64
         first_id = "b" * 64
         second_id = "c" * 64
+        extra_id = "d" * 64
         with closing(OfflineReservations(path, session_id=SESSION,
                                          storage_mode="reopen")) as book:
             with closing(OrderLedger(path, session_id=SESSION)) as ledger:
@@ -114,14 +116,23 @@ class FinancialPreflightTests(unittest.TestCase):
                     book.reserve_buy(
                         buy_id, account, BuyProposal("SPY", D(4), D(25), D(24)),
                         fee_budget=D("0.01"), reconciled=True)
-                    for oid, side, qty, price, fee, fid in (
+                    history = [
                         (buy_id, "BUY", 4, D(25), D("0.01"), "buy-fill"),
                         (first_id, "SELL", 1, D(30), D(0), "z-sell"),
                         (second_id, "SELL", 2, D(30), D(0), "a-sell"),
-                    ):
+                    ]
+                    if extra_buy_position is not None:
+                        # Reserve both BUYs while the legacy book is flat;
+                        # post both before SELLs even when venue history differs.
+                        book.reserve_buy(
+                            extra_id, account, BuyProposal("SPY", D(1), D(60), D(59)),
+                            fee_budget=D("0.01"), reconciled=True)
+                        history.insert(extra_buy_position, (
+                            extra_id, "BUY", 1, D(60), D("0.01"), "extra-buy"))
+                    for oid, side, qty, price, fee, fid in history:
                         ledger.create(oid, symbol="SPY", side=side, qty=qty,
                                       limit_price=price,
-                                      stop_price=D(24) if side == "BUY" else None,
+                                      stop_price=price - D(1) if side == "BUY" else None,
                                       now=stamp)
                         ledger.mark_sent(oid, now=stamp)
                         db.execute("BEGIN IMMEDIATE")
@@ -145,6 +156,9 @@ class FinancialPreflightTests(unittest.TestCase):
                                            occurred_at=stamp, now=stamp)
                     book.record_hypothetical_fill(buy_id, "buy-fill", 4, D(25),
                                                   fee=D("0.01"))
+                    if extra_buy_position is not None:
+                        book.record_hypothetical_fill(extra_id, "extra-buy", 1, D(60),
+                                                      fee=D("0.01"))
                     sells = [("z-sell", 1), ("a-sell", 2)]
                     if reverse_sells:
                         sells.reverse()
@@ -185,3 +199,28 @@ class FinancialPreflightTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "INVALID_LOCAL_VENUE_ID"):
                     self.check(path, settled_policy_revision=bad)
         self.assertEqual(self.dump(path), before)
+
+    def test_settled_preflight_rejects_interleaved_buy_after_sell(self):
+        good = self.create("buy-before-sells.db")
+        bad = self.create("buy-between-sells.db")
+        expected = self.seed_full_fill_history(good, extra_buy_position=1)
+        observed = self.seed_full_fill_history(bad, extra_buy_position=2)
+        self.assertEqual(expected.cash, D("99929.98"))
+        self.assertEqual(expected.cash, observed.cash)
+        self.assertEqual(expected.positions, observed.positions)
+        self.assertEqual(expected.realized_pnl, observed.realized_pnl)
+        good_rows, bad_rows = self.dump(good), self.dump(bad)
+        for path, expected_ids in (
+                (good, ["buy-fill", "extra-buy", "z-sell", "a-sell"]),
+                (bad, ["buy-fill", "z-sell", "extra-buy", "a-sell"])):
+            with closing(sqlite3.connect(path)) as db:
+                _, _, events = _LocalVenueLifecycle(db).snapshot()
+                self.assertEqual([row[5] for row in events if row[3] == "FILLED"],
+                                 expected_ids)
+            self.assertIsNone(self.check(path))
+        self.assertIsNone(self.check(good, settled_policy_revision="r1"))
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FULL_FILL_EVIDENCE_MISMATCH"):
+            self.check(bad, settled_policy_revision="r1")
+        self.assertEqual(self.dump(good), good_rows)
+        self.assertEqual(self.dump(bad), bad_rows)
