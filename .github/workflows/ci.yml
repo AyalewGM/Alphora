@@ -37,3 +37,70 @@ jobs:
           PY
       - name: Run tests
         run: python -m unittest discover -s tests -v
+      - name: Record loaded SQLite library and concurrent WAL smoke evidence
+        timeout-minutes: 3
+        run: |
+          python - <<'PY'
+          import _sqlite3
+          import hashlib
+          import sqlite3
+          import subprocess
+          import tempfile
+          from concurrent.futures import ThreadPoolExecutor
+          from contextlib import closing
+          from pathlib import Path
+          from threading import Barrier
+          
+          print("SQLite extension:", _sqlite3.__file__)
+          print("Extension SHA256:", hashlib.sha256(Path(_sqlite3.__file__).read_bytes()).hexdigest())
+          paths = set()
+          for line in Path("/proc/self/maps").read_text().splitlines():
+              fields = line.split(maxsplit=5)
+              if len(fields) == 6 and fields[5].startswith("/") and Path(fields[5]).name.startswith("libsqlite3.so"):
+                  paths.add(Path(fields[5]))
+          if not paths:
+              print("No mapped shared SQLite library identified; static/vendored provenance NOT_VERIFIED")
+          for path in sorted(paths):
+              print("Mapped SQLite library:", path, "SHA256:", hashlib.sha256(path.read_bytes()).hexdigest())
+              result = subprocess.run(["dpkg-query", "-S", str(path)], capture_output=True, text=True, timeout=15)
+              if result.returncode and str(path).startswith("/usr/lib/"):
+                  result = subprocess.run(["dpkg-query", "-S", str(path)[4:]], capture_output=True, text=True, timeout=15)
+              if result.returncode:
+                  print("Package ownership NOT_VERIFIED")
+                  continue
+              print("Package ownership:", result.stdout.strip())
+              for line in result.stdout.splitlines():
+                  package = line.split(": ", 1)[0]
+                  version = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${Version}\\n", package], capture_output=True, text=True, timeout=15)
+                  print("Package version:", version.stdout.strip() if version.returncode == 0 else "NOT_VERIFIED")
+          
+          with tempfile.TemporaryDirectory() as tmp:
+              path = Path(tmp) / "wal-smoke.sqlite"
+              with closing(sqlite3.connect(path)) as db:
+                  if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                      raise RuntimeError("WAL unavailable")
+                  db.execute("CREATE TABLE entries (writer INTEGER, seq INTEGER, cents INTEGER, PRIMARY KEY(writer, seq))")
+                  db.commit()
+              barrier = Barrier(3, timeout=20)
+              def worker(writer):
+                  with closing(sqlite3.connect(path, timeout=15)) as conn:
+                      conn.execute("PRAGMA synchronous=FULL")
+                      barrier.wait()
+                      for seq in range(200):
+                          if writer == 2:
+                              conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                          else:
+                              conn.execute("INSERT INTO entries VALUES (?, ?, 100)", (writer, seq))
+                              conn.commit()
+              with ThreadPoolExecutor(max_workers=3) as pool:
+                  futures = [pool.submit(worker, n) for n in range(3)]
+                  for future in futures:
+                      future.result(timeout=60)
+              with closing(sqlite3.connect(path)) as db:
+                  actual = db.execute("SELECT writer, COUNT(*), SUM(cents) FROM entries GROUP BY writer ORDER BY writer").fetchall()
+                  integrity = db.execute("PRAGMA integrity_check").fetchall()
+                  if actual != [(0, 200, 20000), (1, 200, 20000)] or integrity != [("ok",)]:
+                      raise RuntimeError(f"WAL smoke mismatch: {actual}, {integrity}")
+                  print("WAL smoke: 400 commits, 200 checkpoint attempts; exact totals and integrity_check OK")
+          print("Smoke is not deterministic WAL-reset reproduction or vendor patch attestation.")
+          PY
