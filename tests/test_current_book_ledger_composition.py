@@ -282,6 +282,48 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             receipt, now=receipt.occurred_at, venue=venue), (order, state))
         self.assertEqual(self.rows(), before)
 
+    def test_durable_buy_rejects_discontinuous_venue_sequence(self):
+        venue, receipt = self._seed_durable_venue()
+        db = self.book._db
+        # The receipt, digest, order identity and timestamps are unchanged.
+        # Only the global sequence has a missing event at position 2.
+        db.execute("UPDATE local_venue_lifecycle_v1 SET sequence=3 "
+                   "WHERE event_id='terminal-a'")
+        before = self.rows()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FULL_FILL_EVIDENCE_MISMATCH"):
+            self._post_paired_buy_fixture(receipt, now=receipt.occurred_at,
+                                          venue=venue)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(self.oid).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+        # Test fixture restores the original sequence; runtime must never
+        # repair or renumber historical evidence automatically.
+        db.execute("UPDATE local_venue_lifecycle_v1 SET sequence=2 "
+                   "WHERE event_id='terminal-a'")
+        order, state = self._post_paired_buy_fixture(
+            receipt, now=receipt.occurred_at, venue=venue)
+        self.assertEqual((order.status, state.cash), ("FILLED", D(95099)))
+
+    def test_durable_sell_rejects_discontinuous_venue_sequence(self):
+        from alphora._local_full_sell import _post_local_full_sell
+        venue, sell_id, args = self._stage_current_full_sell()
+        db = self.book._db
+        db.execute("UPDATE local_venue_lifecycle_v1 SET sequence=5 "
+                   "WHERE event_id='terminal-b'")
+        before = self.rows()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FULL_FILL_EVIDENCE_MISMATCH"):
+            _post_local_full_sell(self.book, self.ledger, venue, sell_id, **args)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.book.snapshot().cash, D(95099))
+        db.execute("UPDATE local_venue_lifecycle_v1 SET sequence=4 "
+                   "WHERE event_id='terminal-b'")
+        order, state = _post_local_full_sell(
+            self.book, self.ledger, venue, sell_id, **args)
+        self.assertEqual((order.status, state.cash), ("FILLED", D(100598)))
+
     def test_durable_venue_refuses_forged_caller_price(self):
         venue, receipt = self._seed_durable_venue()
         forged = FillView(receipt.fill_id, self.oid, 100,
