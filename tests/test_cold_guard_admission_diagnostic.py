@@ -1,8 +1,8 @@
-"""Diagnostic only: cold manager admission after failed guard publication.
+"""Cold legacy manager containment after failed guard publication.
 
-The legacy manager is deliberately exercised with a mocked dispatch boundary.
-This characterizes an unresolved safety defect, not an acceptance test or
-permission to dispatch. Disposable local stores only, no network or orders.
+Disposable local stores only, with a mocked dispatch boundary. This checks
+persistent unexpected-trigger refusal, not durable independent quarantine,
+full runtime admission or permission to dispatch.
 """
 from contextlib import closing
 from pathlib import Path
@@ -34,7 +34,7 @@ if case == "failed":
             raise
     else:
         os._exit(70)
-else:
+elif case != "clear":
     token = book.begin_reconciliation()
     if token is None:
         os._exit(71)
@@ -75,16 +75,16 @@ try:
         try:
             manager.execute_entry(plan, account, recon=cert, now=at, reconciled=True)
         except (RuntimeError, ValueError) as exc:
-            if case == "failed":
-                # Known unsafe legacy behavior: the SENT claim can be made.
-                # No actual adapter dispatch is executed; replace this
-                # diagnostic expectation once independent quarantine exists.
+            if case == "clear":
+                # Healthy legacy control reaches ONLY the mocked boundary.
                 assert str(exc) == "TEST_BOUNDARY", repr(exc)
                 assert dispatch.call_count == 1
                 assert ledger.get(key).status == "SENT"
                 assert book.snapshot().reserved_cash == D("1000")
             else:
-                assert str(exc) == "PAPER_BOOK_HALTED", repr(exc)
+                expected = ("LEGACY_DISPATCH_SCHEMA_UNVERIFIED"
+                            if case == "failed" else "PAPER_BOOK_HALTED")
+                assert str(exc) == expected, repr(exc)
                 assert dispatch.call_count == 0
                 assert ledger.get(key) is None
                 assert book.snapshot().reserved_cash == D(0)
@@ -102,7 +102,7 @@ class ColdGuardAdmissionDiagnosticTests(unittest.TestCase):
     def test_failed_publication_vs_durable_checking_and_fatal(self):
         for journal in ("DELETE", "WAL"):
             for case, expected in (("failed", "CLEAR"), ("checking", "CHECKING"),
-                                   ("fatal", "FATAL")):
+                                   ("fatal", "FATAL"), ("clear", "CLEAR")):
                 with self.subTest(journal=journal, case=case), tempfile.TemporaryDirectory() as tmp:
                     bp, lp = Path(tmp) / "book.sqlite", Path(tmp) / "ledger.sqlite"
                     book = OfflineReservations(bp, session_id=SESSION)
@@ -128,3 +128,39 @@ class ColdGuardAdmissionDiagnosticTests(unittest.TestCase):
                         [sys.executable, "-c", ADMIT, str(bp), str(lp), SESSION, case],
                         capture_output=True, text=True, timeout=60, check=False)
                     self.assertEqual(admission.returncode, 0, admission.stdout + admission.stderr)
+
+
+    def test_writer_fence_rechecks_trigger_after_early_admission(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "book.sqlite"
+                book = OfflineReservations(path, session_id=SESSION)
+                try:
+                    book._db.execute("PRAGMA journal_mode=" + journal)
+                    book._require_legacy_dispatch_namespace()
+                    with closing(sqlite3.connect(path)) as other:
+                        other.execute(
+                            "CREATE TRIGGER unexpected AFTER UPDATE ON book_meta BEGIN SELECT 1; END")
+                        other.commit()
+                    with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                        with book.local_dispatch_fence():
+                            self.fail("unexpected schema entered dispatch fence")
+                    self.assertFalse(book._db.in_transaction)
+                    self.assertFalse(book.snapshot().halted)
+                finally:
+                    book.close()
+
+    def test_legacy_dispatch_refuses_temp_and_attached_namespace(self):
+        for sql in ("CREATE TEMP TABLE shadow(value TEXT)",
+                    "ATTACH DATABASE ':memory:' AS other"):
+            with self.subTest(sql=sql), tempfile.TemporaryDirectory() as tmp:
+                book = OfflineReservations(Path(tmp) / "book.sqlite", session_id=SESSION)
+                try:
+                    book._require_legacy_dispatch_namespace()
+                    book._db.execute(sql)
+                    with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                        with book.local_dispatch_fence():
+                            self.fail("unexpected namespace entered dispatch fence")
+                    self.assertFalse(book._db.in_transaction)
+                finally:
+                    book.close()

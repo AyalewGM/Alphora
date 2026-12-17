@@ -460,6 +460,20 @@ class OfflineReservations:
                                  self._meta("session_id"),
                                  realized)
 
+    def _require_legacy_dispatch_namespace(self):
+        """Narrow admission containment, not full schema/continuity proof.
+
+        The legacy book has no supported triggers or attached/temp namespace.
+        Reject before creating new intent evidence and again under the existing
+        writer fence. This does not establish durable quarantine if a failed
+        publication leaves no persistent schema evidence.
+        """
+        if ([row[1] for row in self._db.execute("PRAGMA database_list")] != ["main"]
+                or self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='trigger' LIMIT 1"
+                ).fetchone() is not None):
+            raise ValueError("LEGACY_DISPATCH_SCHEMA_UNVERIFIED")
+
     @contextmanager
     def local_dispatch_fence(self, *, reduce_only=False):
         """Serialize local venue admission with durable book guard writers.
@@ -472,6 +486,7 @@ class OfflineReservations:
         if type(reduce_only) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
         with self._write():
+            self._require_legacy_dispatch_namespace()
             snapshot = self._snapshot()
             if self._guard_state()[0] != "CLEAR":
                 raise ValueError("RECONCILIATION_GUARDED")
