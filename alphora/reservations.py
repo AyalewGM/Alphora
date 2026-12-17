@@ -528,9 +528,14 @@ class OfflineReservations:
         # caller's transaction; full schema admission is a separate gate.
         if not self._db.in_transaction:
             raise ValueError("HALT_POSTCONDITION_FAILED")
+        # Count the direct write and reject additional trigger mutations.
+        # This does not replace trusted schema admission or durable quarantine.
+        changes_before = self._db.total_changes
         cursor = self._db.execute(
             "UPDATE main.book_meta SET value='1' WHERE key='halted'")
-        if (cursor.rowcount != 1 or self._db.execute(
+        if (cursor.rowcount != 1
+                or self._db.total_changes - changes_before != 1
+                or self._db.execute(
                 "SELECT value FROM main.book_meta WHERE key='halted'"
         ).fetchall() != [("1",)]):
             raise ValueError("HALT_POSTCONDITION_FAILED")
