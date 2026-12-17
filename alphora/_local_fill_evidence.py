@@ -49,6 +49,11 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
                                  order.symbol, order.side, order.qty,
                                  order.limit_price)
     orders, fills, events = venue.snapshot()
+    # A matching order-local receipt is not sufficient when the shared
+    # venue lifecycle has a missing or displaced sequence. This validates
+    # observed continuity only, not authenticity or a rolled-back suffix.
+    _require(all(type(row[0]) is int and row[0] == expected
+                 for expected, row in enumerate(events, 1)))
     _require([row for row in orders if row[0] == order.broker_order_id
               or row[1] == order_id] == [binding.row()])
     lifecycle = [row for row in events if row[2] == order.broker_order_id]
