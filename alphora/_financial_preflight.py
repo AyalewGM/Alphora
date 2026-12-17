@@ -9,6 +9,8 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from ._financial_genesis import _create_financial_store
+from ._local_fill_evidence import _require_posted_full_fill_concordance_locked
+from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .reservations import OfflineReservations
 from .orders import OrderLedger
 from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
@@ -25,13 +27,17 @@ def _catalog(db):
     )
 
 
-def _preflight_existing_financial_store(path, *, session_id, venue_config):
+def _preflight_existing_financial_store(path, *, session_id, venue_config,
+                                        settled_policy_revision=None):
     """Reject incomplete or incompatible stores without repairing target rows.
 
     Compare the entire catalog to a fresh reference built by trusted current
     code, never by the target's metadata. Read a single target snapshot.
     A trusted directory and separately pinned identity/revision are still
     required. SQLite may manage WAL/SHM sidecars; no target SQL writes.
+    With an explicit settled_policy_revision, also require exact paired full
+    fill receipts in this snapshot. The default remains structural inspection
+    for unresolved-history recovery, never operational readiness.
     """
     if (not isinstance(path, (str, Path)) or not str(path).strip()
             or str(path).lower().startswith("file:")
@@ -72,4 +78,8 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config):
         ledger._session = session_id
         ledger._verify()
         _LocalVenueConfiguration(db).require(venue_config)
+        if settled_policy_revision is not None:
+            _require_posted_full_fill_concordance_locked(
+                db, ledger, _LocalVenueLifecycle(db), expected_session=session_id,
+                expected_policy_revision=settled_policy_revision)
         db.execute("ROLLBACK")
