@@ -327,6 +327,12 @@ class PaperOrderManager:
                                 view.limit_price),
                 client_order_id=view.client_order_id)
         if not ack.accepted:
+            # A client-key conflict means that the venue already knows a
+            # different intent. It is not proof of no effect for this key.
+            # Keep SENT and its reservation until authoritative reconciliation.
+            if ack.reason == "CLIENT_ORDER_ID_CONFLICT":
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("DISPATCH_CLIENT_ORDER_ID_CONFLICT")
             self._ledger.mark_rejected(view.client_order_id,
                                        ack.reason or "VENUE_REJECTED", now=now)
             self._release_reservation(view)

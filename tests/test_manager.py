@@ -364,6 +364,28 @@ class ManagerTests(unittest.TestCase):
             mgr.execute_entry(plan, self.account(), recon=self.recon(at(1)),
                               now=at(1), reconciled=True)
 
+    def test_dispatch_client_id_conflict_retains_sent_and_reservation(self):
+        created = self._created_for_local_rejection()
+        # A conflicting synthetic venue order appears after the intent was
+        # prepared, before dispatch. The real local adapter returns conflict.
+        prior = self.venue.dispatch(
+            DispatchRequest("SPY", "BUY", 99, D("50")),
+            client_order_id=KEY)
+        self.assertTrue(prior.accepted)
+        with self.assertRaisesRegex(RuntimeError, "DISPATCH_CLIENT_ORDER_ID_CONFLICT"):
+            self.mgr._send(created, now=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+        with self.assertRaisesRegex(RuntimeError, "SYNC_RECEIPT_DIVERGENCE"):
+            self.mgr.sync(now=at(2))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+
     def _created_for_local_rejection(self):
         plan = self.entry()
         self.book.reserve_buy(KEY, self.account(), plan.proposal,
