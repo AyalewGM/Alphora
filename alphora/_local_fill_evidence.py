@@ -159,3 +159,14 @@ def _require_posted_full_fill_concordance_locked(
                     for ident, symbol, qty, price, fee in db.execute(
                         "SELECT id,symbol,qty,price,fee FROM main.hypothetical_sells")}
     _require(actual_buys == expected_buys and actual_sells == expected_sells)
+    # The legacy book replays SELL cost basis in its local sequence. A
+    # matching receipt map alone does not establish this sequence: cent
+    # rounding can change realized P&L when valid receipts are reordered.
+    # Bind the local order to observed venue occurrence, not fill IDs,
+    # timestamps or receipt arrival order. The preflight separately checks
+    # book reconstruction; neither check authenticates historical continuity.
+    observed_sell_ids = tuple(row[5] for row in events
+                              if row[3] == "FILLED" and row[5] in expected_sells)
+    posted_sell_ids = tuple(row[0] for row in db.execute(
+        "SELECT id FROM main.hypothetical_sells ORDER BY sequence"))
+    _require(posted_sell_ids == observed_sell_ids)

@@ -1,5 +1,6 @@
 """Preflight actual initialized financial components, no order admission."""
 from contextlib import closing
+from datetime import datetime, timezone
 from decimal import Decimal as D
 from pathlib import Path
 import sqlite3
@@ -7,6 +8,12 @@ import tempfile
 import unittest
 
 from alphora._financial_genesis import _create_financial_store
+from alphora._financial_transaction import FinancialTransactionError
+from alphora.broker._local_venue_lifecycle import _LocalVenueLifecycle
+from alphora.broker.base import FillEvent
+from alphora.orders import OrderLedger
+from alphora.reservations import OfflineReservations
+from alphora.risk import BuyProposal, PaperAccount
 from alphora._financial_preflight import _preflight_existing_financial_store
 from alphora.broker._local_venue_config import _LocalVenueConfig
 
@@ -28,7 +35,8 @@ class FinancialPreflightTests(unittest.TestCase):
     def check(self, path, **kwargs):
         return _preflight_existing_financial_store(
             path, session_id=kwargs.get("session_id", SESSION),
-            venue_config=kwargs.get("venue_config", CONFIG))
+            venue_config=kwargs.get("venue_config", CONFIG),
+            settled_policy_revision=kwargs.get("settled_policy_revision"))
 
     def dump(self, path):
         with closing(sqlite3.connect(path)) as db:
@@ -87,4 +95,93 @@ class FinancialPreflightTests(unittest.TestCase):
         before = self.dump(path)
         with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
             self.check(path)
+        self.assertEqual(self.dump(path), before)
+
+    def seed_full_fill_history(self, path, *, reverse_sells=False):
+        """Disconnected fixture: identical occurrence times and non-sorted IDs."""
+        stamp = datetime(2026, 12, 16, 15, tzinfo=timezone.utc)
+        buy_id = "a" * 64
+        first_id = "b" * 64
+        second_id = "c" * 64
+        with closing(OfflineReservations(path, session_id=SESSION,
+                                         storage_mode="reopen")) as book:
+            with closing(OrderLedger(path, session_id=SESSION)) as ledger:
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA foreign_keys=ON")
+                    venue = _LocalVenueLifecycle(db)
+                    account = PaperAccount(D(100000), D(100000), D(100000),
+                                           D(0), SESSION)
+                    book.reserve_buy(
+                        buy_id, account, BuyProposal("SPY", D(4), D(25), D(24)),
+                        fee_budget=D("0.01"), reconciled=True)
+                    for oid, side, qty, price, fee, fid in (
+                        (buy_id, "BUY", 4, D(25), D("0.01"), "buy-fill"),
+                        (first_id, "SELL", 1, D(30), D(0), "z-sell"),
+                        (second_id, "SELL", 2, D(30), D(0), "a-sell"),
+                    ):
+                        ledger.create(oid, symbol="SPY", side=side, qty=qty,
+                                      limit_price=price,
+                                      stop_price=D(24) if side == "BUY" else None,
+                                      now=stamp)
+                        ledger.mark_sent(oid, now=stamp)
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            binding = venue.accept(
+                                event_id="accept-" + fid, client_order_id=oid,
+                                session_id=SESSION, policy_revision="r1",
+                                symbol="SPY", side=side, quantity=qty,
+                                limit_price=price, at=stamp)
+                            fill = FillEvent(fid, binding.broker_order_id, oid,
+                                             "SPY", side, qty, price, fee, stamp)
+                            venue.terminate(binding, event_id="terminal-" + fid,
+                                            kind="FILLED", at=stamp, fill=fill)
+                            db.execute("COMMIT")
+                        except BaseException:
+                            if db.in_transaction:
+                                db.execute("ROLLBACK")
+                            raise
+                        ledger.mark_acked(oid, binding.broker_order_id, now=stamp)
+                        ledger.record_fill(oid, fid, qty, price, fee=fee,
+                                           occurred_at=stamp, now=stamp)
+                    book.record_hypothetical_fill(buy_id, "buy-fill", 4, D(25),
+                                                  fee=D("0.01"))
+                    sells = [("z-sell", 1), ("a-sell", 2)]
+                    if reverse_sells:
+                        sells.reverse()
+                    for fid, qty in sells:
+                        book.record_hypothetical_sell(fid, "SPY", qty, D(30))
+                    return book.snapshot()
+
+    def test_settled_preflight_binds_sell_posting_order(self):
+        correct = self.create("ordered.db")
+        wrong = self.create("reversed.db")
+        good = self.seed_full_fill_history(correct)
+        bad = self.seed_full_fill_history(wrong, reverse_sells=True)
+        self.assertEqual(good.cash, bad.cash)
+        self.assertEqual(good.cash, D("99989.99"))
+        self.assertEqual(good.positions, (("SPY", 1, D("25.00")),))
+        self.assertEqual(bad.positions, (("SPY", 1, D("25.01")),))
+        self.assertEqual(good.realized_pnl, D("14.99"))
+        self.assertEqual(bad.realized_pnl, D("15.00"))
+        good_rows, bad_rows = self.dump(correct), self.dump(wrong)
+        # Structural inspection intentionally permits both reconstructions.
+        self.assertIsNone(self.check(correct))
+        self.assertIsNone(self.check(wrong))
+        self.assertIsNone(self.check(correct, settled_policy_revision="r1"))
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "LOCAL_FULL_FILL_EVIDENCE_MISMATCH"):
+            self.check(wrong, settled_policy_revision="r1")
+        self.assertEqual(self.dump(correct), good_rows)
+        self.assertEqual(self.dump(wrong), bad_rows)
+
+    def test_settled_preflight_rejects_wrong_or_malformed_policy(self):
+        path = self.create("policy.db")
+        self.seed_full_fill_history(path)
+        before = self.dump(path)
+        with self.assertRaises(FinancialTransactionError):
+            self.check(path, settled_policy_revision="other")
+        for bad in ("", 123):
+            with self.subTest(policy=bad):
+                with self.assertRaisesRegex(ValueError, "INVALID_LOCAL_VENUE_ID"):
+                    self.check(path, settled_policy_revision=bad)
         self.assertEqual(self.dump(path), before)
