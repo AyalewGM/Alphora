@@ -18,6 +18,8 @@ function present(fixture = {}) {
   // Trust is an external mock premise, not determined by matching CLEAR rows,
   // an epoch identifier, successful response, or the passage of time.
   const trusted = fixture.continuity === "attested";
+  const totals = trusted && fixture.totals === "attested";
+  const basis = totals && chronological;
   const protection = !trusted ? unknown :
     fixture.epoch === "veto" ? "Veto confirmed" :
     fixture.epoch === "poisoned" ? "Owner poisoned — blocked" :
@@ -25,12 +27,11 @@ function present(fixture = {}) {
     fixture.epoch === "prerequisite-only" ? "Prerequisite only — not authorization" :
     unknown;
   return {
-    cash: fixture.totals === "attested" ? reference.cash : unavailable,
-    shares: fixture.totals === "attested" ? reference.shares : unavailable,
-    basis: chronological ? reference.basis : unavailable,
-    realized: chronological ? reference.realized : unavailable,
-    reconciliation: chronological && fixture.totals === "attested" &&
-      fixture.reconciliation === "attested" && trusted
+    cash: totals ? reference.cash : unavailable,
+    shares: totals ? reference.shares : unavailable,
+    basis: basis ? reference.basis : unavailable,
+    realized: basis ? reference.realized : unavailable,
+    reconciliation: basis && fixture.reconciliation === "attested"
       ? "Synthetic reconciliation attested" : "NOT VERIFIED",
     protection,
     history: fixture.priorVeto === true ? "Previously attested veto — historical only" : "Unavailable",
@@ -85,6 +86,9 @@ test("M11: matching CLEAR, ACTIVE or veto without protected continuity is unknow
       const p = present({ continuity, epoch, priorVeto: true, chronology: "attested",
         totals: "attested", reconciliation: "attested" });
       assert.equal(p.protection, unknown);
+      assert.equal(p.cash, unavailable);
+      assert.equal(p.basis, unavailable);
+      assert.equal(p.realized, unavailable);
       assert.equal(p.history, "Previously attested veto — historical only");
       assert.equal(p.reconciliation, "NOT VERIFIED");
       assert.equal(p.exposure, blocked);
