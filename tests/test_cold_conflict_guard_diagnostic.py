@@ -2,6 +2,7 @@
 
 A passing failure case records missing FATAL publication, not a repaired guard.
 The durable SENT slot must still prevent cached-CLEAN admission on restart.
+WAL-only runtime coverage: both active stores must report WAL.
 """
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -49,6 +50,8 @@ session = "2026-11-02"
 buy, sell = "a"*64, "b"*64
 book = OfflineReservations(bp, session_id=session, storage_mode="reopen")
 ledger = OrderLedger(lp, session_id=session)
+assert book._db.execute('PRAGMA main.journal_mode').fetchone() == ('wal',)
+assert ledger._db.execute('PRAGMA main.journal_mode').fetchone() == ('wal',)
 venue = PaperBrokerAdapter()
 mgr = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
 account = PaperAccount(D("100000"), D("100000"), D("100000"), D(0), session)
@@ -77,6 +80,8 @@ def fail_fatal(token, *, fatal):
                      "SELECT RAISE(ABORT, 'INJECTED_FATAL_FAILURE'); END")
     return finish(token, fatal=fatal)
 before = book.snapshot()
+assert book._db.execute('PRAGMA main.journal_mode').fetchone() == ('wal',)
+assert ledger._db.execute('PRAGMA main.journal_mode').fetchone() == ('wal',)
 try:
     if fault == "yes":
         with patch.object(book, "finish_reconciliation", side_effect=fail_fatal):
@@ -97,55 +102,58 @@ os._exit(73)
 
 class ColdConflictDiagnostics(unittest.TestCase):
     def test_cold_conflict_outcome_and_cached_clean_denial(self):
-        for journal in ("DELETE", "WAL"):
-            for side in ("BUY", "SELL"):
-                for fault in ("yes", "no"):
-                    with self.subTest(journal=journal, side=side, fault=fault), tempfile.TemporaryDirectory() as tmp:
-                        bp, lp = Path(tmp)/"book.sqlite", Path(tmp)/"orders.sqlite"
-                        with closing(OfflineReservations(bp, session_id=SESSION)) as book, closing(OrderLedger(lp, session_id=SESSION)) as ledger:
-                            cached = reconcile(book, ledger, PaperBrokerAdapter(), at=T0)
-                            self.assertEqual(cached.status, "CLEAN")
-                        with closing(sqlite3.connect(bp)) as db:
-                            self.assertEqual(db.execute("PRAGMA journal_mode="+journal).fetchone()[0], journal.lower())
-                        child = subprocess.run([sys.executable, "-c", CHILD, str(bp), str(lp), side, fault],
-                                               capture_output=True, text=True, timeout=60, check=False)
-                        self.assertEqual(child.returncode, 73, child.stdout+child.stderr)
-                        with closing(sqlite3.connect(bp)) as db:
-                            self.assertEqual(db.execute("SELECT state FROM reconciliation_guard WHERE id=1").fetchone(),
-                                             ("CLEAR" if fault == "yes" else "FATAL",))
-                            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
-                        with closing(OfflineReservations(bp, session_id=SESSION, storage_mode="reopen")) as book, closing(OrderLedger(lp, session_id=SESSION)) as ledger:
-                            # Fresh process's in-memory venue is gone. Empty lookup
-                            # cannot establish negative outcome for either side.
-                            venue = PaperBrokerAdapter()
-                            mgr = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
-                            key = BUY if side == "BUY" else SELL
-                            self.assertIsNone(venue.order_by_client(key))
-                            before = book.snapshot(), ledger.orders()
-                            self.assertEqual(ledger.get(key).status, "SENT")
-                            self.assertEqual(before[0].halted, fault == "no")
-                            self.assertEqual(before[0].cash, D("100000" if side == "BUY" else "95100"))
-                            self.assertEqual(before[0].reserved_cash, D("5000" if side == "BUY" else "0"))
-                            self.assertEqual(before[0].positions, () if side == "BUY" else (("SPY",100,D("4900")),))
-                            now = T0 + timedelta(seconds=4)
-                            for _ in range(2):
-                                self.assertIn("UNRESOLVED_DISPATCH:"+key, mgr.sync(now=now))
-                            with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
-                                mgr.cancel(key, now=now)
-                            account = PaperAccount(D("100000"), D("100000"), book.snapshot().cash, D(0), SESSION)
-                            entry = EntryPlan(True, "PAPER_BUY_ALLOWED", BuyProposal("QQQ", D("10"), D("50"), D("48")), "c"*64)
-                            exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("1"), "d"*64, "SPY")
-                            # Separate manager/connections, with a genuinely
-                            # earlier CLEAN snapshot; deterministic stale follow-up,
-                            # not a simultaneous dispatch race.
-                            with closing(OfflineReservations(bp, session_id=SESSION, storage_mode="reopen")) as other_book, closing(OrderLedger(lp, session_id=SESSION)) as other_ledger:
-                                other = PaperOrderManager(book=other_book, ledger=other_ledger, adapter=venue)
-                                with patch.object(venue, "dispatch") as dispatch:
-                                    with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
-                                        other.execute_entry(entry, account, recon=cached, now=now, reconciled=True)
-                                    with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
-                                        other.execute_exit(exit_plan, symbol="SPY", limit_price=D("48"), recon=cached, now=now)
-                                    dispatch.assert_not_called()
-                            self.assertEqual((book.snapshot(), ledger.orders()), before)
-                            self.assertEqual(ledger.fills(key), ())
-                            self.assertEqual(venue.open_orders(), ())
+        for side in ("BUY", "SELL"):
+            for fault in ("yes", "no"):
+                with self.subTest(journal="WAL", side=side, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    bp, lp = Path(tmp)/"book.sqlite", Path(tmp)/"orders.sqlite"
+                    with closing(OfflineReservations(bp, session_id=SESSION)) as book, closing(OrderLedger(lp, session_id=SESSION)) as ledger:
+                        self.assertEqual(book._db.execute("PRAGMA main.journal_mode").fetchone(), ("wal",))
+                        self.assertEqual(ledger._db.execute("PRAGMA main.journal_mode").fetchone(), ("wal",))
+                        cached = reconcile(book, ledger, PaperBrokerAdapter(), at=T0)
+                        self.assertEqual(cached.status, "CLEAN")
+                    child = subprocess.run([sys.executable, "-c", CHILD, str(bp), str(lp), side, fault],
+                                           capture_output=True, text=True, timeout=60, check=False)
+                    self.assertEqual(child.returncode, 73, child.stdout+child.stderr)
+                    with closing(sqlite3.connect(bp)) as db:
+                        self.assertEqual(db.execute("SELECT state FROM reconciliation_guard WHERE id=1").fetchone(),
+                                         ("CLEAR" if fault == "yes" else "FATAL",))
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                    with closing(OfflineReservations(bp, session_id=SESSION, storage_mode="reopen")) as book, closing(OrderLedger(lp, session_id=SESSION)) as ledger:
+                        self.assertEqual(book._db.execute("PRAGMA main.journal_mode").fetchone(), ("wal",))
+                        self.assertEqual(ledger._db.execute("PRAGMA main.journal_mode").fetchone(), ("wal",))
+                        # Fresh process's in-memory venue is gone. Empty lookup
+                        # cannot establish negative outcome for either side.
+                        venue = PaperBrokerAdapter()
+                        mgr = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
+                        key = BUY if side == "BUY" else SELL
+                        self.assertIsNone(venue.order_by_client(key))
+                        before = book.snapshot(), ledger.orders()
+                        self.assertEqual(ledger.get(key).status, "SENT")
+                        self.assertEqual(before[0].halted, fault == "no")
+                        self.assertEqual(before[0].cash, D("100000" if side == "BUY" else "95100"))
+                        self.assertEqual(before[0].reserved_cash, D("5000" if side == "BUY" else "0"))
+                        self.assertEqual(before[0].positions, () if side == "BUY" else (("SPY",100,D("4900")),))
+                        now = T0 + timedelta(seconds=4)
+                        for _ in range(2):
+                            self.assertIn("UNRESOLVED_DISPATCH:"+key, mgr.sync(now=now))
+                        with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                            mgr.cancel(key, now=now)
+                        account = PaperAccount(D("100000"), D("100000"), book.snapshot().cash, D(0), SESSION)
+                        entry = EntryPlan(True, "PAPER_BUY_ALLOWED", BuyProposal("QQQ", D("10"), D("50"), D("48")), "c"*64)
+                        exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("1"), "d"*64, "SPY")
+                        # Separate manager/connections, with a genuinely
+                        # earlier CLEAN snapshot; deterministic stale follow-up,
+                        # not a simultaneous dispatch race.
+                        with closing(OfflineReservations(bp, session_id=SESSION, storage_mode="reopen")) as other_book, closing(OrderLedger(lp, session_id=SESSION)) as other_ledger:
+                            self.assertEqual(other_book._db.execute("PRAGMA main.journal_mode").fetchone(), ("wal",))
+                            self.assertEqual(other_ledger._db.execute("PRAGMA main.journal_mode").fetchone(), ("wal",))
+                            other = PaperOrderManager(book=other_book, ledger=other_ledger, adapter=venue)
+                            with patch.object(venue, "dispatch") as dispatch:
+                                with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                                    other.execute_entry(entry, account, recon=cached, now=now, reconciled=True)
+                                with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+                                    other.execute_exit(exit_plan, symbol="SPY", limit_price=D("48"), recon=cached, now=now)
+                                dispatch.assert_not_called()
+                        self.assertEqual((book.snapshot(), ledger.orders()), before)
+                        self.assertEqual(ledger.fills(key), ())
+                        self.assertEqual(venue.open_orders(), ())
