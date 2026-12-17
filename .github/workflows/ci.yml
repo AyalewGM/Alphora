@@ -5,12 +5,25 @@ on:
   pull_request:
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      - name: Update hosted SQLite security package
+        # Ubuntu USN-9259-1 (2026-12-01), plus earlier WAL-reset backport.
+        # CI runner only; no application dependency or store migration.
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 26.04
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends --only-upgrade libsqlite3-0
+          version="$(dpkg-query -W -f='${Version}' libsqlite3-0)"
+          dpkg --compare-versions "$version" ge 3.46.1-9ubuntu0.5
+          echo "Installed SQLite security package: $version"
       - name: Install project
         run: python -m pip install -e ".[test]"
       - name: Record SQLite runtime evidence (not release acceptance)
@@ -34,6 +47,48 @@ jobs:
               finally:
                   db.close()
           print("Evidence only: vendor patch provenance and concurrent WAL acceptance require independent review.")
+          PY
+      - name: Verify Python loads the Ubuntu security package before tests
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          version="$(dpkg-query -W -f='${Version}' libsqlite3-0)"
+          dpkg --compare-versions "$version" ge 3.46.1-9ubuntu0.5
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          (
+            cd "$tmp"
+            apt-get download "libsqlite3-0=$version"
+            shopt -s nullglob
+            packages=(libsqlite3-0_*.deb)
+            test "${#packages[@]}" = 1
+            test "$(dpkg-deb -f "${packages[0]}" Version)" = "$version"
+            dpkg-deb -x "${packages[0]}" extracted
+          )
+          python - "$tmp/extracted" <<'PY'
+          import hashlib
+          import sqlite3
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1]).resolve()
+          mapped = set()
+          for line in Path("/proc/self/maps").read_text().splitlines():
+              fields = line.split(maxsplit=5)
+              if len(fields) == 6 and fields[5].startswith("/") and Path(fields[5]).name.startswith("libsqlite3.so"):
+                  mapped.add(Path(fields[5]).resolve(strict=True))
+          if len(mapped) != 1:
+              raise RuntimeError(f"Expected exactly one mapped system SQLite library: {mapped}")
+          loaded = mapped.pop()
+          packaged = (root / loaded.relative_to("/")).resolve(strict=True)
+          if not packaged.is_relative_to(root) or not packaged.is_file():
+              raise RuntimeError("Mapped library is not inside the extracted package")
+          actual_hash = hashlib.sha256(loaded.read_bytes()).hexdigest()
+          expected_hash = hashlib.sha256(packaged.read_bytes()).hexdigest()
+          if actual_hash != expected_hash:
+              raise RuntimeError("Loaded SQLite library differs from the downloaded package")
+          print(f"SQLite {sqlite3.sqlite_version}: loaded {loaded}, package-byte SHA256 {actual_hash}")
+          print("Hosted package floor and loaded-byte comparison passed; local/runtime acceptance remains separate.")
           PY
       - name: Run tests
         run: python -m unittest discover -s tests -v
