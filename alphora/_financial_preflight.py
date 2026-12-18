@@ -3,12 +3,14 @@
 No registration, repair, migration, continuity proof, manager capability or
 execution permission. Callers must not treat success as operational admission.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
 from ._financial_genesis import _create_financial_store
+from ._financial_connection_policy import verify_financial_connection
+from ._scoped_financial_transaction import _scoped_financial_write
 from ._local_fill_evidence import _require_posted_full_fill_concordance_locked
 from ._local_settlement_cursor import (
     _SettlementCursor, _observed_rows, _verify_posted_ids,
@@ -117,3 +119,29 @@ def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config
         _verify_posted_ids(
             _SettlementCursor(db),
             _observed_rows(venue, session_id, settled_policy_revision))
+
+
+@contextmanager
+def _verified_settled_financial_write(db, snapshots, write_tables, *,
+                                      session_id, venue_config,
+                                      settled_policy_revision):
+    """Compose connection policy and full settled preflight before yielding.
+
+    For an exclusively owned, trusted local connection only. The reference
+    is built outside the target lock, the connection policy is checked before
+    SQL handlers or BEGIN, and the full preflight runs on the actual writer.
+    This is a restricted manager integration seam, not an admission authority:
+    callers still owe protected operation enrollment, pending-order/risk
+    checks, operation-specific final invariants and uncertain-outcome recovery.
+    """
+    if (type(settled_policy_revision) is not str
+            or not settled_policy_revision.strip()):
+        raise ValueError("FINANCIAL_SETTLED_POLICY_REQUIRED")
+    expected = _reference_financial_catalog(
+        session_id=session_id, venue_config=venue_config)
+    verify_financial_connection(db)
+    with _scoped_financial_write(db, snapshots, write_tables) as tx:
+        tx.check(_require_financial_snapshot_locked, db, expected,
+                 session_id=session_id, venue_config=venue_config,
+                 settled_policy_revision=settled_policy_revision)
+        yield tx
