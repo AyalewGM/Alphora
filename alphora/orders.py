@@ -631,23 +631,41 @@ class OrderLedger:
         Check and transition under one SQLite write transaction so a second
         manager cannot acquire the slot from a cached CLEAN certificate.
         """
+        with self._write():
+            return self._mark_sent_locked(
+                client_order_id, now=now, require_dispatch_slot=require_dispatch_slot)
+
+    def _mark_sent_locked(self, client_order_id, *, now, require_dispatch_slot=False):
+        """Provisional SENT claim; caller owns rollback and dispatch authority.
+
+        This operation neither commits nor contacts a venue. Shared owners
+        must call it through their registered ledger apply operation.
+        """
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
         if not _aware(now):
             raise ValueError("INVALID_TIMESTAMP")
         if type(require_dispatch_slot) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
-        with self._write():
-            self._verify()
-            view = self._order_row(client_order_id)
-            if require_dispatch_slot:
-                if self._db.execute(
-                        "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
-                ).fetchone():
-                    raise ValueError("UNRESOLVED_DISPATCH")
-                if view.status != "CREATED":
-                    raise ValueError("DISPATCH_STATE_CHANGED")
-            if view.status == "SENT":
-                return view
-            return self._transition(view, "SENT", now, kind="SENT", detail={})
+        self._verify()
+        view = self._order_row(client_order_id)
+        if require_dispatch_slot:
+            if self._db.execute(
+                    "SELECT 1 FROM orders WHERE status='SENT' LIMIT 1"
+            ).fetchone():
+                raise ValueError("UNRESOLVED_DISPATCH")
+            if view.status != "CREATED":
+                raise ValueError("DISPATCH_STATE_CHANGED")
+        if view.status == "SENT":
+            return view
+        before = self._capture_unchanged_rows(client_order_id)
+        actual = self._transition(view, "SENT", now, kind="SENT", detail={})
+        expected = replace(view, status="SENT", updated_at=now.astimezone(timezone.utc))
+        if actual != expected:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        self._verify_unchanged_rows(client_order_id, before, "SENT", {}, now)
+        self._verify()
+        return actual
 
     def mark_acked(self, client_order_id, broker_order_id, *, now):
         """Record a caller-asserted venue acknowledgment and its order id."""
