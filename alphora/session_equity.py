@@ -158,12 +158,15 @@ class SessionEquityCheckpoint:
         # exception and later commits unrelated book work.
         own = not self._db.in_transaction
         savepoint = None if own else f"alphora_session_checkpoint_{next(_SAVEPOINT_SEQUENCE)}"
-        if own:
-            self._db.execute("BEGIN IMMEDIATE")
-        else:
-            # Generated internally, never user-controlled SQL.
-            self._db.execute(f"SAVEPOINT {savepoint}")
         try:
+            # Entry acknowledgements can fail after SQLite executed BEGIN
+            # or SAVEPOINT. Include entry in the same recovery boundary as
+            # release/commit; otherwise an unexpected transaction escapes.
+            if own:
+                self._db.execute("BEGIN IMMEDIATE")
+            else:
+                # Generated internally, never user-controlled SQL.
+                self._db.execute(f"SAVEPOINT {savepoint}")
             yield
             if own:
                 self._db.execute("COMMIT")

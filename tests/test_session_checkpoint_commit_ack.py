@@ -250,3 +250,79 @@ class SessionCheckpointOwnedRollbackAckTests(unittest.TestCase):
                                 self.assertEqual(tuple(reopened.iterdump()), dump_before)
                                 self.assertEqual(reopened.execute(
                                     "PRAGMA integrity_check").fetchall(), [("ok",)])
+
+
+class _EntryFaultConnection(sqlite3.Connection):
+    entry_fault = None
+    entry_kind = None
+
+    def execute(self, sql, parameters=()):
+        matches = (sql == "BEGIN IMMEDIATE" if self.entry_kind == "owned"
+                   else sql.startswith("SAVEPOINT "))
+        if matches and self.entry_fault is not None:
+            fault, self.entry_fault = self.entry_fault, None
+            if fault == "after":
+                super().execute(sql, parameters)
+            raise sqlite3.OperationalError("injected checkpoint entry acknowledgement failure")
+        return super().execute(sql, parameters)
+
+
+class SessionCheckpointEntryAckTests(unittest.TestCase):
+    def test_uncertain_entry_acknowledgement_contains_provisional_work(self):
+        for mode in ("DELETE", "WAL"):
+            for kind in ("owned", "nested"):
+                for fault in ("before", "after"):
+                    with self.subTest(mode=mode, kind=kind, fault=fault):
+                        with tempfile.TemporaryDirectory() as directory:
+                            path = Path(directory) / "checkpoint.db"
+                            with closing(sqlite3.connect(
+                                    path, isolation_level=None,
+                                    factory=_EntryFaultConnection)) as db:
+                                self.assertEqual(db.execute(
+                                    "PRAGMA journal_mode=" + mode).fetchone(),
+                                    (mode.lower(),))
+                                db.execute("PRAGMA synchronous=FULL")
+                                db.execute("CREATE TABLE outer_marker (id INTEGER PRIMARY KEY)")
+                                db.execute("INSERT INTO outer_marker VALUES (1)")
+                                store = SessionEquityCheckpoint(db)
+                                before = store.bootstrap(
+                                    "2026-12-16", D("100000"), "a" * 64,
+                                    proven_new_book=True)
+                                if kind == "nested":
+                                    db.execute("BEGIN IMMEDIATE")
+                                    db.execute("INSERT INTO outer_marker VALUES (2)")
+                                db.entry_kind, db.entry_fault = kind, fault
+                                with self.assertRaisesRegex(
+                                        sqlite3.OperationalError,
+                                        "injected checkpoint entry acknowledgement failure"):
+                                    store.observe(
+                                        session_id=before.session_id, equity=D("98000"),
+                                        receipt="b" * 64, expected_revision=before.revision,
+                                        reconciled=True, marks_verified=True)
+                                preserve_outer = kind == "nested" and fault == "after"
+                                self.assertEqual(db.in_transaction, preserve_outer)
+                                self.assertEqual(store.snapshot(), before)
+                                if preserve_outer:
+                                    # Verified cleanup of the created savepoint.
+                                    db.execute("COMMIT")
+                                else:
+                                    # Unknown/missing savepoint or owned entry:
+                                    # there is no remaining provisional transaction.
+                                    with self.assertRaises(sqlite3.OperationalError):
+                                        db.execute("COMMIT")
+                            with closing(sqlite3.connect(
+                                    path, isolation_level=None)) as reopened:
+                                store = SessionEquityCheckpoint(reopened)
+                                self.assertEqual(store.snapshot(), before)
+                                self.assertEqual(reopened.execute(
+                                    "SELECT id FROM outer_marker ORDER BY id").fetchall(),
+                                    [(1,), (2,)] if preserve_outer else [(1,)])
+                                self.assertEqual(reopened.execute(
+                                    "PRAGMA integrity_check").fetchall(), [("ok",)])
+                                # A fresh verified observation still trips the loss gate.
+                                halted = store.observe(
+                                    session_id=before.session_id, equity=D("98000"),
+                                    receipt="b" * 64, expected_revision=before.revision,
+                                    reconciled=True, marks_verified=True)
+                                self.assertTrue(halted.halted)
+                                self.assertEqual(halted.revision, before.revision + 1)
