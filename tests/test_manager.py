@@ -1,4 +1,5 @@
 """End-to-end paper order-manager flow, idempotency and crash-recovery tests."""
+from contextlib import closing
 import tempfile
 import unittest
 from dataclasses import replace
@@ -7,6 +8,8 @@ from decimal import Decimal as D
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from alphora._financial_genesis import _create_financial_store
+from alphora.broker._local_venue_config import _LocalVenueConfig
 from alphora.broker.base import DispatchAck, DispatchRequest
 from alphora.broker.manager import (PaperOrderManager,
                                     VenueInspectionGuardPersistenceError)
@@ -81,6 +84,31 @@ class ManagerTests(unittest.TestCase):
                                   adapter=self.venue)
             finally:
                 other.close()
+
+    def test_legacy_manager_refuses_common_store_components(self):
+        session = "2026-11-02"
+        path = Path(self.tmp.name) / "common.sqlite"
+        config = _LocalVenueConfig("fixture-venue", D("100000"), D(0), D(1))
+        _create_financial_store(path, session_id=session, venue_config=config)
+        with closing(OfflineReservations(path, session_id=session,
+                                         storage_mode="reopen")) as common_book:
+            with closing(OrderLedger(path, session_id=session)) as common_ledger:
+                before = tuple(common_book._db.iterdump())
+                for book, ledger in (
+                    (common_book, common_ledger),
+                    (common_book, self.ledger),
+                    (self.book, common_ledger),
+                ):
+                    with self.subTest(book=book is common_book,
+                                      ledger=ledger is common_ledger):
+                        with self.assertRaisesRegex(
+                                ValueError, "^COMMON_FINANCIAL_OWNER_REQUIRED$"):
+                            PaperOrderManager(book=book, ledger=ledger,
+                                              adapter=self.venue)
+                self.assertEqual(tuple(common_book._db.iterdump()), before)
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+                self.assertEqual(self.ledger.orders(), ())
+                self.assertEqual(self.venue.open_orders(), ())
 
     def test_entry_end_to_end_book_ledger_venue_consistent(self):
         view = self.mgr.execute_entry(self.entry(), self.account(),
