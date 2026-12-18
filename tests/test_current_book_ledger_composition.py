@@ -439,6 +439,60 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
                          [(2, "venue-fill"), (4, "venue-sell")])
         self.assertEqual(venue.snapshot(), evidence)
 
+    def test_cursor_final_check_binds_filled_buy_identity(self):
+        from alphora._local_settlement_cursor import (
+            _SettlementCursor, _cursor_settlement_scope,
+            _apply_cursor_bound_full_fill_locked,
+        )
+        from alphora._financial_connection_policy import verify_financial_connection
+        self._install_real_cursor_fixture()
+        with patch(__name__ + "._install_local_venue_events"), patch(
+                __name__ + "._install_local_venue_lifecycle"):
+            venue, receipt = self._seed_durable_venue()
+        db = self.book._db
+        cursor = _SettlementCursor(db)
+        verify_financial_connection(db)
+        reads, tables = _cursor_settlement_scope(
+            self.book, self.ledger, venue, cursor)
+        before, evidence = self.rows(), venue.snapshot()
+
+        def post(tx):
+            return _apply_cursor_bound_full_fill_locked(
+                tx, self.book, self.ledger, venue, cursor, self.oid,
+                terminal_event_id="terminal-a", expected_session=self.session,
+                expected_policy_revision="r1", expected_receipt=receipt,
+                now=receipt.occurred_at)
+
+        # Each changed term remains individually valid and preserves the fill
+        # receipt, cursor and cash; the final identity join must reject it.
+        for field, value in (("symbol", "QQQ"), ("limit_price", "51"),
+                             ("stop_price", "47")):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "LOCAL_FULL_FILL_EVIDENCE_MISMATCH"):
+                    with _scoped_financial_write(db, reads, tables) as tx:
+                        post(tx)
+                        posted_cursor = cursor.snapshot()
+                        tx.apply("book", db.execute,
+                                 f"UPDATE buy_intents SET {field}=? WHERE id=?",
+                                 (value, self.oid))
+                        self.assertEqual(self.book._snapshot().cash, D(95099))
+                        self.assertEqual(cursor.snapshot(), posted_cursor)
+                self.assertEqual(self.rows(), before)
+                self.assertEqual(venue.snapshot(), evidence)
+                other = sqlite3.connect(self.path)
+                try:
+                    self.assertEqual(tuple(other.iterdump()), before)
+                finally:
+                    other.close()
+
+        with _scoped_financial_write(db, reads, tables) as tx:
+            order, state = post(tx)
+            self.assertEqual((order.status, state.cash, state.positions),
+                             ("FILLED", D(95099), (("SPY", 100, D(4901)),)))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D(4901)),))
+        self.assertEqual(len(cursor.snapshot()), 1)
+
     def _assert_later_component_rolls_back_pair(self, venue, post, expected_cash):
         """Test-only cursor: no production schema or execution authority."""
         from alphora._financial_connection_policy import verify_financial_connection
