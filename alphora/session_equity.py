@@ -604,6 +604,9 @@ class SessionEquityCheckpoint:
                             or len(prior_equity_text) > 64):
                         raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     _receipt(prior_receipt)
+                    # Genesis receipt is reserved even before the first source-aware rollover.
+                    if index == 1 and prior_receipt == chain_receipt:
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     if (known_source or source_receipt is not None) and prior_receipt in retained_identities:
                         raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     prior_equity = _amount(D(prior_equity_text))
@@ -636,6 +639,8 @@ class SessionEquityCheckpoint:
                 chain_session, chain_opening, chain_receipt = (
                     following, next_equity, next_receipt)
                 prior_revision = transition_revision
+            if not transitions and any(mark[0] == chain_receipt for mark in history):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             if known_source and any(mark[0] in retained_identities for mark in history):
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             # An append-only mark for a non-chain exchange session must not
@@ -788,6 +793,11 @@ class SessionEquityCheckpoint:
             floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
             halted = old.halted or equity <= floor
         genesis, marks, rollovers, halts = self._immutable_history()
+        # A genesis receipt is evidence of opening, never an intraday mark.
+        # In a canonical book rollover is contained, so waiting for a
+        # source-aware rollover would leave this check permanently disabled.
+        if not rollovers and receipt == genesis[0][3]:
+            raise ValueError("SESSION_MARK_RECEIPT_REUSED")
         if any(row[-1] is not None for row in rollovers):
             retained = {genesis[0][3]}
             retained.update(row[1] for row in marks)
