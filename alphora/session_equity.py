@@ -235,11 +235,21 @@ class SessionEquityCheckpoint:
 
     def bootstrap(self, session_id, opening_equity, opening_receipt, *,
                   proven_new_book=False, policy=None):
-        """Only the book constructor may provide a proven fresh-book gate.
+        """Inert standalone checkpoint bootstrap; not operational enrollment."""
+        with self._atomic():
+            return self._bootstrap_in_transaction(
+                session_id, opening_equity, opening_receipt,
+                proven_new_book=proven_new_book, policy=policy)
 
-        Never call this on an old SQLite file, even if currently flat. The
-        untrusted boolean is intentionally NOT a substitute for book evidence.
+    def _bootstrap_in_transaction(self, session_id, opening_equity, opening_receipt, *,
+                                  proven_new_book=False, policy=None):
+        """Provision provisionally inside a trusted fresh-store owner's transaction.
+
+        No BEGIN, SAVEPOINT, COMMIT or ROLLBACK here. The owner must verify
+        pristine book identity and poison/rollback on any exception. The
+        boolean is NOT authenticated enrollment or permission to dispatch.
         """
+        self._require_owner_transaction()
         _session(session_id)
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
@@ -253,84 +263,88 @@ class SessionEquityCheckpoint:
             raise ValueError("INVALID_SESSION_STARTING_EQUITY")
         if proven_new_book is not True:
             raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
-        with self._atomic():
-            self._require_no_attached_databases()
-            self._require_no_temp_objects()
-            if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                "AND name='session_equity_checkpoint'").fetchone():
-                raise ValueError("SESSION_CHECKPOINT_EXISTS")
-            self._db.execute("""CREATE TABLE session_equity_checkpoint (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
-                last_equity TEXT NOT NULL, opening_receipt TEXT NOT NULL,
-                last_mark_receipt TEXT, revision INTEGER NOT NULL,
-                observations INTEGER NOT NULL, halted INTEGER NOT NULL,
-                policy_json TEXT NOT NULL, policy_receipt TEXT NOT NULL
-            )""")
-            # The new-portfolio policy is immutable. Any later authorized
-            # effective-policy change requires its own audited OMS migration.
-            self._db.execute("""CREATE TRIGGER session_equity_policy_no_update
-                BEFORE UPDATE OF policy_json,policy_receipt
-                ON session_equity_checkpoint
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_POLICY'); END""")
-            # Append-only session mark receipts share the book's transaction.
-            # A previously used receipt must not overwrite any newer mark.
-            self._db.execute("""CREATE TABLE session_equity_marks (
-                session_id TEXT NOT NULL, receipt TEXT NOT NULL,
-                equity TEXT NOT NULL, observation_number INTEGER NOT NULL
-                    CHECK(observation_number >= 1),
-                revision INTEGER NOT NULL CHECK(revision >= 1),
-                PRIMARY KEY (session_id, receipt),
-                UNIQUE (session_id, observation_number)
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_marks_no_update
-                BEFORE UPDATE ON session_equity_marks
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_marks_no_delete
-                BEFORE DELETE ON session_equity_marks
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
+        self._require_no_attached_databases()
+        self._require_no_temp_objects()
+        if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='session_equity_checkpoint'").fetchone():
+            raise ValueError("SESSION_CHECKPOINT_EXISTS")
+        self._db.execute("""CREATE TABLE session_equity_checkpoint (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
+            last_equity TEXT NOT NULL, opening_receipt TEXT NOT NULL,
+            last_mark_receipt TEXT, revision INTEGER NOT NULL,
+            observations INTEGER NOT NULL, halted INTEGER NOT NULL,
+            policy_json TEXT NOT NULL, policy_receipt TEXT NOT NULL
+        )""")
+        # The new-portfolio policy is immutable. Any later authorized
+        # effective-policy change requires its own audited OMS migration.
+        self._db.execute("""CREATE TRIGGER session_equity_policy_no_update
+            BEFORE UPDATE OF policy_json,policy_receipt
+            ON session_equity_checkpoint
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_POLICY'); END""")
+        # Append-only session mark receipts share the book's transaction.
+        # A previously used receipt must not overwrite any newer mark.
+        self._db.execute("""CREATE TABLE session_equity_marks (
+            session_id TEXT NOT NULL, receipt TEXT NOT NULL,
+            equity TEXT NOT NULL, observation_number INTEGER NOT NULL
+                CHECK(observation_number >= 1),
+            revision INTEGER NOT NULL CHECK(revision >= 1),
+            PRIMARY KEY (session_id, receipt),
+            UNIQUE (session_id, observation_number)
+        )""")
+        self._db.execute("""CREATE TRIGGER session_equity_marks_no_update
+            BEFORE UPDATE ON session_equity_marks
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
+        self._db.execute("""CREATE TRIGGER session_equity_marks_no_delete
+            BEFORE DELETE ON session_equity_marks
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
 
-            # Anchor the original session and every rollover separately from
-            # the mutable active checkpoint. A later revision may NEVER
-            # change the opening equity or session ID without a linked
-            # final-mark transition. These local witnesses do not authenticate
-            # operator authority or external market/calendar provenance.
-            self._db.execute("""CREATE TABLE session_equity_genesis (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
-                opening_receipt TEXT NOT NULL
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_genesis_no_update
-                BEFORE UPDATE ON session_equity_genesis
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_genesis_no_delete
-                BEFORE DELETE ON session_equity_genesis
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
-            self._db.execute("""CREATE TABLE session_equity_rollovers (
-                ordinal INTEGER PRIMARY KEY CHECK(ordinal >= 1),
-                previous_session TEXT NOT NULL, next_session TEXT NOT NULL UNIQUE,
-                previous_mark_receipt TEXT NOT NULL, opening_receipt TEXT NOT NULL,
-                opening_equity TEXT NOT NULL, revision INTEGER NOT NULL,
-                opening_source_receipt TEXT
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_update
-                BEFORE UPDATE ON session_equity_rollovers
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_delete
-                BEFORE DELETE ON session_equity_rollovers
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
-            self._db.execute("INSERT INTO session_equity_genesis VALUES(1,?,?,?)",
-                             (session_id, str(opening_equity), opening_receipt))
-            # First loss and first permanent veto are distinct witnesses.
-            # A later permanent veto must not be lost behind an earlier LOSS.
-            self._db.execute(_HALT_SCHEMA_V2)
-            for trigger in _HALT_TRIGGERS:
-                self._db.execute(trigger)
-            self._db.execute("INSERT INTO session_equity_checkpoint VALUES"
-                             "(1,?,?,?,?,NULL,0,0,0,?,?)",
-                             (session_id, str(opening_equity), str(opening_equity),
-                              opening_receipt, policy_text, policy_hash))
-            return self._read()
+        # Anchor the original session and every rollover separately from
+        # the mutable active checkpoint. A later revision may NEVER
+        # change the opening equity or session ID without a linked
+        # final-mark transition. These local witnesses do not authenticate
+        # operator authority or external market/calendar provenance.
+        self._db.execute("""CREATE TABLE session_equity_genesis (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
+            opening_receipt TEXT NOT NULL
+        )""")
+        self._db.execute("""CREATE TRIGGER session_equity_genesis_no_update
+            BEFORE UPDATE ON session_equity_genesis
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
+        self._db.execute("""CREATE TRIGGER session_equity_genesis_no_delete
+            BEFORE DELETE ON session_equity_genesis
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
+        self._db.execute("""CREATE TABLE session_equity_rollovers (
+            ordinal INTEGER PRIMARY KEY CHECK(ordinal >= 1),
+            previous_session TEXT NOT NULL, next_session TEXT NOT NULL UNIQUE,
+            previous_mark_receipt TEXT NOT NULL, opening_receipt TEXT NOT NULL,
+            opening_equity TEXT NOT NULL, revision INTEGER NOT NULL,
+            opening_source_receipt TEXT
+        )""")
+        self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_update
+            BEFORE UPDATE ON session_equity_rollovers
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
+        self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_delete
+            BEFORE DELETE ON session_equity_rollovers
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
+        self._db.execute("INSERT INTO session_equity_genesis VALUES(1,?,?,?)",
+                         (session_id, str(opening_equity), opening_receipt))
+        # First loss and first permanent veto are distinct witnesses.
+        # A later permanent veto must not be lost behind an earlier LOSS.
+        self._db.execute(_HALT_SCHEMA_V2)
+        for trigger in _HALT_TRIGGERS:
+            self._db.execute(trigger)
+        self._db.execute("INSERT INTO session_equity_checkpoint VALUES"
+                         "(1,?,?,?,?,NULL,0,0,0,?,?)",
+                         (session_id, str(opening_equity), str(opening_equity),
+                          opening_receipt, policy_text, policy_hash))
+        expected = SessionEquityState(
+            session_id, opening_equity, opening_equity, opening_receipt,
+            None, 0, 0, False, checked, policy_hash)
+        return self._require_written_state(
+            expected, (((1, session_id, str(opening_equity), opening_receipt),),
+                       (), (), ()))
 
     def _halt_schema_version(self):
         try:
