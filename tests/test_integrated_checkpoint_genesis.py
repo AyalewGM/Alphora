@@ -63,6 +63,37 @@ class IntegratedCheckpointGenesisTests(unittest.TestCase):
                 _create_financial_store(path, session_id=SESSION, venue_config=CONFIG,
                                         checkpoint_opening_receipt=RECEIPT)
 
+    def test_revision_zero_checkpoint_does_not_prove_pristine_store(self):
+        mutations = (
+            "UPDATE book_meta SET value='1' WHERE key='halted'",
+            "UPDATE reconciliation_guard SET state='FATAL'",
+            "INSERT INTO sqlite_sequence VALUES('order_events',1)",
+        )
+        for mode in ("DELETE", "WAL"):
+            for mutation in mutations:
+                with self.subTest(mode=mode, mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "financial.db"
+                    _create_financial_store(path, session_id=SESSION, venue_config=CONFIG,
+                                            checkpoint_opening_receipt=RECEIPT)
+                    def inspect():
+                        return _preflight_existing_financial_store(
+                            path, session_id=SESSION, venue_config=CONFIG,
+                            checkpoint_opening_receipt=RECEIPT)
+                    self.assertIsNone(inspect())
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + mode)
+                        db.execute(mutation)
+                        self.assertEqual(SessionEquityCheckpoint(db).snapshot().revision, 0)
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                        before = tuple(db.iterdump())
+                    with self.assertRaisesRegex(ValueError, "FINANCIAL_PROVISIONAL_GENESIS_ROWS_MISMATCH"):
+                        inspect()
+                    with closing(sqlite3.connect(path)) as db:
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    with self.assertRaises(FileExistsError):
+                        _create_financial_store(path, session_id=SESSION, venue_config=CONFIG,
+                                                checkpoint_opening_receipt=RECEIPT)
+
     def test_bad_receipt_does_not_claim_path(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "financial.db"
