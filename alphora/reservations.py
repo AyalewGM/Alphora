@@ -237,7 +237,11 @@ class OfflineReservations:
             yield
             self._db.execute("COMMIT")
         except BaseException:
-            self._db.execute("ROLLBACK")
+            # A COMMIT may succeed before its acknowledgement fails.
+            # Preserve that uncertainty instead of rolling back an already
+            # closed transaction and masking the original exception.
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
             raise
 
     def close(self):
