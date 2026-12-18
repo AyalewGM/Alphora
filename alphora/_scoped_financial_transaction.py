@@ -85,6 +85,21 @@ class _ScopedFinancialWrite:
     def __init__(self, tx, guard, tables, registered_snapshots=None):
         self._tx, self._guard, self._tables = tx, guard, tables
         self._registered_snapshots = dict(registered_snapshots or {})
+        self._final_checks = []
+
+    def require_at_commit(self, operation, *args, **kwargs):
+        """Register a trusted read-only invariant for the end of this owner.
+
+        Check immediately as well as after all caller writes, before COMMIT.
+        Capture immutable arguments; callbacks must raise on mismatch.
+        This is not a protected operation registry or runtime authority.
+        """
+        self.check(operation, *args, **kwargs)
+        self._final_checks.append((operation, args, kwargs))
+
+    def _verify_final_checks(self):
+        for operation, args, kwargs in tuple(self._final_checks):
+            self.check(operation, *args, **kwargs)
 
     def check(self, operation, *args, **kwargs):
         return self._tx.check(self._guard.call, (), operation, *args, **kwargs)
@@ -131,7 +146,9 @@ def _scoped_financial_write(db, snapshots, write_tables):
         db.set_progress_handler(guard.progress, 1)
         with _financial_write(db, wrapped) as tx:
             with guard.scope():
-                yield _ScopedFinancialWrite(tx, guard, tables, registered)
+                scoped = _ScopedFinancialWrite(tx, guard, tables, registered)
+                yield scoped
+                scoped._verify_final_checks()
     finally:
         db.set_progress_handler(None, 0)
         db.set_authorizer(None)
