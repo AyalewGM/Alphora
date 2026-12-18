@@ -326,3 +326,84 @@ class SessionCheckpointEntryAckTests(unittest.TestCase):
                                     reconciled=True, marks_verified=True)
                                 self.assertTrue(halted.halted)
                                 self.assertEqual(halted.revision, before.revision + 1)
+
+
+class _RecoveryStateFaultConnection(_CommitFaultConnection):
+    fail_state_inspection = False
+
+    @property
+    def in_transaction(self):
+        if self.fail_state_inspection:
+            self.fail_state_inspection = False
+            raise sqlite3.OperationalError("injected recovery state inspection failure")
+        return super().in_transaction
+
+    def execute(self, sql, parameters=()):
+        try:
+            return super().execute(sql, parameters)
+        except sqlite3.OperationalError:
+            if sql == "COMMIT":
+                self.fail_state_inspection = True
+            raise
+
+
+class SessionCheckpointRecoveryStateTests(unittest.TestCase):
+    def test_owned_commit_and_state_inspection_failure_discards_connection(self):
+        for mode in ("DELETE", "WAL"):
+            for operation in ("loss", "fatal"):
+                for fault in ("before", "after"):
+                    with self.subTest(mode=mode, operation=operation, fault=fault):
+                        with tempfile.TemporaryDirectory() as directory:
+                            path = Path(directory) / "checkpoint.db"
+                            with closing(sqlite3.connect(
+                                    path, isolation_level=None,
+                                    factory=_RecoveryStateFaultConnection)) as db:
+                                self.assertEqual(db.execute(
+                                    "PRAGMA journal_mode=" + mode).fetchone(),
+                                    (mode.lower(),))
+                                db.execute("PRAGMA synchronous=FULL")
+                                store = SessionEquityCheckpoint(db)
+                                genesis = store.bootstrap(
+                                    "2026-12-16", D("100000"), "a" * 64,
+                                    proven_new_book=True)
+                                kwargs = dict(session_id=genesis.session_id,
+                                              equity=D("98000"), receipt="b" * 64,
+                                              expected_revision=genesis.revision,
+                                              reconciled=True, marks_verified=True)
+                                before = (store.observe(**kwargs)
+                                          if operation == "fatal" else genesis)
+                                dump_before = tuple(db.iterdump())
+                                db.fault = fault
+                                with self.assertRaisesRegex(
+                                        sqlite3.OperationalError,
+                                        "injected commit acknowledgement failure") as caught:
+                                    if operation == "fatal":
+                                        store.halt(reason="FATAL")
+                                    else:
+                                        store.observe(**kwargs)
+                                self.assertTrue(any(
+                                    "injected recovery state inspection failure" in note
+                                    for note in caught.exception.__notes__))
+                                with self.assertRaises(sqlite3.ProgrammingError):
+                                    db.execute("COMMIT")
+                            with closing(sqlite3.connect(
+                                    path, isolation_level=None)) as reopened:
+                                store = SessionEquityCheckpoint(reopened)
+                                recovered = store.snapshot()
+                                if fault == "before":
+                                    self.assertEqual(recovered, before)
+                                    self.assertEqual(tuple(reopened.iterdump()), dump_before)
+                                else:
+                                    self.assertEqual(recovered.revision, before.revision + 1)
+                                    self.assertTrue(recovered.halted)
+                                    if operation == "fatal":
+                                        self.assertEqual(recovered.permanent_veto_reason,
+                                                         "FATAL")
+                                    dump_after = tuple(reopened.iterdump())
+                                    replayed = (store.halt(reason="FATAL")
+                                                if operation == "fatal"
+                                                else store.observe(**kwargs))
+                                    self.assertEqual(replayed, recovered)
+                                    self.assertEqual(tuple(reopened.iterdump()), dump_after)
+                                self.assertEqual(reopened.execute(
+                                    "PRAGMA integrity_check").fetchall(), [("ok",)])
