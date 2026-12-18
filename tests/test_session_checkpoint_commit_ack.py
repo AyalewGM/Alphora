@@ -189,3 +189,64 @@ class SessionCheckpointReleaseAckTests(unittest.TestCase):
         for mode in ("DELETE", "WAL"):
             with self.subTest(mode=mode):
                 self._case(mode, "fatal", "after", fail_rollback=True)
+
+
+class _RollbackFaultConnection(_CommitFaultConnection):
+    rollback_fault = None
+
+    def execute(self, sql, parameters=()):
+        if sql == "ROLLBACK" and self.rollback_fault is not None:
+            fault, self.rollback_fault = self.rollback_fault, None
+            if fault == "after":
+                super().execute(sql, parameters)
+            raise sqlite3.OperationalError("injected rollback acknowledgement failure")
+        return super().execute(sql, parameters)
+
+
+class SessionCheckpointOwnedRollbackAckTests(unittest.TestCase):
+    def test_uncertain_owned_rollback_discards_connection(self):
+        for mode in ("DELETE", "WAL"):
+            for operation in ("loss", "fatal"):
+                for fault in ("before", "after"):
+                    with self.subTest(mode=mode, operation=operation, fault=fault):
+                        with tempfile.TemporaryDirectory() as directory:
+                            path = Path(directory) / "checkpoint.db"
+                            with closing(sqlite3.connect(
+                                    path, isolation_level=None,
+                                    factory=_RollbackFaultConnection)) as db:
+                                self.assertEqual(db.execute(
+                                    "PRAGMA journal_mode=" + mode).fetchone(),
+                                    (mode.lower(),))
+                                db.execute("PRAGMA synchronous=FULL")
+                                store = SessionEquityCheckpoint(db)
+                                genesis = store.bootstrap(
+                                    "2026-12-16", D("100000"), "a" * 64,
+                                    proven_new_book=True)
+                                kwargs = dict(session_id=genesis.session_id,
+                                              equity=D("98000"), receipt="b" * 64,
+                                              expected_revision=genesis.revision,
+                                              reconciled=True, marks_verified=True)
+                                before = (store.observe(**kwargs)
+                                          if operation == "fatal" else genesis)
+                                dump_before = tuple(db.iterdump())
+                                db.fault = "before"
+                                db.rollback_fault = fault
+                                with self.assertRaisesRegex(
+                                        sqlite3.OperationalError,
+                                        "injected commit acknowledgement failure") as caught:
+                                    if operation == "fatal":
+                                        store.halt(reason="FATAL")
+                                    else:
+                                        store.observe(**kwargs)
+                                self.assertTrue(any(
+                                    "injected rollback acknowledgement failure" in note
+                                    for note in caught.exception.__notes__))
+                                with self.assertRaises(sqlite3.ProgrammingError):
+                                    db.execute("COMMIT")
+                            with closing(sqlite3.connect(
+                                    path, isolation_level=None)) as reopened:
+                                self.assertEqual(
+                                    SessionEquityCheckpoint(reopened).snapshot(), before)
+                                self.assertEqual(tuple(reopened.iterdump()), dump_before)
+                                self.assertEqual(reopened.execute(
+                                    "PRAGMA integrity_check").fetchall(), [("ok",)])
