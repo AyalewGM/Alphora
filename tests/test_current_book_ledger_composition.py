@@ -4,6 +4,7 @@ Reuse the existing checked book/ledger operations. The explicit private
 connection reassignment is a test fixture ONLY; no migration, venue or
 dispatch authority is established.
 """
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -344,6 +345,69 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         self._assert_later_component_rolls_back_pair(
             venue, lambda tx: _apply_local_full_sell_locked(
                 tx, self.book, self.ledger, venue, sell_id, **args), D(100598))
+
+    def _assert_rejected_owner_preserves_store(self, venue, post):
+        from alphora._local_full_buy import _local_settlement_scope
+        db = self.book._db
+        before = self.rows()
+        for defect in ("missing", "reader", "wrong_instance", "tables"):
+            with self.subTest(defect=defect):
+                reads, tables = _local_settlement_scope(self.book, self.ledger, venue)
+                if defect == "missing":
+                    del reads["venue"]
+                    del tables["venue"]
+                elif defect == "reader":
+                    reads["venue"] = lambda: ()
+                elif defect == "wrong_instance":
+                    reads["venue"] = _LocalVenueLifecycle(db).snapshot
+                else:
+                    tables["book"] += ("local_venue_lifecycle_v1",)
+                # Catch the helper rejection inside the owner. The poisoned
+                # owner must still refuse its eventual commit.
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "FINANCIAL_TRANSACTION_UNUSABLE"):
+                    with _scoped_financial_write(db, reads, tables) as tx:
+                        with self.assertRaises(FinancialTransactionError):
+                            post(tx)
+                self.assertEqual(self.rows(), before)
+                other = sqlite3.connect(self.path)
+                try:
+                    self.assertEqual(tuple(other.iterdump()), before)
+                finally:
+                    other.close()
+
+        # The genuine owner must also refuse later mutation of its read-only
+        # venue evidence, and roll back already provisional accounting.
+        reads, tables = _local_settlement_scope(self.book, self.ledger, venue)
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(db, reads, tables) as tx:
+                post(tx)
+                with self.assertRaises(FinancialTransactionError):
+                    tx.apply("venue", db.execute,
+                             "UPDATE local_venue_lifecycle_v1 SET sequence=999")
+        self.assertEqual(self.rows(), before)
+        other = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(tuple(other.iterdump()), before)
+        finally:
+            other.close()
+
+    def test_durable_full_buy_refuses_noncanonical_owner(self):
+        from alphora._local_full_buy import _apply_local_full_buy_locked
+        venue, receipt = self._seed_durable_venue()
+        self._assert_rejected_owner_preserves_store(
+            venue, lambda tx: _apply_local_full_buy_locked(
+                tx, self.book, self.ledger, venue, self.oid,
+                terminal_event_id="terminal-a", expected_session=self.session,
+                expected_policy_revision="r1", expected_receipt=receipt,
+                now=receipt.occurred_at))
+
+    def test_durable_full_sell_refuses_noncanonical_owner(self):
+        from alphora._local_full_sell import _apply_local_full_sell_locked
+        venue, sell_id, args = self._stage_current_full_sell()
+        self._assert_rejected_owner_preserves_store(
+            venue, lambda tx: _apply_local_full_sell_locked(
+                tx, self.book, self.ledger, venue, sell_id, **args))
 
     def test_durable_buy_rejects_discontinuous_venue_sequence(self):
         venue, receipt = self._seed_durable_venue()
