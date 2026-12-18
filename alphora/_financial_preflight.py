@@ -10,6 +10,9 @@ from tempfile import TemporaryDirectory
 
 from ._financial_genesis import _create_financial_store
 from ._local_fill_evidence import _require_posted_full_fill_concordance_locked
+from ._local_settlement_cursor import (
+    _SettlementCursor, _observed_rows, _verify_posted_ids,
+)
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .reservations import OfflineReservations
 from .orders import OrderLedger
@@ -36,7 +39,8 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
     A trusted directory and separately pinned identity/revision are still
     required. SQLite may manage WAL/SHM sidecars; no target SQL writes.
     With an explicit settled_policy_revision, also require exact paired full
-    fill receipts in this snapshot. The default remains structural inspection
+    fill receipts and the complete observed settlement cursor in this snapshot.
+    The default remains structural inspection
     for unresolved-history recovery, never operational readiness.
     """
     if (not isinstance(path, (str, Path)) or not str(path).strip()
@@ -79,7 +83,14 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
         ledger._verify()
         _LocalVenueConfiguration(db).require(venue_config)
         if settled_policy_revision is not None:
+            venue = _LocalVenueLifecycle(db)
             _require_posted_full_fill_concordance_locked(
-                db, ledger, _LocalVenueLifecycle(db), expected_session=session_id,
+                db, ledger, venue, expected_session=session_id,
                 expected_policy_revision=settled_policy_revision)
+            # Do not infer posted cursor progress from matching aggregates.
+            # Verify every tuple against the same observed snapshot, including
+            # a genuinely empty history. This does not authenticate continuity.
+            _verify_posted_ids(
+                _SettlementCursor(db),
+                _observed_rows(venue, session_id, settled_policy_revision))
         db.execute("ROLLBACK")
