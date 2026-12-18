@@ -136,7 +136,9 @@ def _require_posted_full_fill_concordance_locked(
     ledger_ids = {row[0] for row in db.execute(
         "SELECT fill_id FROM main.order_fills")}
     _require(ledger_ids == set(terminal))
-    expected_buys, expected_sells = {}, {}
+    expected_buys, expected_sells, expected_buy_intents = {}, {}, {}
+    _require(db.execute("SELECT value FROM main.book_meta WHERE key='session_id'").fetchall()
+             == [(expected_session,)])
     for row in fills:
         receipt = _read_lifecycle_full_fill_locked(
             db, ledger, venue, row[2], terminal_event_id=terminal[row[0]],
@@ -147,6 +149,9 @@ def _require_posted_full_fill_concordance_locked(
         economics = (receipt.qty, receipt.price, receipt.fee)
         if order.side == "BUY":
             expected_buys[receipt.fill_id] = (receipt.client_order_id,) + economics
+            expected_buy_intents[receipt.client_order_id] = (
+                order.symbol, order.qty, order.limit_price, order.stop_price,
+                order.filled, "FILLED")
         else:
             _require(order.side == "SELL")
             # The legacy book's SELL receipt stores symbol, not order/time;
@@ -159,6 +164,16 @@ def _require_posted_full_fill_concordance_locked(
                     for ident, symbol, qty, price, fee in db.execute(
                         "SELECT id,symbol,qty,price,fee FROM main.hypothetical_sells")}
     _require(actual_buys == expected_buys and actual_sells == expected_sells)
+    # Receipts alone do not bind holdings to the correct instrument or
+    # reservation terms. Match every filled BUY intent to the canonical
+    # ledger/venue order; OPEN or CANCELLED intents require separate admission
+    # checks and cannot substitute for a filled intent.
+    actual_buy_intents = {
+        ident: (symbol, qty, D(limit), D(stop), filled, status)
+        for ident, symbol, qty, limit, stop, filled, status in db.execute(
+            "SELECT id,symbol,qty,limit_price,stop_price,filled,status "
+            "FROM main.buy_intents WHERE status='FILLED'")}
+    _require(actual_buy_intents == expected_buy_intents)
     # The legacy book replays SELL cost basis in its local sequence. A
     # matching receipt map alone does not establish this sequence: cent
     # rounding can change realized P&L when valid receipts are reordered.
