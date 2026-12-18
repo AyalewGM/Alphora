@@ -14,7 +14,11 @@ from alphora.broker.base import FillEvent
 from alphora.orders import OrderLedger
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
-from alphora._financial_preflight import _preflight_existing_financial_store
+from alphora._financial_preflight import (
+    _catalog, _preflight_existing_financial_store, _reference_financial_catalog,
+    _require_financial_snapshot_locked,
+)
+from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.broker._local_venue_config import _LocalVenueConfig
 
 SESSION = "2026-12-16"
@@ -46,6 +50,60 @@ class FinancialPreflightTests(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db:
             db.execute(sql)
             db.commit()
+
+    def test_locked_preflight_uses_same_write_snapshot(self):
+        path = self.create("locked.db")
+        expected = _reference_financial_catalog(
+            session_id=SESSION, venue_config=CONFIG)
+        self.assertIsNone(self.check(path, settled_policy_revision="r1"))
+        before = self.dump(path)
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            with self.assertRaisesRegex(ValueError, "FINANCIAL_PREFLIGHT_TRANSACTION_REQUIRED"):
+                _require_financial_snapshot_locked(
+                    db, expected, session_id=SESSION, venue_config=CONFIG)
+            with _scoped_financial_write(
+                    db, {"catalog": lambda: _catalog(db)}, {"catalog": ()}) as tx:
+                self.assertIsNone(tx.check(
+                    _require_financial_snapshot_locked, db, expected,
+                    session_id=SESSION, venue_config=CONFIG,
+                    settled_policy_revision="r1"))
+                with closing(sqlite3.connect(path, timeout=0,
+                                             isolation_level=None)) as other:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        other.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+            self.assertFalse(db.in_transaction)
+        self.assertEqual(self.dump(path), before)
+        # A prior cold PASS is not authority after a competing writer changes
+        # the store; the same-owner check must observe the new evidence.
+        self.mutate(path, "UPDATE local_venue_config_v1 SET venue_id='changed'")
+        changed = self.dump(path)
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            with self.assertRaisesRegex(ValueError, "LOCAL_VENUE_CONFIG_UNVERIFIED"):
+                with _scoped_financial_write(
+                        db, {"catalog": lambda: _catalog(db)}, {"catalog": ()}) as tx:
+                    tx.check(_require_financial_snapshot_locked, db, expected,
+                             session_id=SESSION, venue_config=CONFIG,
+                             settled_policy_revision="r1")
+            self.assertFalse(db.in_transaction)
+        self.assertEqual(self.dump(path), changed)
+
+    def test_locked_preflight_pragmas_do_not_authorize_setters(self):
+        path = self.create("pragma.db")
+        before = self.dump(path)
+        for sql in ("PRAGMA main.application_id=23",
+                    "PRAGMA main.integrity_check(1)",
+                    "PRAGMA main.foreign_key_check(book_meta)",
+                    "PRAGMA temp.application_id"):
+            with self.subTest(sql=sql):
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    with self.assertRaises(FinancialTransactionError):
+                        with _scoped_financial_write(
+                                db, {"catalog": lambda: _catalog(db)}, {"catalog": ()}) as tx:
+                            tx.check(lambda: db.execute(sql).fetchall())
+                    self.assertFalse(db.in_transaction)
+        self.assertEqual(self.dump(path), before)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA main.application_id").fetchone(), (0,))
 
     def test_complete_store_and_existing_halt_not_modified(self):
         path = self.create("good.db")
