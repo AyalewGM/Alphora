@@ -650,163 +650,219 @@ class OfflineReservations:
             raise ValueError("INVALID_OR_UNRECONCILED_INTENT")
         _require_executable_cents(proposal.price, proposal.stop_price, fee_budget)
         with self._write():
-            snapshot = self._snapshot()
-            if snapshot.halted:
-                raise ValueError("PAPER_BOOK_HALTED")
-            if expected_snapshot is not None and snapshot != expected_snapshot:
-                raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
-            if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
-                raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
-            if (account.session_id != snapshot.session_id or
-                    account.session_open_equity != INITIAL_EQUITY or
-                    account.cash != snapshot.cash or account.halted):
-                raise ValueError("UNRECONCILED_CASH_OR_SESSION")
-            if not isinstance(proposal.symbol, str) or not _SYMBOL.fullmatch(proposal.symbol):
-                raise ValueError("INVALID_SYMBOL")
-            # New exposure (including dispatch retries) cannot use an
-            # incompatible legacy OPEN hold, even when its total is cents.
-            # Keep its original fields and IDs for separate reconciliation.
-            try:
-                cash_scaled(snapshot.cash)
-                cash_scaled(snapshot.available_cash)
-                for limit, stop, budget, paid in self._db.execute(
-                        "SELECT limit_price,stop_price,fee_budget,fees_paid "
-                        "FROM buy_intents WHERE status='OPEN'"):
-                    _require_executable_cents(*map(_decimal, (limit, stop, budget)))
-                    cash_scaled(_decimal(paid))
-            except ValueError as exc:
-                raise ValueError("RISK_VETO:LEGACY_EXECUTABLE_QUANTUM") from exc
-            existing = self._db.execute(
-                "SELECT symbol,qty,limit_price,stop_price,fee_budget,status FROM buy_intents WHERE id=?",
-                (intent_id,)).fetchone()
-            fields = (proposal.symbol, proposal.quantity, proposal.price,
-                      proposal.stop_price, fee_budget)
-            if existing is not None:
-                old = (existing[0], D(existing[1]), D(existing[2]),
-                       D(existing[3]), D(existing[4]))
-                if old != fields:
-                    raise ValueError("CONFLICTING_INTENT_ID")
-                # A cancelled intent must never appear to have been reserved
-                # again: cancellation permanently releases its pending cash.
-                # Reuse a NEW id to request any subsequent virtual exposure.
-                if existing[5] == "CANCELLED":
-                    raise ValueError("CANCELLED_INTENT_ID")
-                return self._snapshot()  # stable dedupe, no second reservation
-            # Pre-canonical ENTRY keys hashed raw timezone and Decimal
-            # spellings. A semantically identical OPEN reservation might
-            # therefore have a different legacy ID after a restart/replay.
-            # Quarantine the ambiguity INSIDE the SQLite write transaction,
-            # before another cash hold can be created by concurrent callers.
-            # Preserve old IDs and their ledger/venue links unchanged.
-            # Cancelled/settled intents remain subject to their existing
-            # lifecycle rules; this is containment, not canonical migration.
-            for prior_id, prior_qty, prior_limit, prior_stop in self._db.execute(
-                    "SELECT id,qty,limit_price,stop_price FROM buy_intents "
-                    "WHERE symbol=? AND status='OPEN'", (proposal.symbol,)):
-                if (prior_id != intent_id
-                        and D(prior_qty) == proposal.quantity
-                        and D(prior_limit) == proposal.price
-                        and D(prior_stop) == proposal.stop_price):
-                    raise ValueError("RISK_VETO:AMBIGUOUS_LEGACY_ENTRY_INTENT")
-            if (not _money(proposal.existing_instrument_value)
-                    or not _money(proposal.pending_included_value)
-                    or not _money(proposal.price, positive=True)
-                    or proposal.pending_included_value > proposal.existing_instrument_value):
-                raise ValueError("INVALID_POSITION_VALUE")
-            # Without filled positions, the offline book is entirely cash.
-            # Outstanding BUYs reserve (but do not spend) that cash; they
-            # cannot create investment gains. Refuse a caller-attested
-            # equity increase/decrease that would invent a higher 10% cap
-            # or alter the planned-loss budget. Settled SELL history cannot
-            # bypass this check because new BUYs after SELLs are forbidden.
-            # This is a narrow cash-only integrity invariant, NOT a trusted
-            # mark receipt for a book that already holds any instruments.
-            if not snapshot.positions and account.equity != snapshot.cash:
-                raise ValueError("RISK_VETO:UNBACKED_ACCOUNT_EQUITY")
-            # A runner proposal includes its already-counted pending exposure.
-            # Direct callers may instead supply holdings only (pending=0).
-            # Reconstruct the independent, marked book components under the
-            # SQLite transaction. Never subtract pending from an unversioned
-            # caller aggregate without independently accounting for it.
+            result = self._reserve_buy_locked(
+                intent_id, account, proposal, fee_budget=fee_budget,
+                expected_snapshot=expected_snapshot, persist_loss_halt=True)
+        if result is None:
+            # The public path commits a newly detected halt before rejecting.
+            raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
+        return result
+
+    def _reserve_buy_locked(self, intent_id, account, proposal, *,
+                            fee_budget, expected_snapshot, persist_loss_halt=False):
+        """Existing reservation arithmetic, without owning a transaction.
+
+        Only the legacy public wrapper may request an in-transaction halt.
+        A common owner must first durably observe loss and authenticate its
+        current observation; an unexpected veto here cannot authorize entry.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        if (not isinstance(account, PaperAccount)
+                or not isinstance(intent_id, str) or not _ID.fullmatch(intent_id)
+                or not isinstance(proposal, BuyProposal)):
+            raise ValueError("INVALID_OR_UNRECONCILED_INTENT")
+        _require_executable_cents(proposal.price, proposal.stop_price, fee_budget)
+        snapshot = self._snapshot()
+        if snapshot.halted:
+            raise ValueError("PAPER_BOOK_HALTED")
+        if expected_snapshot is not None and snapshot != expected_snapshot:
+            raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+        if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
+            raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
+        if (account.session_id != snapshot.session_id or
+                account.session_open_equity != INITIAL_EQUITY or
+                account.cash != snapshot.cash or account.halted):
+            raise ValueError("UNRECONCILED_CASH_OR_SESSION")
+        if not isinstance(proposal.symbol, str) or not _SYMBOL.fullmatch(proposal.symbol):
+            raise ValueError("INVALID_SYMBOL")
+        # New exposure (including dispatch retries) cannot use an
+        # incompatible legacy OPEN hold, even when its total is cents.
+        # Keep its original fields and IDs for separate reconciliation.
+        try:
+            cash_scaled(snapshot.cash)
+            cash_scaled(snapshot.available_cash)
+            for limit, stop, budget, paid in self._db.execute(
+                    "SELECT limit_price,stop_price,fee_budget,fees_paid "
+                    "FROM buy_intents WHERE status='OPEN'"):
+                _require_executable_cents(*map(_decimal, (limit, stop, budget)))
+                cash_scaled(_decimal(paid))
+        except ValueError as exc:
+            raise ValueError("RISK_VETO:LEGACY_EXECUTABLE_QUANTUM") from exc
+        existing = self._db.execute(
+            "SELECT symbol,qty,limit_price,stop_price,fee_budget,status FROM buy_intents WHERE id=?",
+            (intent_id,)).fetchone()
+        fields = (proposal.symbol, proposal.quantity, proposal.price,
+                  proposal.stop_price, fee_budget)
+        if existing is not None:
+            old = (existing[0], D(existing[1]), D(existing[2]),
+                   D(existing[3]), D(existing[4]))
+            if old != fields:
+                raise ValueError("CONFLICTING_INTENT_ID")
+            # A cancelled intent must never appear to have been reserved
+            # again: cancellation permanently releases its pending cash.
+            # Reuse a NEW id to request any subsequent virtual exposure.
+            if existing[5] == "CANCELLED":
+                raise ValueError("CANCELLED_INTENT_ID")
+            return self._snapshot()  # stable dedupe, no second reservation
+        # Pre-canonical ENTRY keys hashed raw timezone and Decimal
+        # spellings. A semantically identical OPEN reservation might
+        # therefore have a different legacy ID after a restart/replay.
+        # Quarantine the ambiguity INSIDE the SQLite write transaction,
+        # before another cash hold can be created by concurrent callers.
+        # Preserve old IDs and their ledger/venue links unchanged.
+        # Cancelled/settled intents remain subject to their existing
+        # lifecycle rules; this is containment, not canonical migration.
+        for prior_id, prior_qty, prior_limit, prior_stop in self._db.execute(
+                "SELECT id,qty,limit_price,stop_price FROM buy_intents "
+                "WHERE symbol=? AND status='OPEN'", (proposal.symbol,)):
+            if (prior_id != intent_id
+                    and D(prior_qty) == proposal.quantity
+                    and D(prior_limit) == proposal.price
+                    and D(prior_stop) == proposal.stop_price):
+                raise ValueError("RISK_VETO:AMBIGUOUS_LEGACY_ENTRY_INTENT")
+        if (not _money(proposal.existing_instrument_value)
+                or not _money(proposal.pending_included_value)
+                or not _money(proposal.price, positive=True)
+                or proposal.pending_included_value > proposal.existing_instrument_value):
+            raise ValueError("INVALID_POSITION_VALUE")
+        # Without filled positions, the offline book is entirely cash.
+        # Outstanding BUYs reserve (but do not spend) that cash; they
+        # cannot create investment gains. Refuse a caller-attested
+        # equity increase/decrease that would invent a higher 10% cap
+        # or alter the planned-loss budget. Settled SELL history cannot
+        # bypass this check because new BUYs after SELLs are forbidden.
+        # This is a narrow cash-only integrity invariant, NOT a trusted
+        # mark receipt for a book that already holds any instruments.
+        if not snapshot.positions and account.equity != snapshot.cash:
+            raise ValueError("RISK_VETO:UNBACKED_ACCOUNT_EQUITY")
+        # A runner proposal includes its already-counted pending exposure.
+        # Direct callers may instead supply holdings only (pending=0).
+        # Reconstruct the independent, marked book components under the
+        # SQLite transaction. Never subtract pending from an unversioned
+        # caller aggregate without independently accounting for it.
+        try:
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                pending_symbol = sum(
+                    (max(row[3], D(row[2]) * proposal.price)
+                     for row in snapshot.pending if row[1] == proposal.symbol), D(0)
+                )
+                if proposal.pending_included_value > pending_symbol:
+                    # Book pending orders changed or the caller presented
+                    # a non-reconcilable pending witness. Require replan.
+                    raise ValueError("RISK_VETO:PENDING_RECEIPT_MISMATCH")
+                # Until a per-symbol, session-bound market mark is
+                # authenticated and checked inside this SQLite transaction,
+                # neither the caller's account equity nor the new BUY's
+                # limit can certify existing holdings. Do not create any
+                # NEW BUY reservation while even one position exists.
+                # This is temporary containment, not an implemented
+                # valuation-receipt protocol; it deliberately limits
+                # further paper allocation/diversification after fills.
+                if snapshot.positions:
+                    raise ValueError("RISK_VETO:INSTRUMENT_MARK_RECEIPT_REQUIRED")
+                # A cash-only book needs no holdings valuation. Still
+                # count pending BUYs from SQLite and never accept a
+                # caller's lower pending exposure as an allocation credit.
+                caller_held = (proposal.existing_instrument_value -
+                               proposal.pending_included_value)
+                exposure = max(caller_held, D(0)) + pending_symbol
+                exposure_with_fees = exposure + fee_budget
+        except DecimalException as exc:
+            raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
+        guard = validate_buy(
+            replace(account, cash=snapshot.available_cash),
+            # Reserve the *new* intent's fee budget against the
+            # instrument cap too. Earlier pending fees and filled fees
+            # are already included in exposure, but this intent's budget
+            # would otherwise be omitted from the 10% limit.
+            replace(proposal, existing_instrument_value=exposure_with_fees),
+            expected_session_id=snapshot.session_id, mode="paper",
+            policy=self._policy,
+        )
+        if not guard.permitted:
+            if guard.reason != "DAILY_LOSS_HALT":
+                raise ValueError(f"RISK_VETO:{guard.reason}")
+            # Crossing the 2% daily-loss limit is a one-way shutdown,
+            # not merely a rejection of this particular proposal.
+            # Commit the halt in the same transaction as the risk check;
+            # raising inside _write() would roll back the shutdown.
+            if not persist_loss_halt:
+                raise ValueError("DAILY_LOSS_OBSERVATION_REQUIRED")
+            self._persist_halt_in_transaction()
+            return None
+        else:
+            # A maximum synthetic fee is potential loss at the stop.
+            # The pre-trade guard checks price-to-stop risk alone, so
+            # including this budget prevents a fee-only risk-cap bypass.
             try:
                 with localcontext() as context:
                     context.traps[Inexact] = True
-                    pending_symbol = sum(
-                        (max(row[3], D(row[2]) * proposal.price)
-                         for row in snapshot.pending if row[1] == proposal.symbol), D(0)
-                    )
-                    if proposal.pending_included_value > pending_symbol:
-                        # Book pending orders changed or the caller presented
-                        # a non-reconcilable pending witness. Require replan.
-                        raise ValueError("RISK_VETO:PENDING_RECEIPT_MISMATCH")
-                    # Until a per-symbol, session-bound market mark is
-                    # authenticated and checked inside this SQLite transaction,
-                    # neither the caller's account equity nor the new BUY's
-                    # limit can certify existing holdings. Do not create any
-                    # NEW BUY reservation while even one position exists.
-                    # This is temporary containment, not an implemented
-                    # valuation-receipt protocol; it deliberately limits
-                    # further paper allocation/diversification after fills.
-                    if snapshot.positions:
-                        raise ValueError("RISK_VETO:INSTRUMENT_MARK_RECEIPT_REQUIRED")
-                    # A cash-only book needs no holdings valuation. Still
-                    # count pending BUYs from SQLite and never accept a
-                    # caller's lower pending exposure as an allocation credit.
-                    caller_held = (proposal.existing_instrument_value -
-                                   proposal.pending_included_value)
-                    exposure = max(caller_held, D(0)) + pending_symbol
-                    exposure_with_fees = exposure + fee_budget
+                    loss_with_fees = ((proposal.price - proposal.stop_price) *
+                                      proposal.quantity + fee_budget)
+                    maximum_loss = account.equity * self._policy.risk_per_trade_fraction
+                    reserve = proposal.quantity * proposal.price + fee_budget
             except DecimalException as exc:
                 raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
-            guard = validate_buy(
-                replace(account, cash=snapshot.available_cash),
-                # Reserve the *new* intent's fee budget against the
-                # instrument cap too. Earlier pending fees and filled fees
-                # are already included in exposure, but this intent's budget
-                # would otherwise be omitted from the 10% limit.
-                replace(proposal, existing_instrument_value=exposure_with_fees),
-                expected_session_id=snapshot.session_id, mode="paper",
-                policy=self._policy,
+            if loss_with_fees > maximum_loss:
+                raise ValueError("RISK_VETO:TRADE_RISK_EXCEEDED")
+            if proposal.quantity != proposal.quantity.to_integral_value():
+                raise ValueError("FRACTIONAL_SHARES")
+            quantity = int(proposal.quantity)
+            if not _integer_shares(quantity):
+                raise ValueError("INVALID_QUANTITY")
+            if reserve > snapshot.available_cash:
+                raise ValueError("INSUFFICIENT_UNRESERVED_CASH")
+            self._db.execute(
+                "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget) VALUES(?,?,?,?,?,?)",
+                (intent_id, proposal.symbol, quantity, str(proposal.price),
+                 str(proposal.stop_price), str(fee_budget)),
             )
-            if not guard.permitted:
-                if guard.reason != "DAILY_LOSS_HALT":
-                    raise ValueError(f"RISK_VETO:{guard.reason}")
-                # Crossing the 2% daily-loss limit is a one-way shutdown,
-                # not merely a rejection of this particular proposal.
-                # Commit the halt in the same transaction as the risk check;
-                # raising inside _write() would roll back the shutdown.
-                self._persist_halt_in_transaction()
-            else:
-                # A maximum synthetic fee is potential loss at the stop.
-                # The pre-trade guard checks price-to-stop risk alone, so
-                # including this budget prevents a fee-only risk-cap bypass.
-                try:
-                    with localcontext() as context:
-                        context.traps[Inexact] = True
-                        loss_with_fees = ((proposal.price - proposal.stop_price) *
-                                          proposal.quantity + fee_budget)
-                        maximum_loss = account.equity * self._policy.risk_per_trade_fraction
-                        reserve = proposal.quantity * proposal.price + fee_budget
-                except DecimalException as exc:
-                    raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
-                if loss_with_fees > maximum_loss:
-                    raise ValueError("RISK_VETO:TRADE_RISK_EXCEEDED")
-                if proposal.quantity != proposal.quantity.to_integral_value():
-                    raise ValueError("FRACTIONAL_SHARES")
-                quantity = int(proposal.quantity)
-                if not _integer_shares(quantity):
-                    raise ValueError("INVALID_QUANTITY")
-                if reserve > snapshot.available_cash:
-                    raise ValueError("INSUFFICIENT_UNRESERVED_CASH")
-                self._db.execute(
-                    "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget) VALUES(?,?,?,?,?,?)",
-                    (intent_id, proposal.symbol, quantity, str(proposal.price),
-                     str(proposal.stop_price), str(fee_budget)),
-                )
-                return self._snapshot()
-        # The only successful transaction without a reservation is the
-        # durable risk shutdown; keep the public veto contract unchanged.
-        raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
+            return self._snapshot()
+
+    def _reserve_checked_buy_locked(self, intent_id, account, proposal, *,
+                                    fee_budget, expected_snapshot):
+        """Restricted provisional new/unfilled hold after loss observation.
+
+        Exact book delta only, not proof of authenticated observation or
+        dispatch permission. Caller must bind matching CREATED ledger intent
+        and protected operation identity under the same financial owner.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        if type(expected_snapshot) is not PaperBookSnapshot:
+            raise ValueError("INVALID_EXPECTED_BOOK_SNAPSHOT")
+        before = self._transaction_rows()
+        changes = self._db.total_changes
+        prior = next((row for row in before[1] if row[0] == intent_id), None)
+        if prior is not None and (prior[6] != 0 or prior[8] != "OPEN"):
+            raise ValueError("CHECKED_BUY_RESERVATION_PRECONDITION")
+        result = self._reserve_buy_locked(
+            intent_id, account, proposal, fee_budget=fee_budget,
+            expected_snapshot=expected_snapshot)
+        if prior is None:
+            row = (intent_id, proposal.symbol, int(proposal.quantity),
+                   str(proposal.price), str(proposal.stop_price), str(fee_budget),
+                   0, "0", "OPEN")
+            intents = tuple(sorted((*before[1], row), key=lambda item: item[0]))
+            expected, count = (before[0], intents) + before[2:], 1
+        else:
+            expected, count = before, 0
+        if (self._db.total_changes - changes != count
+                or self._raw_transaction_rows() != expected):
+            raise ValueError("BUY_RESERVATION_WRITE_MISMATCH")
+        return result
 
     def _transaction_rows(self):
         """Read-only exact book state; does not mutate or clear quarantine."""
