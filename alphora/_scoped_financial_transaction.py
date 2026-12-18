@@ -141,14 +141,34 @@ def _scoped_financial_write(db, snapshots, write_tables):
     registered = dict(snapshots)
     wrapped = {name: (lambda read=read: guard.call((), read))
                for name, read in registered.items()}
-    db.set_authorizer(guard.authorize)
     try:
+        db.set_authorizer(guard.authorize)
         db.set_progress_handler(guard.progress, 1)
         with _financial_write(db, wrapped) as tx:
             with guard.scope():
                 scoped = _ScopedFinancialWrite(tx, guard, tables, registered)
                 yield scoped
                 scoped._verify_final_checks()
-    finally:
-        db.set_progress_handler(None, 0)
-        db.set_authorizer(None)
+    except BaseException as original:
+        # The common owner may have closed the connection. Attempt both
+        # removals without replacing the initiating error.
+        _clear_handlers(db, original)
+        raise
+    else:
+        _clear_handlers(db)
+
+
+def _clear_handlers(db, original=None):
+    """Attempt both removals; preserve the first active failure."""
+    failure = original
+    for remove in (lambda: db.set_progress_handler(None, 0),
+                   lambda: db.set_authorizer(None)):
+        try:
+            remove()
+        except BaseException as cleanup:
+            if failure is None:
+                failure = cleanup
+            else:
+                failure.add_note(f"Financial SQL handler cleanup failed: {cleanup!r}")
+    if original is None and failure is not None:
+        raise failure
