@@ -19,6 +19,38 @@ def _require(ok):
         raise FinancialTransactionError("FRESH_LOCAL_BUY_ADMISSION_MISMATCH")
 
 
+def _require_existing_open_buy_pairs(db, ledger, venue, session):
+    """Restricted unsent BUY history check; not a global recovery authority.
+
+    Only OPEN/CREATED pairs and separately verified FILLED history can be
+    considered here. Other BUY lifecycle states require a recovery-aware
+    manager and are deliberately refused, not repaired or released.
+    """
+    ledger._verify()
+    orders = {}
+    for (ident,) in db.execute(
+            "SELECT client_order_id FROM main.orders WHERE side='BUY'"):
+        order = ledger._order_row(ident)
+        if order.status == "FILLED":
+            continue
+        _require(order.status == "CREATED" and order.filled == 0
+                 and order.broker_order_id is None
+                 and order.terminal_reason is None
+                 and order.session_id == session and order.mode == "paper")
+        orders[ident] = (order.symbol, order.qty, order.limit_price,
+                         order.stop_price)
+    holds = {}
+    for ident, symbol, qty, limit, stop, filled, paid, status in db.execute(
+            "SELECT id,symbol,qty,limit_price,stop_price,filled,fees_paid,status "
+            "FROM main.buy_intents WHERE status != 'FILLED'"):
+        _require(status == "OPEN" and filled == 0 and D(paid) == 0)
+        holds[ident] = (symbol, qty, D(limit), D(stop))
+    _require(holds == orders)
+    venue_orders, venue_fills, _ = venue.snapshot()
+    _require(not any(row[1] in holds for row in venue_orders)
+             and not any(row[2] in holds for row in venue_fills))
+
+
 def _apply_fresh_local_buy_admission_locked(
         tx, book, ledger, venue, intent_id, account, proposal, *,
         fee_budget, expected_snapshot, now):
@@ -57,6 +89,8 @@ def _apply_fresh_local_buy_admission_locked(
                  and expected_snapshot.session_id == ledger.session_id
                  == account.session_id)
     tx.check(fresh)
+    tx.check(_require_existing_open_buy_pairs, db, ledger, venue,
+             expected_snapshot.session_id)
     venue_before = tx.check(venue.snapshot)
     reserved = tx.apply("book", book._reserve_checked_buy_locked,
                         intent_id, account, proposal, fee_budget=fee_budget,
