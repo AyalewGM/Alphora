@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 
 from ._financial_connection_policy import verify_financial_connection
+from ._local_settlement_cursor import _install_local_settlement_cursor
 from .reservations import OfflineReservations
 from .orders import OrderLedger, _session_date
 from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
@@ -66,6 +67,7 @@ def _create_financial_store(path, *, session_id, venue_config):
             ledger._initialize_locked(session_id=session_id)
             _install_local_venue_events(db)
             _install_local_venue_lifecycle(db)
+            _install_local_settlement_cursor(db)
             _install_local_venue_quarantine(db)
             _install_local_venue_config(db)
             config = _LocalVenueConfiguration(db)

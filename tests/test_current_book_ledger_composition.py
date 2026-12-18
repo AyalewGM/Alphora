@@ -285,6 +285,68 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             receipt, now=receipt.occurred_at, venue=venue), (order, state))
         self.assertEqual(self.rows(), before)
 
+    def _install_real_cursor_fixture(self):
+        from alphora._local_settlement_cursor import _install_local_settlement_cursor
+        # Venue schema exists before the cursor genesis; no venue evidence yet.
+        db = self.book._db
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA recursive_triggers=ON")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _install_local_venue_events(db)
+            _install_local_venue_lifecycle(db)
+            _install_local_settlement_cursor(db)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
+    def test_cursor_bound_buy_and_sell_commit_and_refuse_blind_retry(self):
+        from alphora._local_settlement_cursor import (
+            _SettlementCursor, _post_cursor_bound_full_fill,
+        )
+        self._install_real_cursor_fixture()
+        # Existing venue fixture installs schema; skip only that setup here.
+        def post_buy(receipt, *, now, venue):
+            return _post_cursor_bound_full_fill(
+                self.book, self.ledger, venue, self.oid,
+                terminal_event_id="terminal-a", expected_session=self.session,
+                expected_policy_revision="r1", expected_receipt=receipt, now=now)
+        with patch(__name__ + "._install_local_venue_events"), patch(
+                __name__ + "._install_local_venue_lifecycle"), patch.object(
+                    self, "_post_paired_buy_fixture", side_effect=post_buy):
+            venue, sell_id, args = self._stage_current_full_sell()
+        db = self.book._db
+        cursor = _SettlementCursor(db)
+        self.assertEqual([(r[0], r[2]) for r in cursor.snapshot()],
+                         [(2, "venue-fill")])
+        before = self.rows()
+        original = _SettlementCursor._append_locked
+        def fail_after_append(instance, row):
+            original(instance, row)
+            raise RuntimeError("CURSOR_WRITE_FAILED")
+        with patch.object(_SettlementCursor, "_append_locked", fail_after_append):
+            with self.assertRaisesRegex(RuntimeError, "CURSOR_WRITE_FAILED"):
+                _post_cursor_bound_full_fill(self.book, self.ledger, venue,
+                                             sell_id, **args)
+        self.assertEqual(self.rows(), before)
+        result, state = _post_cursor_bound_full_fill(
+            self.book, self.ledger, venue, sell_id, **args)
+        self.assertEqual((result.status, state.cash), ("FILLED", D(100598)))
+        self.assertEqual([(r[0], r[2]) for r in cursor.snapshot()],
+                         [(2, "venue-fill"), (4, "venue-sell")])
+        committed = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            _post_cursor_bound_full_fill(self.book, self.ledger, venue,
+                                         sell_id, **args)
+        self.assertEqual(self.rows(), committed)
+        other = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(_SettlementCursor(other).snapshot(), cursor.snapshot())
+            self.assertEqual(tuple(other.iterdump()), committed)
+        finally:
+            other.close()
+
     def _assert_later_component_rolls_back_pair(self, venue, post, expected_cash):
         """Test-only cursor: no production schema or execution authority."""
         from alphora._financial_connection_policy import verify_financial_connection
