@@ -235,6 +235,46 @@ class ScopedCreatedReservationTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(prior_id), prior)
         self.assertEqual(snapshot.reserved_cash, D(10002))
 
+    def test_fresh_admission_refuses_preexisting_mismatched_open_buy(self):
+        venue = self.admission_venue()
+        observed = self.book.observe_daily_loss(self.account, reconciled=True)
+        prior_id = self.oid
+        with self.admission_owner(venue) as tx:
+            self.admit(tx, venue, observed)
+        # The previous hold is structurally valid but no longer agrees with
+        # the immutable ledger intent. Pinning that state is insufficient.
+        with self.owner() as tx:
+            tx.apply("book", lambda: self.book._db.execute(
+                "UPDATE buy_intents SET stop_price=? WHERE id=?",
+                ("40", prior_id)))
+        self.oid = "b" * 64
+        self.proposal = BuyProposal("QQQ", D(100), D(50), D(48))
+        observed = self.book.snapshot()
+        before = self.rows()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+            with self.admission_owner(venue) as tx:
+                self.admit(tx, venue, observed)
+        self.assertEqual(self.rows(), before)
+        self.assertIsNone(self.ledger.get(self.oid))
+        self.assertEqual(self.ledger.get(prior_id).stop_price, D(48))
+
+    def test_fresh_admission_refuses_preexisting_orphan_open_buy(self):
+        venue = self.admission_venue()
+        observed = self.book.observe_daily_loss(self.account, reconciled=True)
+        with self.owner() as tx:
+            self.reserve(tx, observed)
+        self.oid = "b" * 64
+        self.proposal = BuyProposal("QQQ", D(100), D(50), D(48))
+        observed = self.book.snapshot()
+        before = self.rows()
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+            with self.admission_owner(venue) as tx:
+                self.admit(tx, venue, observed)
+        self.assertEqual(self.rows(), before)
+        self.assertIsNone(self.ledger.get(self.oid))
+
     def test_fresh_admission_rejects_preexisting_sent_without_hold(self):
         venue = self.admission_venue()
         with self.owner() as tx:
