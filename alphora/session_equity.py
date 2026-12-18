@@ -781,6 +781,20 @@ class SessionEquityCheckpoint:
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
         old = self._read()
+        # A real book is still pinned to one session. Neither caller
+        # attestations nor a generic owner transaction can advance that
+        # financial epoch yet. Catalog evidence is deliberately sufficient
+        # to refuse even an apparent replay; never infer a pristine book
+        # from missing metadata rows or an unfamiliar marker shape.
+        markers = ("book_meta", "book_equity_enrollment", "buy_intents",
+                   "hypothetical_fills", "hypothetical_sells",
+                   "reconciliation_guard")
+        placeholders = ",".join("?" for _ in markers)
+        if self._db.execute(
+                f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
+                f"({placeholders}) OR lower(tbl_name) IN ({placeholders}) LIMIT 1",
+                markers + markers).fetchone():
+            raise ValueError("BOOK_ROLLOVER_REQUIRES_COMMON_OWNER")
         if old.session_id == next_session:
             # A retry is valid only for the exact, previously committed
             # transition. Matching the active opening alone mistakenly
