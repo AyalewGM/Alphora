@@ -9,6 +9,7 @@ import unittest
 
 from alphora._financial_genesis import _create_financial_store
 from alphora._financial_transaction import FinancialTransactionError
+from alphora._financial_connection_policy import FinancialConnectionPolicyError
 from alphora.broker._local_venue_lifecycle import _LocalVenueLifecycle
 from alphora.broker.base import FillEvent
 from alphora.orders import OrderLedger
@@ -16,7 +17,7 @@ from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 from alphora._financial_preflight import (
     _catalog, _preflight_existing_financial_store, _reference_financial_catalog,
-    _require_financial_snapshot_locked,
+    _require_financial_snapshot_locked, _verified_settled_financial_write,
 )
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.broker._local_venue_config import _LocalVenueConfig
@@ -333,3 +334,66 @@ class FinancialPreflightTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "FINANCIAL_STORE_SCHEMA_MISMATCH"):
                     self.check(legacy, **kwargs)
                 self.assertEqual(self.dump(legacy), before)
+
+
+    def test_verified_owner_entry_requires_actual_connection_policy(self):
+        for journal in ("DELETE", "WAL"):
+            path = self.create("verified-" + journal + ".db")
+            before = self.dump(path)
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("PRAGMA journal_mode=" + journal)
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("PRAGMA synchronous=FULL")
+
+                def owner(revision="r1"):
+                    return _verified_settled_financial_write(
+                        db, {"catalog": lambda: _catalog(db)}, {"catalog": ()},
+                        session_id=SESSION, venue_config=CONFIG,
+                        settled_policy_revision=revision)
+
+                with owner():
+                    self.assertTrue(db.in_transaction)
+                    with closing(sqlite3.connect(path, timeout=0,
+                                                 isolation_level=None)) as other:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            other.execute("BEGIN IMMEDIATE")
+                for setting, bad, good in (("foreign_keys", 0, 1),
+                                           ("synchronous", 0, 2)):
+                    with self.subTest(journal=journal, setting=setting):
+                        db.execute(f"PRAGMA {setting}={bad}")
+                        with self.assertRaisesRegex(FinancialConnectionPolicyError,
+                                                    "UNSAFE:" + ("main." if setting == "synchronous" else "") + setting):
+                            with owner():
+                                self.fail("unsafe connection must not yield")
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(db.execute("PRAGMA " + setting).fetchone(), (bad,))
+                        db.execute(f"PRAGMA {setting}={good}")
+                for revision in (None, "", " ", 1):
+                    with self.assertRaisesRegex(ValueError, "FINANCIAL_SETTLED_POLICY_REQUIRED"):
+                        with owner(revision):
+                            self.fail("structural fallback must not yield")
+                    self.assertFalse(db.in_transaction)
+            self.assertEqual(self.dump(path), before)
+
+    def test_verified_owner_entry_requires_full_not_structural_preflight(self):
+        for journal in ("DELETE", "WAL"):
+            path = self.create("verified-cursor-" + journal + ".db")
+            self.seed_full_fill_history(path)
+            self.mutate(path, "DELETE FROM local_settlement_cursor_v1 WHERE sequence=2")
+            self.assertIsNone(self.check(path))
+            before = self.dump(path)
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("PRAGMA journal_mode=" + journal)
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("PRAGMA synchronous=FULL")
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "LOCAL_SETTLEMENT_CURSOR_MISMATCH"):
+                    with _verified_settled_financial_write(
+                            db, {"catalog": lambda: _catalog(db)}, {"catalog": ()},
+                            session_id=SESSION, venue_config=CONFIG,
+                            settled_policy_revision="r1"):
+                        self.fail("inconsistent settled evidence must not yield")
+                self.assertFalse(db.in_transaction)
+            self.assertEqual(self.dump(path), before)
