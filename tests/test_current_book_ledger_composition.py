@@ -408,6 +408,24 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         self.assertEqual(self.rows(), before)
         self.assertEqual(venue.snapshot(), evidence)
 
+        # A later permitted write refreshes the cursor component snapshot.
+        # Final cross-component verification must still refuse commitment.
+        for statement in (
+                "DELETE FROM local_settlement_cursor_v1 WHERE sequence=4",
+                "UPDATE local_settlement_cursor_v1 SET policy_revision='r2' WHERE sequence=4"):
+            with self.subTest(statement=statement):
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(db, reads, tables) as tx:
+                        post(tx)
+                        tx.apply("cursor", db.execute, statement)
+                self.assertEqual(self.rows(), before)
+                self.assertEqual(venue.snapshot(), evidence)
+                other = sqlite3.connect(self.path)
+                try:
+                    self.assertEqual(tuple(other.iterdump()), before)
+                finally:
+                    other.close()
+
         with _scoped_financial_write(db, reads, tables) as tx:
             result, state = post(tx)
             self.assertEqual((result.status, state.cash), ("FILLED", D(100598)))
