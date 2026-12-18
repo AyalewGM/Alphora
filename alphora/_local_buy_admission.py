@@ -70,7 +70,18 @@ def _apply_fresh_local_buy_admission_locked(
                      0, D(0), "OPEN")
     session = expected_snapshot.session_id
 
+    # Both checked primitives verified their exact permitted deltas. Pin the
+    # full resulting state, not just the new pair or aggregate exposure.
+    # This dedicated transaction permits no further DML, including a write
+    # that is subsequently restored to the same rows.
+    book_after = tx.check(book._transaction_rows)
+    ledger_after = tx.check(ledger._transaction_rows)
+    changes_after = db.total_changes
+
     def final_pair():
+        _require(db.total_changes == changes_after
+                 and book._transaction_rows() == book_after
+                 and ledger._transaction_rows() == ledger_after)
         row = hold()
         _require(row is not None)
         _require((row[0], row[1], row[2], D(row[3]), D(row[4]), D(row[5]),

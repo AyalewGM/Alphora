@@ -195,6 +195,46 @@ class ScopedCreatedReservationTests(unittest.TestCase):
                 self.assertIsNone(self.ledger.get(self.oid))
                 self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
+    def test_fresh_admission_rejects_later_prior_hold_mutation(self):
+        venue = self.admission_venue()
+        observed = self.book.observe_daily_loss(self.account, reconciled=True)
+        prior_id = self.oid
+        with self.admission_owner(venue) as tx:
+            self.admit(tx, venue, observed)
+        prior = self.ledger.get(prior_id)
+        self.oid = "b" * 64
+        self.proposal = BuyProposal("QQQ", D(100), D(50), D(48))
+        observed = self.book.snapshot()
+        before = self.rows()
+        for restore in (False, True):
+            with self.subTest(restore=restore):
+                with self.assertRaisesRegex(
+                        FinancialTransactionError,
+                        "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+                    with self.admission_owner(venue) as tx:
+                        self.admit(tx, venue, observed)
+
+                        def mutate_prior():
+                            self.book._db.execute(
+                                "UPDATE buy_intents SET stop_price=? WHERE id=?",
+                                ("40", prior_id))
+                            if restore:
+                                self.book._db.execute(
+                                    "UPDATE buy_intents SET stop_price=? WHERE id=?",
+                                    ("48", prior_id))
+
+                        tx.apply("book", mutate_prior)
+                self.assertEqual(self.rows(), before)
+                self.assertEqual(self.ledger.get(prior_id), prior)
+                self.assertIsNone(self.ledger.get(self.oid))
+                self.assertEqual(self.book.snapshot(), observed)
+        # Legitimate second admission remains possible in a fresh owner.
+        with self.admission_owner(venue) as tx:
+            order, snapshot = self.admit(tx, venue, observed)
+        self.assertEqual(self.ledger.get(self.oid), order)
+        self.assertEqual(self.ledger.get(prior_id), prior)
+        self.assertEqual(snapshot.reserved_cash, D(10002))
+
     def test_fresh_admission_rejects_preexisting_sent_without_hold(self):
         venue = self.admission_venue()
         with self.owner() as tx:
