@@ -10,6 +10,12 @@ from decimal import Decimal as D
 from pathlib import Path
 
 from alphora._financial_transaction import FinancialTransactionError
+from alphora._local_buy_admission import _apply_fresh_local_buy_admission_locked
+from alphora._local_full_buy import _local_settlement_scope
+from alphora.broker._local_venue_events import _install_local_venue_events
+from alphora.broker._local_venue_lifecycle import (
+    _LocalVenueLifecycle, _install_local_venue_lifecycle,
+)
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.orders import OrderLedger
 from alphora.reservations import OfflineReservations
@@ -131,3 +137,74 @@ class ScopedCreatedReservationTests(unittest.TestCase):
                                        qty=100, limit_price=D(50),
                                        stop_price=D(48), now=self.now)
         self.assertEqual(self.rows(), before)
+
+    def admission_venue(self):
+        db = self.book._db
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _install_local_venue_events(db)
+            _install_local_venue_lifecycle(db)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        return _LocalVenueLifecycle(db)
+
+    def admission_owner(self, venue):
+        reads, tables = _local_settlement_scope(self.book, self.ledger, venue)
+        return _scoped_financial_write(self.book._db, reads, tables)
+
+    def admit(self, tx, venue, observed):
+        return _apply_fresh_local_buy_admission_locked(
+            tx, self.book, self.ledger, venue, self.oid, self.account,
+            self.proposal, fee_budget=self.fee, expected_snapshot=observed,
+            now=self.now)
+
+    def test_fresh_admission_commits_pair_and_refuses_blind_replay(self):
+        venue = self.admission_venue()
+        observed = self.book.observe_daily_loss(self.account, reconciled=True)
+        with self.admission_owner(venue) as tx:
+            order, snapshot = self.admit(tx, venue, observed)
+            self.assertEqual(order.status, "CREATED")
+            self.assertEqual(snapshot.reserved_cash, D(5001))
+        self.assertEqual(self.ledger.get(self.oid), order)
+        self.assertEqual(self.book.snapshot(), snapshot)
+        self.assertEqual(venue.snapshot(), ((), (), ()))
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            with self.admission_owner(venue) as tx:
+                self.admit(tx, venue, snapshot)
+        self.assertEqual(self.rows(), before)
+
+    def test_fresh_admission_final_pair_rejects_later_book_mutation(self):
+        venue = self.admission_venue()
+        observed = self.book.observe_daily_loss(self.account, reconciled=True)
+        before = self.rows()
+        for column, value in (("symbol", "QQQ"), ("stop_price", "47")):
+            with self.subTest(column=column):
+                with self.assertRaisesRegex(
+                        FinancialTransactionError,
+                        "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+                    with self.admission_owner(venue) as tx:
+                        self.admit(tx, venue, observed)
+                        tx.apply("book", lambda: self.book._db.execute(
+                            "UPDATE buy_intents SET " + column + "=? WHERE id=?",
+                            (value, self.oid)))
+                self.assertEqual(self.rows(), before)
+                self.assertIsNone(self.ledger.get(self.oid))
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+
+    def test_fresh_admission_rejects_preexisting_sent_without_hold(self):
+        venue = self.admission_venue()
+        with self.owner() as tx:
+            self.create(tx)
+        self.ledger.mark_sent(self.oid, now=self.now)
+        observed = self.book.observe_daily_loss(self.account, reconciled=True)
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            with self.admission_owner(venue) as tx:
+                self.admit(tx, venue, observed)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(self.oid).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
