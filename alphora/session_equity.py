@@ -177,7 +177,20 @@ class SessionEquityCheckpoint:
                 # exception is not proof of no effect: reopen and verify
                 # durable evidence before classifying or replaying.
                 if self._db.in_transaction:
-                    self._db.execute("ROLLBACK")
+                    try:
+                        self._db.execute("ROLLBACK")
+                    except BaseException as rollback:
+                        # An unacknowledged rollback cannot establish that
+                        # provisional safety changes are gone. Discard the
+                        # connection and preserve the initiating exception.
+                        original.add_note(
+                            f"Checkpoint rollback failed: {rollback!r}")
+                        try:
+                            self._db.close()
+                        except BaseException as close_error:
+                            original.add_note(
+                                f"Checkpoint connection close failed: {close_error!r}")
+                            raise original from close_error
             else:
                 try:
                     self._db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
