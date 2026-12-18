@@ -174,8 +174,16 @@ def _apply_cursor_bound_full_fill_locked(tx, book, ledger, venue, cursor,
         result = _apply_local_full_sell_locked(tx, book, ledger, venue,
                                                order_id, **args, **buy_evidence)
     tx.apply("cursor", cursor._append_locked, target)
-    tx.check(_verify_posted_ids, cursor, observed)
-    tx.check(_require_posted_full_fill_concordance_locked,
-             db, ledger, venue, expected_session=expected_session,
-             expected_policy_revision=expected_policy_revision)
+    def require_concordance():
+        # A later allowed component write can refresh its own snapshot.
+        # Rebind to this exact observed prefix and policy/session before the
+        # sole outer COMMIT, not merely when returning provisional results.
+        _require(_observed_rows(venue, expected_session,
+                                expected_policy_revision) == observed)
+        _verify_posted_ids(cursor, observed)
+        _require_posted_full_fill_concordance_locked(
+            db, ledger, venue, expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision)
+
+    tx.require_at_commit(require_concordance)
     return result
