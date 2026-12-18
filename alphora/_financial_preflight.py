@@ -48,49 +48,72 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
             or str(path) == ":memory:" or "\x00" in str(path)):
         raise ValueError("INVALID_FINANCIAL_PREFLIGHT_PATH")
     target = Path(path).absolute().as_uri() + "?mode=ro"
+    expected = _reference_financial_catalog(session_id=session_id, venue_config=venue_config)
+    with closing(sqlite3.connect(target, uri=True, timeout=5,
+                                 isolation_level=None)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        _require_financial_snapshot_locked(
+            db, expected, session_id=session_id, venue_config=venue_config,
+            settled_policy_revision=settled_policy_revision)
+        db.execute("ROLLBACK")
+
+
+def _reference_financial_catalog(*, session_id, venue_config):
+    """Build the trusted catalog outside the target financial write lock."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
         _create_financial_store(reference, session_id=session_id,
                                 venue_config=venue_config)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
-            expected = _catalog(db)
-    with closing(sqlite3.connect(target, uri=True, timeout=5,
-                                 isolation_level=None)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN")
-        if _catalog(db) != expected:
-            raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
-        if (db.execute("PRAGMA main.foreign_key_check").fetchall()
-                or db.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
-            raise ValueError("FINANCIAL_STORE_INTEGRITY_UNVERIFIED")
-        meta = dict(db.execute("SELECT key,value FROM main.book_meta"))
-        if (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
-                or meta["session_id"] != session_id
-                or meta["starting_cash"] != str(INITIAL_EQUITY)
-                or meta["risk_policy"] != DEFAULT_RISK_POLICY.fingerprint()):
-            raise ValueError("FINANCIAL_STORE_BOOK_IDENTITY_MISMATCH")
-        book = OfflineReservations.__new__(OfflineReservations)
-        book._db = db
-        book._policy = DEFAULT_RISK_POLICY
-        book._dispatch_fence_active = False
-        book._guard_state()
-        book._snapshot()
-        ledger = OrderLedger.__new__(OrderLedger)
-        ledger._db = db
-        ledger._session = session_id
-        ledger._verify()
-        _LocalVenueConfiguration(db).require(venue_config)
-        if settled_policy_revision is not None:
-            venue = _LocalVenueLifecycle(db)
-            _require_posted_full_fill_concordance_locked(
-                db, ledger, venue, expected_session=session_id,
-                expected_policy_revision=settled_policy_revision)
-            # Do not infer posted cursor progress from matching aggregates.
-            # Verify every tuple against the same observed snapshot, including
-            # a genuinely empty history. This does not authenticate continuity.
-            _verify_posted_ids(
-                _SettlementCursor(db),
-                _observed_rows(venue, session_id, settled_policy_revision))
-        db.execute("ROLLBACK")
+            return _catalog(db)
+
+
+def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config,
+                                       settled_policy_revision=None):
+    """Reuse the cold preflight checks on the caller's single transaction.
+
+    For a writer, call through the scoped owner's read-only check after
+    acquiring BEGIN IMMEDIATE. No independent connection, transaction control,
+    repair or admission authority. The caller supplies the trusted reference
+    and must establish connection ownership, protected history, pending-order
+    concordance and risk authority separately.
+    """
+    if (not db.in_transaction or [row[1] for row in db.execute(
+            "PRAGMA database_list")] != ["main"]):
+        raise ValueError("FINANCIAL_PREFLIGHT_TRANSACTION_REQUIRED")
+    if _catalog(db) != expected:
+        raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
+    if (db.execute("PRAGMA main.foreign_key_check").fetchall()
+            or db.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
+        raise ValueError("FINANCIAL_STORE_INTEGRITY_UNVERIFIED")
+    meta = dict(db.execute("SELECT key,value FROM main.book_meta"))
+    if (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+            or meta["session_id"] != session_id
+            or meta["starting_cash"] != str(INITIAL_EQUITY)
+            or meta["risk_policy"] != DEFAULT_RISK_POLICY.fingerprint()):
+        raise ValueError("FINANCIAL_STORE_BOOK_IDENTITY_MISMATCH")
+    book = OfflineReservations.__new__(OfflineReservations)
+    book._db = db
+    book._policy = DEFAULT_RISK_POLICY
+    book._dispatch_fence_active = False
+    book._guard_state()
+    book._snapshot()
+    ledger = OrderLedger.__new__(OrderLedger)
+    ledger._db = db
+    ledger._session = session_id
+    ledger._verify()
+    _LocalVenueConfiguration(db).require(venue_config)
+    if settled_policy_revision is not None:
+        venue = _LocalVenueLifecycle(db)
+        _require_posted_full_fill_concordance_locked(
+            db, ledger, venue, expected_session=session_id,
+            expected_policy_revision=settled_policy_revision)
+        # Do not infer posted cursor progress from matching aggregates.
+        # Verify every tuple against the same observed snapshot, including
+        # a genuinely empty history. This does not authenticate continuity.
+        _verify_posted_ids(
+            _SettlementCursor(db),
+            _observed_rows(venue, session_id, settled_policy_revision))
