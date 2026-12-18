@@ -631,6 +631,11 @@ class OrderLedger:
         Check and transition under one SQLite write transaction so a second
         manager cannot acquire the slot from a cached CLEAN certificate.
         """
+        # Preserve public input validation before acquiring the writer.
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        if type(require_dispatch_slot) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
         with self._write():
             return self._mark_sent_locked(
                 client_order_id, now=now, require_dispatch_slot=require_dispatch_slot)
