@@ -171,7 +171,13 @@ class SessionEquityCheckpoint:
                 self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
         except BaseException:
             if own:
-                self._db.execute("ROLLBACK")
+                # COMMIT can complete before its acknowledgement raises.
+                # Do not mask that uncertainty with a second error from
+                # ROLLBACK on an already closed transaction. The original
+                # exception is not proof of no effect: reopen and verify
+                # durable evidence before classifying or replaying.
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
             else:
                 self._db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
