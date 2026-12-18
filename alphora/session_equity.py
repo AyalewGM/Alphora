@@ -169,7 +169,7 @@ class SessionEquityCheckpoint:
                 self._db.execute("COMMIT")
             else:
                 self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
-        except BaseException:
+        except BaseException as original:
             if own:
                 # COMMIT can complete before its acknowledgement raises.
                 # Do not mask that uncertainty with a second error from
@@ -179,8 +179,31 @@ class SessionEquityCheckpoint:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
             else:
-                self._db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                try:
+                    self._db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                except BaseException as cleanup:
+                    # RELEASE may already have removed the savepoint. A
+                    # failed cleanup cannot prove the operation was undone.
+                    # Abort the entire still-provisional outer transaction
+                    # rather than leave effects available for caller COMMIT.
+                    original.add_note(
+                        f"Checkpoint savepoint cleanup failed: {cleanup!r}")
+                    try:
+                        if self._db.in_transaction:
+                            self._db.execute("ROLLBACK")
+                    except BaseException as rollback:
+                        # If rollback cannot be acknowledged, discard the
+                        # connection. The trusted caller must recover using
+                        # fresh durable evidence, never retry blindly.
+                        original.add_note(
+                            f"Outer checkpoint rollback failed: {rollback!r}")
+                        try:
+                            self._db.close()
+                        except BaseException as close_error:
+                            original.add_note(
+                                f"Checkpoint connection close failed: {close_error!r}")
+                            raise original from close_error
             raise
 
     def bootstrap(self, session_id, opening_equity, opening_receipt, *,
