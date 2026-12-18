@@ -19,6 +19,8 @@ from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .reservations import OfflineReservations
 from .orders import OrderLedger
 from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
+from .session_equity import SessionEquityCheckpoint, _receipt
+from .paper_config import PaperRiskConfig
 from .broker._local_venue_config import _LocalVenueConfiguration
 
 
@@ -33,7 +35,8 @@ def _catalog(db):
 
 
 def _preflight_existing_financial_store(path, *, session_id, venue_config,
-                                        settled_policy_revision=None):
+                                        settled_policy_revision=None,
+                                        checkpoint_opening_receipt=None):
     """Reject incomplete or incompatible stores without repairing target rows.
 
     Compare the entire catalog to a fresh reference built by trusted current
@@ -42,6 +45,8 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
     required. SQLite may manage WAL/SHM sidecars; no target SQL writes.
     With an explicit settled_policy_revision, also require exact paired full
     fill receipts and the complete observed settlement cursor in this snapshot.
+    An explicit checkpoint receipt selects the provisional genesis catalog
+    and checks its revision-zero identity; it grants no operational authority.
     The default remains structural inspection
     for unresolved-history recovery, never operational readiness.
     """
@@ -50,7 +55,9 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
             or str(path) == ":memory:" or "\x00" in str(path)):
         raise ValueError("INVALID_FINANCIAL_PREFLIGHT_PATH")
     target = Path(path).absolute().as_uri() + "?mode=ro"
-    expected = _reference_financial_catalog(session_id=session_id, venue_config=venue_config)
+    expected = _reference_financial_catalog(
+        session_id=session_id, venue_config=venue_config,
+        checkpoint_opening_receipt=checkpoint_opening_receipt)
     with closing(sqlite3.connect(target, uri=True, timeout=5,
                                  isolation_level=None)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -59,15 +66,31 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
         _require_financial_snapshot_locked(
             db, expected, session_id=session_id, venue_config=venue_config,
             settled_policy_revision=settled_policy_revision)
+        if checkpoint_opening_receipt is not None:
+            _require_provisional_checkpoint_genesis(
+                db, session_id=session_id, opening_receipt=checkpoint_opening_receipt)
         db.execute("ROLLBACK")
 
 
-def _reference_financial_catalog(*, session_id, venue_config):
+def _require_provisional_checkpoint_genesis(db, *, session_id, opening_receipt):
+    """Cold inspection of revision-zero checkpoint only; no risk authority."""
+    _receipt(opening_receipt)
+    state = SessionEquityCheckpoint(db)._snapshot_in_transaction()
+    if (state.session_id != session_id or state.opening_receipt != opening_receipt
+            or state.opening_equity != INITIAL_EQUITY or state.last_equity != INITIAL_EQUITY
+            or state.policy != PaperRiskConfig() or state.revision != 0
+            or state.observations != 0 or state.halted):
+        raise ValueError("FINANCIAL_CHECKPOINT_GENESIS_MISMATCH")
+
+
+def _reference_financial_catalog(*, session_id, venue_config,
+                                 checkpoint_opening_receipt=None):
     """Build the trusted catalog outside the target financial write lock."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
         _create_financial_store(reference, session_id=session_id,
-                                venue_config=venue_config)
+                                venue_config=venue_config,
+                                checkpoint_opening_receipt=checkpoint_opening_receipt)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
             return _catalog(db)
