@@ -9,7 +9,9 @@ from decimal import Decimal as D
 
 from ._financial_transaction import FinancialTransactionError
 from ._financial_connection_policy import verify_financial_connection
-from ._scoped_financial_transaction import _scoped_financial_write
+from ._scoped_financial_transaction import (
+    _ScopedFinancialWrite, _scoped_financial_write,
+)
 from ._local_fill_evidence import _read_lifecycle_full_fill_locked
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .orders import FillView, OrderLedger, _aware
@@ -84,39 +86,65 @@ def _post_local_full_buy(book, ledger, venue, order_id, *, terminal_event_id,
               "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
               "venue": ()}
 
+    with _scoped_financial_write(db, reads, tables) as tx:
+        result, state = _apply_local_full_buy_locked(
+            tx, book, ledger, venue, order_id, terminal_event_id=terminal_event_id,
+            expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision,
+            expected_receipt=expected_receipt, now=now)
+    return result, state
+
+
+def _apply_local_full_buy_locked(tx, book, ledger, venue, order_id, *,
+                                 terminal_event_id, expected_session,
+                                 expected_policy_revision, expected_receipt, now):
+    """Provisional full BUY inside a trusted, already verified common owner.
+
+    No independent commit, connection setup, admission, or runtime authority.
+    The caller owns the complete component scopes, cursor and final commit.
+    """
+    if type(tx) is not _ScopedFinancialWrite:
+        raise FinancialTransactionError("LOCAL_FULL_BUY_COMPONENT_MISMATCH")
+
     def require(ok):
         if not ok:
             raise FinancialTransactionError("LOCAL_FULL_BUY_PAIR_MISMATCH")
 
-    with _scoped_financial_write(db, reads, tables) as tx:
-        receipt = tx.check(
-            _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
-            terminal_event_id=terminal_event_id, expected_session=expected_session,
-            expected_policy_revision=expected_policy_revision)
-        tx.check(require, receipt == expected_receipt)
-        order, _, before = tx.check(_paired_buy_state, book, ledger, order_id,
-                                    expected_session, receipt)
-        # A caller-supplied observation must not predate the execution or
-        # the last durable order update (including late ACK or prior posting).
-        # This is a local causal check, not trusted clock/session provenance.
-        tx.check(require, _aware(now) and now >= receipt.occurred_at
-                 and now >= order.updated_at)
-        result = tx.apply("ledger", ledger._record_fill_locked, order_id,
-                          receipt.fill_id, receipt.qty, receipt.price,
-                          fee=receipt.fee, occurred_at=receipt.occurred_at, now=now)
-        state = tx.apply("book", book._record_checked_buy_fill_locked, order_id,
-                         receipt.fill_id, receipt.qty, receipt.price, fee=receipt.fee,
-                         expected_order=(order.symbol, order.qty, order.limit_price,
-                                         order.stop_price))
-        actual, snapshot, after = tx.check(_paired_buy_state, book, ledger,
-                                           order_id, expected_session, receipt)
-        expected = dict(before)
-        expected[receipt.fill_id] = (order_id, receipt.qty, receipt.price, receipt.fee)
-        tx.check(require, (actual, snapshot, after) == (result, state, expected)
-                 and actual.status == "FILLED" and actual.filled == actual.qty)
-        verified = tx.check(
-            _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
-            terminal_event_id=terminal_event_id, expected_session=expected_session,
-            expected_policy_revision=expected_policy_revision)
-        tx.check(require, verified == receipt)
+    tx.check(require, type(book) is OfflineReservations
+             and type(ledger) is OrderLedger and type(venue) is _LocalVenueLifecycle
+             and type(expected_receipt) is FillView
+             and ledger._db is book._db and venue._db is book._db
+             and tx._guard.db is book._db
+             and {"book", "ledger", "venue"} <= tx._tables.keys())
+    db = book._db
+    receipt = tx.check(
+        _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
+        terminal_event_id=terminal_event_id, expected_session=expected_session,
+        expected_policy_revision=expected_policy_revision)
+    tx.check(require, receipt == expected_receipt)
+    order, _, before = tx.check(_paired_buy_state, book, ledger, order_id,
+                                expected_session, receipt)
+    # A caller-supplied observation must not predate the execution or
+    # the last durable order update (including late ACK or prior posting).
+    # This is a local causal check, not trusted clock/session provenance.
+    tx.check(require, _aware(now) and now >= receipt.occurred_at
+             and now >= order.updated_at)
+    result = tx.apply("ledger", ledger._record_fill_locked, order_id,
+                      receipt.fill_id, receipt.qty, receipt.price,
+                      fee=receipt.fee, occurred_at=receipt.occurred_at, now=now)
+    state = tx.apply("book", book._record_checked_buy_fill_locked, order_id,
+                     receipt.fill_id, receipt.qty, receipt.price, fee=receipt.fee,
+                     expected_order=(order.symbol, order.qty, order.limit_price,
+                                     order.stop_price))
+    actual, snapshot, after = tx.check(_paired_buy_state, book, ledger,
+                                       order_id, expected_session, receipt)
+    expected = dict(before)
+    expected[receipt.fill_id] = (order_id, receipt.qty, receipt.price, receipt.fee)
+    tx.check(require, (actual, snapshot, after) == (result, state, expected)
+             and actual.status == "FILLED" and actual.filled == actual.qty)
+    verified = tx.check(
+        _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
+        terminal_event_id=terminal_event_id, expected_session=expected_session,
+        expected_policy_revision=expected_policy_revision)
+    tx.check(require, verified == receipt)
     return result, state
