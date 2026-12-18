@@ -284,6 +284,67 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             receipt, now=receipt.occurred_at, venue=venue), (order, state))
         self.assertEqual(self.rows(), before)
 
+    def _assert_later_component_rolls_back_pair(self, venue, post, expected_cash):
+        """Test-only cursor: no production schema or execution authority."""
+        from alphora._financial_connection_policy import verify_financial_connection
+        db = self.book._db
+        db.execute("CREATE TABLE test_execution_cursor (id INTEGER PRIMARY KEY, seq INTEGER)")
+        db.execute("INSERT INTO test_execution_cursor VALUES (1,0)")
+        verify_financial_connection(db)
+        reads = {"book": self.book._transaction_rows,
+                 "ledger": self.ledger._transaction_rows,
+                 "venue": venue.snapshot,
+                 "cursor": lambda: tuple(db.execute(
+                     "SELECT id,seq FROM test_execution_cursor ORDER BY id"))}
+        tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
+                           "hypothetical_sells", "reconciliation_guard"),
+                  "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
+                  "venue": (), "cursor": ("test_execution_cursor",)}
+        before = self.rows()
+        evidence = venue.snapshot()
+
+        def fail():
+            raise RuntimeError("AFTER_CURSOR")
+
+        # A failure after both accounting legs and cursor write must roll
+        # all provisional state back, preserving the incurred venue receipt.
+        with self.assertRaisesRegex(RuntimeError, "AFTER_CURSOR"):
+            with _scoped_financial_write(db, reads, tables) as tx:
+                post(tx)
+                tx.apply("cursor", db.execute,
+                         "UPDATE test_execution_cursor SET seq=1 WHERE id=1")
+                tx.check(fail)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(venue.snapshot(), evidence)
+
+        # A successful outer commit publishes both legs and the cursor.
+        with _scoped_financial_write(db, reads, tables) as tx:
+            result, state = post(tx)
+            self.assertEqual(result.status, "FILLED")
+            self.assertEqual(state.cash, expected_cash)
+            tx.apply("cursor", db.execute,
+                     "UPDATE test_execution_cursor SET seq=1 WHERE id=1")
+        self.assertEqual(self.book.snapshot().cash, expected_cash)
+        self.assertEqual(reads["cursor"](), ((1, 1),))
+        self.assertEqual(venue.snapshot(), evidence)
+
+    def test_durable_full_buy_composes_with_later_owner_component(self):
+        from alphora._local_full_buy import _apply_local_full_buy_locked
+        venue, receipt = self._seed_durable_venue()
+        self._assert_later_component_rolls_back_pair(
+            venue, lambda tx: _apply_local_full_buy_locked(
+                tx, self.book, self.ledger, venue, self.oid,
+                terminal_event_id="terminal-a", expected_session=self.session,
+                expected_policy_revision="r1", expected_receipt=receipt,
+                now=receipt.occurred_at), D(95099))
+
+    def test_durable_full_sell_composes_with_later_owner_component(self):
+        from alphora._local_full_sell import _apply_local_full_sell_locked
+        venue, sell_id, args = self._stage_current_full_sell()
+        self._assert_later_component_rolls_back_pair(
+            venue, lambda tx: _apply_local_full_sell_locked(
+                tx, self.book, self.ledger, venue, sell_id, **args), D(100598))
+
     def test_durable_buy_rejects_discontinuous_venue_sequence(self):
         venue, receipt = self._seed_durable_venue()
         db = self.book._db
