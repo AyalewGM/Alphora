@@ -158,6 +158,7 @@ class SessionEquityCheckpoint:
         # exception and later commits unrelated book work.
         own = not self._db.in_transaction
         savepoint = None if own else f"alphora_session_checkpoint_{next(_SAVEPOINT_SEQUENCE)}"
+        entry_acknowledged = False
         try:
             # Entry acknowledgements can fail after SQLite executed BEGIN
             # or SAVEPOINT. Include entry in the same recovery boundary as
@@ -167,12 +168,22 @@ class SessionEquityCheckpoint:
             else:
                 # Generated internally, never user-controlled SQL.
                 self._db.execute(f"SAVEPOINT {savepoint}")
+            entry_acknowledged = True
             yield
             if own:
                 self._db.execute("COMMIT")
             else:
                 self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
         except BaseException as original:
+            # SQLite authorizer denial at entry is a known non-execution,
+            # not an uncertain acknowledgement. The enclosing scoped owner
+            # has already latched the denial and must perform its own
+            # rollback. Do not attempt unauthorized cleanup or close its
+            # shared connection. All other entry errors remain uncertain.
+            if (not own and not entry_acknowledged
+                    and isinstance(original, sqlite3.DatabaseError)
+                    and getattr(original, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH):
+                raise
             if own:
                 # COMMIT can complete before its acknowledgement raises.
                 # Do not mask that uncertainty with a second error from
