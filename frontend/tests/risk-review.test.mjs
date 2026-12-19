@@ -75,3 +75,15 @@ test("USD proposal comparison preserves cents and huge integers without Number r
     assert.equal(review.wire.starting_equity_usd, startingEquityUsd);
   }
 });
+
+
+test("planned-risk cost basis stays explicitly unresolved in default and tightened local previews", () => {
+  for (const draft of [DEFAULT_RISK_DRAFT, { ...DEFAULT_RISK_DRAFT, perTradePct: "0.4999" }]) {
+    const review = buildRiskReview(draft);
+    assert.equal(review.plannedRiskNotice, "Fee and slippage cost basis not yet finalized. Planned risk is not a guaranteed realized-loss limit.");
+    assert.equal(review.wire.risk_per_trade_fraction, draft.perTradePct === "0.5" ? "0.005" : "0.004999");
+    for (const field of ["fee_budget", "cost_basis", "effective_revision", "halt_cleared"]) {
+      assert.equal(Object.hasOwn(review.wire, field), false);
+    }
+  }
+});
