@@ -71,6 +71,10 @@ def _bind(db, book, ledger, intent):
 
 def _verify_genesis_pair(db, book, ledger, intent, now):
     """Check completeness and identity against the same immutable request."""
+    return _verify_genesis_state(db, book, ledger, intent, now, sent=False)
+
+
+def _verify_genesis_state(db, book, ledger, intent, now, *, sent):
     _bind(db, book, ledger, intent)
     ledger._verify()
     rows = db.execute(
@@ -91,16 +95,21 @@ def _verify_genesis_pair(db, book, ledger, intent, now):
               order.time_in_force, order.status, order.filled,
               order.broker_order_id, order.terminal_reason) ==
              (intent.symbol, "BUY", intent.qty, intent.price, intent.stop,
-              intent.session_id, "paper", "LIMIT", "DAY", "CREATED", 0,
+              intent.session_id, "paper", "LIMIT", "DAY",
+              "SENT" if sent else "CREATED", 0,
               None, None))
-    _require(now >= order.created_at and order.updated_at == order.created_at)
+    _require(now >= order.updated_at >= order.created_at)
+    if not sent:
+        _require(order.updated_at == order.created_at)
     # Ledger replay has verified this event and its immutable order facts.
     # Require an original fee/policy/session witness, not just a matching
     # legacy pair or a caller's current claim. This is local consistency,
     # not authentication against coordinated rewriting of the hash chain.
-    events = db.execute("SELECT canonical FROM order_events").fetchall()
-    _require(len(events) == 1)
-    detail = json.loads(events[0][0])["detail"]
+    events = [json.loads(row[0]) for row in db.execute(
+        "SELECT canonical FROM order_events ORDER BY sequence")]
+    _require([event["kind"] for event in events] ==
+             (["CREATED", "SENT"] if sent else ["CREATED"]))
+    detail = events[0]["detail"]
     _require("genesis_fee_budget" in detail
              and D(detail["genesis_fee_budget"]) == intent.fee_budget
              and detail.get("genesis_policy") == intent.policy_digest
@@ -113,6 +122,25 @@ def _verify_genesis_pair(db, book, ledger, intent, now):
     _require(state.reserved_cash == hold and state.available_cash == available
              and state.pending == ((intent.order_id, intent.symbol, intent.qty, hold),))
     return state, order
+
+
+def _read_genesis_refusal_fixture(db, book, ledger, replay, intent, *, now,
+                                  operation_id, expected_enrollment_digest):
+    """Bind local refusal evidence to the exact SENT genesis BUY and hold.
+
+    Caller must own the scoped transaction and pin enrollment independently.
+    This deliberately accepts only a single, unfilled genesis BUY; it does
+    not authenticate history, prove current venue/book reconciliation, or
+    authorize a terminal transition or reservation release.
+    """
+    _require(db.in_transaction and book._db is db and ledger._db is db)
+    _require(type(expected_enrollment_digest) is str and
+             replay._risk_enrollment_digest() == expected_enrollment_digest)
+    _, order = _verify_genesis_state(db, book, ledger, intent, now, sent=True)
+    command = json.dumps(["dispatch", order.client_order_id, order.symbol,
+                          order.side, order.qty, str(order.limit_price)],
+                         separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return replay._read_terminal_dispatch_refusal_locked(db, operation_id, command)
 
 
 def _admit_genesis_pair_fixture(db, book, ledger, intent, *, now):
