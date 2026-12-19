@@ -6,7 +6,7 @@ identity and pending-order state. Synthetic receipts are not market provenance.
 No public API, broker access, or unattended multi-session execution.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import (Decimal as D, Context, DecimalException, DivisionByZero,
                      Inexact, InvalidOperation, Overflow, ROUND_HALF_EVEN,
@@ -235,11 +235,21 @@ class SessionEquityCheckpoint:
 
     def bootstrap(self, session_id, opening_equity, opening_receipt, *,
                   proven_new_book=False, policy=None):
-        """Only the book constructor may provide a proven fresh-book gate.
+        """Inert standalone checkpoint bootstrap; not operational enrollment."""
+        with self._atomic():
+            return self._bootstrap_in_transaction(
+                session_id, opening_equity, opening_receipt,
+                proven_new_book=proven_new_book, policy=policy)
 
-        Never call this on an old SQLite file, even if currently flat. The
-        untrusted boolean is intentionally NOT a substitute for book evidence.
+    def _bootstrap_in_transaction(self, session_id, opening_equity, opening_receipt, *,
+                                  proven_new_book=False, policy=None):
+        """Provision provisionally inside a trusted fresh-store owner's transaction.
+
+        No BEGIN, SAVEPOINT, COMMIT or ROLLBACK here. The owner must verify
+        pristine book identity and poison/rollback on any exception. The
+        boolean is NOT authenticated enrollment or permission to dispatch.
         """
+        self._require_owner_transaction()
         _session(session_id)
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
@@ -253,83 +263,88 @@ class SessionEquityCheckpoint:
             raise ValueError("INVALID_SESSION_STARTING_EQUITY")
         if proven_new_book is not True:
             raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
-        with self._atomic():
-            self._require_no_attached_databases()
-            self._require_no_temp_objects()
-            if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                "AND name='session_equity_checkpoint'").fetchone():
-                raise ValueError("SESSION_CHECKPOINT_EXISTS")
-            self._db.execute("""CREATE TABLE session_equity_checkpoint (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
-                last_equity TEXT NOT NULL, opening_receipt TEXT NOT NULL,
-                last_mark_receipt TEXT, revision INTEGER NOT NULL,
-                observations INTEGER NOT NULL, halted INTEGER NOT NULL,
-                policy_json TEXT NOT NULL, policy_receipt TEXT NOT NULL
-            )""")
-            # The new-portfolio policy is immutable. Any later authorized
-            # effective-policy change requires its own audited OMS migration.
-            self._db.execute("""CREATE TRIGGER session_equity_policy_no_update
-                BEFORE UPDATE OF policy_json,policy_receipt
-                ON session_equity_checkpoint
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_POLICY'); END""")
-            # Append-only session mark receipts share the book's transaction.
-            # A previously used receipt must not overwrite any newer mark.
-            self._db.execute("""CREATE TABLE session_equity_marks (
-                session_id TEXT NOT NULL, receipt TEXT NOT NULL,
-                equity TEXT NOT NULL, observation_number INTEGER NOT NULL
-                    CHECK(observation_number >= 1),
-                revision INTEGER NOT NULL CHECK(revision >= 1),
-                PRIMARY KEY (session_id, receipt),
-                UNIQUE (session_id, observation_number)
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_marks_no_update
-                BEFORE UPDATE ON session_equity_marks
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_marks_no_delete
-                BEFORE DELETE ON session_equity_marks
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
+        self._require_no_attached_databases()
+        self._require_no_temp_objects()
+        if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='session_equity_checkpoint'").fetchone():
+            raise ValueError("SESSION_CHECKPOINT_EXISTS")
+        self._db.execute("""CREATE TABLE session_equity_checkpoint (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
+            last_equity TEXT NOT NULL, opening_receipt TEXT NOT NULL,
+            last_mark_receipt TEXT, revision INTEGER NOT NULL,
+            observations INTEGER NOT NULL, halted INTEGER NOT NULL,
+            policy_json TEXT NOT NULL, policy_receipt TEXT NOT NULL
+        )""")
+        # The new-portfolio policy is immutable. Any later authorized
+        # effective-policy change requires its own audited OMS migration.
+        self._db.execute("""CREATE TRIGGER session_equity_policy_no_update
+            BEFORE UPDATE OF policy_json,policy_receipt
+            ON session_equity_checkpoint
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_POLICY'); END""")
+        # Append-only session mark receipts share the book's transaction.
+        # A previously used receipt must not overwrite any newer mark.
+        self._db.execute("""CREATE TABLE session_equity_marks (
+            session_id TEXT NOT NULL, receipt TEXT NOT NULL,
+            equity TEXT NOT NULL, observation_number INTEGER NOT NULL
+                CHECK(observation_number >= 1),
+            revision INTEGER NOT NULL CHECK(revision >= 1),
+            PRIMARY KEY (session_id, receipt),
+            UNIQUE (session_id, observation_number)
+        )""")
+        self._db.execute("""CREATE TRIGGER session_equity_marks_no_update
+            BEFORE UPDATE ON session_equity_marks
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
+        self._db.execute("""CREATE TRIGGER session_equity_marks_no_delete
+            BEFORE DELETE ON session_equity_marks
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_MARK'); END""")
 
-            # Anchor the original session and every rollover separately from
-            # the mutable active checkpoint. A later revision may NEVER
-            # change the opening equity or session ID without a linked
-            # final-mark transition. These local witnesses do not authenticate
-            # operator authority or external market/calendar provenance.
-            self._db.execute("""CREATE TABLE session_equity_genesis (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
-                opening_receipt TEXT NOT NULL
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_genesis_no_update
-                BEFORE UPDATE ON session_equity_genesis
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_genesis_no_delete
-                BEFORE DELETE ON session_equity_genesis
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
-            self._db.execute("""CREATE TABLE session_equity_rollovers (
-                ordinal INTEGER PRIMARY KEY CHECK(ordinal >= 1),
-                previous_session TEXT NOT NULL, next_session TEXT NOT NULL UNIQUE,
-                previous_mark_receipt TEXT NOT NULL, opening_receipt TEXT NOT NULL,
-                opening_equity TEXT NOT NULL, revision INTEGER NOT NULL
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_update
-                BEFORE UPDATE ON session_equity_rollovers
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_delete
-                BEFORE DELETE ON session_equity_rollovers
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
-            self._db.execute("INSERT INTO session_equity_genesis VALUES(1,?,?,?)",
-                             (session_id, str(opening_equity), opening_receipt))
-            # First loss and first permanent veto are distinct witnesses.
-            # A later permanent veto must not be lost behind an earlier LOSS.
-            self._db.execute(_HALT_SCHEMA_V2)
-            for trigger in _HALT_TRIGGERS:
-                self._db.execute(trigger)
-            self._db.execute("INSERT INTO session_equity_checkpoint VALUES"
-                             "(1,?,?,?,?,NULL,0,0,0,?,?)",
-                             (session_id, str(opening_equity), str(opening_equity),
-                              opening_receipt, policy_text, policy_hash))
-            return self._read()
+        # Anchor the original session and every rollover separately from
+        # the mutable active checkpoint. A later revision may NEVER
+        # change the opening equity or session ID without a linked
+        # final-mark transition. These local witnesses do not authenticate
+        # operator authority or external market/calendar provenance.
+        self._db.execute("""CREATE TABLE session_equity_genesis (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            session_id TEXT NOT NULL, opening_equity TEXT NOT NULL,
+            opening_receipt TEXT NOT NULL
+        )""")
+        self._db.execute("""CREATE TRIGGER session_equity_genesis_no_update
+            BEFORE UPDATE ON session_equity_genesis
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
+        self._db.execute("""CREATE TRIGGER session_equity_genesis_no_delete
+            BEFORE DELETE ON session_equity_genesis
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_GENESIS'); END""")
+        self._db.execute("""CREATE TABLE session_equity_rollovers (
+            ordinal INTEGER PRIMARY KEY CHECK(ordinal >= 1),
+            previous_session TEXT NOT NULL, next_session TEXT NOT NULL UNIQUE,
+            previous_mark_receipt TEXT NOT NULL, opening_receipt TEXT NOT NULL,
+            opening_equity TEXT NOT NULL, revision INTEGER NOT NULL,
+            opening_source_receipt TEXT
+        )""")
+        self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_update
+            BEFORE UPDATE ON session_equity_rollovers
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
+        self._db.execute("""CREATE TRIGGER session_equity_rollovers_no_delete
+            BEFORE DELETE ON session_equity_rollovers
+            BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
+        self._db.execute("INSERT INTO session_equity_genesis VALUES(1,?,?,?)",
+                         (session_id, str(opening_equity), opening_receipt))
+        # First loss and first permanent veto are distinct witnesses.
+        # A later permanent veto must not be lost behind an earlier LOSS.
+        self._db.execute(_HALT_SCHEMA_V2)
+        for trigger in _HALT_TRIGGERS:
+            self._db.execute(trigger)
+        self._db.execute("INSERT INTO session_equity_checkpoint VALUES"
+                         "(1,?,?,?,?,NULL,0,0,0,?,?)",
+                         (session_id, str(opening_equity), str(opening_equity),
+                          opening_receipt, policy_text, policy_hash))
+        expected = SessionEquityState(
+            session_id, opening_equity, opening_equity, opening_receipt,
+            None, 0, 0, False, checked, policy_hash)
+        return self._require_written_state(
+            expected, (((1, session_id, str(opening_equity), opening_receipt),),
+                       (), (), ()))
 
     def _halt_schema_version(self):
         try:
@@ -547,12 +562,16 @@ class SessionEquityCheckpoint:
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             transitions = self._db.execute(
                 "SELECT ordinal,previous_session,next_session,"
-                "previous_mark_receipt,opening_receipt,opening_equity,revision "
-                "FROM session_equity_rollovers ORDER BY ordinal").fetchall()
+                "previous_mark_receipt,opening_receipt,opening_equity,revision,"
+                "opening_source_receipt FROM session_equity_rollovers ORDER BY ordinal").fetchall()
             historical_observations = 0
             prior_revision = -1
+            retained_identities = {chain_receipt}
+            unknown_source = False
+            known_source = False
             for index, (ordinal, previous, following, final_receipt,
-                        next_receipt, next_equity_text, transition_revision) in enumerate(
+                        next_receipt, next_equity_text, transition_revision,
+                        source_receipt) in enumerate(
                             transitions, start=1):
                 if (type(ordinal) is not int or ordinal != index
                         or previous != chain_session
@@ -585,6 +604,11 @@ class SessionEquityCheckpoint:
                             or len(prior_equity_text) > 64):
                         raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     _receipt(prior_receipt)
+                    # Genesis receipt is reserved even before the first source-aware rollover.
+                    if index == 1 and prior_receipt == chain_receipt:
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    if (known_source or source_receipt is not None) and prior_receipt in retained_identities:
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
                     prior_equity = _amount(D(prior_equity_text))
                     # No previously breached session may have rolled over.
                     if prior_equity <= previous_floor:
@@ -592,6 +616,20 @@ class SessionEquityCheckpoint:
                 if (prior_marks[-1][0] != final_receipt
                         or prior_equity != next_equity):
                     raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                retained_identities.update(mark[0] for mark in prior_marks)
+                if source_receipt is None:
+                    if known_source:
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    unknown_source = True
+                else:
+                    _receipt(source_receipt)
+                    if (unknown_source or source_receipt == next_receipt
+                            or source_receipt in retained_identities
+                            or next_receipt in retained_identities):
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    known_source = True
+                    retained_identities.add(source_receipt)
+                retained_identities.add(next_receipt)
                 historical_observations += len(prior_marks)
                 # Every historic mark advances the revision once, and each
                 # rollover advances it once. Reject invented/out-of-order
@@ -601,6 +639,10 @@ class SessionEquityCheckpoint:
                 chain_session, chain_opening, chain_receipt = (
                     following, next_equity, next_receipt)
                 prior_revision = transition_revision
+            if not transitions and any(mark[0] == chain_receipt for mark in history):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            if known_source and any(mark[0] in retained_identities for mark in history):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             # An append-only mark for a non-chain exchange session must not
             # remain invisible to integrity checks. A foreign/future mark
             # otherwise survives restart and can pollute eventual rollover.
@@ -673,6 +715,25 @@ class SessionEquityCheckpoint:
         except (sqlite3.Error, TypeError, ValueError, ArithmeticError) as exc:
             raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
+    def _immutable_history(self):
+        # Match the exact permitted append, not just a coherent readback.
+        return tuple(tuple(self._db.execute(sql).fetchall()) for sql in (
+            "SELECT id,session_id,opening_equity,opening_receipt "
+            "FROM session_equity_genesis ORDER BY id",
+            "SELECT session_id,receipt,equity,observation_number,revision "
+            "FROM session_equity_marks ORDER BY revision",
+            "SELECT ordinal,previous_session,next_session,previous_mark_receipt,"
+            "opening_receipt,opening_equity,revision,opening_source_receipt "
+            "FROM session_equity_rollovers ORDER BY ordinal",
+            "SELECT session_id,reason,revision,mark_receipt "
+            "FROM session_equity_halt_events ORDER BY revision"))
+
+    def _require_written_state(self, expected, history):
+        actual = self._read()
+        if actual != expected or self._immutable_history() != history:
+            raise ValueError("SESSION_CHECKPOINT_WRITE_MISMATCH")
+        return actual
+
     def snapshot(self):
         with self._atomic():
             return self._read()
@@ -731,6 +792,23 @@ class SessionEquityCheckpoint:
         with localcontext(_CHECKPOINT_CONTEXT):
             floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
             halted = old.halted or equity <= floor
+        genesis, marks, rollovers, halts = self._immutable_history()
+        # A genesis receipt is evidence of opening, never an intraday mark.
+        # In a canonical book rollover is contained, so waiting for a
+        # source-aware rollover would leave this check permanently disabled.
+        if not rollovers and receipt == genesis[0][3]:
+            raise ValueError("SESSION_MARK_RECEIPT_REUSED")
+        if any(row[-1] is not None for row in rollovers):
+            retained = {genesis[0][3]}
+            retained.update(row[1] for row in marks)
+            for row in rollovers:
+                retained.update((row[4], row[-1]))
+            if receipt in retained:
+                raise ValueError("SESSION_MARK_RECEIPT_REUSED")
+        marks += ((session_id, receipt, str(equity), old.observations + 1,
+                   old.revision + 1),)
+        if halted and not old.halted:
+            halts += ((session_id, "LOSS", old.revision + 1, receipt),)
         self._db.execute(
             "INSERT INTO session_equity_marks "
             "(session_id,receipt,equity,observation_number,revision) "
@@ -747,27 +825,38 @@ class SessionEquityCheckpoint:
                          "observations=?,halted=? WHERE id=1",
                          (str(equity), receipt, old.revision + 1,
                           old.observations + 1, int(halted)))
-        return self._read()
+        return self._require_written_state(
+            replace(old, last_equity=equity, last_mark_receipt=receipt,
+                    revision=old.revision + 1,
+                    observations=old.observations + 1, halted=halted),
+            (genesis, marks, rollovers, halts))
 
     def rollover(self, *, previous_session, next_session, opening_equity,
                  opening_receipt, expected_revision, reconciled=False,
-                 zero_pending=False, verified_calendar=False):
+                 zero_pending=False, verified_calendar=False,
+                 opening_source_receipt=None):
         """Durable idempotent transition, NOT integrated OMS rollover.
 
         The next opening equity must exactly match the previous final verified
         mark; external cash flows/corporate actions remain unsupported.
+        Explicit source identity is retained for isolated synthetic evidence.
+        Legacy source-less transitions cannot become source-complete or
+        downgrade a source-complete chain. No old-schema migration is offered.
+        This does not authenticate the source or authorize book rollover.
         """
         with self._atomic():
             return self._rollover_in_transaction(
                 previous_session=previous_session, next_session=next_session,
                 opening_equity=opening_equity, opening_receipt=opening_receipt,
                 expected_revision=expected_revision, reconciled=reconciled,
-                zero_pending=zero_pending, verified_calendar=verified_calendar)
+                zero_pending=zero_pending, verified_calendar=verified_calendar,
+                opening_source_receipt=opening_source_receipt)
 
     def _rollover_in_transaction(self, *, previous_session, next_session,
                                  opening_equity, opening_receipt,
                                  expected_revision, reconciled=False,
-                                 zero_pending=False, verified_calendar=False):
+                                 zero_pending=False, verified_calendar=False,
+                                 opening_source_receipt=None):
         """Internal owner primitive; provisional until the owner commits.
 
         No independent authorization or transaction control. The trusted
@@ -779,13 +868,29 @@ class SessionEquityCheckpoint:
         _session(next_session)
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
+        if opening_source_receipt is not None:
+            _receipt(opening_source_receipt)
         old = self._read()
+        # A real book is still pinned to one session. Neither caller
+        # attestations nor a generic owner transaction can advance that
+        # financial epoch yet. Catalog evidence is deliberately sufficient
+        # to refuse even an apparent replay; never infer a pristine book
+        # from missing metadata rows or an unfamiliar marker shape.
+        markers = ("book_meta", "book_equity_enrollment", "buy_intents",
+                   "hypothetical_fills", "hypothetical_sells",
+                   "reconciliation_guard")
+        placeholders = ",".join("?" for _ in markers)
+        if self._db.execute(
+                f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
+                f"({placeholders}) OR lower(tbl_name) IN ({placeholders}) LIMIT 1",
+                markers + markers).fetchone():
+            raise ValueError("BOOK_ROLLOVER_REQUIRES_COMMON_OWNER")
         if old.session_id == next_session:
             # A retry is valid only for the exact, previously committed
             # transition. Matching the active opening alone mistakenly
             # treats genesis (or a forged predecessor) as a rollover.
             prior = self._db.execute(
-                "SELECT previous_session,revision FROM session_equity_rollovers "
+                "SELECT previous_session,revision,opening_source_receipt FROM session_equity_rollovers "
                 "WHERE next_session=?", (next_session,)).fetchone()
             # An exact retry must carry the *original* pre-transition
             # revision and the same trusted reconciliation/calendar
@@ -795,6 +900,7 @@ class SessionEquityCheckpoint:
             if (prior is not None and prior[0] == previous_session
                     and type(expected_revision) is int
                     and expected_revision == prior[1] - 1
+                    and prior[2] == opening_source_receipt
                     and reconciled is True and zero_pending is True
                     and verified_calendar is True
                     and old.opening_equity == opening_equity
@@ -813,21 +919,43 @@ class SessionEquityCheckpoint:
             raise ValueError("STALE_SESSION_REVISION")
         if opening_equity != old.last_equity:
             raise ValueError("OPENING_EQUITY_MISMATCH")
+        genesis, marks, rollovers, halts = self._immutable_history()
+        if opening_source_receipt is not None:
+            if any(row[-1] is None for row in rollovers):
+                raise ValueError("ROLLOVER_SOURCE_HISTORY_UNKNOWN")
+            retained = {genesis[0][3]}
+            retained.update(row[1] for row in marks)
+            for row in rollovers:
+                retained.update((row[4], row[-1]))
+            if (opening_source_receipt == opening_receipt
+                    or opening_source_receipt in retained
+                    or opening_receipt in retained):
+                raise ValueError("ROLLOVER_SOURCE_RECEIPT_REUSED")
+        elif any(row[-1] is not None for row in rollovers):
+            raise ValueError("ROLLOVER_SOURCE_REQUIRED")
+        rollovers += ((len(rollovers) + 1, previous_session, next_session,
+                       old.last_mark_receipt, opening_receipt,
+                       str(opening_equity), old.revision + 1, opening_source_receipt),)
         self._db.execute(
             "INSERT INTO session_equity_rollovers "
             "(ordinal,previous_session,next_session,previous_mark_receipt,"
-            "opening_receipt,opening_equity,revision) "
+            "opening_receipt,opening_equity,revision,opening_source_receipt) "
             "VALUES ((SELECT COALESCE(MAX(ordinal),0)+1 FROM "
-            "session_equity_rollovers),?,?,?,?,?,?)",
+            "session_equity_rollovers),?,?,?,?,?,?,?)",
             (previous_session, next_session, old.last_mark_receipt,
-             opening_receipt, str(opening_equity), old.revision + 1))
+             opening_receipt, str(opening_equity), old.revision + 1, opening_source_receipt))
         self._db.execute("UPDATE session_equity_checkpoint SET "
                          "session_id=?,opening_equity=?,last_equity=?,"
                          "opening_receipt=?,last_mark_receipt=NULL,"
                          "revision=?,observations=0 WHERE id=1",
                          (next_session, str(opening_equity), str(opening_equity),
                           opening_receipt, old.revision + 1))
-        return self._read()
+        return self._require_written_state(
+            replace(old, session_id=next_session, opening_equity=opening_equity,
+                    last_equity=opening_equity, opening_receipt=opening_receipt,
+                    last_mark_receipt=None, revision=old.revision + 1,
+                    observations=0),
+            (genesis, marks, rollovers, halts))
 
     def halt(self, *, reason="MANUAL"):
         """Persist the first permanent veto; no clear method exists.
@@ -853,6 +981,8 @@ class SessionEquityCheckpoint:
             raise ValueError("INVALID_PERMANENT_HALT_REASON")
         old = self._read()
         if old.permanent_veto_reason is None:
+            genesis, marks, rollovers, halts = self._immutable_history()
+            halts += ((old.session_id, reason, old.revision + 1, None),)
             self._db.execute(
                 "INSERT INTO session_equity_halt_events "
                 "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
@@ -860,4 +990,9 @@ class SessionEquityCheckpoint:
             self._db.execute("UPDATE session_equity_checkpoint "
                              "SET halted=1,revision=? WHERE id=1",
                              (old.revision + 1,))
-        return self._read()
+            return self._require_written_state(
+                replace(old, halted=True, revision=old.revision + 1,
+                        permanent_veto_reason=reason,
+                        permanent_veto_revision=old.revision + 1),
+                (genesis, marks, rollovers, halts))
+        return old
