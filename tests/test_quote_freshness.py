@@ -2,6 +2,8 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
+from decimal import Inexact, Rounded, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_UP, localcontext
+from itertools import product
 from zoneinfo import ZoneInfo
 import unittest
 
@@ -43,6 +45,54 @@ class QuoteFreshnessTests(unittest.TestCase):
                 self.assertFalse(stale.usable)
                 self.assertEqual(stale.reason, "STALE_QUOTE")
                 self.assertIsNone(stale.last_price)
+
+    def test_exact_age_boundaries_ignore_ambient_decimal_context(self):
+        purposes = (("POSITION", 10), ("WATCHLIST", 30), ("DISCOVERY", 120))
+        for (purpose, limit), offset, precision, rounding, trap in product(
+            purposes, (-1, 0, 1), (3, 6, 28, 50),
+            (ROUND_HALF_EVEN, ROUND_DOWN, ROUND_UP), (False, True),
+        ):
+            sample = replace(quote(), market_at=NOW - timedelta(
+                seconds=limit, microseconds=offset), received_at=NOW)
+            expected_age = D(f"{limit - 1}.999999" if offset == -1
+                             else f"{limit}.00000{offset}")
+            with self.subTest(purpose=purpose, offset=offset, precision=precision,
+                              rounding=rounding, trap=trap), localcontext() as ctx:
+                ctx.prec = precision
+                ctx.rounding = rounding
+                ctx.traps[Inexact] = trap
+                ctx.traps[Rounded] = trap
+                decision = self.check(sample, purpose=purpose)
+                self.assertEqual(decision.usable, offset <= 0)
+                if offset > 0:
+                    self.assertEqual(decision.reason, "STALE_QUOTE")
+                    self.assertIsNone(decision.quote_age_seconds)
+                    self.assertIsNone(decision.last_price)
+                else:
+                    self.assertEqual(decision.reason, "FRESH_CALLER_SUPPLIED_QUOTE")
+                    self.assertEqual(decision.quote_age_seconds, expected_age)
+
+    def test_microsecond_timestamp_order_under_strict_context(self):
+        tick = timedelta(microseconds=1)
+        for market_at, received_at in (
+            (NOW + tick, NOW), (NOW, NOW + tick), (NOW, NOW - tick),
+        ):
+            sample = replace(quote(), market_at=market_at, received_at=received_at)
+            with self.subTest(sample=sample), localcontext() as ctx:
+                ctx.prec = 1
+                ctx.traps[Inexact] = True
+                ctx.traps[Rounded] = True
+                decision = self.check(sample)
+                self.assertFalse(decision.usable)
+                self.assertEqual(decision.reason, "TIMESTAMP_ORDER_INVALID")
+                self.assertIsNone(decision.last_price)
+        with localcontext() as ctx:
+            ctx.prec = 1
+            ctx.traps[Inexact] = True
+            ctx.traps[Rounded] = True
+            result = self.check(replace(quote(), market_at=NOW, received_at=NOW))
+            self.assertTrue(result.usable)
+            self.assertEqual(result.quote_age_seconds, D("0"))
 
     def test_default_position_review_is_five_seconds(self):
         result = self.check()
