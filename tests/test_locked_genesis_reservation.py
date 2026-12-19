@@ -9,6 +9,7 @@ from decimal import Decimal as D
 from pathlib import Path
 from unittest.mock import patch
 
+from alphora._financial_transaction import FinancialTransactionError
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.orders import OrderLedger
 from alphora.reservations import OfflineReservations
@@ -125,3 +126,67 @@ class LockedGenesisReservationTests(unittest.TestCase):
         self.assertEqual(tuple(self.book._db.iterdump()), before)
         self.assertTrue(self.book.snapshot().halted)
         self.assertIsNone(self.ledger.get(self.oid))
+
+    def fill(self, tx, fill_id="fill1", qty=40, price=D(49), fee=D("0.40")):
+        return tx.apply("book", self.book._record_checked_buy_fill_locked,
+                        self.oid, fill_id, qty, price, fee=fee,
+                        expected_order=("SPY", 100, D(50), D(48)))
+
+    def test_checked_buy_fill_partial_full_retry_and_reopen(self):
+        with self.assertRaisesRegex(ValueError, "BOOK_TRANSACTION_REQUIRED"):
+            self.book._record_checked_buy_fill_locked(
+                self.oid, "fill1", 40, D(49), fee=D("0.40"),
+                expected_order=("SPY", 100, D(50), D(48)))
+        with self.owner() as tx:
+            self.reserve(tx)
+            self.create(tx)
+            partial = self.fill(tx)
+            self.assertEqual(partial.cash, D("98039.60"))
+            self.assertEqual(partial.reserved_cash, D("3000.60"))
+            before = tx.check(self.book._transaction_rows)
+            self.assertEqual(self.fill(tx, price=D("49.0"), fee=D("0.4")),
+                             partial)
+            self.assertEqual(tx.check(self.book._transaction_rows), before)
+            full = self.fill(tx, "fill2", 60, D(50), D("0.60"))
+            self.assertEqual(full.cash, D("95039"))
+            self.assertEqual(full.reserved_cash, D(0))
+        reopened = OfflineReservations(self.path, session_id=self.session)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.snapshot(), full)
+
+    def test_checked_fill_caught_write_mismatch_poison_and_rollback(self):
+        with self.owner() as tx:
+            self.reserve(tx)
+            self.create(tx)
+        before = tuple(self.book._db.iterdump())
+        original = self.book._record_buy_fill_locked
+
+        def extra_writes(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.book._db.execute(
+                "UPDATE book_meta SET value=value WHERE key='cash'")
+            return result
+
+        with patch.object(self.book, "_record_buy_fill_locked",
+                          side_effect=extra_writes):
+            with self.assertRaisesRegex(FinancialTransactionError,
+                                        "FINANCIAL_TRANSACTION_UNUSABLE"):
+                with self.owner() as tx:
+                    with self.assertRaisesRegex(ValueError,
+                                                "BUY_FILL_WRITE_MISMATCH"):
+                        self.fill(tx)
+        self.assertEqual(tuple(self.book._db.iterdump()), before)
+        with self.owner() as tx:
+            self.assertEqual(self.fill(tx).cash, D("98039.60"))
+
+    def test_checked_fill_rejects_quarantine_and_preserves_reservation(self):
+        with self.owner() as tx:
+            self.reserve(tx)
+            self.create(tx)
+        self.book.begin_reconciliation()
+        before = tuple(self.book._db.iterdump())
+        with self.assertRaisesRegex(ValueError, "CHECKED_BUY_FILL_PRECONDITION"):
+            with self.owner() as tx:
+                self.fill(tx)
+        self.assertEqual(tuple(self.book._db.iterdump()), before)
+        self.assertTrue(self.book.snapshot().halted)
