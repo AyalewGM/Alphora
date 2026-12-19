@@ -347,6 +347,98 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
         finally:
             other.close()
 
+    def test_real_cursor_composes_under_owner_and_rejects_wrong_registration(self):
+        from alphora._local_settlement_cursor import (
+            _SettlementCursor, _cursor_settlement_scope,
+            _apply_cursor_bound_full_fill_locked, _post_cursor_bound_full_fill,
+        )
+        from alphora._financial_connection_policy import verify_financial_connection
+        self._install_real_cursor_fixture()
+
+        def post_buy(receipt, *, now, venue):
+            return _post_cursor_bound_full_fill(
+                self.book, self.ledger, venue, self.oid,
+                terminal_event_id="terminal-a", expected_session=self.session,
+                expected_policy_revision="r1", expected_receipt=receipt, now=now)
+
+        with patch(__name__ + "._install_local_venue_events"), patch(
+                __name__ + "._install_local_venue_lifecycle"), patch.object(
+                    self, "_post_paired_buy_fixture", side_effect=post_buy):
+            venue, sell_id, args = self._stage_current_full_sell()
+        db = self.book._db
+        cursor = _SettlementCursor(db)
+        verify_financial_connection(db)
+        before = self.rows()
+        evidence = venue.snapshot()
+
+        def post(tx):
+            return _apply_cursor_bound_full_fill_locked(
+                tx, self.book, self.ledger, venue, cursor, sell_id, **args)
+
+        for defect in ("missing", "wrong_instance", "tables"):
+            with self.subTest(defect=defect):
+                reads, tables = _cursor_settlement_scope(
+                    self.book, self.ledger, venue, cursor)
+                if defect == "missing":
+                    del reads["cursor"]
+                    del tables["cursor"]
+                elif defect == "wrong_instance":
+                    reads["cursor"] = _SettlementCursor(db).snapshot
+                else:
+                    tables["cursor"] += ("test_extra_table",)
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(db, reads, tables) as tx:
+                        with self.assertRaises(FinancialTransactionError):
+                            post(tx)
+                self.assertEqual(self.rows(), before)
+
+        reads, tables = _cursor_settlement_scope(
+            self.book, self.ledger, venue, cursor)
+
+        def fail():
+            raise RuntimeError("AFTER_REAL_CURSOR")
+
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(db, reads, tables) as tx:
+                result, state = post(tx)
+                self.assertEqual((result.status, state.cash), ("FILLED", D(100598)))
+                self.assertEqual(len(cursor.snapshot()), 2)
+                with self.assertRaisesRegex(RuntimeError, "AFTER_REAL_CURSOR"):
+                    tx.check(fail)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(venue.snapshot(), evidence)
+
+        # A later permitted write refreshes the cursor component snapshot.
+        # Final cross-component verification must still refuse commitment.
+        for statement in (
+                "DELETE FROM local_settlement_cursor_v1 WHERE sequence=4",
+                "UPDATE local_settlement_cursor_v1 SET policy_revision='r2' WHERE sequence=4"):
+            with self.subTest(statement=statement):
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(db, reads, tables) as tx:
+                        post(tx)
+                        tx.apply("cursor", db.execute, statement)
+                self.assertEqual(self.rows(), before)
+                self.assertEqual(venue.snapshot(), evidence)
+                other = sqlite3.connect(self.path)
+                try:
+                    self.assertEqual(tuple(other.iterdump()), before)
+                finally:
+                    other.close()
+
+        with _scoped_financial_write(db, reads, tables) as tx:
+            result, state = post(tx)
+            self.assertEqual((result.status, state.cash), ("FILLED", D(100598)))
+            other = sqlite3.connect(self.path)
+            try:
+                self.assertEqual(tuple(other.iterdump()), before)
+            finally:
+                other.close()
+        self.assertEqual(self.book.snapshot().cash, D(100598))
+        self.assertEqual([(r[0], r[2]) for r in cursor.snapshot()],
+                         [(2, "venue-fill"), (4, "venue-sell")])
+        self.assertEqual(venue.snapshot(), evidence)
+
     def _assert_later_component_rolls_back_pair(self, venue, post, expected_cash):
         """Test-only cursor: no production schema or execution authority."""
         from alphora._financial_connection_policy import verify_financial_connection

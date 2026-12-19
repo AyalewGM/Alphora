@@ -4,14 +4,20 @@ Only a fresh common store, one observed unposted full fill, and the existing
 restricted BUY/SELL accounting helpers are supported. No automatic replay,
 migration, partial/interleaved fills, authenticated history or broker access.
 """
+from types import MethodType
+
 from ._financial_connection_policy import verify_financial_connection
 from ._financial_transaction import FinancialTransactionError
 from ._local_fill_evidence import (
     _read_lifecycle_full_fill_locked, _require_posted_full_fill_concordance_locked,
 )
-from ._local_full_buy import _apply_local_full_buy_locked, _local_settlement_scope
+from ._local_full_buy import (
+    _apply_local_full_buy_locked, _has_local_settlement_scope, _local_settlement_scope,
+)
 from ._local_full_sell import _apply_local_full_sell_locked
-from ._scoped_financial_transaction import _scoped_financial_write
+from ._scoped_financial_transaction import (
+    _ScopedFinancialWrite, _scoped_financial_write,
+)
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .orders import OrderLedger
 from .reservations import OfflineReservations
@@ -82,6 +88,21 @@ def _verify_posted_ids(cursor, expected):
     _require(ledger == ids and not buys.intersection(sells) and buys | sells == ids)
 
 
+def _cursor_settlement_scope(book, ledger, venue, cursor):
+    reads, tables = _local_settlement_scope(book, ledger, venue)
+    reads["cursor"], tables["cursor"] = cursor.snapshot, (_TABLE,)
+    return reads, tables
+
+
+def _has_cursor_settlement_scope(tx, book, ledger, venue, cursor):
+    actual = tx._registered_snapshots.get("cursor")
+    return (type(actual) is MethodType
+            and actual.__self__ is cursor
+            and actual.__func__ is _SettlementCursor.snapshot
+            and tx._tables.get("cursor") == frozenset((_TABLE,))
+            and _has_local_settlement_scope(tx, book, ledger, venue))
+
+
 def _post_cursor_bound_full_fill(book, ledger, venue, order_id, *,
                                  terminal_event_id, expected_session,
                                  expected_policy_revision, expected_receipt, now,
@@ -99,38 +120,70 @@ def _post_cursor_bound_full_fill(book, ledger, venue, order_id, *,
     db = book._db
     verify_financial_connection(db)
     cursor = _SettlementCursor(db)
-    reads, tables = _local_settlement_scope(book, ledger, venue)
-    reads["cursor"], tables["cursor"] = cursor.snapshot, (_TABLE,)
+    reads, tables = _cursor_settlement_scope(book, ledger, venue, cursor)
     with _scoped_financial_write(db, reads, tables) as tx:
-        observed = tx.check(_observed_rows, venue, expected_session,
-                            expected_policy_revision)
-        tx.check(_require, bool(observed))
-        tx.check(_verify_posted_ids, cursor, observed[:-1])
-        target = observed[-1]
-        receipt = tx.check(
-            _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
+        result = _apply_cursor_bound_full_fill_locked(
+            tx, book, ledger, venue, cursor, order_id,
             terminal_event_id=terminal_event_id, expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision,
+            expected_receipt=expected_receipt, now=now, **buy_evidence)
+    return result
+
+
+def _apply_cursor_bound_full_fill_locked(tx, book, ledger, venue, cursor,
+                                         order_id, *, terminal_event_id,
+                                         expected_session, expected_policy_revision,
+                                         expected_receipt, now, **buy_evidence):
+    """Provisional cursor and accounting under the existing verified owner.
+
+    Does not acquire or commit a transaction, establish continuity, recover
+    pending operations or grant admission. The caller must verify connection
+    policy before opening the owner, and own finalization after commit.
+    """
+    _require(type(tx) is _ScopedFinancialWrite)
+    tx.check(_require, type(book) is OfflineReservations
+             and type(ledger) is OrderLedger and type(venue) is _LocalVenueLifecycle
+             and type(cursor) is _SettlementCursor
+             and book._db is ledger._db is venue._db is cursor._db is tx._guard.db
+             and _has_cursor_settlement_scope(tx, book, ledger, venue, cursor))
+    db = book._db
+    observed = tx.check(_observed_rows, venue, expected_session,
+                        expected_policy_revision)
+    tx.check(_require, bool(observed))
+    tx.check(_verify_posted_ids, cursor, observed[:-1])
+    target = observed[-1]
+    receipt = tx.check(
+        _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
+        terminal_event_id=terminal_event_id, expected_session=expected_session,
+        expected_policy_revision=expected_policy_revision)
+    tx.check(_require, target[1] == terminal_event_id
+             and target[2] == receipt.fill_id and receipt == expected_receipt)
+    order = tx.check(ledger._order_row, order_id)
+    tx.check(_require, order.status == "ACKED" and order.filled == 0)
+    args = dict(terminal_event_id=terminal_event_id,
+                expected_session=expected_session,
+                expected_policy_revision=expected_policy_revision,
+                expected_receipt=expected_receipt, now=now)
+    if order.side == "BUY":
+        tx.check(_require, not buy_evidence)
+        result = _apply_local_full_buy_locked(tx, book, ledger, venue,
+                                              order_id, **args)
+    else:
+        tx.check(_require, order.side == "SELL" and set(buy_evidence) ==
+                 {"buy_order_id", "buy_terminal_event_id", "expected_buy_receipt"})
+        result = _apply_local_full_sell_locked(tx, book, ledger, venue,
+                                               order_id, **args, **buy_evidence)
+    tx.apply("cursor", cursor._append_locked, target)
+    def require_concordance():
+        # A later allowed component write can refresh its own snapshot.
+        # Rebind to this exact observed prefix and policy/session before the
+        # sole outer COMMIT, not merely when returning provisional results.
+        _require(_observed_rows(venue, expected_session,
+                                expected_policy_revision) == observed)
+        _verify_posted_ids(cursor, observed)
+        _require_posted_full_fill_concordance_locked(
+            db, ledger, venue, expected_session=expected_session,
             expected_policy_revision=expected_policy_revision)
-        tx.check(_require, target[1] == terminal_event_id
-                 and target[2] == receipt.fill_id and receipt == expected_receipt)
-        order = tx.check(ledger._order_row, order_id)
-        tx.check(_require, order.status == "ACKED" and order.filled == 0)
-        args = dict(terminal_event_id=terminal_event_id,
-                    expected_session=expected_session,
-                    expected_policy_revision=expected_policy_revision,
-                    expected_receipt=expected_receipt, now=now)
-        if order.side == "BUY":
-            tx.check(_require, not buy_evidence)
-            result = _apply_local_full_buy_locked(tx, book, ledger, venue,
-                                                  order_id, **args)
-        else:
-            tx.check(_require, order.side == "SELL" and set(buy_evidence) ==
-                     {"buy_order_id", "buy_terminal_event_id", "expected_buy_receipt"})
-            result = _apply_local_full_sell_locked(tx, book, ledger, venue,
-                                                   order_id, **args, **buy_evidence)
-        tx.apply("cursor", cursor._append_locked, target)
-        tx.check(_verify_posted_ids, cursor, observed)
-        tx.check(_require_posted_full_fill_concordance_locked,
-                 db, ledger, venue, expected_session=expected_session,
-                 expected_policy_revision=expected_policy_revision)
+
+    tx.require_at_commit(require_concordance)
     return result
