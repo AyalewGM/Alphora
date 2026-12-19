@@ -3,6 +3,7 @@
 No registration, repair, migration, continuity proof, manager capability or
 execution permission. Callers must not treat success as operational admission.
 """
+from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
@@ -46,7 +47,8 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
     With an explicit settled_policy_revision, also require exact paired full
     fill receipts and the complete observed settlement cursor in this snapshot.
     An explicit checkpoint receipt selects the provisional genesis catalog
-    and checks its revision-zero identity; it grants no operational authority.
+    and checks its revision-zero identity and exact pristine store contents;
+    it grants no operational authority or externally authenticated continuity.
     The default remains structural inspection
     for unresolved-history recovery, never operational readiness.
     """
@@ -55,7 +57,7 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
             or str(path) == ":memory:" or "\x00" in str(path)):
         raise ValueError("INVALID_FINANCIAL_PREFLIGHT_PATH")
     target = Path(path).absolute().as_uri() + "?mode=ro"
-    expected = _reference_financial_catalog(
+    expected, genesis_rows = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
         checkpoint_opening_receipt=checkpoint_opening_receipt)
     with closing(sqlite3.connect(target, uri=True, timeout=5,
@@ -69,6 +71,7 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
         if checkpoint_opening_receipt is not None:
             _require_provisional_checkpoint_genesis(
                 db, session_id=session_id, opening_receipt=checkpoint_opening_receipt)
+            _require_pristine_genesis_rows(db, genesis_rows)
         db.execute("ROLLBACK")
 
 
@@ -83,9 +86,36 @@ def _require_provisional_checkpoint_genesis(db, *, session_id, opening_receipt):
         raise ValueError("FINANCIAL_CHECKPOINT_GENESIS_MISMATCH")
 
 
+def _genesis_table_query(name):
+    # Identifiers come only from the independently built reference catalog.
+    return 'SELECT * FROM main."' + name.replace('"', '""') + '"'
+
+
+def _require_pristine_genesis_rows(db, expected_rows):
+    """Compare all canonical rows, including empty journals and guard state.
+
+    Only for cold provisional genesis inspection after exact catalog checks.
+    No proof of absence of prior use: an exact stale restore could still pass.
+    """
+    for name, expected in expected_rows:
+        actual = Counter(db.execute(_genesis_table_query(name) + " LIMIT ?",
+                                    (sum(expected.values()) + 1,)))
+        if actual != expected:
+            raise ValueError("FINANCIAL_PROVISIONAL_GENESIS_ROWS_MISMATCH")
+
+
 def _reference_financial_catalog(*, session_id, venue_config,
                                  checkpoint_opening_receipt=None):
     """Build the trusted catalog outside the target financial write lock."""
+    catalog, _ = _reference_financial_evidence(
+        session_id=session_id, venue_config=venue_config,
+        checkpoint_opening_receipt=checkpoint_opening_receipt)
+    return catalog
+
+
+def _reference_financial_evidence(*, session_id, venue_config,
+                                  checkpoint_opening_receipt=None):
+    """Capture pristine rows only for the explicit provisional genesis path."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
         _create_financial_store(reference, session_id=session_id,
@@ -93,7 +123,12 @@ def _reference_financial_catalog(*, session_id, venue_config,
                                 checkpoint_opening_receipt=checkpoint_opening_receipt)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
-            return _catalog(db)
+            catalog = _catalog(db)
+            rows = ()
+            if checkpoint_opening_receipt is not None:
+                rows = tuple((name, Counter(db.execute(_genesis_table_query(name))))
+                             for kind, name, _, _ in catalog[2] if kind == "table")
+            return catalog, rows
 
 
 def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config,
