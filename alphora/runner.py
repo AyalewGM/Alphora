@@ -166,7 +166,7 @@ class PaperSessionRunner:
         return PaperAccount(equity, INITIAL_EQUITY, snap.cash,
                             day_pnl, snap.session_id)
 
-    def _reconcile_observed(self, *, at):
+    def _reconcile_observed(self, *, at, require_owner=False):
         """Quarantine dispatch before inspection; persist FATAL immediately.
 
         A CHECKING guard survives interruption at any point before a verdict.
@@ -179,6 +179,13 @@ class PaperSessionRunner:
             # A prior crash or another active runner owns the check: do not
             # infer that a fresh CLEAN certificate can lift its safety stop.
             self._fatal_recon_seen = True
+            # Startup has no already-incurred work from this runner to settle.
+            # Do not inspect venue evidence or fabricate a certificate when
+            # another owner (or an unresolved prior halt) holds the guard.
+            # Mid-session recovery is still the legacy path pending the
+            # authoritative shared transaction owner integration.
+            if require_owner:
+                return None
         try:
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
         except BaseException:
@@ -308,8 +315,9 @@ class PaperSessionRunner:
             # that the simulated venue cannot recover. Inspect that state
             # BEFORE advancing venue marks or fills, or an unknown venue
             # order might execute before its FATAL divergence is detected.
-            startup_recon = self._reconcile_observed(at=now)
-            if self._fatal_recon_seen or startup_recon.status == "FATAL":
+            startup_recon = self._reconcile_observed(at=now, require_owner=True)
+            if (startup_recon is None or self._fatal_recon_seen
+                    or startup_recon.status == "FATAL"):
                 # Quarantine, but do NOT set book_meta.halted here: previously
                 # ACKed fills still require an operator-supervised settlement
                 # path. The durable FATAL/CHECKING guard already blocks BUYs.
