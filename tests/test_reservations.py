@@ -35,6 +35,118 @@ class OfflineReservationTests(unittest.TestCase):
         return self.book.reserve_buy(ident, self.account(), proposal or self.proposal(),
                                      reconciled=True, **kw)
 
+    def test_stale_absence_observation_cannot_bootstrap_existing_empty_file(self):
+        from unittest.mock import patch
+
+        path = Path(self.tmp.name) / "ambiguous.sqlite"
+        path.touch()
+        # Model the old check/open interleaving: a competing creator has
+        # installed an empty path after an observer saw it as absent.
+        with patch.object(Path, "exists", return_value=False):
+            with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                OfflineReservations(path, session_id="2026-11-02")
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+            self.assertEqual(db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+
+    def test_disappearing_claimed_path_is_not_silently_recreated(self):
+        from unittest.mock import patch
+
+        path = Path(self.tmp.name) / "disappeared.sqlite"
+        real_connect = sqlite3.connect
+
+        def remove_before_connect(*args, **kwargs):
+            path.unlink(missing_ok=True)
+            return real_connect(*args, **kwargs)
+
+        with patch("alphora.reservations.sqlite3.connect",
+                   side_effect=remove_before_connect):
+            with self.assertRaises(sqlite3.OperationalError):
+                OfflineReservations(path, session_id="2026-11-02")
+        self.assertFalse(path.exists())
+
+    def test_explicit_reopen_missing_halted_book_never_bootstraps(self):
+        path = Path(self.tmp.name) / "expected.sqlite"
+        book = OfflineReservations(path, session_id="2026-11-02",
+                                   storage_mode="create")
+        try:
+            token = book.begin_reconciliation()
+            book.finish_reconciliation(token, fatal=True)
+            self.assertTrue(book.reconciliation_guarded())
+        finally:
+            book.close()
+        path.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            OfflineReservations(path, session_id="2026-11-02",
+                                storage_mode="reopen")
+        self.assertFalse(path.exists())
+
+    def test_explicit_create_refuses_existing_book_and_reopen_preserves_fatal(self):
+        path = Path(self.tmp.name) / "existing.sqlite"
+        book = OfflineReservations(path, session_id="2026-11-02",
+                                   storage_mode="create")
+        try:
+            token = book.begin_reconciliation()
+            book.finish_reconciliation(token, fatal=True)
+            before = book.snapshot()
+            self.assertTrue(before.halted)
+        finally:
+            book.close()
+        with self.assertRaises(FileExistsError):
+            OfflineReservations(path, session_id="2026-11-02",
+                                storage_mode="create")
+        reopened = OfflineReservations(path, session_id="2026-11-02",
+                                       storage_mode="reopen")
+        try:
+            self.assertEqual(reopened.snapshot(), before)
+            self.assertTrue(reopened.reconciliation_guarded())
+        finally:
+            reopened.close()
+
+    def test_explicit_reopen_rejects_interrupted_claim_and_invalid_mode(self):
+        path = Path(self.tmp.name) / "interrupted.sqlite"
+        path.touch()
+        with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+            OfflineReservations(path, session_id="2026-11-02",
+                                storage_mode="reopen")
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+            self.assertEqual(db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+        invalid_path = Path(self.tmp.name) / "invalid.sqlite"
+        for mode in ("auto", "", True, 1):
+            with self.subTest(mode=mode), self.assertRaisesRegex(
+                    ValueError, "INVALID_BOOK_STORAGE_MODE"):
+                OfflineReservations(invalid_path, session_id="2026-11-02",
+                                    storage_mode=mode)
+            self.assertFalse(invalid_path.exists())
+
+    def test_versioned_book_missing_table_is_not_recreated_on_reopen(self):
+        # An empty table is still part of the durable financial schema.
+        # Its absence is corruption, not evidence that history was empty.
+        for table in ("book_meta", "buy_intents", "hypothetical_fills",
+                      "hypothetical_sells", "reconciliation_guard"):
+            for mode in (None, "reopen"):
+                with self.subTest(table=table, mode=mode):
+                    path = Path(self.tmp.name) / f"missing-{table}-{mode}.sqlite"
+                    book = OfflineReservations(path, session_id="2026-11-02",
+                                               storage_mode="create")
+                    book.close()
+                    with sqlite3.connect(path) as db:
+                        db.execute(f"DROP TABLE {table}")
+                        before = db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall()
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        OfflineReservations(path, session_id="2026-11-02",
+                                            storage_mode=mode)
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+                        self.assertEqual(db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall(), before)
+
     def test_initial_zero_reservations_and_defaults(self):
         state = self.book.snapshot()
         self.assertEqual(state.cash, INITIAL_EQUITY)
@@ -385,13 +497,84 @@ class OfflineReservationTests(unittest.TestCase):
         prior = self.reserve("first", self.proposal(qty="180", stop="49"))
         self.assertEqual(prior.reserved_cash, D("9000"))
         fee = D("0.0000000000000000000000001")
-        with self.assertRaisesRegex(ValueError, "UNREPRESENTABLE_LEDGER_ARITHMETIC"):
+        with self.assertRaisesRegex(ValueError, "INEXACT_PAPER_FEE_BUDGET"):
             self.reserve("rounded-fee", self.proposal(qty="20", stop="49"),
                          fee_budget=fee)
         self.assertEqual(self.book.snapshot(), prior)
         self.book.close()
         self.book = OfflineReservations(self.path, session_id="2026-11-02")
         self.assertEqual(self.book.snapshot(), prior)
+
+    def test_executable_cents_validate_individual_fields_before_hold(self):
+        before = self.book.snapshot()
+        cases = (
+            ("price", self.proposal(qty="2", price="50.005", stop="49"),
+             D("0"), "INEXACT_PAPER_PRICE"),
+            ("stop", self.proposal(qty="2", price="50", stop="49.005"),
+             D("0"), "INEXACT_PAPER_STOP"),
+            ("fee", self.proposal(qty="1", price="50", stop="49"),
+             D("0.005"), "INEXACT_PAPER_FEE_BUDGET"),
+            ("masked", self.proposal(qty="1", price="50.005", stop="49"),
+             D("0.005"), "INEXACT_PAPER_PRICE"),
+        )
+        for ident, proposal, fee, reason in cases:
+            with self.subTest(ident=ident):
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.reserve(ident, proposal, fee_budget=fee)
+                self.assertEqual(self.book.snapshot(), before)
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertEqual(self.book.snapshot(), before)
+        valid = self.reserve("cent-padded", self.proposal(qty="2", price="50.000",
+                                                         stop="49.000"),
+                             fee_budget=D("0.0100"))
+        self.assertEqual(valid.reserved_cash, D("100.01"))
+        self.assertEqual(valid.available_cash, D("99899.99"))
+        self.assertEqual(self.reserve("cent-padded",
+                                      self.proposal(qty="2", price="50", stop="49"),
+                                      fee_budget=D("0.01")), valid)
+
+    def test_malformed_fee_cannot_swallow_existing_loss_observation(self):
+        breached = self.account(equity=D("98000"), day_pnl=D("-2000"))
+        with self.assertRaisesRegex(ValueError, "DAILY_LOSS_HALT"):
+            self.book.reserve_buy("bad-fee-loss", breached, self.proposal(),
+                                  fee_budget=D("NaN"), reconciled=True)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().pending, ())
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().pending, ())
+
+    def test_legacy_open_components_quarantine_new_admission_not_receipts(self):
+        # Construct a historical row with two subcent inputs whose aggregate
+        # is exactly cents. Do not route it through the new-intent validator.
+        self.book.close()
+        with sqlite3.connect(self.path) as db:
+            db.execute(
+                "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget) "
+                "VALUES(?,?,?,?,?,?)",
+                ("legacy", "SPY", 1, "50.005", "49", "0.005"),
+            )
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        before = self.book.snapshot()
+        self.assertEqual(before.reserved_cash, D("50.010"))
+        with self.assertRaisesRegex(ValueError, "LEGACY_EXECUTABLE_QUANTUM"):
+            self.reserve("new", self.proposal(qty="2", symbol="QQQ"))
+        self.assertEqual(self.book.snapshot(), before)
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("SELECT id,limit_price,stop_price,fee_budget,status "
+                             "FROM buy_intents").fetchall()
+        self.assertEqual(row, [("legacy", "50.005", "49", "0.005", "OPEN")])
+        # Historical synthetic fill accounting is deliberately unchanged.
+        after = self.book.record_hypothetical_fill("legacy", "historical-fill",
+                                                   1, D("50"), fee=D("0"))
+        self.assertEqual(after.cash, D("99950"))
+        self.assertEqual(after.pending, ())
+        self.assertEqual(after.positions, (("SPY", 1, D("50")),))
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertEqual(self.book.snapshot(), after)
 
     def test_subcent_synthetic_fill_fee_cannot_round_out_of_cash(self):
         # A one-share $50 fill with a tiny positive fee must never post
@@ -514,6 +697,62 @@ class OfflineReservationTests(unittest.TestCase):
         # A caller-asserted manual upstream stop must propagate one-way.
         self.assertTrue(self.book.observe_daily_loss(
             self.account(halted=True), reconciled=True).halted)
+
+    def test_snapshot_bound_loss_observation_rejects_same_cash_pending_change(self):
+        original = self.book.snapshot()
+        loss = self.account(equity=D("98000"), day_pnl=D("-2000"))
+        other = OfflineReservations(self.path, session_id="2026-11-02")
+        try:
+            other.reserve_buy("other", self.account(), self.proposal(qty="1"),
+                              reconciled=True)
+            changed = other.snapshot()
+            self.assertEqual(changed.cash, original.cash)
+            self.assertNotEqual(changed.pending, original.pending)
+            with self.assertRaisesRegex(ValueError, "STALE_RECONCILED_BOOK_SNAPSHOT"):
+                self.book.observe_daily_loss(
+                    loss, reconciled=True, expected_snapshot=original)
+            self.assertEqual(other.snapshot(), changed)
+            self.assertFalse(changed.halted)
+            # The fresh snapshot permits a synthetic asserted loss at the
+            # exact threshold, without dropping the other reservation.
+            observed = self.book.observe_daily_loss(
+                loss, reconciled=True, expected_snapshot=changed)
+            self.assertTrue(observed.halted)
+            self.assertEqual(observed.pending, changed.pending)
+        finally:
+            other.close()
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertTrue(self.book.snapshot().halted)
+
+    def test_snapshot_bound_reservation_rechecks_after_loss_observer_commit(self):
+        from unittest.mock import patch
+
+        original = self.book.snapshot()
+        account = self.account()
+        observer = self.book.observe_daily_loss
+        other = OfflineReservations(self.path, session_id="2026-11-02")
+        try:
+            def observe_then_compete(*args, **kwargs):
+                result = observer(*args, **kwargs)
+                other.reserve_buy("competing", account,
+                                  self.proposal(symbol="QQQ", qty="1"),
+                                  reconciled=True)
+                return result
+
+            with patch.object(self.book, "observe_daily_loss",
+                              side_effect=observe_then_compete):
+                with self.assertRaisesRegex(
+                        ValueError, "^STALE_RECONCILED_BOOK_SNAPSHOT$"):
+                    self.reserve("ours", expected_snapshot=original)
+            changed = other.snapshot()
+            self.assertEqual(changed.cash, original.cash)
+            self.assertEqual(changed.pending, (("competing", "QQQ", 1, D("50")),))
+            self.assertFalse(changed.halted)
+            fresh = self.reserve("ours", expected_snapshot=changed)
+            self.assertEqual(fresh.reserved_cash, D("5050"))
+        finally:
+            other.close()
 
     def test_daily_loss_observer_rejects_unrepresentable_marks_without_mutation(self):
         # A finite Decimal can overflow on subtraction. A just-above-limit

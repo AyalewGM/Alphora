@@ -2,12 +2,14 @@
 import sqlite3
 import tempfile
 import unittest
-from decimal import Decimal as D, localcontext
+from decimal import Decimal as D, Rounded, localcontext
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 from alphora.session_equity import SessionEquityCheckpoint
+from alphora._financial_transaction import FinancialTransactionError
+from alphora._scoped_financial_transaction import _scoped_financial_write
 
 A = "a" * 64
 B = "b" * 64
@@ -851,6 +853,402 @@ class SessionEquityCheckpointTests(unittest.TestCase):
             with self.subTest(sid=sid):
                 with self.assertRaisesRegex(ValueError, "INVALID_EXCHANGE_SESSION"):
                     self.store.bootstrap(sid, D("100000"), A, proven_new_book=True)
+
+
+    def test_padded_equity_cold_restart_with_hostile_decimal_context(self):
+        self.store.bootstrap("2026-11-02", D("100000.000"), A,
+                             proven_new_book=True)
+        self.mark("105000.000")
+        self.rollover("105000.000")
+        self.mark("102900.000", "d" * 64)
+        expected = self.store.snapshot()
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        with localcontext() as ctx:
+            ctx.prec = 3
+            ctx.Emax = 2
+            ctx.Emin = -2
+            ctx.traps[Rounded] = True
+            self.assertEqual(self.store.snapshot(), expected)
+            self.assertTrue(self.mark("105000.000", "e" * 64).halted)
+            replay = self.mark("102900.0000", "d" * 64)
+            self.assertTrue(replay.halted)
+            self.assertEqual(replay.observations, 2)
+            with self.assertRaisesRegex(ValueError, "INVALID_SESSION_EQUITY"):
+                self.mark("102900.001", "f" * 64)
+
+    def test_scoped_owner_checkpoint_observe_and_rollback(self):
+        self.reach_next_open("105000")
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": self.store._snapshot_in_transaction,
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_marks",
+                           "session_equity_halt_events"),
+            "book": ("fixture_book",),
+        }
+        before = self.store.snapshot()
+        args = dict(session_id=before.session_id, equity=D("102900.00"),
+                    receipt="d" * 64, expected_revision=before.revision,
+                    reconciled=True, marks_verified=True)
+        with self.assertRaisesRegex(ValueError, "SESSION_OWNER_TRANSACTION_REQUIRED"):
+            self.store._snapshot_in_transaction()
+        with self.assertRaisesRegex(ValueError, "SESSION_OWNER_TRANSACTION_REQUIRED"):
+            self.store._observe_in_transaction(**args)
+        # Even a caught legacy nested-savepoint denial must poison all writes.
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                try:
+                    tx.check(self.store.snapshot)
+                except (sqlite3.DatabaseError, FinancialTransactionError):
+                    pass
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        # A caught application validation failure likewise poisons the owner.
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                tx.apply("checkpoint", self.store._observe_in_transaction, **args)
+                try:
+                    tx.apply("checkpoint", self.store._observe_in_transaction,
+                             **dict(args, equity=D("102900.01")))
+                except ValueError:
+                    pass
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            self.assertEqual(tx.check(self.store._snapshot_in_transaction), before)
+            result = tx.apply("checkpoint", self.store._observe_in_transaction, **args)
+            self.assertTrue(result.halted)
+            tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), result)
+        self.assertEqual(self.conn.execute("SELECT value FROM fixture_book").fetchone(), (1,))
+        self.assertTrue(result.halted)
+
+
+
+    def test_scoped_owner_rollover_and_halt_atomicity(self):
+        self.initial()
+        before = self.mark("105000")
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": self.store._snapshot_in_transaction,
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_marks",
+                           "session_equity_halt_events", "session_equity_rollovers"),
+            "book": ("fixture_book",),
+        }
+        args = dict(previous_session=before.session_id, next_session="2026-11-03",
+                    opening_equity=D("105000"), opening_receipt=C,
+                    expected_revision=before.revision, reconciled=True,
+                    zero_pending=True, verified_calendar=True)
+        for operation, kwargs in ((self.store._rollover_in_transaction, args),
+                                  (self.store._halt_in_transaction, {})):
+            with self.assertRaisesRegex(ValueError, "SESSION_OWNER_TRANSACTION_REQUIRED"):
+                operation(**kwargs)
+        # Each missing attestation poisons the entire owning transaction.
+        for field in ("reconciled", "zero_pending", "verified_calendar"):
+            with self.subTest(field=field):
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                        tx.apply("book", self.conn.execute,
+                                 "UPDATE fixture_book SET value=1")
+                        try:
+                            tx.apply("checkpoint", self.store._rollover_in_transaction,
+                                     **dict(args, **{field: False}))
+                        except ValueError as exc:
+                            self.assertEqual(str(exc), "ROLLOVER_NOT_VERIFIED")
+                self.assertEqual(self.store.snapshot(), before)
+                self.assertEqual(snapshots["book"](), ((0,),))
+        # Roll back a provisional rollover AND halt on a conflicting replay.
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                tx.apply("checkpoint", self.store._rollover_in_transaction, **args)
+                tx.apply("checkpoint", self.store._halt_in_transaction)
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                try:
+                    tx.apply("checkpoint", self.store._rollover_in_transaction,
+                             **dict(args, opening_receipt="d" * 64))
+                except ValueError as exc:
+                    self.assertEqual(str(exc), "CONFLICTING_SESSION_REPLAY")
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM session_equity_rollovers").fetchone(), (0,))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM session_equity_halt_events").fetchone(), (0,))
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            opened = tx.apply("checkpoint", self.store._rollover_in_transaction, **args)
+            self.assertEqual(opened.opening_equity, D("105000"))
+            self.assertEqual(tx.apply("checkpoint", self.store._rollover_in_transaction,
+                                      **args), opened)
+            halted = tx.apply("checkpoint", self.store._halt_in_transaction)
+            self.assertTrue(halted.halted)
+            self.assertEqual(halted.revision, opened.revision + 1)
+            self.assertEqual(tx.apply("checkpoint", self.store._halt_in_transaction), halted)
+            tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), halted)
+        self.assertEqual(self.conn.execute("SELECT value FROM fixture_book").fetchone(), (1,))
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision FROM session_equity_halt_events").fetchone(),
+                         ("MANUAL", halted.revision))
+        # Reopen, recover, and attempt a genuinely new session: never clear halt.
+        next_args = dict(args, previous_session="2026-11-03", next_session="2026-11-04",
+                         expected_revision=halted.revision, opening_receipt="e" * 64)
+        snapshots["checkpoint"] = self.store._snapshot_in_transaction
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                try:
+                    tx.apply("checkpoint", self.store._rollover_in_transaction, **next_args)
+                except ValueError as exc:
+                    self.assertEqual(str(exc), "PERSISTED_SAFETY_HALT")
+        self.assertEqual(self.store.snapshot(), halted)
+
+    def test_loss_then_permanent_veto_owner_rollback_replay_and_restart(self):
+        self.initial()
+        loss = self.mark("98000")
+        self.assertTrue(loss.halted)
+        self.assertIsNone(loss.permanent_veto_reason)
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": self.store._snapshot_in_transaction,
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_halt_events"),
+            "book": ("fixture_book",),
+        }
+        with self.assertRaises(FinancialTransactionError):
+            with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                provisional = tx.apply("checkpoint", self.store._halt_in_transaction,
+                                       reason="FATAL")
+                self.assertEqual(provisional.permanent_veto_reason, "FATAL")
+                tx.apply("book", self.conn.execute, "UPDATE fixture_book SET value=1")
+                try:
+                    tx.apply("checkpoint", self.store._halt_in_transaction,
+                             reason="INVALID")
+                except ValueError:
+                    pass
+        self.assertEqual(self.store.snapshot(), loss)
+        self.assertEqual(snapshots["book"](), ((0,),))
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            fatal = tx.apply("checkpoint", self.store._halt_in_transaction, reason="FATAL")
+            self.assertEqual(fatal.revision, loss.revision + 1)
+            self.assertEqual(fatal.permanent_veto_revision, fatal.revision)
+            self.assertEqual(tx.apply("checkpoint", self.store._halt_in_transaction,
+                                      reason="FATAL"), fatal)
+        recovered = self.mark("105000", C)
+        self.assertTrue(recovered.halted)
+        self.assertEqual(recovered.permanent_veto_reason, "FATAL")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), recovered)
+        self.assertEqual(self.store.halt(), recovered)
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision,mark_receipt FROM session_equity_halt_events "
+            "ORDER BY revision").fetchall(),
+            [("LOSS", loss.revision, B), ("FATAL", fatal.revision, None)])
+        with self.assertRaisesRegex(ValueError, "PERSISTED_SAFETY_HALT"):
+            self.rollover("105000")
+        # Even without the append-only trigger, a removed permanent witness
+        # leaves a revision gap and must fail closed.
+        self.conn.execute("DROP TRIGGER session_equity_halts_no_delete")
+        self.conn.execute("DELETE FROM session_equity_halt_events WHERE reason='FATAL'")
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+            self.store.snapshot()
+
+    def test_loss_then_manual_veto_and_fatal_first_are_distinct(self):
+        self.initial()
+        loss = self.mark("98000")
+        manual = self.store.halt()
+        self.assertEqual(manual.permanent_veto_reason, "MANUAL")
+        self.assertEqual(manual.permanent_veto_revision, loss.revision + 1)
+        self.assertEqual(self.store.halt(), manual)
+        self.conn.close()
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.initial()
+        fatal = self.store.halt(reason="FATAL")
+        self.assertEqual(fatal.permanent_veto_reason, "FATAL")
+        self.assertEqual(fatal.permanent_veto_revision, 1)
+        observed = self.mark("98000")
+        self.assertTrue(observed.halted)
+        self.assertEqual(observed.permanent_veto_revision, 1)
+        self.assertEqual(observed.revision, 2)
+
+
+    def _legacy_halt_schema(self):
+        # Independent literal v1 DDL, preserving the existing witness.
+        rows = self.conn.execute(
+            "SELECT session_id,reason,revision,mark_receipt "
+            "FROM session_equity_halt_events").fetchall()
+        self.conn.execute("DROP TABLE session_equity_halt_events")
+        self.conn.execute("""CREATE TABLE session_equity_halt_events (
+                session_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL')),
+                revision INTEGER NOT NULL CHECK(revision >= 1),
+                mark_receipt TEXT
+            )""")
+        self.conn.executemany("INSERT INTO session_equity_halt_events VALUES(?,?,?,?)", rows)
+        self.conn.execute("""CREATE TRIGGER session_equity_halts_no_update
+                BEFORE UPDATE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+        self.conn.execute("""CREATE TRIGGER session_equity_halts_no_delete
+                BEFORE DELETE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+
+    def test_explicit_halt_schema_migration_preserves_witnesses(self):
+        for mode in ("DELETE", "WAL"):
+            for prior in (None, "LOSS", "MANUAL"):
+                with self.subTest(mode=mode, prior=prior):
+                    self.conn.close()
+                    path = str(Path(self.tmp.name) / f"{mode}-{prior}.sqlite")
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.conn.execute(f"PRAGMA journal_mode={mode}")
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.initial()
+                    if prior == "LOSS":
+                        self.mark("98000")
+                    elif prior == "MANUAL":
+                        self.store.halt()
+                    before = self.store.snapshot()
+                    self._legacy_halt_schema()
+                    for call in (self.store.snapshot, self.store.halt):
+                        with self.assertRaisesRegex(ValueError, "SCHEMA_MIGRATION_REQUIRED"):
+                            call()
+                    self.assertEqual(self.store.migrate_halt_schema(), before)
+                    self.conn.close()
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.assertEqual(self.store.snapshot(), before)
+                    self.assertEqual(self.store.migrate_halt_schema(), before)
+                    fatal = self.store.halt(reason="FATAL")
+                    self.assertTrue(fatal.halted)
+                    self.assertEqual(fatal.permanent_veto_reason,
+                                     "MANUAL" if prior == "MANUAL" else "FATAL")
+                    self.assertEqual(fatal.revision,
+                                     before.revision + int(prior != "MANUAL"))
+                    with self.assertRaisesRegex(sqlite3.IntegrityError,
+                                                "IMMUTABLE_SESSION_HALT"):
+                        self.conn.execute("DELETE FROM session_equity_halt_events")
+                    self.assertEqual(self.conn.execute("PRAGMA integrity_check").fetchone(),
+                                     ("ok",))
+
+    def test_halt_schema_migration_rolls_back_and_rejects_unknown(self):
+        self.initial()
+        before = self.mark("98000")
+        self._legacy_halt_schema()
+        original = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='session_equity_halt_events'"
+        ).fetchone()
+        with patch.object(self.store, "_read", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.store.migrate_halt_schema()
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='session_equity_halt_events'"
+        ).fetchone(), original)
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision FROM session_equity_halt_events"
+        ).fetchall(), [("LOSS", before.revision)])
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaisesRegex(ValueError, "MAINTENANCE_TRANSACTION_REQUIRED"):
+                self.store.migrate_halt_schema()
+        finally:
+            self.conn.execute("ROLLBACK")
+        self.conn.execute("DROP TRIGGER session_equity_halts_no_delete")
+        with self.assertRaisesRegex(ValueError, "SCHEMA_UNKNOWN"):
+            self.store.migrate_halt_schema()
+        self.conn.execute("DROP TABLE session_equity_halt_events")
+        self.conn.execute("CREATE TABLE session_equity_halt_events (unknown TEXT)")
+        for call in (self.store.snapshot, self.store.migrate_halt_schema):
+            with self.assertRaisesRegex(ValueError, "SCHEMA_UNKNOWN"):
+                call()
+
+
+    def test_halt_migration_refuses_incoming_fk_before_any_mutation(self):
+        for mode in ("DELETE", "WAL"):
+            for enforce in (0, 1):
+                with self.subTest(mode=mode, enforce=enforce):
+                    self.conn.close()
+                    path = str(Path(self.tmp.name) / f"fk-{mode}-{enforce}.sqlite")
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.conn.execute(f"PRAGMA journal_mode={mode}")
+                    self.conn.execute(f"PRAGMA foreign_keys={enforce}")
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.initial()
+                    before = self.mark("98000")
+                    self._legacy_halt_schema()
+                    # Mixed-case referenced identifier and quoted child name.
+                    self.conn.execute(
+                        'CREATE TABLE "dependent audit" (session_id TEXT '
+                        'REFERENCES SESSION_EQUITY_HALT_EVENTS(session_id) ON DELETE CASCADE)')
+                    self.conn.execute('INSERT INTO "dependent audit" VALUES (?)',
+                                      (before.session_id,))
+                    schema = self.conn.execute(
+                        "SELECT sql FROM main.sqlite_master ORDER BY name").fetchall()
+                    with self.assertRaisesRegex(ValueError, "MAINTENANCE_INCOMING_FK"):
+                        self.store.migrate_halt_schema()
+                    self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(),
+                                     (enforce,))
+                    self.conn.close()
+                    self.conn = sqlite3.connect(path, isolation_level=None)
+                    self.store = SessionEquityCheckpoint(self.conn)
+                    self.assertEqual(self.conn.execute(
+                        "SELECT sql FROM main.sqlite_master ORDER BY name").fetchall(), schema)
+                    self.assertEqual(self.conn.execute(
+                        'SELECT session_id FROM "dependent audit"').fetchall(),
+                        [(before.session_id,)])
+                    self.assertEqual(self.conn.execute(
+                        "SELECT reason,revision FROM main.session_equity_halt_events"
+                    ).fetchall(), [("LOSS", before.revision)])
+                    self.assertEqual(self.conn.execute(
+                        "PRAGMA main.foreign_key_check").fetchall(), [])
+                    with self.assertRaisesRegex(ValueError, "SCHEMA_MIGRATION_REQUIRED"):
+                        self.store.snapshot()
+
+    def test_halt_migration_refuses_temp_shadow_and_preserves_unrelated_rows(self):
+        self.initial()
+        before = self.store.halt()
+        self._legacy_halt_schema()
+        self.conn.execute("CREATE TABLE unrelated_audit(id INTEGER PRIMARY KEY, note TEXT)")
+        self.conn.execute("INSERT INTO unrelated_audit VALUES (1,'preserve')")
+        self.conn.execute("CREATE TEMP TABLE session_equity_checkpoint (bogus TEXT)")
+        with self.assertRaisesRegex(ValueError, "MAINTENANCE_TEMP_OBJECTS"):
+            self.store.migrate_halt_schema()
+        self.assertEqual(self.conn.execute(
+            "SELECT reason,revision FROM main.session_equity_halt_events"
+        ).fetchall(), [("MANUAL", before.revision)])
+        self.conn.execute("DROP TABLE temp.session_equity_checkpoint")
+        self.assertEqual(self.store.migrate_halt_schema(), before)
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(self.conn.execute("SELECT * FROM unrelated_audit").fetchall(),
+                         [(1, "preserve")])
+        self.assertEqual(self.conn.execute("PRAGMA main.foreign_key_check").fetchall(), [])
+        self.assertEqual(self.conn.execute("PRAGMA main.integrity_check").fetchall(),
+                         [("ok",)])
 
 
 if __name__ == "__main__":

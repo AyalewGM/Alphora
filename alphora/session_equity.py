@@ -8,7 +8,9 @@ No public API, broker access, or unattended multi-session execution.
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal as D, DecimalException, Inexact, localcontext
+from decimal import (Decimal as D, Context, DecimalException, DivisionByZero,
+                     Inexact, InvalidOperation, Overflow, ROUND_HALF_EVEN,
+                     localcontext)
 from itertools import count
 import json
 import re
@@ -20,6 +22,40 @@ from .risk import DAILY_LOSS_FRACTION
 _RECEIPT = re.compile(r"[a-f0-9]{64}\Z")
 _CENT = D("0.01")
 _SAVEPOINT_SEQUENCE = count()
+# Never inherit caller traps, exponent limits or rounding for persisted evidence.
+_CHECKPOINT_CONTEXT = Context(prec=80, rounding=ROUND_HALF_EVEN,
+                              Emin=-999999, Emax=999999, clamp=0,
+                              traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
+
+
+# The exact released prototype DDL is the version discriminator. Do not
+# infer write capability from a readable row or the global PRAGMA user_version.
+_HALT_SCHEMA_V1 = """CREATE TABLE session_equity_halt_events (
+                session_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL')),
+                revision INTEGER NOT NULL CHECK(revision >= 1),
+                mark_receipt TEXT
+            )"""
+_HALT_SCHEMA_V2 = """CREATE TABLE session_equity_halt_events (
+                session_id TEXT NOT NULL,
+                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL','FATAL')),
+                revision INTEGER NOT NULL CHECK(revision >= 1),
+                mark_receipt TEXT,
+                PRIMARY KEY (session_id, reason)
+            )"""
+_HALT_TRIGGERS = (
+    """CREATE TRIGGER session_equity_halts_no_update
+                BEFORE UPDATE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""",
+    """CREATE TRIGGER session_equity_halts_no_delete
+                BEFORE DELETE ON session_equity_halt_events
+                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""",
+)
+
+
+def _schema_sql(sql):
+    # Normalize formatting only; unknown constraints/columns remain unknown.
+    return " ".join(sql.split()) if type(sql) is str else None
 
 
 def _session(value):
@@ -38,9 +74,7 @@ def _amount(value, *, positive=False):
     if type(value) is not D or not value.is_finite():
         raise ValueError("INVALID_SESSION_EQUITY")
     try:
-        with localcontext() as ctx:
-            ctx.prec = 80
-            ctx.traps[Inexact] = True
+        with localcontext(_CHECKPOINT_CONTEXT):
             if value < 0 or (positive and value <= 0) or value != value.quantize(_CENT):
                 raise ValueError("INVALID_SESSION_EQUITY")
     except DecimalException as exc:
@@ -66,6 +100,8 @@ class SessionEquityState:
     halted: bool
     policy: PaperRiskConfig
     policy_receipt: str
+    permanent_veto_reason: str | None = None
+    permanent_veto_revision: int | None = None
 
 
 def _policy_record(value):
@@ -154,13 +190,16 @@ class SessionEquityCheckpoint:
         # The approved $100k/2% settings remain defaults. A *new* paper
         # portfolio may request tighter limits or different starting capital;
         # neither setting can silently reconfigure an existing SQLite book.
-        policy_text, policy_hash, checked = _policy_record(
-            PaperRiskConfig() if policy is None else policy)
+        with localcontext(_CHECKPOINT_CONTEXT):
+            policy_text, policy_hash, checked = _policy_record(
+                PaperRiskConfig() if policy is None else policy)
         if opening_equity != checked.starting_equity_usd:
             raise ValueError("INVALID_SESSION_STARTING_EQUITY")
         if proven_new_book is not True:
             raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
         with self._atomic():
+            self._require_no_attached_databases()
+            self._require_no_temp_objects()
             if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                 "AND name='session_equity_checkpoint'").fetchone():
                 raise ValueError("SESSION_CHECKPOINT_EXISTS")
@@ -225,28 +264,147 @@ class SessionEquityCheckpoint:
                 BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_ROLLOVER'); END""")
             self._db.execute("INSERT INTO session_equity_genesis VALUES(1,?,?,?)",
                              (session_id, str(opening_equity), opening_receipt))
-            # One-time, append-only safety halt evidence. A recovered mark
-            # cannot erase an earlier loss breach; non-price/manual halts
-            # require their own durable witness.
-            self._db.execute("""CREATE TABLE session_equity_halt_events (
-                session_id TEXT PRIMARY KEY,
-                reason TEXT NOT NULL CHECK(reason IN ('LOSS','MANUAL')),
-                revision INTEGER NOT NULL CHECK(revision >= 1),
-                mark_receipt TEXT
-            )""")
-            self._db.execute("""CREATE TRIGGER session_equity_halts_no_update
-                BEFORE UPDATE ON session_equity_halt_events
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
-            self._db.execute("""CREATE TRIGGER session_equity_halts_no_delete
-                BEFORE DELETE ON session_equity_halt_events
-                BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_SESSION_HALT'); END""")
+            # First loss and first permanent veto are distinct witnesses.
+            # A later permanent veto must not be lost behind an earlier LOSS.
+            self._db.execute(_HALT_SCHEMA_V2)
+            for trigger in _HALT_TRIGGERS:
+                self._db.execute(trigger)
             self._db.execute("INSERT INTO session_equity_checkpoint VALUES"
                              "(1,?,?,?,?,NULL,0,0,0,?,?)",
                              (session_id, str(opening_equity), str(opening_equity),
                               opening_receipt, policy_text, policy_hash))
             return self._read()
 
+    def _halt_schema_version(self):
+        try:
+            row = self._db.execute(
+                "SELECT sql FROM main.sqlite_master "
+                "WHERE type='table' AND name='session_equity_halt_events'"
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
+        if row is None:
+            # Preserve the existing missing-witness corruption contract.
+            raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+        actual = _schema_sql(row[0])
+        if actual == _schema_sql(_HALT_SCHEMA_V2):
+            return 2
+        if actual == _schema_sql(_HALT_SCHEMA_V1):
+            return 1
+        raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN")
+
+    def _require_halt_schema(self):
+        if self._halt_schema_version() != 2:
+            raise ValueError("SESSION_CHECKPOINT_SCHEMA_MIGRATION_REQUIRED")
+
+    def migrate_halt_schema(self):
+        """Explicit offline maintenance for the known v1 checkpoint only.
+
+        No implicit bootstrap or upgrade on read. The trusted maintenance
+        owner must exclusively own the connection and quiesce all OMS users.
+        Not an authorization, dispatch operation or recovery of missing vetoes.
+        """
+        if self._db.in_transaction:
+            raise ValueError("SESSION_SCHEMA_MAINTENANCE_TRANSACTION_REQUIRED")
+        with self._atomic():
+            self._require_no_attached_databases()
+            version = self._halt_schema_version()
+            # Maintenance is deliberately closed to TEMP objects: they can
+            # shadow unqualified evidence reads or add connection-local
+            # triggers against main tables. Do not touch such connections.
+            if self._db.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone():
+                raise ValueError("SESSION_SCHEMA_MAINTENANCE_TEMP_OBJECTS")
+            actual_triggers = {
+                _schema_sql(row[0]) for row in self._db.execute(
+                    "SELECT sql FROM main.sqlite_master WHERE type='trigger' "
+                    "AND tbl_name='session_equity_halt_events'")
+            }
+            if actual_triggers != {_schema_sql(sql) for sql in _HALT_TRIGGERS}:
+                raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN")
+            # Refuse custom indexes rather than silently discard their semantics.
+            if self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='index' "
+                    "AND tbl_name='session_equity_halt_events' AND sql IS NOT NULL"
+            ).fetchone():
+                raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN")
+            with localcontext(_CHECKPOINT_CONTEXT):
+                before = self._read_evidence()
+            if version == 2:
+                return before
+            # DROP TABLE may implicitly DELETE rows and cascade to child
+            # tables. Reject every incoming FK, including when enforcement
+            # is disabled and when the reference uses different identifier case.
+            # The v2 composite key also cannot preserve arbitrary v1 child keys.
+            try:
+                incoming = self._db.execute(
+                    'SELECT m.name FROM main.sqlite_master AS m '
+                    "JOIN pragma_foreign_key_list(m.name, 'main') AS f "
+                    'WHERE m.type=\'table\' AND f."table" = ? COLLATE NOCASE LIMIT 1',
+                    ("session_equity_halt_events",)
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise ValueError("SESSION_CHECKPOINT_SCHEMA_UNKNOWN") from exc
+            if incoming:
+                raise ValueError("SESSION_SCHEMA_MAINTENANCE_INCOMING_FK")
+            self._verify_maintenance_integrity()
+            rows = self._db.execute(
+                "SELECT session_id,reason,revision,mark_receipt "
+                "FROM main.session_equity_halt_events"
+            ).fetchall()
+            # v1 could only have one first witness, never a FATAL. Do not
+            # invent a missing permanent incident or alter the old revision.
+            if len(rows) > 1 or any(row[1] not in ("LOSS", "MANUAL") for row in rows):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            self._db.execute("DROP TABLE main.session_equity_halt_events")
+            self._db.execute(_HALT_SCHEMA_V2)
+            self._db.executemany(
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)", rows)
+            for trigger in _HALT_TRIGGERS:
+                self._db.execute(trigger)
+            after = self._read()
+            if after != before:
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            self._verify_maintenance_integrity()
+            return after
+
+    def _verify_maintenance_integrity(self):
+        # Whole-main database checks are offline maintenance only, never part
+        # of the order admission hot path. Do not toggle FK enforcement.
+        try:
+            if (self._db.execute("PRAGMA main.foreign_key_check").fetchone()
+                    or self._db.execute("PRAGMA main.integrity_check").fetchall()
+                    != [("ok",)]):
+                raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+        except sqlite3.Error as exc:
+            raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
+
+    def _require_no_attached_databases(self):
+        # Missing main evidence must never resolve to an attached schema.
+        # Check under the same transaction before reads or writes. TEMP is
+        # separately validated; maintenance may initialize an empty TEMP DB.
+        if any(row[1] not in ("main", "temp")
+               for row in self._db.execute("PRAGMA database_list")):
+            raise ValueError("SESSION_CHECKPOINT_ATTACHED_DATABASE")
+
+    def _require_no_temp_objects(self):
+        # Unqualified evidence SQL must never resolve to connection-local
+        # shadow tables, views or triggers. Match the maintenance restriction.
+        # Reading temp.sqlite_master itself initializes a TEMP database on a
+        # clean connection. Avoid changing connection state during verification.
+        if any(row[1] == "temp" for row in self._db.execute("PRAGMA database_list")):
+            if self._db.execute("SELECT 1 FROM temp.sqlite_master LIMIT 1").fetchone():
+                raise ValueError("SESSION_CHECKPOINT_TEMP_OBJECTS")
+
     def _read(self):
+        self._require_no_attached_databases()
+        self._require_no_temp_objects()
+        self._require_halt_schema()
+        # Policy decoding also uses Decimal operations; isolate the whole read.
+        with localcontext(_CHECKPOINT_CONTEXT):
+            return self._read_evidence()
+
+    def _read_evidence(self):
         try:
             rows = self._db.execute("SELECT * FROM session_equity_checkpoint").fetchall()
             if len(rows) != 1:
@@ -282,9 +440,7 @@ class SessionEquityCheckpoint:
             # No observation may change the opening mark. Once a verified mark
             # reaches the inclusive 2% loss floor, the halt must be durable;
             # a stored unhalted row below that floor is never trusted.
-            with localcontext() as ctx:
-                ctx.prec = 80
-                ctx.traps[Inexact] = True
+            with localcontext(_CHECKPOINT_CONTEXT):
                 floor = opening * (D(1) - effective.daily_loss_fraction)
             if ((observations == 0 and last != opening)
                     or (observations > 0 and last <= floor and halted == 0)):
@@ -359,9 +515,7 @@ class SessionEquityCheckpoint:
                     "ORDER BY observation_number", (previous,)).fetchall()
                 if not prior_marks:
                     raise ValueError("SESSION_CHECKPOINT_CORRUPT")
-                with localcontext() as ctx:
-                    ctx.prec = 80
-                    ctx.traps[Inexact] = True
+                with localcontext(_CHECKPOINT_CONTEXT):
                     previous_floor = chain_opening * (
                         D(1) - effective.daily_loss_fraction)
                 for mark_index, (prior_receipt, prior_equity_text, number,
@@ -407,69 +561,74 @@ class SessionEquityCheckpoint:
             # recovery. A manual/FATAL halt must have a non-price witness.
             halt_rows = self._db.execute(
                 "SELECT session_id,reason,revision,mark_receipt "
-                "FROM session_equity_halt_events").fetchall()
-            # Rollover of a halted session is forbidden. A witness from an
-            # older session cannot be silently bypassed by changing the
-            # checkpoint's active session ID.
-            if (len(halt_rows) > 1 or bool(halt_rows) != bool(halted)
-                    or (halt_rows and halt_rows[0][0] != sid)):
+                "FROM session_equity_halt_events ORDER BY revision").fetchall()
+            # Only the active session may have a witness: rollover of ANY
+            # halted session remains forbidden. At most one first LOSS and
+            # one first permanent veto are possible, in that order.
+            if (len(halt_rows) > 2 or bool(halt_rows) != bool(halted)
+                    or any(row[0] != sid for row in halt_rows)
+                    or (len(halt_rows) == 2 and (
+                        halt_rows[0][1] != "LOSS"
+                        or halt_rows[1][1] not in ("MANUAL", "FATAL")))):
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             if prior_breach and not halted:
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
-            if halt_rows:
-                _, reason, event_revision, event_receipt = halt_rows[0]
-                # Receipt and revision together attest the *first* loss mark.
-                # A later below-floor mark cannot retroactively mint the halt;
-                # nor may a prior session's revision impersonate a manual halt.
-                active_base_revision = historical_observations + len(transitions)
-                if (type(event_revision) is not int or event_revision < 1
-                        or event_revision > revision
-                        or (reason == "LOSS" and (
-                            first_breach is None
-                            or event_receipt != first_breach[0]
-                            or event_revision != active_base_revision + first_breach[1]))
-                        or (reason == "MANUAL" and (
-                            event_receipt is not None
-                            or not (active_base_revision + 1 <= event_revision
-                                    <= active_base_revision + observations + 1)
-                            # Once a loss is observed its LOSS witness already
-                            # exists. A MANUAL witness must predate that mark.
-                            or (first_breach is not None and
-                                event_revision > active_base_revision
-                                + first_breach[1])))
-                        or reason not in ("LOSS", "MANUAL")):
-                    raise ValueError("SESSION_CHECKPOINT_CORRUPT")
-            # A valid revision is exactly the number of immutable mutations:
-            # all observed marks, all rollovers, plus one optional manual
-            # halt. A LOSS halt is part of its triggering mark, not an
-            # additional revision. Otherwise corrupt revision bumps can
-            # spoof optimistic concurrency or replay state after restart.
-            manual_halts = int(bool(halt_rows) and halt_rows[0][1] == "MANUAL")
-            # Each immutable mark is bound to its global revision. A MANUAL
-            # halt consumes one separate revision; marks before it have no
-            # gap, while marks after it must have exactly one. This rejects
-            # a backdated halt witness even if its local trigger was removed.
-            manual_revision = halt_rows[0][2] if manual_halts else None
             active_base_revision = historical_observations + len(transitions)
+            permanent_reason = None
+            permanent_revision = None
+            loss_revision = None
+            for _, reason, event_revision, event_receipt in halt_rows:
+                if (type(event_revision) is not int
+                        or not active_base_revision < event_revision <= revision):
+                    raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                if reason == "LOSS":
+                    if (first_breach is None or event_receipt != first_breach[0]
+                            or event_revision != active_base_revision + first_breach[1]
+                            or loss_revision is not None or permanent_reason is not None):
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    loss_revision = event_revision
+                elif reason in ("MANUAL", "FATAL"):
+                    if (permanent_reason is not None or event_receipt is not None
+                            or event_revision > active_base_revision + observations + 1
+                            or (loss_revision is not None and event_revision <= loss_revision)
+                            or (loss_revision is None and first_breach is not None
+                                and event_revision > active_base_revision + first_breach[1])):
+                        raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+                    permanent_reason, permanent_revision = reason, event_revision
+                else:
+                    raise ValueError("SESSION_CHECKPOINT_CORRUPT")
+            # A permanent veto consumes one revision, irrespective of whether
+            # LOSS had already latched. Mark revisions must skip precisely
+            # that revision. The triggering LOSS itself consumes no extra one.
             for number, mark_revision in enumerate(active_mark_revisions, start=1):
                 expected_mark_revision = active_base_revision + number
-                if (manual_revision is not None
-                        and manual_revision <= expected_mark_revision):
+                if (permanent_revision is not None
+                        and permanent_revision <= expected_mark_revision):
                     expected_mark_revision += 1
                 if mark_revision != expected_mark_revision:
                     raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             if revision != (historical_observations + observations
-                            + len(transitions) + manual_halts):
+                            + len(transitions) + int(permanent_reason is not None)):
                 raise ValueError("SESSION_CHECKPOINT_CORRUPT")
             return SessionEquityState(sid, opening, last, opening_hash,
                                       mark_hash, revision, observations, bool(halted),
-                                      effective, policy_hash)
+                                      effective, policy_hash, permanent_reason,
+                                      permanent_revision)
         except (sqlite3.Error, TypeError, ValueError, ArithmeticError) as exc:
             raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
     def snapshot(self):
         with self._atomic():
             return self._read()
+
+    def _require_owner_transaction(self):
+        if not self._db.in_transaction:
+            raise ValueError("SESSION_OWNER_TRANSACTION_REQUIRED")
+
+    def _snapshot_in_transaction(self):
+        """Trusted owner snapshot; no transaction-control SQL or mutation."""
+        self._require_owner_transaction()
+        return self._read()
 
     def observe(self, *, session_id, equity, receipt, expected_revision,
                 reconciled=False, marks_verified=False):
@@ -478,48 +637,61 @@ class SessionEquityCheckpoint:
         Verified flags must come from a trusted future integration, never UI.
         Missing/stale marks are a veto, not a fabricated zero-loss observation.
         """
+        with self._atomic():
+            return self._observe_in_transaction(
+                session_id=session_id, equity=equity, receipt=receipt,
+                expected_revision=expected_revision, reconciled=reconciled,
+                marks_verified=marks_verified)
+
+    def _observe_in_transaction(self, *, session_id, equity, receipt,
+                                expected_revision, reconciled=False,
+                                marks_verified=False):
+        """Internal primitive: invoke only via the owning financial tx.apply.
+
+        No savepoint or commit. The owner MUST poison/rollback on failure;
+        a caller's transaction alone is not proof of financial authority.
+        All returned state is provisional until the owner commits.
+        """
+        self._require_owner_transaction()
         _session(session_id)
         _amount(equity)
         _receipt(receipt)
         if reconciled is not True or marks_verified is not True:
             raise ValueError("UNVERIFIED_SESSION_MARK")
-        with self._atomic():
-            old = self._read()
-            if old.session_id != session_id:
-                raise ValueError("SESSION_MISMATCH")
-            # Non-adjacent replay is idempotent, not a new observation.
-            # Compare every previous receipt in this exchange session.
-            prior = self._db.execute(
-                "SELECT equity FROM session_equity_marks WHERE session_id=? AND receipt=?",
-                (session_id, receipt)).fetchone()
-            if prior is not None:
-                if _amount(D(prior[0])) != equity:
-                    raise ValueError("CONFLICTING_SESSION_MARK_REPLAY")
-                return old
-            if type(expected_revision) is not int or expected_revision != old.revision:
-                raise ValueError("STALE_SESSION_REVISION")
-            with localcontext() as ctx:
-                ctx.prec = 80
-                ctx.traps[Inexact] = True
-                floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
-                halted = old.halted or equity <= floor
+        old = self._read()
+        if old.session_id != session_id:
+            raise ValueError("SESSION_MISMATCH")
+        # Non-adjacent replay is idempotent, not a new observation.
+        # Compare every previous receipt in this exchange session.
+        prior = self._db.execute(
+            "SELECT equity FROM session_equity_marks WHERE session_id=? AND receipt=?",
+            (session_id, receipt)).fetchone()
+        if prior is not None:
+            if _amount(D(prior[0])) != equity:
+                raise ValueError("CONFLICTING_SESSION_MARK_REPLAY")
+            return old
+        if type(expected_revision) is not int or expected_revision != old.revision:
+            raise ValueError("STALE_SESSION_REVISION")
+        with localcontext(_CHECKPOINT_CONTEXT):
+            floor = old.opening_equity * (D(1) - old.policy.daily_loss_fraction)
+            halted = old.halted or equity <= floor
+        self._db.execute(
+            "INSERT INTO session_equity_marks "
+            "(session_id,receipt,equity,observation_number,revision) "
+            "VALUES (?,?,?,?,?)",
+            (session_id, receipt, str(equity), old.observations + 1,
+             old.revision + 1))
+        if halted and not old.halted:
             self._db.execute(
-                "INSERT INTO session_equity_marks "
-                "(session_id,receipt,equity,observation_number,revision) "
-                "VALUES (?,?,?,?,?)",
-                (session_id, receipt, str(equity), old.observations + 1,
-                 old.revision + 1))
-            if halted and not old.halted:
-                self._db.execute(
-                    "INSERT INTO session_equity_halt_events "
-                    "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)",
-                    (session_id, "LOSS", old.revision + 1, receipt))
-            self._db.execute("UPDATE session_equity_checkpoint SET "
-                             "last_equity=?,last_mark_receipt=?,revision=?,"
-                             "observations=?,halted=? WHERE id=1",
-                             (str(equity), receipt, old.revision + 1,
-                              old.observations + 1, int(halted)))
-            return self._read()
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,?)",
+                (session_id, "LOSS", old.revision + 1, receipt))
+        self._db.execute("UPDATE session_equity_checkpoint SET "
+                         "last_equity=?,last_mark_receipt=?,revision=?,"
+                         "observations=?,halted=? WHERE id=1",
+                         (str(equity), receipt, old.revision + 1,
+                          old.observations + 1, int(halted)))
+        return self._read()
 
     def rollover(self, *, previous_session, next_session, opening_equity,
                  opening_receipt, expected_revision, reconciled=False,
@@ -529,71 +701,107 @@ class SessionEquityCheckpoint:
         The next opening equity must exactly match the previous final verified
         mark; external cash flows/corporate actions remain unsupported.
         """
+        with self._atomic():
+            return self._rollover_in_transaction(
+                previous_session=previous_session, next_session=next_session,
+                opening_equity=opening_equity, opening_receipt=opening_receipt,
+                expected_revision=expected_revision, reconciled=reconciled,
+                zero_pending=zero_pending, verified_calendar=verified_calendar)
+
+    def _rollover_in_transaction(self, *, previous_session, next_session,
+                                 opening_equity, opening_receipt,
+                                 expected_revision, reconciled=False,
+                                 zero_pending=False, verified_calendar=False):
+        """Internal owner primitive; provisional until the owner commits.
+
+        No independent authorization or transaction control. The trusted
+        owner must establish the evidence and roll back on any failure.
+        All halted sessions remain ineligible for a new rollover.
+        """
+        self._require_owner_transaction()
         _session(previous_session)
         _session(next_session)
         _amount(opening_equity, positive=True)
         _receipt(opening_receipt)
-        with self._atomic():
-            old = self._read()
-            if old.session_id == next_session:
-                # A retry is valid only for the exact, previously committed
-                # transition. Matching the active opening alone mistakenly
-                # treats genesis (or a forged predecessor) as a rollover.
-                prior = self._db.execute(
-                    "SELECT previous_session,revision FROM session_equity_rollovers "
-                    "WHERE next_session=?", (next_session,)).fetchone()
-                # An exact retry must carry the *original* pre-transition
-                # revision and the same trusted reconciliation/calendar
-                # assertions. The active checkpoint revision may have
-                # advanced after the transition, so do not use it as a replay
-                # token or silently treat missing assertions as verified.
-                if (prior is not None and prior[0] == previous_session
-                        and type(expected_revision) is int
-                        and expected_revision == prior[1] - 1
-                        and reconciled is True and zero_pending is True
-                        and verified_calendar is True
-                        and old.opening_equity == opening_equity
-                        and old.opening_receipt == opening_receipt):
-                    return old
-                raise ValueError("CONFLICTING_SESSION_REPLAY")
-            if (old.session_id != previous_session
-                    or _session(next_session) <= _session(previous_session)):
-                raise ValueError("SESSION_MISMATCH")
-            if old.halted:
-                raise ValueError("PERSISTED_SAFETY_HALT")
-            if (reconciled is not True or zero_pending is not True
-                    or verified_calendar is not True or old.observations == 0):
-                raise ValueError("ROLLOVER_NOT_VERIFIED")
-            if type(expected_revision) is not int or expected_revision != old.revision:
-                raise ValueError("STALE_SESSION_REVISION")
-            if opening_equity != old.last_equity:
-                raise ValueError("OPENING_EQUITY_MISMATCH")
-            self._db.execute(
-                "INSERT INTO session_equity_rollovers "
-                "(ordinal,previous_session,next_session,previous_mark_receipt,"
-                "opening_receipt,opening_equity,revision) "
-                "VALUES ((SELECT COALESCE(MAX(ordinal),0)+1 FROM "
-                "session_equity_rollovers),?,?,?,?,?,?)",
-                (previous_session, next_session, old.last_mark_receipt,
-                 opening_receipt, str(opening_equity), old.revision + 1))
-            self._db.execute("UPDATE session_equity_checkpoint SET "
-                             "session_id=?,opening_equity=?,last_equity=?,"
-                             "opening_receipt=?,last_mark_receipt=NULL,"
-                             "revision=?,observations=0 WHERE id=1",
-                             (next_session, str(opening_equity), str(opening_equity),
-                              opening_receipt, old.revision + 1))
-            return self._read()
+        old = self._read()
+        if old.session_id == next_session:
+            # A retry is valid only for the exact, previously committed
+            # transition. Matching the active opening alone mistakenly
+            # treats genesis (or a forged predecessor) as a rollover.
+            prior = self._db.execute(
+                "SELECT previous_session,revision FROM session_equity_rollovers "
+                "WHERE next_session=?", (next_session,)).fetchone()
+            # An exact retry must carry the *original* pre-transition
+            # revision and the same trusted reconciliation/calendar
+            # assertions. The active checkpoint revision may have
+            # advanced after the transition, so do not use it as a replay
+            # token or silently treat missing assertions as verified.
+            if (prior is not None and prior[0] == previous_session
+                    and type(expected_revision) is int
+                    and expected_revision == prior[1] - 1
+                    and reconciled is True and zero_pending is True
+                    and verified_calendar is True
+                    and old.opening_equity == opening_equity
+                    and old.opening_receipt == opening_receipt):
+                return old
+            raise ValueError("CONFLICTING_SESSION_REPLAY")
+        if (old.session_id != previous_session
+                or _session(next_session) <= _session(previous_session)):
+            raise ValueError("SESSION_MISMATCH")
+        if old.halted:
+            raise ValueError("PERSISTED_SAFETY_HALT")
+        if (reconciled is not True or zero_pending is not True
+                or verified_calendar is not True or old.observations == 0):
+            raise ValueError("ROLLOVER_NOT_VERIFIED")
+        if type(expected_revision) is not int or expected_revision != old.revision:
+            raise ValueError("STALE_SESSION_REVISION")
+        if opening_equity != old.last_equity:
+            raise ValueError("OPENING_EQUITY_MISMATCH")
+        self._db.execute(
+            "INSERT INTO session_equity_rollovers "
+            "(ordinal,previous_session,next_session,previous_mark_receipt,"
+            "opening_receipt,opening_equity,revision) "
+            "VALUES ((SELECT COALESCE(MAX(ordinal),0)+1 FROM "
+            "session_equity_rollovers),?,?,?,?,?,?)",
+            (previous_session, next_session, old.last_mark_receipt,
+             opening_receipt, str(opening_equity), old.revision + 1))
+        self._db.execute("UPDATE session_equity_checkpoint SET "
+                         "session_id=?,opening_equity=?,last_equity=?,"
+                         "opening_receipt=?,last_mark_receipt=NULL,"
+                         "revision=?,observations=0 WHERE id=1",
+                         (next_session, str(opening_equity), str(opening_equity),
+                          opening_receipt, old.revision + 1))
+        return self._read()
 
-    def halt(self):
-        """Manual/FATAL permanent veto; no clear method exists."""
+    def halt(self, *, reason="MANUAL"):
+        """Persist the first permanent veto; no clear method exists.
+
+        The reason is a trusted internal classification, not external evidence.
+        Existing prototype databases with the old single-row halt schema
+        require a separately reviewed migration before recording LOSS->veto.
+        Never silently report a successful second witness on those databases.
+        """
         with self._atomic():
-            old = self._read()
-            if not old.halted:
-                self._db.execute(
-                    "INSERT INTO session_equity_halt_events "
-                    "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
-                    (old.session_id, "MANUAL", old.revision + 1))
-                self._db.execute("UPDATE session_equity_checkpoint "
-                                 "SET halted=1,revision=? WHERE id=1",
-                                 (old.revision + 1,))
-            return self._read()
+            return self._halt_in_transaction(reason=reason)
+
+    def _halt_in_transaction(self, *, reason="MANUAL"):
+        """Internal provisional permanent veto; trusted owner apply only.
+
+        A first permanent veto is independent of a prior LOSS. Repeated
+        permanent requests retain the first witness, not a full incident log.
+        Fatal discovery outside a committed owner transaction still requires
+        a durable reconciliation guard; rollback here is not acknowledgement.
+        """
+        self._require_owner_transaction()
+        if type(reason) is not str or reason not in ("MANUAL", "FATAL"):
+            raise ValueError("INVALID_PERMANENT_HALT_REASON")
+        old = self._read()
+        if old.permanent_veto_reason is None:
+            self._db.execute(
+                "INSERT INTO session_equity_halt_events "
+                "(session_id,reason,revision,mark_receipt) VALUES (?,?,?,NULL)",
+                (old.session_id, reason, old.revision + 1))
+            self._db.execute("UPDATE session_equity_checkpoint "
+                             "SET halted=1,revision=? WHERE id=1",
+                             (old.revision + 1,))
+        return self._read()

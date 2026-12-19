@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from alphora.offline_portfolio_mark import (
     HeldPosition, PortfolioMarkInput, SourceQuote, MarkResult,
-    mark_reconciled_paper_portfolio,
+    mark_reconciled_paper_portfolio, observe_exact_reconciled_paper_portfolio,
 )
 from alphora.risk import DAILY_LOSS_FRACTION, INITIAL_EQUITY, validate_buy, BuyProposal, RiskPolicy
 
@@ -39,6 +39,57 @@ def marked(snapshot=None, quotes=None, **changes):
 
 
 class OfflinePortfolioMarkTests(unittest.TestCase):
+    def test_exact_reconciled_legacy_mark_is_observation_not_admission(self):
+        for cash, expected_equity, required in (
+            ("92000", "98000", True),
+            ("91999.995", "97999.995", True),
+            ("91999.99", "97999.99", True),
+            ("92000.005", "98000.005", False),
+            ("92000.01", "98000.01", False),
+        ):
+            for prior in (False, True):
+                with self.subTest(cash=cash, prior=prior):
+                    snap = replace(book(cash=D(cash), positions=(HeldPosition("SPY", 100),)),
+                                   halted=prior)
+                    qs = (quote(bid=D("60"), ask=D("60.01")),)
+                    observed = observe_exact_reconciled_paper_portfolio(
+                        snap, qs, as_of=AS_OF, session_verified=True)
+                    self.assertTrue(observed.valid)
+                    self.assertEqual(observed.settled_cash, D(cash))
+                    self.assertEqual(observed.equity, D(expected_equity))
+                    self.assertEqual(observed.day_pnl, D(expected_equity)-INITIAL_EQUITY)
+                    self.assertEqual(observed.halt_required, required or prior)
+                    self.assertTrue(observed.admission_blocked)
+                    self.assertFalse(hasattr(observed, "account"))
+                    proposal = BuyProposal("QQQ", D(1), D(50), D(49))
+                    self.assertFalse(validate_buy(observed, proposal,
+                                                 expected_session_id=snap.session_id).permitted)
+                    if D(cash) % D(".01"):
+                        self.assertEqual(marked(snapshot=snap, quotes=qs).reason,
+                                         "UNREPRESENTABLE_VALUATION")
+
+    def test_exact_reconciled_mark_requires_same_evidence_and_bounded_cash(self):
+        snap = book(cash=D("91999.995"), positions=(HeldPosition("SPY", 100),))
+        qs = (quote(bid=D("60"), ask=D("60.01")),)
+        cases = (
+            (replace(snap, reconciled=False), qs, True, "RECONCILIATION_REQUIRED"),
+            (replace(snap, pending_state_clear=False), qs, True, "RECONCILIATION_REQUIRED"),
+            (snap, qs, False, "UNVERIFIED_SESSION"),
+            (snap, (replace(qs[0], observed_at=AS_OF-timedelta(seconds=6)),),
+             True, "UNVERIFIED_OR_STALE_QUOTE"),
+            (replace(snap, cash=D("1e78")), qs, True, "UNREPRESENTABLE_VALUATION"),
+            (replace(snap, cash=D("1e-63")), qs, True, "UNREPRESENTABLE_VALUATION"),
+        )
+        for state, marks, verified, reason in cases:
+            with self.subTest(reason=reason):
+                observed = observe_exact_reconciled_paper_portfolio(
+                    state, marks, as_of=AS_OF, session_verified=verified)
+                self.assertFalse(observed.valid)
+                self.assertEqual(observed.reason, reason)
+                self.assertIsNone(observed.equity)
+                self.assertIsNone(observed.halt_required)
+                self.assertTrue(observed.admission_blocked)
+
     def test_start_equity_and_default_owner_loss_policy(self):
         self.assertEqual(INITIAL_EQUITY, D("100000"))
         self.assertEqual(DAILY_LOSS_FRACTION, D("0.02"))
@@ -77,6 +128,65 @@ class OfflinePortfolioMarkTests(unittest.TestCase):
         self.assertTrue(boundary.account.halted)
         self.assertFalse(marked(quotes=(quote(bid=D("99"), ask=D("99.10")),)).halt_required)
         self.assertEqual(marked(policy="0.01").reason, "INVALID_RISK_POLICY")
+
+    def test_policy_consumption_rejects_mutated_or_missing_fields(self):
+        class PolicySubclass(RiskPolicy):
+            pass
+
+        bad_policies = [PolicySubclass(), None, "0.02"]
+        for name, value in (
+            ("daily_loss_fraction", D("0.03")),
+            ("daily_loss_fraction", D("NaN")),
+            ("daily_loss_fraction", D("sNaN")),
+            ("daily_loss_fraction", D("0")),
+            ("daily_loss_fraction", D("1e-100000")),
+            ("daily_loss_fraction", "0.01"),
+            ("risk_per_trade_fraction", D("0.01")),
+            ("max_instrument_fraction", D("0.20")),
+        ):
+            policy = RiskPolicy()
+            object.__setattr__(policy, name, value)
+            bad_policies.append(policy)
+        for name in ("daily_loss_fraction", "risk_per_trade_fraction",
+                     "max_instrument_fraction"):
+            policy = RiskPolicy(D("0.004"), D("0.08"), D("0.01"))
+            object.__delattr__(policy, name)
+            bad_policies.append(policy)
+
+        for index, policy in enumerate(bad_policies):
+            for prior_halt in (False, True):
+                snap = replace(book(cash=D("98000"), positions=()),
+                               halted=prior_halt)
+                with self.subTest(index=index, prior_halt=prior_halt):
+                    result = marked(snapshot=snap, quotes=(), policy=policy)
+                    self.assertEqual(result, MarkResult(False, "INVALID_RISK_POLICY"))
+
+    def test_cash_only_loss_boundaries_and_zero_observed_equity(self):
+        for opening, current, expected in (
+            ("105000", "102000", True),
+            ("105000", "102899.99", True),
+            ("105000", "102900.00", True),
+            ("105000", "102900.01", False),
+            ("95000", "93099.99", True),
+            ("95000", "93100.00", True),
+            ("95000", "93100.01", False),
+            ("100000", "0", True),
+        ):
+            for prior_halt in (False, True):
+                snap = replace(book(cash=D(current), positions=()),
+                               session_open_equity=D(opening), halted=prior_halt)
+                with self.subTest(opening=opening, current=current, prior=prior_halt):
+                    result = marked(snapshot=snap, quotes=(), policy=RiskPolicy())
+                    self.assertTrue(result.valid)
+                    self.assertEqual(result.account.equity, D(current))
+                    self.assertEqual(result.halt_required, expected or prior_halt)
+                    self.assertEqual(result.account.halted, expected or prior_halt)
+        for current, expected in (("99000.01", False), ("99000", True),
+                                  ("98999.99", True)):
+            result = marked(snapshot=book(cash=D(current), positions=()), quotes=(),
+                            policy=RiskPolicy(daily_loss_fraction=D("0.01")))
+            self.assertTrue(result.valid)
+            self.assertEqual(result.halt_required, expected)
 
     def test_realized_loss_with_no_positions_still_halts(self):
         flat = marked(snapshot=book(cash=D("97000"), positions=()), quotes=())
@@ -189,14 +299,20 @@ class OfflinePortfolioMarkTests(unittest.TestCase):
             session_verified=True).valid)
         self.assertNotEqual(summer.utcoffset(), AS_OF.utcoffset())
 
-    def test_extreme_money_precision_veto_and_no_broker_surface(self):
+    def test_exact_supported_money_and_out_of_domain_veto_no_broker_surface(self):
         snap = replace(book(), cash=D("1e60"),
                        session_open_equity=D("1e60"),
                        positions=(HeldPosition("SPY", 1),))
         result = marked(snapshot=snap, quotes=(quote(bid=D("1"), ask=D("1.001")),))
-        self.assertFalse(result.valid)
-        self.assertEqual(result.reason, "UNREPRESENTABLE_VALUATION")
-        self.assertIsNone(result.account)
+        # The reviewed draft domain now supports this exact value; the
+        # prior 50-digit arithmetic rejection is not a safety limit.
+        self.assertTrue(result.valid)
+        self.assertEqual(result.account.day_pnl, D("1"))
+        self.assertFalse(result.halt_required)
+        # A value beyond the computational cash cap must still fail closed.
+        rejected = marked(snapshot=replace(snap, cash=D("1e78")),
+                          quotes=(quote(bid=D("1"), ask=D("1.001")),))
+        self.assertEqual(rejected, MarkResult(False, "UNREPRESENTABLE_VALUATION"))
         import alphora.offline_portfolio_mark as module
         for name in ("submit_order", "execute_trade", "connect_alpaca",
                      "poll_market_data", "record_paper_fill", "start_scheduler"):

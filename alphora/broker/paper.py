@@ -14,7 +14,9 @@ from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal as D, ROUND_HALF_EVEN, Inexact, localcontext, DecimalException
+from decimal import (Context, Decimal as D, DecimalException, DivisionByZero,
+                     Inexact, InvalidOperation, Overflow, ROUND_HALF_EVEN,
+                     localcontext)
 import re
 
 from ..risk import INITIAL_EQUITY
@@ -28,12 +30,24 @@ _BPS_DENOMINATOR = D(10_000)
 _CENT = D("0.01")
 
 
+def _venue_arithmetic_context(*, exact=False):
+    """Fresh version-1 context; independent of caller and DefaultContext.
+
+    Exact reservation and equity paths retain the Inexact trap. Existing
+    simulated fill-price and average-cost rounding remains HALF_EVEN.
+    """
+    traps = [InvalidOperation, DivisionByZero, Overflow]
+    if exact:
+        traps.append(Inexact)
+    return Context(prec=50, rounding=ROUND_HALF_EVEN, Emin=-999999,
+                   Emax=999999, capitals=1, clamp=0, flags=[], traps=traps)
+
+
 def _cents(value):
     if not _money(value, positive=False):
         raise ValueError("INVALID_MONEY")
     try:
-        with localcontext() as ctx:
-            ctx.prec = 50
+        with localcontext(_venue_arithmetic_context()):
             return value.quantize(_CENT, rounding=ROUND_HALF_EVEN)
     except DecimalException as exc:
         raise ValueError("INVALID_MONEY") from exc
@@ -47,11 +61,35 @@ def _cent_average(total, qty):
     reservation/equity accounting, the read model is permitted to round
     *only* the resulting per-share display value to the nearest cent.
     """
-    with localcontext() as ctx:
-        ctx.prec = 50
-        ctx.rounding = ROUND_HALF_EVEN
-        ctx.traps[Inexact] = False
+    with localcontext(_venue_arithmetic_context()):
         return _cents(total / qty)
+
+
+def _adjusted_price(mark, factor):
+    """Exact rational product with one intentional HALF_EVEN cent rounding.
+
+    Factors are constructed under the bounded exact venue context before
+    entering this function; no intermediate Decimal product is rounded.
+    """
+    mn, md = mark.as_integer_ratio()
+    fn, fd = factor.as_integer_ratio()
+    divisor = md * fd
+    quotient, remainder = divmod(mn * fn * 100, divisor)
+    if remainder * 2 > divisor or (remainder * 2 == divisor and quotient % 2):
+        quotient += 1
+    whole, cents = divmod(quotient, 100)
+    return _cents(D(f"{whole}.{cents:02d}"))
+
+
+def _allocated_cost(cost, qty, held):
+    """Exact rational proportional cost, rounded once to cents, HALF_EVEN."""
+    numerator, denominator = cost.as_integer_ratio()
+    divisor = denominator * held
+    quotient, remainder = divmod(numerator * qty * 100, divisor)
+    if remainder * 2 > divisor or (remainder * 2 == divisor and quotient % 2):
+        quotient += 1
+    whole, cents = divmod(quotient, 100)
+    return D(f"{whole}.{cents:02d}")
 
 
 def _money(value, *, positive=True):
@@ -89,7 +127,9 @@ class PaperBrokerAdapter:
     Cash accounting: dispatching a BUY reserves qty*limit + fee; a fill debits
     the actual qty*price + fee; cancel/expiry releases the reservation. A SELL
     reserves shares (long-only: no naked short); a fill credits qty*price - fee
-    and reduces cost basis at average cost. Equity is available only if every held position has a mark from the
+    and reduces cost basis at average cost. A SELL also reserves any fee
+    deficit at its minimum execution price, without changing the fee itself.
+    Equity is available only if every held position has a mark from the
     latest advance. Missing/stale marks fail closed, never fall back to cost.
     """
 
@@ -151,9 +191,7 @@ class PaperBrokerAdapter:
         # rounding $98,002 to $98,000 can falsely engage the 2% loss halt.
         # The snapshot itself never mutates venue state.
         try:
-            with localcontext() as ctx:
-                ctx.prec = 50
-                ctx.traps[Inexact] = True
+            with localcontext(_venue_arithmetic_context(exact=True)):
                 marked = self._mark_value()
                 equity = self._cash + marked
                 available = self._cash - self._reserved
@@ -241,61 +279,68 @@ class PaperBrokerAdapter:
                 return DispatchAck(client_order_id, existing_id, True, "DUPLICATE")
             return DispatchAck(client_order_id, None, False,
                                "CLIENT_ORDER_ID_CONFLICT")
-        if req.side == "BUY":
-            # Reservations are the cash-only overspend boundary. Ambient
-            # Decimal precision must not round an over-budget BUY down or
-            # silently round the sum of pending holds up/down.
-            try:
-                with localcontext() as ctx:
-                    ctx.prec = 50
-                    ctx.traps[Inexact] = True
-                    hold = req.qty * req.limit_price + self._fee
-                    available = self._cash - self._reserved
-                    next_reserved = self._reserved + hold
-            except DecimalException as exc:
-                raise ValueError("INEXACT_PAPER_RESERVATION") from exc
-            if hold > available:
-                return DispatchAck(client_order_id, None, False,
-                                   "INSUFFICIENT_CASH")
-        else:
+        self._require_cash_share_bounds()
+        if req.side == "SELL":
             held_qty, _ = self._position(req.symbol)
             if req.qty > held_qty - self._reserved_shares.get(req.symbol, 0):
                 return DispatchAck(client_order_id, None, False,
                                    "INSUFFICIENT_SHARES")
+        # Reserve each intent's worst-case cash debit at its limit, including
+        # a SELL whose gross proceeds may not cover the existing fee.
+        try:
+            with localcontext(_venue_arithmetic_context(exact=True)):
+                hold = self._cash_hold(req.side, req.qty, req.limit_price)
+                available = self._cash - self._reserved
+                next_reserved = self._reserved + hold
+        except DecimalException as exc:
+            raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+        if hold > available:
+            return DispatchAck(client_order_id, None, False,
+                               "INSUFFICIENT_CASH")
         broker_id = f"paper-{len(self._sequence) + 1:08d}"
         order = _Order(broker_id, client_order_id, req.symbol, req.side,
                        req.qty, req.limit_price)
         self._orders[broker_id] = order
         self._by_client[client_order_id] = broker_id
         self._sequence.append(broker_id)
-        if req.side == "BUY":
-            self._reserved = next_reserved
-        else:
+        self._reserved = next_reserved
+        if req.side == "SELL":
             self._reserved_shares[req.symbol] = (
                 self._reserved_shares.get(req.symbol, 0) + req.qty)
         return DispatchAck(client_order_id, broker_id, True, "ACCEPTED")
 
+    def _cash_hold(self, side, qty, limit):
+        """Called only inside the bounded exact arithmetic context."""
+        if side == "BUY":
+            return qty * limit + self._fee
+        return max(D(0), self._fee - qty * limit)
+
+    def _require_cash_share_bounds(self):
+        if not D(0) <= self._reserved <= self._cash:
+            raise ValueError("PAPER_CASH_RESERVATION_INVARIANT")
+        if any(not 0 <= qty <= self._position(symbol)[0]
+               for symbol, qty in self._reserved_shares.items()):
+            raise ValueError("PAPER_SHARE_RESERVATION_INVARIANT")
+
     def _release(self, order):
-        if order.side == "BUY":
-            # A cancelled/expired/filled order must release exactly the
-            # cents it held, independent of the caller's Decimal context.
-            try:
-                with localcontext() as ctx:
-                    ctx.prec = 50
-                    ctx.traps[Inexact] = True
-                    hold = order.qty * order.limit_price + self._fee
-                    remaining = self._reserved - hold
-            except DecimalException as exc:
-                raise ValueError("INEXACT_PAPER_RESERVATION") from exc
-            if remaining < 0:
-                raise ValueError("PAPER_RESERVATION_UNDERFLOW")
-            self._reserved = remaining
-        else:
+        # Validate both releases before mutating either reservation.
+        try:
+            with localcontext(_venue_arithmetic_context(exact=True)):
+                hold = self._cash_hold(order.side, order.qty, order.limit_price)
+                remaining = self._reserved - hold
+        except DecimalException as exc:
+            raise ValueError("INEXACT_PAPER_RESERVATION") from exc
+        if remaining < 0:
+            raise ValueError("PAPER_RESERVATION_UNDERFLOW")
+        if order.side == "SELL":
             left = self._reserved_shares.get(order.symbol, 0) - order.qty
+            if left < 0:
+                raise ValueError("PAPER_SHARE_RESERVATION_INVARIANT")
             if left:
                 self._reserved_shares[order.symbol] = left
             else:
                 self._reserved_shares.pop(order.symbol, None)
+        self._reserved = remaining
 
     def cancel(self, broker_order_id: str) -> CancelAck:
         """Cancel a working order; terminal orders return their status."""
@@ -364,7 +409,13 @@ class PaperBrokerAdapter:
         staged._marks = self._marks.copy()
         staged._mark_times = self._mark_times.copy()
         staged._events = {ident: list(events) for ident, events in self._events.items()}
-        events = staged._apply_advance(clean_marks, at=at)
+        try:
+            staged._require_cash_share_bounds()
+            events = staged._apply_advance(clean_marks, at=at)
+            staged._require_cash_share_bounds()
+        except DecimalException as exc:
+            # Unsupported exact arithmetic cannot publish a partial batch.
+            raise ValueError("INEXACT_PAPER_SETTLEMENT") from exc
         # No financial calculation or receipt construction remains here.
         # This is all-or-none for a synchronous call, not a concurrent or
         # durable transaction protocol.
@@ -387,10 +438,7 @@ class PaperBrokerAdapter:
         # at prec=3, a 37bps slippage factor rounds from 1.0037 to 1.00.
         # Explicit cent quantization below intentionally rounds venue prices;
         # the whole fill sequence otherwise runs in a stable local context.
-        with localcontext() as ctx:
-            ctx.prec = 50
-            ctx.rounding = ROUND_HALF_EVEN
-            ctx.traps[Inexact] = False
+        with localcontext(_venue_arithmetic_context(exact=True)):
             buy_adjust = D(1) + self._slippage_bps / _BPS_DENOMINATOR
             sell_adjust = D(1) - self._slippage_bps / _BPS_DENOMINATOR
             events = []
@@ -400,33 +448,36 @@ class PaperBrokerAdapter:
                     continue
                 mark = marks[order.symbol]
                 if order.side == "BUY":
-                    price = _cents(mark * buy_adjust)
+                    price = _adjusted_price(mark, buy_adjust)
                     if price > order.limit_price:
                         continue
                 else:
-                    price = _cents(mark * sell_adjust)
+                    price = _adjusted_price(mark, sell_adjust)
                     if price < order.limit_price:
                         continue
                 self._release(order)
                 qty, fee = order.qty, self._fee
-                if order.side == "BUY":
-                    self._cash -= qty * price + fee
+                # Only fill-price rounding and proportional cost allocation
+                # are intentional. Cash, position cost and fill value must
+                # be exact or the entire staged batch is discarded.
+                with localcontext(_venue_arithmetic_context(exact=True)):
+                    fill_value = qty * price
                     held, cost = self._position(order.symbol)
-                    self._positions[order.symbol] = [held + qty,
-                                                     cost + qty * price + fee]
-                else:
-                    self._cash += qty * price - fee
-                    held, cost = self._position(order.symbol)
-                    with localcontext() as ctx:
-                        ctx.prec = 50
-                        cost -= cost if qty == held else _cents(cost * qty / held)
-                    left = held - qty
-                    if left:
-                        self._positions[order.symbol] = [left, cost]
+                    if order.side == "BUY":
+                        self._cash -= fill_value + fee
+                        self._positions[order.symbol] = [held + qty,
+                                                         cost + fill_value + fee]
                     else:
-                        self._positions.pop(order.symbol, None)
+                        self._cash += fill_value - fee
+                        cost -= cost if qty == held else _allocated_cost(cost, qty, held)
+                        left = held - qty
+                        if left:
+                            self._positions[order.symbol] = [left, cost]
+                        else:
+                            self._positions.pop(order.symbol, None)
+                    order.fill_value = fill_value
+                self._require_cash_share_bounds()
                 order.filled = qty
-                order.fill_value = qty * price
                 order.status = "FILLED"
                 event = FillEvent(f"{ident}-fill-1", ident, order.client_order_id,
                                   order.symbol, order.side, qty, price, fee, at)
