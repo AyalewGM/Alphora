@@ -12,6 +12,7 @@ from ._scoped_financial_transaction import _ScopedFinancialWrite
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .orders import OrderLedger
 from .reservations import OfflineReservations
+from .session_equity import SessionEquityCheckpoint
 
 
 def _require(ok):
@@ -49,6 +50,33 @@ def _require_existing_open_buy_pairs(db, ledger, venue, session):
     venue_orders, venue_fills, _ = venue.snapshot()
     _require(not any(row[1] in holds for row in venue_orders)
              and not any(row[2] in holds for row in venue_fills))
+
+
+def _require_checkpoint_buy_veto(tx, db, session):
+    """Refuse new exposure when the same writer sees a persisted LOSS.
+
+    Preserve legacy checkpoint-free component tests. A checkpoint-bearing
+    catalog must not be silently treated as a legacy book, even when the
+    caller omitted the checkpoint registration. This is a negative veto,
+    not authenticated mark provenance or operational admission authority.
+    """
+    markers = {name for (name,) in db.execute(
+        "SELECT name FROM main.sqlite_master WHERE "
+        "substr(lower(name),1,15)='session_equity_'")}
+    component = "session_checkpoint"
+    if not markers:
+        _require(component not in tx._registered_snapshots
+                 and component not in tx._tables)
+        return
+    _require({"session_equity_checkpoint", "session_equity_marks",
+              "session_equity_genesis", "session_equity_rollovers",
+              "session_equity_halt_events"}.issubset(markers)
+             and component in tx._registered_snapshots
+             and tx._tables.get(component) == frozenset((
+                 "session_equity_checkpoint", "session_equity_marks",
+                 "session_equity_halt_events")))
+    state = SessionEquityCheckpoint(db)._snapshot_in_transaction()
+    _require(state.session_id == session and not state.halted)
 
 
 def _apply_fresh_local_buy_admission_locked(
@@ -89,6 +117,7 @@ def _apply_fresh_local_buy_admission_locked(
                  and expected_snapshot.session_id == ledger.session_id
                  == account.session_id)
     tx.check(fresh)
+    tx.check(_require_checkpoint_buy_veto, tx, db, expected_snapshot.session_id)
     tx.check(_require_existing_open_buy_pairs, db, ledger, venue,
              expected_snapshot.session_id)
     venue_before = tx.check(venue.snapshot)
@@ -113,6 +142,7 @@ def _apply_fresh_local_buy_admission_locked(
     changes_after = db.total_changes
 
     def final_pair():
+        _require_checkpoint_buy_veto(tx, db, session)
         _require(db.total_changes == changes_after
                  and book._transaction_rows() == book_after
                  and ledger._transaction_rows() == ledger_after)
