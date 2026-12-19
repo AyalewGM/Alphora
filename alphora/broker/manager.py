@@ -76,6 +76,18 @@ class PaperOrderManager:
             raise ValueError("REAL_TRADING_DISABLED")
         if not isinstance(book, OfflineReservations) or not isinstance(ledger, OrderLedger):
             raise ValueError("INVALID_MANAGER_COMPONENTS")
+        # The legacy manager uses independent ledger/book transactions and an
+        # in-memory venue. Never mistake a durable common-store catalog for
+        # this supported legacy topology, even when opened via separate
+        # connections or when only one of the two components is miswired.
+        # This is an accidental-wiring guard, not catalog or continuity proof.
+        for component in (book, ledger):
+            if component._db.execute(
+                "SELECT 1 FROM main.sqlite_master "
+                "WHERE lower(name) GLOB 'local_venue_*' "
+                "OR lower(name) GLOB 'local_settlement_cursor_*' LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("COMMON_FINANCIAL_OWNER_REQUIRED")
         if ledger.session_id != book.snapshot().session_id:
             raise ValueError("SESSION_MISMATCH")
         self._book = book
