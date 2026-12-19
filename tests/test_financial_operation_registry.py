@@ -94,6 +94,36 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                 self.assertEqual(halted[5], "loss")
                 self.assertEqual(self.read(registry), halted)
 
+    def test_nonfile_authority_denies_prearm_and_stage_but_not_loss(self):
+        for journal in ("DELETE", "WAL"):
+            for stage in ("prearm", "expected"):
+                with (self.subTest(journal=journal, stage=stage),
+                      tempfile.TemporaryDirectory() as directory):
+                    registry, financial, identity, op = self.fixture(directory, journal)
+                    if stage == "expected":
+                        _prearm_operation(registry, **op)
+                    original = self.read(registry)
+                    authority = financial.with_name("authority.db")
+                    authority.unlink()
+                    authority.mkdir()
+                    with self.assertRaises(ValueError):
+                        if stage == "prearm":
+                            _prearm_operation(registry, **op)
+                        else:
+                            _stage_expected(registry, **op, expected="b"*64)
+                    self.assertEqual(self.read(registry), original)
+                    authority.rmdir()
+                    with self.assertRaises((ValueError, OSError)):
+                        if stage == "prearm":
+                            _prearm_operation(registry, **op)
+                        else:
+                            _stage_expected(registry, **op, expected="b"*64)
+                    self.assertEqual(self.read(registry), original)
+                    halted = _publish_loss(registry, **identity, token="loss")
+                    self.assertEqual(halted[5], "loss")
+                    self.assertEqual(halted[9:], original[9:])
+                    self.assertEqual(self.read(registry), halted)
+
 
 if __name__ == "__main__":
     unittest.main()

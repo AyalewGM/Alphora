@@ -83,6 +83,7 @@ def _store(registry, row, store):
     actual = Path(store).absolute()
     if (actual != expected or actual.resolve(strict=True) != actual
             or authority.resolve(strict=True) != authority
+            or not authority.is_file()
             or authority.samefile(registry) or actual.samefile(registry)
             or actual.samefile(authority)):
         raise ValueError(_ERROR)
