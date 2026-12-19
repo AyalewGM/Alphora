@@ -294,6 +294,76 @@ class RunnerTests(unittest.TestCase):
                 else:
                     self.assertTrue(self.book.reconciliation_guarded())
 
+    def test_startup_advance_retains_guard_until_post_check(self):
+        from unittest.mock import patch
+        import alphora.runner as runner_mod
+        root = Path(self.tmp.name)
+        other = OfflineReservations(root / "book.sqlite",
+                                    session_id="2026-11-02")
+        other_ledger = OrderLedger(root / "orders.sqlite",
+                                  session_id="2026-11-02")
+        try:
+            rival = PaperSessionRunner(book=other, ledger=other_ledger,
+                                       adapter=self.venue)
+            real_advance = self.runner._mgr.advance
+            real_reconcile = runner_mod.reconcile
+            checks = []
+            advances = []
+
+            def recording_reconcile(*args, **kwargs):
+                checks.append(other.reconciliation_guarded())
+                return real_reconcile(*args, **kwargs)
+
+            def advance_with_contender(*args, **kwargs):
+                advances.append(True)
+                if len(advances) == 1:
+                    # A second real runner attempts to acquire precisely at
+                    # the former gap between the certificate and advance.
+                    token = other.begin_reconciliation()
+                    if token is not None:
+                        other.finish_reconciliation(token, fatal=False)
+                        self.fail("startup guard released before advance")
+                    with patch.object(rival._mgr, "advance",
+                                      side_effect=AssertionError("rival advance")):
+                        denied = rival.run((day(2, "50", {"SPY": WATCH}),))
+                    self.assertTrue(denied.halted)
+                    self.assertTrue(other.reconciliation_guarded())
+                    events = real_advance(*args, **kwargs)
+                    self.assertTrue(other.reconciliation_guarded())
+                    return events
+                return real_advance(*args, **kwargs)
+
+            with patch("alphora.runner.reconcile", side_effect=recording_reconcile), \
+                 patch.object(self.runner._mgr, "advance",
+                              side_effect=advance_with_contender):
+                result = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+            self.assertGreaterEqual(len(checks), 2)
+            self.assertEqual(checks[:2], [True, True])
+            self.assertIn("ENTRY:SPY:ACKED", result.days[0].actions)
+            self.assertEqual(result.days[0].positions,
+                             (("SPY", 200, D("10000")),))
+            self.assertFalse(other.reconciliation_guarded())
+        finally:
+            other_ledger.close()
+            other.close()
+
+    def test_startup_advance_exception_retains_guard(self):
+        from unittest.mock import patch
+        with patch.object(self.runner._mgr, "advance",
+                          side_effect=RuntimeError("injected startup failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected startup failure"):
+                self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        root = Path(self.tmp.name)
+        other = OfflineReservations(root / "book.sqlite",
+                                    session_id="2026-11-02")
+        try:
+            self.assertTrue(other.reconciliation_guarded())
+            self.assertIsNone(other.begin_reconciliation())
+            self.assertEqual(self.ledger.orders(), ())
+            self.assertEqual(self.venue.positions(), ())
+        finally:
+            other.close()
+
     def test_first_entry_uses_reconciliation_after_exit_sync(self):
         # No historical pre-exit certificate may be reused after settlement.
         import alphora.runner as runner_mod

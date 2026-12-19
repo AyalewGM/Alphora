@@ -166,14 +166,20 @@ class PaperSessionRunner:
         return PaperAccount(equity, INITIAL_EQUITY, snap.cash,
                             day_pnl, snap.session_id)
 
-    def _reconcile_observed(self, *, at, require_owner=False):
+    def _reconcile_observed(self, *, at, require_owner=False,
+                            startup_action=None):
         """Quarantine dispatch before inspection; persist FATAL immediately.
 
         A CHECKING guard survives interruption at any point before a verdict.
         A FATAL guard is irreversible by later CLEAN certificates. We do not
         set book_meta.halted until already-ACKed fills finish settling, but the
         guard makes snapshot().halted true to veto every new BUY meanwhile.
+        Startup may perform its first venue advance while this same guard is
+        held; a post-action check must precede release. Other recovery paths
+        still require the common financial owner.
         """
+        if startup_action is not None and not require_owner:
+            raise ValueError("STARTUP_ACTION_REQUIRES_OWNER")
         token = self._book.begin_reconciliation()
         if token is None:
             # A prior crash or another active runner owns the check: do not
@@ -188,6 +194,15 @@ class PaperSessionRunner:
                 return None
         try:
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
+            if (startup_action is not None and token is not None
+                    and not self._fatal_recon_seen
+                    and certificate.status in ("CLEAN", "WARN")):
+                # Do not release the guard between startup inspection and
+                # first advance/sync. A cooperating runner cannot acquire it
+                # in that interval. Recheck the resulting state before clear.
+                startup_action()
+                certificate = reconcile(self._book, self._ledger,
+                                        self._adapter, at=at)
         except BaseException:
             # Leave the persisted CHECKING token unresolved on any exception.
             self._fatal_recon_seen = True
@@ -315,7 +330,15 @@ class PaperSessionRunner:
             # that the simulated venue cannot recover. Inspect that state
             # BEFORE advancing venue marks or fills, or an unknown venue
             # order might execute before its FATAL divergence is detected.
-            startup_recon = self._reconcile_observed(at=now, require_owner=True)
+            actions = []
+
+            def advance_startup():
+                actions.extend(f"FILL:{e.broker_order_id}"
+                               for e in self._mgr.advance(marks, at=now))
+                self._mgr.sync(now=now)
+
+            startup_recon = self._reconcile_observed(
+                at=now, require_owner=True, startup_action=advance_startup)
             if (startup_recon is None or self._fatal_recon_seen
                     or startup_recon.status == "FATAL"):
                 # Quarantine, but do NOT set book_meta.halted here: previously
@@ -326,13 +349,11 @@ class PaperSessionRunner:
                 reports.append(DayReport(
                     day.day, account.equity, state.cash, state.positions,
                     len(self._ledger.open_orders()),
-                    tuple(f"ENTRY_VETO:{sym}:FATAL_RECONCILIATION"
-                          for sym in sorted(day.signals) if sym in marks),
+                    tuple(actions) + tuple(
+                        f"ENTRY_VETO:{sym}:FATAL_RECONCILIATION"
+                        for sym in sorted(day.signals) if sym in marks),
                     "FATAL", True))
                 continue
-            actions = [f"FILL:{e.broker_order_id}"
-                       for e in self._mgr.advance(marks, at=now)]
-            self._mgr.sync(now=now)
             snap = self._book.snapshot()
             account = self._account(snap, marks)
             recon = self._reconcile_observed(at=now)
