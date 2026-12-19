@@ -11,7 +11,7 @@ from ._financial_transaction import FinancialTransactionError
 from ._scoped_financial_transaction import _scoped_financial_write
 from ._local_fill_evidence import _read_lifecycle_full_fill_locked
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
-from .orders import FillView, OrderLedger
+from .orders import FillView, OrderLedger, _aware
 from .reservations import OfflineReservations
 
 
@@ -64,6 +64,8 @@ def _post_local_full_buy(book, ledger, venue, order_id, *, terminal_event_id,
     No raw transaction handle escapes. Economics come from durable evidence,
     not the caller. The expected receipt is an additional equality check.
     Existing checked book operations retain their current safety vetoes.
+    The supplied observation time must not precede execution or ledger state;
+    exact replay does not rewrite the original posting time.
     """
     if (type(book) is not OfflineReservations or type(ledger) is not OrderLedger
             or type(venue) is not _LocalVenueLifecycle
@@ -90,6 +92,11 @@ def _post_local_full_buy(book, ledger, venue, order_id, *, terminal_event_id,
         tx.check(require, receipt == expected_receipt)
         order, _, before = tx.check(_paired_buy_state, book, ledger, order_id,
                                     expected_session, receipt)
+        # A caller-supplied observation must not predate the execution or
+        # the last durable order update (including late ACK or prior posting).
+        # This is a local causal check, not trusted clock/session provenance.
+        tx.check(require, _aware(now) and now >= receipt.occurred_at
+                 and now >= order.updated_at)
         result = tx.apply("ledger", ledger._record_fill_locked, order_id,
                           receipt.fill_id, receipt.qty, receipt.price,
                           fee=receipt.fee, occurred_at=receipt.occurred_at, now=now)
