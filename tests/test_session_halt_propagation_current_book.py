@@ -165,6 +165,20 @@ os._exit(73)
                         self.fail("owner continued past checkpoint veto")
                 self.assertEqual(reopened.snapshot(), before)
                 self.assertEqual(reopened._meta("halted"), "0")
+                # Actual public reservation paths, not just helper invocation.
+                rows = reopened._raw_transaction_rows()
+                for key, candidate in (("pending", proposal),
+                                       ("new", BuyProposal("QQQ", D(100), D(40), D(39)))):
+                    with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
+                        reopened.reserve_buy(key, account, candidate, reconciled=True)
+                    self.assertEqual(reopened._raw_transaction_rows(), rows)
+                with self.assertRaisesRegex(ValueError, "CHECKPOINT_BUY_HALTED"):
+                    with reopened.local_dispatch_fence():
+                        self.fail("BUY reached local dispatch callback")
+                with reopened.local_dispatch_fence(reduce_only=True):
+                    self.assertTrue(reopened._db.in_transaction)
+                self.assertEqual(reopened._raw_transaction_rows(), rows)
+                self.assertFalse(reopened._db.in_transaction)
                 propagate_committed_checkpoint_halt(reopened, **self.identity)
                 self.assertEqual(reopened.snapshot(), replace(before, halted=True))
             finally:

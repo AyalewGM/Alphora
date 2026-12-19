@@ -378,6 +378,10 @@ class OfflineReservations:
                 raise ValueError("RECONCILIATION_GUARDED")
             if snapshot.halted and not reduce_only:
                 raise ValueError("PAPER_BOOK_HALTED")
+            if not reduce_only:
+                # Local import avoids the book/bridge module dependency cycle.
+                from .session_halt_propagation import reject_current_book_checkpoint_buy_veto
+                reject_current_book_checkpoint_buy_veto(self)
             self._dispatch_fence_active = True
             try:
                 yield
@@ -563,6 +567,10 @@ class OfflineReservations:
             raise ValueError("BOOK_TRANSACTION_REQUIRED")
         if snapshot.halted:
             raise ValueError("PAPER_BOOK_HALTED")
+        # Veto before dedupe or new cash holds under BEGIN IMMEDIATE.
+        # This local check does not authenticate enrollment or authorize BUYs.
+        from .session_halt_propagation import reject_current_book_checkpoint_buy_veto
+        reject_current_book_checkpoint_buy_veto(self)
         if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
             raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
         if (account.session_id != snapshot.session_id or
