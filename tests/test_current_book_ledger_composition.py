@@ -15,7 +15,9 @@ from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._financial_transaction import FinancialTransactionError
 from alphora._financial_connection_policy import FinancialConnectionPolicyError
 from alphora.orders import FillView, OrderLedger
-from alphora._local_fill_evidence import _read_lifecycle_full_fill_locked
+from alphora._local_fill_evidence import (
+    _read_lifecycle_full_fill_locked, _require_posted_full_fill_concordance_locked,
+)
 from alphora._local_full_buy import _paired_buy_state, _post_local_full_buy
 from alphora.broker._local_venue_events import _install_local_venue_events, _money
 from alphora.broker._local_venue_lifecycle import (
@@ -489,6 +491,59 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
                     now=posted, buy_order_id=self.oid,
                     buy_terminal_event_id="terminal-a", expected_buy_receipt=buy)
         return venue, sell_id, args
+
+
+    def _check_posted_concordance(self, venue):
+        db = self.book._db
+        db.execute("BEGIN")
+        try:
+            _require_posted_full_fill_concordance_locked(
+                db, self.ledger, venue, expected_session=self.session,
+                expected_policy_revision="r1")
+        finally:
+            db.execute("ROLLBACK")
+
+    def test_posted_concordance_refuses_unposted_full_buy(self):
+        venue, receipt = self._seed_durable_venue()
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._check_posted_concordance(venue)
+        self.assertEqual(self.rows(), before)
+        self._post_paired_buy_fixture(receipt, now=receipt.occurred_at, venue=venue)
+        before = self.rows()
+        self.assertIsNone(self._check_posted_concordance(venue))
+        self.assertEqual(self.rows(), before)
+
+    def test_posted_concordance_refuses_terminal_ledger_only_sell(self):
+        venue, sell_id, args = self._stage_current_full_sell()
+        receipt = args["expected_receipt"]
+        self.ledger.record_fill(
+            sell_id, receipt.fill_id, receipt.qty, receipt.price,
+            fee=receipt.fee, occurred_at=receipt.occurred_at, now=args["now"])
+        before = self.rows()
+        self.assertEqual(self.ledger.get(sell_id).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, D(95099))
+        with self.assertRaises(FinancialTransactionError):
+            self._check_posted_concordance(venue)
+        self.assertEqual(self.rows(), before)
+
+    def test_posted_concordance_refuses_wrong_book_receipt_identity(self):
+        from alphora._local_full_sell import _post_local_full_sell
+        venue, sell_id, args = self._stage_current_full_sell()
+        _post_local_full_sell(self.book, self.ledger, venue, sell_id, **args)
+        before = self.rows()
+        self.assertIsNone(self._check_posted_concordance(venue))
+        self.assertEqual(self.rows(), before)
+        # Synthetic database fault: aggregate cash and holdings still agree,
+        # but the receipt identity no longer matches the venue and ledger.
+        self.book._db.execute(
+            "UPDATE hypothetical_sells SET id='wrong-id' WHERE id=?",
+            (args["expected_receipt"].fill_id,))
+        self.assertEqual(self.book.snapshot().cash, D(100598))
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._check_posted_concordance(venue)
+        self.assertEqual(self.rows(), before)
 
     def test_durable_sell_refuses_ack_before_venue_acceptance(self):
         from alphora._local_full_sell import _post_local_full_sell
