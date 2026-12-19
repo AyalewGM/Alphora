@@ -266,7 +266,11 @@ class OrderLedger:
             yield
             self._db.execute("COMMIT")
         except BaseException:
-            self._db.execute("ROLLBACK")
+            # COMMIT may have completed before its acknowledgement failed.
+            # Preserve that exception; the caller must verify durable state
+            # before retrying or treating the operation as having no effect.
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
             raise
 
     def close(self):
