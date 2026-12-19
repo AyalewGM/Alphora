@@ -197,6 +197,44 @@ class MountedPaperMonitor(unittest.TestCase):
                 self.assertEqual(page.evaluate("() => [localStorage.length, sessionStorage.length]"), [0, 0])
                 self.assert_disconnected_monitor(page)
 
+    def test_invalid_field_has_accessible_error_at_focus_event(self):
+        page, reads = self.open_app()
+        initial_reads = len(reads)
+        settings = page.get_by_role("region", name="Draft paper-risk settings")
+        risk = settings.get_by_role("textbox", name="Planned risk per trade (%)", exact=True)
+        validate = settings.get_by_role("button", name="Validate preview")
+        risk.fill("0.5001")
+        # Record the DOM synchronously at the focus event, not after React
+        # has had another chance to commit a pending update.
+        page.evaluate("""() => {
+            window.validationFocusEvents = [];
+            document.addEventListener('focusin', event => {
+                if (event.target.name !== 'perTradePct') return;
+                const error = document.getElementById('draft-error');
+                window.validationFocusEvents.push({
+                    invalid: event.target.getAttribute('aria-invalid'),
+                    describedBy: event.target.getAttribute('aria-describedby'),
+                    error: error?.textContent ?? ''
+                });
+            });
+        }""")
+        for attempt in range(2):
+            validate.focus()
+            validate.press("Enter")
+            expect(risk).to_be_focused()
+            observed = page.evaluate("() => window.validationFocusEvents")
+            self.assertEqual(len(observed), attempt + 1)
+            self.assertEqual(observed[-1]["invalid"], "true")
+            self.assertEqual(observed[-1]["describedBy"], "draft-limit-note draft-error")
+            self.assertTrue(observed[-1]["error"].strip())
+        risk.fill("0.25")
+        validate.click()
+        expect(risk).to_have_attribute("aria-invalid", "false")
+        expect(settings.get_by_role("alert")).to_have_count(0)
+        expect(settings.get_by_text("Validated local preview — NOT APPLIED", exact=True)).to_be_visible()
+        self.assertEqual(len(reads), initial_reads)
+        self.assert_disconnected_monitor(page)
+
     def test_local_proposal_rejects_looser_limits_and_never_applies(self):
         page, reads = self.open_app()
         initial_reads = len(reads)
