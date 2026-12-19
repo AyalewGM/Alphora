@@ -20,7 +20,7 @@ from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .reservations import OfflineReservations
 from .orders import OrderLedger
 from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
-from .session_equity import SessionEquityCheckpoint, _receipt
+from .session_equity import SessionEquityCheckpoint, SessionEquityState, _receipt
 from .paper_config import PaperRiskConfig
 from .broker._local_venue_config import _LocalVenueConfiguration
 
@@ -179,10 +179,44 @@ def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config
             _observed_rows(venue, session_id, settled_policy_revision))
 
 
+_CHECKPOINT_COMPONENT = "session_checkpoint"
+_CHECKPOINT_WRITE_TABLES = (
+    "session_equity_checkpoint", "session_equity_marks",
+    "session_equity_halt_events",
+)
+
+
+def _checkpoint_evidence_locked(checkpoint):
+    return checkpoint._snapshot_in_transaction(), checkpoint._immutable_history()
+
+
+def _require_checkpoint_pin(checkpoint, pin):
+    if _checkpoint_evidence_locked(checkpoint) != pin:
+        raise ValueError("FINANCIAL_CHECKPOINT_PIN_MISMATCH")
+
+
+def _require_checkpoint_continuation(checkpoint, pin):
+    old, history = pin
+    current, actual = _checkpoint_evidence_locked(checkpoint)
+    # The existing settled book is single-session. No rollover or policy
+    # changes are authorized by this seam. Retain all prior evidence.
+    if (current.session_id != old.session_id
+            or current.opening_equity != old.opening_equity
+            or current.opening_receipt != old.opening_receipt
+            or current.policy != old.policy
+            or current.policy_receipt != old.policy_receipt
+            or current.revision < old.revision
+            or (old.halted and not current.halted)
+            or actual[0] != history[0] or actual[2] != history[2]
+            or actual[1][:len(history[1])] != history[1]
+            or actual[3][:len(history[3])] != history[3]):
+        raise ValueError("FINANCIAL_CHECKPOINT_CONTINUITY_MISMATCH")
+
+
 @contextmanager
 def _verified_settled_financial_write(db, snapshots, write_tables, *,
                                       session_id, venue_config,
-                                      settled_policy_revision):
+                                      settled_policy_revision, checkpoint_pin=None):
     """Compose connection policy and full settled preflight before yielding.
 
     For an exclusively owned, trusted local connection only. The reference
@@ -191,15 +225,44 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
     This is a restricted manager integration seam, not an admission authority:
     callers still owe protected operation enrollment, pending-order/risk
     checks, operation-specific final invariants and uncertain-outcome recovery.
+    An explicit trusted-caller (state, immutable_history) pin selects the
+    checkpoint-bearing catalog and registers the existing checkpoint as a
+    component of this same transaction. It is not authenticated continuity,
+    mark provenance, a BUY veto, a rollover, or runtime dispatch authority.
     """
     if (type(settled_policy_revision) is not str
             or not settled_policy_revision.strip()):
         raise ValueError("FINANCIAL_SETTLED_POLICY_REQUIRED")
+    opening_receipt = None
+    if checkpoint_pin is not None:
+        if (type(checkpoint_pin) is not tuple or len(checkpoint_pin) != 2
+                or type(checkpoint_pin[0]) is not SessionEquityState
+                or type(checkpoint_pin[1]) is not tuple
+                or len(checkpoint_pin[1]) != 4
+                or any(type(rows) is not tuple for rows in checkpoint_pin[1])):
+            raise ValueError("INVALID_FINANCIAL_CHECKPOINT_PIN")
+        state, history = checkpoint_pin
+        if (state.session_id != session_id
+                or state.opening_equity != INITIAL_EQUITY
+                or state.policy != PaperRiskConfig() or history[2]):
+            raise ValueError("UNSUPPORTED_FINANCIAL_CHECKPOINT_PIN")
+        opening_receipt = _receipt(state.opening_receipt)
+        if _CHECKPOINT_COMPONENT in snapshots or _CHECKPOINT_COMPONENT in write_tables:
+            raise ValueError("FINANCIAL_CHECKPOINT_COMPONENT_RESERVED")
+        checkpoint = SessionEquityCheckpoint(db)
+        snapshots = {**snapshots, _CHECKPOINT_COMPONENT:
+                     lambda: _checkpoint_evidence_locked(checkpoint)}
+        write_tables = {**write_tables, _CHECKPOINT_COMPONENT: _CHECKPOINT_WRITE_TABLES}
     expected = _reference_financial_catalog(
-        session_id=session_id, venue_config=venue_config)
+        session_id=session_id, venue_config=venue_config,
+        checkpoint_opening_receipt=opening_receipt)
     verify_financial_connection(db)
     with _scoped_financial_write(db, snapshots, write_tables) as tx:
         tx.check(_require_financial_snapshot_locked, db, expected,
                  session_id=session_id, venue_config=venue_config,
                  settled_policy_revision=settled_policy_revision)
+        if checkpoint_pin is not None:
+            tx.check(_require_checkpoint_pin, checkpoint, checkpoint_pin)
+            tx.require_at_commit(_require_checkpoint_continuation,
+                                 checkpoint, checkpoint_pin)
         yield tx
