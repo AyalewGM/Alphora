@@ -165,6 +165,18 @@ def _require_posted_full_fill_concordance_locked(
     # Bind the local order to observed venue occurrence, not fill IDs,
     # timestamps or receipt arrival order. The preflight separately checks
     # book reconstruction; neither check authenticates historical continuity.
+    # The bounded book groups every BUY before the first SELL. Refuse
+    # observed venue histories it cannot faithfully reconstruct, even if
+    # receipt maps, cash and the SELL subsequence agree. Never broaden
+    # legacy posting or repair evidence here.
+    seen_sell = False
+    for event in events:
+        if event[3] != "FILLED":
+            continue
+        if event[5] in expected_sells:
+            seen_sell = True
+        else:
+            _require(event[5] in expected_buys and not seen_sell)
     observed_sell_ids = tuple(row[5] for row in events
                               if row[3] == "FILLED" and row[5] in expected_sells)
     posted_sell_ids = tuple(row[0] for row in db.execute(
