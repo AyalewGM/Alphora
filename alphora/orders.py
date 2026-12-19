@@ -307,6 +307,11 @@ class OrderLedger:
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             orders[view.client_order_id] = view
         fill_totals = {}
+        # Every materialized fill must correspond to exactly one canonical
+        # FILL event. Retain its persisted textual amounts and occurrence
+        # timestamp: the writer records these same representations in both.
+        # This is consistency checking, not authenticated external evidence.
+        unmatched_fills = {}
         for row in self._db.execute(
             "SELECT fill_id,client_order_id,qty,price,fee,occurred_at FROM order_fills"
         ):
@@ -316,6 +321,10 @@ class OrderLedger:
                     or (order.side == "BUY" and fill.price > order.limit_price)
                     or (order.side == "SELL" and fill.price < order.limit_price)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            unmatched_fills[fill.fill_id] = (fill.client_order_id, {
+                "fill_id": fill.fill_id, "qty": fill.qty, "price": row[3],
+                "fee": row[4], "occurred_at": row[5],
+            })
             key = fill.client_order_id
             fill_totals[key] = fill_totals.get(key, 0) + fill.qty
         for order in orders.values():
@@ -350,7 +359,15 @@ class OrderLedger:
             if (not valid or sequence != expected or prev != previous
                     or digest != _digest(previous, canonical)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            if obj["kind"] == "FILL":
+                detail = obj["detail"]
+                fill_id = detail.get("fill_id")
+                if (type(fill_id) is not str or type(detail.get("qty")) is not int
+                        or unmatched_fills.pop(fill_id, None) != (order_id, detail)):
+                    raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             previous = digest
+        if unmatched_fills:
+            raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders
 
     def _row_view(self, row):
