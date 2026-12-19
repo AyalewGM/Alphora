@@ -6,12 +6,14 @@ dispatch authority is established.
 """
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 from pathlib import Path
 
 from alphora._scoped_financial_transaction import _scoped_financial_write
-from alphora.orders import OrderLedger
+from alphora._financial_transaction import FinancialTransactionError
+from alphora.orders import FillView, OrderLedger
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 
@@ -110,3 +112,145 @@ class CurrentBookLedgerCompositionTests(unittest.TestCase):
             order, book = self.post(tx, "f1", 40, D(49), D("0.40"), 1)
         self.assertEqual(order.filled, 40)
         self.assertEqual(book.cash, D("98039.60"))
+
+    def _paired_buy_state(self, receipt):
+        # Same scoped transaction, validated component snapshots and complete
+        # receipt equality for this single-order synthetic fixture.
+        self.ledger._verify()
+        state = self.book._snapshot()
+        order = self.ledger._order_row(receipt.client_order_id)
+        def require(ok):
+            if not ok:
+                raise FinancialTransactionError("SYNTHETIC_BUY_PAIR_MISMATCH")
+        require(type(receipt) is FillView and
+                order.client_order_id == self.oid and order.side == "BUY" and
+                order.mode == "paper" and order.broker_order_id is not None and
+                order.session_id == self.ledger.session_id ==
+                self.book._meta("session_id") == self.session and
+                order.status in ("ACKED", "PARTIALLY_FILLED", "FILLED"))
+        db = self.book._db
+        require(db.execute("SELECT client_order_id FROM orders").fetchall()
+                == [(self.oid,)] and
+                not db.execute("SELECT 1 FROM hypothetical_sells").fetchone())
+        intents = db.execute(
+            "SELECT id,symbol,qty,limit_price,stop_price,filled,status "
+            "FROM buy_intents").fetchall()
+        require(len(intents) == 1)
+        ident, symbol, qty, limit, stop, filled, status = intents[0]
+        require((ident, symbol, qty, D(limit), D(stop), filled, status) ==
+                (self.oid, order.symbol, order.qty, order.limit_price,
+                 order.stop_price, order.filled,
+                 "FILLED" if order.status == "FILLED" else "OPEN"))
+        def normalized(rows):
+            return {row[0]: (row[1], row[2], D(row[3]), D(row[4]))
+                    for row in rows}
+        ledger = normalized(db.execute(
+            "SELECT fill_id,client_order_id,qty,price,fee FROM order_fills"))
+        book = normalized(db.execute(
+            "SELECT id,intent_id,qty,price,fee FROM hypothetical_fills"))
+        require(ledger == book and sum(row[1] for row in ledger.values())
+                == order.filled)
+        return order, state, ledger
+
+    def _post_paired_buy_fixture(self, receipt, *, now):
+        """Typed, caller-asserted synthetic receipt; not venue authorization.
+
+        Adapt the restricted paired-posting pattern from #159. No raw owner
+        handle escapes and no successful result is returned before commit.
+        """
+        with self.owner() as tx:
+            order, state, before = tx.check(self._paired_buy_state, receipt)
+            result = tx.apply(
+                "ledger", self.ledger._record_fill_locked,
+                receipt.client_order_id, receipt.fill_id, receipt.qty,
+                receipt.price, fee=receipt.fee,
+                occurred_at=receipt.occurred_at, now=now)
+            book = tx.apply(
+                "book", self.book._record_checked_buy_fill_locked,
+                receipt.client_order_id, receipt.fill_id, receipt.qty,
+                receipt.price, fee=receipt.fee,
+                expected_order=(order.symbol, order.qty, order.limit_price,
+                                order.stop_price))
+            actual, snapshot, after = tx.check(self._paired_buy_state, receipt)
+            expected = dict(before)
+            expected[receipt.fill_id] = (receipt.client_order_id, receipt.qty,
+                                         receipt.price, receipt.fee)
+            def verify():
+                if (actual, snapshot, after) != (result, book, expected):
+                    raise FinancialTransactionError("SYNTHETIC_BUY_PAIR_MISMATCH")
+            tx.check(verify)
+        return result, book
+
+    def _receipt(self, ident="f1", qty=40, price=D(49), fee=D("0.40"), seconds=1):
+        return FillView(ident, self.oid, qty, price, fee,
+                        self.now + timedelta(seconds=seconds))
+
+    def test_typed_pair_partial_full_and_historical_replay(self):
+        first = self._receipt()
+        second = self._receipt("f2", 60, D(50), D("0.60"), 2)
+        order, state = self._post_paired_buy_fixture(first, now=first.occurred_at)
+        self.assertEqual((order.filled, state.cash, state.reserved_cash),
+                         (40, D("98039.60"), D("3000.60")))
+        order, state = self._post_paired_buy_fixture(second, now=second.occurred_at)
+        self.assertEqual((order.filled, state.cash, state.reserved_cash),
+                         (100, D(95039), D(0)))
+        before = self.rows()
+        self.assertEqual(self._post_paired_buy_fixture(first, now=second.occurred_at),
+                         (order, state))
+        self.assertEqual(self.rows(), before)
+
+    def test_typed_pair_refuses_omitted_successful_book_leg(self):
+        receipt = self._receipt()
+        before = self.rows()
+        with patch.object(self.book, "_record_checked_buy_fill_locked",
+                          return_value=self.book.snapshot()):
+            with self.assertRaises(FinancialTransactionError):
+                self._post_paired_buy_fixture(receipt, now=receipt.occurred_at)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.ledger.get(self.oid).filled, 0)
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+
+    def test_typed_pair_refuses_different_successful_book_receipt(self):
+        receipt = self._receipt()
+        before = self.rows()
+        original = self.book._record_checked_buy_fill_locked
+        def different(*args, **kwargs):
+            return original(args[0], "different-fill", *args[2:], **kwargs)
+        with patch.object(self.book, "_record_checked_buy_fill_locked",
+                          side_effect=different):
+            with self.assertRaises(FinancialTransactionError):
+                self._post_paired_buy_fixture(receipt, now=receipt.occurred_at)
+        self.assertEqual(self.rows(), before)
+
+    def test_generic_owner_caught_book_failure_still_rolls_back(self):
+        receipt = self._receipt()
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            with self.owner() as tx:
+                tx.apply("ledger", self.ledger._record_fill_locked,
+                         self.oid, receipt.fill_id, receipt.qty, receipt.price,
+                         fee=receipt.fee, occurred_at=receipt.occurred_at,
+                         now=receipt.occurred_at)
+                try:
+                    tx.apply("book", self.book._record_checked_buy_fill_locked,
+                             self.oid, receipt.fill_id, receipt.qty, receipt.price,
+                             fee=receipt.fee,
+                             expected_order=("SPY", 99, D(50), D(48)))
+                except ValueError:
+                    pass
+        self.assertEqual(self.rows(), before)
+
+    def test_typed_pair_refuses_preexisting_ledger_only_divergence(self):
+        receipt = self._receipt()
+        # Characterize the generic owner seam, not an installed manager path.
+        with self.owner() as tx:
+            tx.apply("ledger", self.ledger._record_fill_locked,
+                     self.oid, receipt.fill_id, receipt.qty, receipt.price,
+                     fee=receipt.fee, occurred_at=receipt.occurred_at,
+                     now=receipt.occurred_at)
+        self.assertEqual(self.ledger.get(self.oid).filled, 40)
+        self.assertEqual(self.book.snapshot().cash, D(100000))
+        before = self.rows()
+        with self.assertRaises(FinancialTransactionError):
+            self._post_paired_buy_fixture(receipt, now=receipt.occurred_at)
+        self.assertEqual(self.rows(), before)
