@@ -207,10 +207,19 @@ class OrderLedger:
             _configure_wal(self._db)
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
-                self._db.execute(
-                    "CREATE TABLE IF NOT EXISTS ledger_meta "
-                    "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS orders (
+                self._initialize_locked(session_id=session_id)
+        except BaseException:
+            self._db.close()
+            raise
+
+    def _initialize_locked(self, *, session_id):
+        """Initialize or validate under the caller's active writer; never commit."""
+        if not self._db.in_transaction:
+            raise ValueError("LEDGER_TRANSACTION_REQUIRED")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS ledger_meta "
+            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self._db.execute("""CREATE TABLE IF NOT EXISTS orders (
                     client_order_id TEXT PRIMARY KEY,
                     symbol TEXT NOT NULL, side TEXT NOT NULL,
                     qty INTEGER NOT NULL CHECK(qty>0),
@@ -221,7 +230,7 @@ class OrderLedger:
                     session_id TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'paper',
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 )""")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS order_events (
+        self._db.execute("""CREATE TABLE IF NOT EXISTS order_events (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_id TEXT NOT NULL UNIQUE,
                     client_order_id TEXT NOT NULL REFERENCES orders(client_order_id),
@@ -229,28 +238,26 @@ class OrderLedger:
                     previous_hash TEXT NOT NULL,
                     record_hash TEXT NOT NULL
                 )""")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS order_fills (
+        self._db.execute("""CREATE TABLE IF NOT EXISTS order_fills (
                     fill_id TEXT PRIMARY KEY,
                     client_order_id TEXT NOT NULL REFERENCES orders(client_order_id),
                     qty INTEGER NOT NULL CHECK(qty>0),
                     price TEXT NOT NULL, fee TEXT NOT NULL,
                     occurred_at TEXT NOT NULL
                 )""")
-                meta = dict(self._db.execute("SELECT key,value FROM ledger_meta"))
-                if not meta:
-                    if (self._db.execute("SELECT 1 FROM orders LIMIT 1").fetchone()
-                            or self._db.execute("SELECT 1 FROM order_events LIMIT 1").fetchone()
-                            or self._db.execute("SELECT 1 FROM order_fills LIMIT 1").fetchone()):
-                        raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
-                    self._db.execute(
-                        "INSERT INTO ledger_meta(key,value) VALUES('session_id',?)",
-                        (session_id,))
-                elif set(meta) != {"session_id"} or meta["session_id"] != session_id:
-                    raise ValueError("LEDGER_REOPEN_MISMATCH")
-                self._verify()
-        except BaseException:
-            self._db.close()
-            raise
+        meta = dict(self._db.execute("SELECT key,value FROM ledger_meta"))
+        if not meta:
+            if (self._db.execute("SELECT 1 FROM orders LIMIT 1").fetchone()
+                    or self._db.execute("SELECT 1 FROM order_events LIMIT 1").fetchone()
+                    or self._db.execute("SELECT 1 FROM order_fills LIMIT 1").fetchone()):
+                raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            self._db.execute(
+                "INSERT INTO ledger_meta(key,value) VALUES('session_id',?)",
+                (session_id,))
+        elif set(meta) != {"session_id"} or meta["session_id"] != session_id:
+            raise ValueError("LEDGER_REOPEN_MISMATCH")
+        self._verify()
+
 
     @contextmanager
     def _write(self):
