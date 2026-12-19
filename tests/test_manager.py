@@ -644,6 +644,121 @@ class ManagerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def _exercise_dispatch_fence(self, *, side, guard, guard_wins):
+        """Exercise both lock winners using independent SQLite handles."""
+        import sqlite3
+        from unittest.mock import patch
+
+        if side == "SELL":
+            self.mgr.execute_entry(self.entry(), self.account(),
+                                   recon=self.recon(), now=at(),
+                                   reconciled=True)
+            self.mgr.advance({"SPY": D("49")}, at=at(1))
+            key = "e" * 64
+            plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT",
+                            D("40"), key, "SPY")
+            now = at(2)
+        else:
+            key = KEY
+            now = at()
+        clean = self.recon(now)
+        self.assertEqual(clean.status, "CLEAN")
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        other._db.execute("PRAGMA busy_timeout=0")
+        original = self.mgr._assert_dispatchable
+        dispatch = self.venue.dispatch
+        committed = []
+
+        def commit_guard():
+            if guard == "CHECKING":
+                self.assertIsNotNone(other.begin_reconciliation())
+            else:
+                self.assertTrue(other.finish_reconciliation(None, fatal=True))
+            self.assertTrue(other.reconciliation_guarded())
+            committed.append(guard)
+
+        def interleave(**kwargs):
+            original(**kwargs)
+            order = self.ledger.get(key)
+            if guard_wins and order is not None and order.status == "SENT":
+                self.assertFalse(committed)
+                commit_guard()
+
+        def observe_dispatch(request, *, client_order_id):
+            self.assertFalse(guard_wins)
+            # The competing writer cannot commit while dispatch owns the
+            # book lock. A zero-timeout attempt avoids a timing-based test.
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                commit_guard()
+            self.assertEqual(committed, [])
+            self.assertFalse(other.reconciliation_guarded())
+            self.assertEqual(request.side, side)
+            self.assertEqual(client_order_id, key)
+            return dispatch(request, client_order_id=client_order_id)
+
+        try:
+            with patch.object(self.mgr, "_assert_dispatchable",
+                              side_effect=interleave), patch.object(
+                    self.venue, "dispatch", side_effect=observe_dispatch) as send:
+                def execute():
+                    if side == "BUY":
+                        return self.mgr.execute_entry(
+                            self.entry(), self.account(), recon=clean, now=now,
+                            reconciled=True)
+                    return self.mgr.execute_exit(
+                        plan, symbol="SPY", limit_price=D("48"),
+                        recon=clean, now=now)
+
+                if guard_wins:
+                    with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                        execute()
+                    send.assert_not_called()
+                    self.assertIsNone(self.venue.order_by_client(key))
+                    expected = "SENT"
+                else:
+                    result = execute()
+                    send.assert_called_once()
+                    self.assertEqual(result.status, "ACKED")
+                    self.assertIsNotNone(self.venue.order_by_client(key))
+                    commit_guard()
+                    expected = "ACKED"
+            self.assertEqual(committed, [guard])
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+            self.assertEqual(self.ledger.get(key).status, expected)
+            if side == "BUY":
+                self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            else:
+                self.assertEqual(self.book.snapshot().positions,
+                                 (("SPY", 100, D("4900")),))
+        finally:
+            other.close()
+
+    def test_dispatch_fence_buy_checking_guard_wins(self):
+        self._exercise_dispatch_fence(side="BUY", guard="CHECKING", guard_wins=True)
+
+    def test_dispatch_fence_buy_checking_dispatch_wins(self):
+        self._exercise_dispatch_fence(side="BUY", guard="CHECKING", guard_wins=False)
+
+    def test_dispatch_fence_buy_fatal_guard_wins(self):
+        self._exercise_dispatch_fence(side="BUY", guard="FATAL", guard_wins=True)
+
+    def test_dispatch_fence_buy_fatal_dispatch_wins(self):
+        self._exercise_dispatch_fence(side="BUY", guard="FATAL", guard_wins=False)
+
+    def test_dispatch_fence_sell_checking_guard_wins(self):
+        self._exercise_dispatch_fence(side="SELL", guard="CHECKING", guard_wins=True)
+
+    def test_dispatch_fence_sell_checking_dispatch_wins(self):
+        self._exercise_dispatch_fence(side="SELL", guard="CHECKING", guard_wins=False)
+
+    def test_dispatch_fence_sell_fatal_guard_wins(self):
+        self._exercise_dispatch_fence(side="SELL", guard="FATAL", guard_wins=True)
+
+    def test_dispatch_fence_sell_fatal_dispatch_wins(self):
+        self._exercise_dispatch_fence(side="SELL", guard="FATAL", guard_wins=False)
+
     def test_sync_during_dispatch_does_not_release_hold(self):
         from unittest.mock import patch
 

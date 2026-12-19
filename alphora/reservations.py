@@ -63,6 +63,7 @@ class OfflineReservations:
                 or not isinstance(policy, RiskPolicy)):
             raise ValueError("INVALID_PAPER_BOOK")
         self._policy = policy
+        self._dispatch_fence_active = False
         # Policy identity is pinned to a session; it cannot be loosened during
         # a running/reopened book without creating a new reviewed session.
         if not policy.fingerprint():
@@ -360,7 +361,34 @@ class OfflineReservations:
                                  self._meta("session_id"),
                                  realized)
 
+    @contextmanager
+    def local_dispatch_fence(self, *, reduce_only=False):
+        """Serialize local venue admission with durable book guard writers.
+
+        Holds the existing SQLite writer lock until the synchronous offline
+        adapter returns. It is NOT an atomic commit across the book, ledger
+        and in-memory venue; SENT still requires positive recovery evidence.
+        No book writes or external I/O may be initiated inside this boundary.
+        """
+        if type(reduce_only) is not bool:
+            raise ValueError("INVALID_CONFIRMATION")
+        with self._write():
+            snapshot = self._snapshot()
+            if self._guard_state()[0] != "CLEAR":
+                raise ValueError("RECONCILIATION_GUARDED")
+            if snapshot.halted and not reduce_only:
+                raise ValueError("PAPER_BOOK_HALTED")
+            self._dispatch_fence_active = True
+            try:
+                yield
+            finally:
+                self._dispatch_fence_active = False
+
     def snapshot(self):
+        # A synchronous local callback may inspect the same locked book.
+        # Never begin/commit a nested transaction or release the owner's lock.
+        if self._dispatch_fence_active:
+            return self._snapshot()
         self._db.execute("BEGIN")
         try:
             result = self._snapshot()

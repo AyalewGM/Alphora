@@ -25,6 +25,7 @@ from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
 from ..risk import PaperAccount, validate_buy
 from .base import BrokerAdapter, DispatchRequest
+from .paper import PaperBrokerAdapter
 
 MAX_RECON_AGE_SECONDS = 120
 
@@ -263,6 +264,9 @@ class PaperOrderManager:
         if view.status == "SENT":
             raise ValueError("UNRESOLVED_DISPATCH")
         if view.status == "CREATED":
+            # This fence is for the existing synchronous local simulator only.
+            if not isinstance(self._adapter, PaperBrokerAdapter):
+                raise ValueError("UNSUPPORTED_OFFLINE_ADAPTER")
             view = self._ledger.mark_sent(
                 view.client_order_id, now=now, require_dispatch_slot=True)
         if view.status != "SENT":
@@ -272,10 +276,15 @@ class PaperOrderManager:
         # The halt file is checked immediately before venue exposure too —
         # it may have appeared between the entry checks and this dispatch.
         self._assert_dispatchable(reduce_only=(view.side == "SELL"))
-        ack = self._adapter.dispatch(
-            DispatchRequest(view.symbol, view.side, view.qty,
-                            view.limit_price),
-            client_order_id=view.client_order_id)
+        # Recheck under the same writer lock used by begin/finish
+        # reconciliation and daily-loss observation. Both BUY and SELL
+        # must be fenced by quarantine; only a daily loss allows exits.
+        with self._book.local_dispatch_fence(reduce_only=(view.side == "SELL")):
+            self._assert_dispatchable(reduce_only=(view.side == "SELL"))
+            ack = self._adapter.dispatch(
+                DispatchRequest(view.symbol, view.side, view.qty,
+                                view.limit_price),
+                client_order_id=view.client_order_id)
         if not ack.accepted:
             self._ledger.mark_rejected(view.client_order_id,
                                        ack.reason or "VENUE_REJECTED", now=now)
