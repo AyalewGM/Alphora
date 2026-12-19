@@ -240,27 +240,27 @@ function App() {
           </div>
           <form onSubmit={previewRiskDraft} noValidate>
             <label>Starting capital for a new simulated portfolio (USD)
-              <input aria-label="Draft new portfolio starting equity USD" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="startingEquityUsd" aria-invalid={riskDraftInvalidField === "startingEquityUsd"} value={riskDraft.startingEquityUsd} onChange={event => changeRiskDraft("startingEquityUsd", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "startingEquityUsd" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Planned risk per trade (%)
-              <input aria-label="Draft planned risk per trade percent" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="perTradePct" aria-invalid={riskDraftInvalidField === "perTradePct"} value={riskDraft.perTradePct} onChange={event => changeRiskDraft("perTradePct", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "perTradePct" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Maximum per-instrument allocation (%)
-              <input aria-label="Draft maximum instrument allocation percent" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="allocationPct" aria-invalid={riskDraftInvalidField === "allocationPct"} value={riskDraft.allocationPct} onChange={event => changeRiskDraft("allocationPct", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "allocationPct" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Daily-loss shutdown (%)
-              <input aria-label="Draft daily loss shutdown percent" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="dailyLossPct" aria-invalid={riskDraftInvalidField === "dailyLossPct"} value={riskDraft.dailyLossPct} onChange={event => changeRiskDraft("dailyLossPct", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "dailyLossPct" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Rebalancing cadence
-              <select aria-label="Draft rebalancing cadence" name="rebalanceFrequency" aria-invalid={riskDraftInvalidField === "rebalanceFrequency"} value={riskDraft.rebalanceFrequency}
+              <select name="rebalanceFrequency" aria-invalid={riskDraftInvalidField === "rebalanceFrequency"} value={riskDraft.rebalanceFrequency}
                 onChange={event => changeRiskDraft("rebalanceFrequency", event.target.value)} aria-describedby={riskDraftInvalidField === "rebalanceFrequency" ? "draft-limit-note draft-error" : "draft-limit-note"}>
                 <option value="daily">Daily (default)</option>
                 <option value="weekly">Weekly (proposal only)</option>
