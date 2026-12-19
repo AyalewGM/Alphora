@@ -364,6 +364,65 @@ class RunnerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def test_post_exit_unclean_mark_is_not_observed_or_used_for_entries(self):
+        # Inject only the post-exit observation verdict; the actual runner,
+        # book, manager and local venue still execute their ordinary paths.
+        from dataclasses import replace
+        from unittest.mock import patch
+        import alphora.runner as runner_mod
+
+        for status in ("WARN", "FATAL"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                book = OfflineReservations(root / "book.sqlite",
+                                           session_id="2026-11-02")
+                ledger = OrderLedger(root / "orders.sqlite",
+                                     session_id="2026-11-02")
+                try:
+                    venue = PaperBrokerAdapter()
+                    runner = PaperSessionRunner(book=book, ledger=ledger,
+                                                adapter=venue)
+                    real_reconcile = runner_mod.reconcile
+                    real_advance = runner._mgr.advance
+                    advances = []
+                    observations = []
+
+                    def advance(*args, **kwargs):
+                        advances.append(len(advances) + 1)
+                        return real_advance(*args, **kwargs)
+
+                    def reconcile(*args, **kwargs):
+                        result = real_reconcile(*args, **kwargs)
+                        if len(advances) == 2:
+                            self.assertEqual(result.status, "CLEAN")
+                            return replace(result, status=status)
+                        return result
+
+                    real_observe = book.observe_daily_loss
+
+                    def observe(*args, **kwargs):
+                        observations.append(len(advances))
+                        return real_observe(*args, **kwargs)
+
+                    with patch.object(runner._mgr, "advance", side_effect=advance), \
+                            patch.object(runner_mod, "reconcile", side_effect=reconcile), \
+                            patch.object(book, "observe_daily_loss", side_effect=observe), \
+                            patch.object(runner._mgr, "execute_entry",
+                                         wraps=runner._mgr.execute_entry) as entry:
+                        report = runner.run((day(2, "50", {"SPY": WATCH}),))
+                    entry.assert_not_called()
+                    self.assertNotIn(2, observations)
+                    self.assertEqual(observations, [3] if status == "WARN" else [])
+                    reason = ("UNRECONCILED_ACCOUNT_MARK" if status == "WARN"
+                              else "FATAL_RECONCILIATION")
+                    self.assertIn(f"ENTRY_VETO:SPY:{reason}", report.days[0].actions)
+                    self.assertFalse(ledger.orders())
+                    self.assertEqual(book.snapshot().cash, D("100000"))
+                    self.assertEqual(book.snapshot().halted, status == "FATAL")
+                finally:
+                    ledger.close()
+                    book.close()
+
     def test_first_entry_uses_reconciliation_after_exit_sync(self):
         # No historical pre-exit certificate may be reused after settlement.
         import alphora.runner as runner_mod
