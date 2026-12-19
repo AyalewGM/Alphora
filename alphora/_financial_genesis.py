@@ -10,9 +10,12 @@ from pathlib import Path
 import sqlite3
 
 from ._financial_connection_policy import verify_financial_connection
+from ._local_settlement_cursor import _install_local_settlement_cursor
 from .reservations import OfflineReservations
 from .orders import OrderLedger, _session_date
 from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
+from .session_equity import SessionEquityCheckpoint, _receipt
+from .paper_config import PaperRiskConfig
 from .broker._local_venue_events import _install_local_venue_events
 from .broker._local_venue_lifecycle import _install_local_venue_lifecycle
 from .broker._local_venue_quarantine import _install_local_venue_quarantine
@@ -21,14 +24,22 @@ from .broker._local_venue_config import (
 )
 
 
-def _create_financial_store(path, *, session_id, venue_config):
-    """Explicit genesis only; return no connection or execution capability."""
+def _create_financial_store(path, *, session_id, venue_config,
+                            checkpoint_opening_receipt=None):
+    """Explicit genesis only; return no connection or execution capability.
+
+    An explicit synthetic opening receipt selects the provisional checkpoint
+    schema. It is not authenticated source evidence or operational enrollment.
+    The legacy schema remains available for existing offline fixtures.
+    """
     if (not isinstance(path, (str, Path)) or not str(path).strip()
             or str(path).lower().startswith("file:")
             or str(path) == ":memory:" or "\x00" in str(path)
             or not _session_date(session_id)
             or type(venue_config) is not _LocalVenueConfig):
         raise ValueError("INVALID_FINANCIAL_GENESIS")
+    if checkpoint_opening_receipt is not None:
+        _receipt(checkpoint_opening_receipt)
     venue_config.row()
     if venue_config.genesis_cash != INITIAL_EQUITY:
         raise ValueError("INVALID_FINANCIAL_GENESIS")
@@ -66,6 +77,7 @@ def _create_financial_store(path, *, session_id, venue_config):
             ledger._initialize_locked(session_id=session_id)
             _install_local_venue_events(db)
             _install_local_venue_lifecycle(db)
+            _install_local_settlement_cursor(db)
             _install_local_venue_quarantine(db)
             _install_local_venue_config(db)
             config = _LocalVenueConfiguration(db)
@@ -80,6 +92,19 @@ def _create_financial_store(path, *, session_id, venue_config):
                     or db.execute("PRAGMA main.foreign_key_check").fetchall()
                     or db.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
                 raise ValueError("FINANCIAL_GENESIS_UNVERIFIED")
+            if checkpoint_opening_receipt is not None:
+                checkpoint = SessionEquityCheckpoint(db)
+                expected = checkpoint._bootstrap_in_transaction(
+                    session_id, INITIAL_EQUITY, checkpoint_opening_receipt,
+                    proven_new_book=True, policy=PaperRiskConfig())
+                # The exclusive fresh-file claim and verified empty book, not
+                # a caller-supplied boolean, establish this local prerequisite.
+                if (book._snapshot() != snap or checkpoint._snapshot_in_transaction() != expected
+                        or db.execute("PRAGMA main.foreign_key_check").fetchall()
+                        or db.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
+                    raise ValueError("FINANCIAL_GENESIS_UNVERIFIED")
+                ledger._verify()
+                config.require(venue_config)
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:

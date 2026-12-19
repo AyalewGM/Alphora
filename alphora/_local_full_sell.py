@@ -9,8 +9,11 @@ from decimal import Decimal as D, localcontext
 
 from ._financial_transaction import FinancialTransactionError
 from ._financial_connection_policy import verify_financial_connection
-from ._scoped_financial_transaction import _scoped_financial_write
+from ._scoped_financial_transaction import (
+    _ScopedFinancialWrite, _scoped_financial_write,
+)
 from ._local_fill_evidence import _read_lifecycle_full_fill_locked
+from ._local_full_buy import _has_local_settlement_scope, _local_settlement_scope
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .orders import FillView, OrderLedger, _aware
 from .reservations import OfflineReservations
@@ -37,12 +40,39 @@ def _post_local_full_sell(book, ledger, venue, order_id, *,
     # Require the existing owner connection policy before acquiring a writer.
     # Never silently repair unsafe settings or admit a partially owned database.
     verify_financial_connection(db)
-    reads = {"book": book._transaction_rows, "ledger": ledger._transaction_rows,
-             "venue": venue.snapshot}
-    tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
-                       "hypothetical_sells", "reconciliation_guard"),
-              "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
-              "venue": ()}
+    reads, tables = _local_settlement_scope(book, ledger, venue)
+
+    with _scoped_financial_write(db, reads, tables) as tx:
+        result, snapshot = _apply_local_full_sell_locked(
+            tx, book, ledger, venue, order_id, terminal_event_id=terminal_event_id,
+            expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision,
+            expected_receipt=expected_receipt, now=now,
+            buy_order_id=buy_order_id, buy_terminal_event_id=buy_terminal_event_id,
+            expected_buy_receipt=expected_buy_receipt)
+    return result, snapshot
+
+
+def _apply_local_full_sell_locked(tx, book, ledger, venue, order_id, *,
+                                  terminal_event_id, expected_session,
+                                  expected_policy_revision, expected_receipt, now,
+                                  buy_order_id, buy_terminal_event_id,
+                                  expected_buy_receipt):
+    """Provisional full liquidation in an existing trusted common owner.
+
+    The caller owns connection verification, registered scopes and final commit.
+    The restricted legacy posting rules and halt veto remain unchanged.
+    """
+    if type(tx) is not _ScopedFinancialWrite:
+        raise FinancialTransactionError("LOCAL_FULL_SELL_PAIR_MISMATCH")
+    tx.check(_require, type(book) is OfflineReservations
+             and type(ledger) is OrderLedger and type(venue) is _LocalVenueLifecycle
+             and type(expected_receipt) is FillView and type(expected_buy_receipt) is FillView
+             and ledger._db is book._db and venue._db is book._db
+             and tx._guard.db is book._db
+             and _has_local_settlement_scope(tx, book, ledger, venue)
+             and order_id != buy_order_id and _aware(now))
+    db = book._db
 
     def inspect():
         buy = _read_lifecycle_full_fill_locked(
@@ -102,20 +132,19 @@ def _post_local_full_sell(book, ledger, venue, order_id, *,
                      == (sell.fill_id, 1, symbol, qty, sell.price, sell.fee, basis))
         return order, state, buy, sell
 
-    with _scoped_financial_write(db, reads, tables) as tx:
-        order, state, buy, sell = tx.check(inspect)
-        if order.status != "FILLED":
-            result = tx.apply("ledger", ledger._record_fill_locked, order_id,
-                              sell.fill_id, sell.qty, sell.price, fee=sell.fee,
-                              occurred_at=sell.occurred_at, now=now)
-            snapshot = tx.apply("book", book._record_checked_sell_fill_locked,
-                                sell.fill_id, order.symbol, sell.qty,
-                                sell.price, fee=sell.fee)
-            verified, checked_state, checked_buy, checked_sell = tx.check(inspect)
-            tx.check(_require, (verified, checked_state, checked_buy, checked_sell)
-                     == (result, snapshot, buy, sell)
-                     and result.status == "FILLED")
-        else:
-            # Exact settled replay is read-only, including a subsequent halt.
-            result, snapshot = order, state
+    order, state, buy, sell = tx.check(inspect)
+    if order.status != "FILLED":
+        result = tx.apply("ledger", ledger._record_fill_locked, order_id,
+                          sell.fill_id, sell.qty, sell.price, fee=sell.fee,
+                          occurred_at=sell.occurred_at, now=now)
+        snapshot = tx.apply("book", book._record_checked_sell_fill_locked,
+                            sell.fill_id, order.symbol, sell.qty,
+                            sell.price, fee=sell.fee)
+        verified, checked_state, checked_buy, checked_sell = tx.check(inspect)
+        tx.check(_require, (verified, checked_state, checked_buy, checked_sell)
+                 == (result, snapshot, buy, sell)
+                 and result.status == "FILLED")
+    else:
+        # Exact settled replay is read-only, including a subsequent halt.
+        result, snapshot = order, state
     return result, snapshot
