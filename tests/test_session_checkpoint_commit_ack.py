@@ -109,3 +109,83 @@ class SessionCheckpointCommitAckTests(unittest.TestCase):
             for fault in ("before", "after"):
                 with self.subTest(mode=mode, fault=fault):
                     self._case("rollover", mode, fault)
+
+
+class _ReleaseFaultConnection(sqlite3.Connection):
+    release_fault = None
+    fail_outer_rollback = False
+
+    def execute(self, sql, parameters=()):
+        if sql.startswith("RELEASE SAVEPOINT ") and self.release_fault is not None:
+            fault, self.release_fault = self.release_fault, None
+            if fault == "after":
+                super().execute(sql, parameters)
+            raise sqlite3.OperationalError("injected release acknowledgement failure")
+        if sql == "ROLLBACK" and self.fail_outer_rollback:
+            self.fail_outer_rollback = False
+            raise sqlite3.OperationalError("injected outer rollback failure")
+        return super().execute(sql, parameters)
+
+
+class SessionCheckpointReleaseAckTests(unittest.TestCase):
+    def _case(self, mode, operation, fault, fail_rollback=False):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "checkpoint.db"
+            with closing(sqlite3.connect(path, isolation_level=None,
+                                         factory=_ReleaseFaultConnection)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=" + mode).fetchone(),
+                                 (mode.lower(),))
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("CREATE TABLE outer_marker (id INTEGER PRIMARY KEY)")
+                db.execute("INSERT INTO outer_marker VALUES (1)")
+                store = SessionEquityCheckpoint(db)
+                genesis = store.bootstrap("2026-12-16", D("100000"), "a" * 64,
+                                          proven_new_book=True)
+                kwargs = dict(session_id=genesis.session_id, equity=D("98000"),
+                              receipt="b" * 64, expected_revision=genesis.revision,
+                              reconciled=True, marks_verified=True)
+                if operation == "fatal":
+                    before = store.observe(**kwargs)
+                    invoke = lambda: store.halt(reason="FATAL")
+                else:
+                    before = genesis
+                    invoke = lambda: store.observe(**kwargs)
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT INTO outer_marker VALUES (2)")
+                db.release_fault = fault
+                db.fail_outer_rollback = fail_rollback
+                with self.assertRaisesRegex(sqlite3.OperationalError,
+                                            "injected release acknowledgement failure"):
+                    invoke()
+                if fail_rollback:
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        db.execute("COMMIT")
+                elif fault == "before":
+                    # Verified savepoint cleanup permits unrelated outer work.
+                    self.assertTrue(db.in_transaction)
+                    self.assertEqual(store.snapshot(), before)
+                    db.execute("COMMIT")
+                else:
+                    # Lost RELEASE acknowledgement: no provisional effects
+                    # may survive a caller that catches the original error.
+                    self.assertFalse(db.in_transaction)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        db.execute("COMMIT")
+            with closing(sqlite3.connect(path, isolation_level=None)) as reopened:
+                self.assertEqual(SessionEquityCheckpoint(reopened).snapshot(), before)
+                self.assertEqual(reopened.execute("SELECT id FROM outer_marker ORDER BY id").fetchall(),
+                                 [(1,), (2,)] if fault == "before" else [(1,)])
+                self.assertEqual(reopened.execute("PRAGMA integrity_check").fetchall(),
+                                 [("ok",)])
+
+    def test_nested_release_acknowledgement_preserves_only_verified_effects(self):
+        for mode in ("DELETE", "WAL"):
+            for operation in ("loss", "fatal"):
+                for fault in ("before", "after"):
+                    with self.subTest(mode=mode, operation=operation, fault=fault):
+                        self._case(mode, operation, fault)
+
+    def test_nested_release_and_rollback_failure_discards_connection(self):
+        for mode in ("DELETE", "WAL"):
+            with self.subTest(mode=mode):
+                self._case(mode, "fatal", "after", fail_rollback=True)
