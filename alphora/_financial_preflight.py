@@ -266,3 +266,48 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
             tx.require_at_commit(_require_checkpoint_continuation,
                                  checkpoint, checkpoint_pin)
         yield tx
+
+
+@contextmanager
+def _epoch_checkpoint_financial_write(
+        db, snapshots, write_tables, *, epoch, session_id, venue_config,
+        settled_policy_revision, checkpoint_pin):
+    """Compose the existing one-shot epoch and checkpoint-aware writer.
+
+    Restricted local composition, not runtime authority. The caller must
+    establish the protected registry and financial-store identity outside
+    the restoration domain and supply an independently trusted checkpoint
+    pin. No legacy fallback, dispatch, adapter I/O, replay, session rollover
+    or clean-restart recovery. All results remain provisional until both
+    scopes have exited normally.
+
+    A failure (including one after the financial COMMIT) poisons the epoch.
+    It does NOT prove that the financial transaction rolled back: a durable
+    CREATED intent or other obligation may require reconciliation. Do not
+    retry under a new epoch or release obligations on an exception.
+    """
+    from ._execution_epoch import _ActiveEpoch
+
+    if type(epoch) is not _ActiveEpoch:
+        raise ValueError("FINANCIAL_ACTIVE_EPOCH_REQUIRED")
+    # Registry -> authority -> financial writer. Keep the outer lock and
+    # in-process poison check through the inner commit acknowledgement.
+    with epoch.clear_scope():
+        if checkpoint_pin is None:
+            raise ValueError("FINANCIAL_CHECKPOINT_PIN_REQUIRED")
+        rows = db.execute("PRAGMA database_list").fetchall()
+        if len(rows) != 1 or rows[0][1] != "main" or not rows[0][2]:
+            raise ValueError("FINANCIAL_EPOCH_STORE_REQUIRED")
+        path = Path(rows[0][2]).resolve(strict=True)
+        if path.samefile(epoch._registry) or path.samefile(epoch._path):
+            raise ValueError("FINANCIAL_EPOCH_STORE_ALIAS")
+        with _verified_settled_financial_write(
+                db, snapshots, write_tables, session_id=session_id,
+                venue_config=venue_config,
+                settled_policy_revision=settled_policy_revision,
+                checkpoint_pin=checkpoint_pin) as tx:
+            tx.check(epoch._check)
+            yield tx
+            tx.check(epoch._check)
+        # clear_scope also checks poison and registry identity on exit.
+        # If that check fails after COMMIT, retain the committed obligations.
