@@ -20,6 +20,37 @@ _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z")
 
 
+# Pin the version-1 definitions to the exact historical CREATE statements.
+# SQLite stores these without the leading IF NOT EXISTS. Strict equality is
+# intentional: an unrecognized definition requires a reviewed migration, not
+# automatic acceptance of an equivalent-looking schema. Keep formatting in
+# these literals stable for existing books.
+_BOOK_TABLE_DDL = {
+    "book_meta": """CREATE TABLE IF NOT EXISTS book_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+    "buy_intents": """CREATE TABLE IF NOT EXISTS buy_intents (
+                    id TEXT PRIMARY KEY, symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
+                    limit_price TEXT NOT NULL, stop_price TEXT NOT NULL,
+                    fee_budget TEXT NOT NULL, filled INTEGER NOT NULL DEFAULT 0,
+                    fees_paid TEXT NOT NULL DEFAULT '0', status TEXT NOT NULL DEFAULT 'OPEN'
+                )""",
+    "hypothetical_fills": """CREATE TABLE IF NOT EXISTS hypothetical_fills (
+                    id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES buy_intents(id),
+                    qty INTEGER NOT NULL CHECK(qty>0), price TEXT NOT NULL, fee TEXT NOT NULL
+                )""",
+    "hypothetical_sells": """CREATE TABLE IF NOT EXISTS hypothetical_sells (
+                    id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE,
+                    symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
+                    price TEXT NOT NULL, fee TEXT NOT NULL,
+                    basis_retired TEXT NOT NULL
+                )""",
+    "reconciliation_guard": """CREATE TABLE IF NOT EXISTS reconciliation_guard (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    state TEXT NOT NULL CHECK(state IN ('CLEAR','CHECKING','FATAL')),
+                    token TEXT
+                )""",
+}
+
+
 def _money(value, *, positive=False):
     return isinstance(value, D) and value.is_finite() and (value > 0 if positive else value >= 0)
 
@@ -119,92 +150,85 @@ class OfflineReservations:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
-                schema_version = self._db.execute("PRAGMA user_version").fetchone()[0]
-                if schema_version not in (0, 1):
-                    raise ValueError("BOOK_STATE_CORRUPT")
-                if schema_version == 1:
-                    # A versioned book must already have all of its durable
-                    # financial tables, even when they would contain no rows.
-                    # Never silently repair missing evidence on reopen.
-                    required = {"book_meta", "buy_intents", "hypothetical_fills",
-                                "hypothetical_sells", "reconciliation_guard"}
-                    actual = {row[0] for row in self._db.execute(
-                        "SELECT name FROM main.sqlite_master WHERE type='table'")}
-                    if not required.issubset(actual):
-                        raise ValueError("BOOK_STATE_CORRUPT")
-                self._db.execute("CREATE TABLE IF NOT EXISTS book_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS buy_intents (
-                    id TEXT PRIMARY KEY, symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
-                    limit_price TEXT NOT NULL, stop_price TEXT NOT NULL,
-                    fee_budget TEXT NOT NULL, filled INTEGER NOT NULL DEFAULT 0,
-                    fees_paid TEXT NOT NULL DEFAULT '0', status TEXT NOT NULL DEFAULT 'OPEN'
-                )""")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS hypothetical_fills (
-                    id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES buy_intents(id),
-                    qty INTEGER NOT NULL CHECK(qty>0), price TEXT NOT NULL, fee TEXT NOT NULL
-                )""")
-                self._db.execute("""CREATE TABLE IF NOT EXISTS hypothetical_sells (
-                    id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE,
-                    symbol TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
-                    price TEXT NOT NULL, fee TEXT NOT NULL,
-                    basis_retired TEXT NOT NULL
-                )""")
-                meta = dict(self._db.execute("SELECT key,value FROM book_meta"))
-                fresh_bootstrap = False
-                if storage_mode == "create" and meta:
-                    # A newly claimed file must not contain another book.
-                    raise ValueError("BOOK_STATE_CORRUPT")
-                if not meta:
-                    # Missing metadata in a pre-existing file could indicate
-                    # deletion/corruption of the prior book, not a new one.
-                    if not fresh_storage:
-                        raise ValueError("BOOK_STATE_CORRUPT")
-                    if (self._db.execute("SELECT 1 FROM buy_intents LIMIT 1").fetchone()
-                            or self._db.execute("SELECT 1 FROM hypothetical_fills LIMIT 1").fetchone()
-                            or self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone()):
-                        raise ValueError("BOOK_STATE_CORRUPT")
-                    self._db.executemany("INSERT INTO book_meta(key,value) VALUES(?,?)", [
-                        ("session_id", session_id), ("starting_cash", str(starting_cash)),
-                        ("cash", str(starting_cash)), ("halted", "0"),
-                        ("risk_policy", policy.fingerprint()),
-                    ])
-                    fresh_bootstrap = True
-                elif (meta.get("session_id") != session_id or
-                      _decimal(meta.get("starting_cash", "0")) != starting_cash or
-                      (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
-                       or meta.get("risk_policy") != policy.fingerprint())):
-                    raise ValueError("BOOK_REOPEN_MISMATCH")
-                # Migration of legacy single-session books. Do not silently
-                # recreate a missing guard on a versioned book: losing that
-                # row could otherwise erase an interrupted/FATAL observation.
-                self._db.execute("""CREATE TABLE IF NOT EXISTS reconciliation_guard (
-                    id INTEGER PRIMARY KEY CHECK(id=1),
-                    state TEXT NOT NULL CHECK(state IN ('CLEAR','CHECKING','FATAL')),
-                    token TEXT
-                )""")
-                if schema_version == 0:
-                    if self._db.execute(
-                            "SELECT COUNT(*) FROM reconciliation_guard"
-                    ).fetchone()[0]:
-                        raise ValueError("BOOK_STATE_CORRUPT")
-                    # Upgrade existing v0 books into durable FATAL quarantine,
-                    # including occupied, fully filled, cancelled, or flat
-                    # portfolios. Prior reconciliation safety is unknowable.
-                    # Accepted synthetic fills can still settle while guarded.
-                    state = "CLEAR" if fresh_bootstrap else "FATAL"
-                    self._db.execute(
-                        "INSERT INTO reconciliation_guard(id,state,token) "
-                        "VALUES(1,?,NULL)", (state,))
-                    self._db.execute("PRAGMA user_version=1")
-                elif schema_version != 1:
-                    raise ValueError("BOOK_STATE_CORRUPT")
-                # Reopening a corrupted persisted book must fail before any
-                # new reservations or hypothetical fills can be recorded.
-                self._guard_state()
-                self._snapshot()
+                self._initialize_locked(session_id=session_id, starting_cash=starting_cash,
+                                        policy=policy, storage_mode=storage_mode,
+                                        fresh_storage=fresh_storage)
         except BaseException:
             self._db.close()
             raise
+
+    def _initialize_locked(self, *, session_id, starting_cash, policy,
+                           storage_mode, fresh_storage):
+        """Initialize or validate under the caller's active writer; never commit."""
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        schema_version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        if schema_version not in (0, 1):
+            raise ValueError("BOOK_STATE_CORRUPT")
+        if schema_version == 1:
+            # A versioned book must already have all of its durable
+            # financial tables, even when they would contain no rows.
+            # Never silently repair missing evidence on reopen.
+            actual = dict(self._db.execute(
+                "SELECT name,sql FROM main.sqlite_master WHERE type='table'"))
+            for name, ddl in _BOOK_TABLE_DDL.items():
+                expected = ddl.replace("CREATE TABLE IF NOT EXISTS ",
+                                       "CREATE TABLE ", 1)
+                if actual.get(name) != expected:
+                    raise ValueError("BOOK_STATE_CORRUPT")
+        self._db.execute(_BOOK_TABLE_DDL["book_meta"])
+        self._db.execute(_BOOK_TABLE_DDL["buy_intents"])
+        self._db.execute(_BOOK_TABLE_DDL["hypothetical_fills"])
+        self._db.execute(_BOOK_TABLE_DDL["hypothetical_sells"])
+        meta = dict(self._db.execute("SELECT key,value FROM main.book_meta"))
+        fresh_bootstrap = False
+        if storage_mode == "create" and meta:
+            # A newly claimed file must not contain another book.
+            raise ValueError("BOOK_STATE_CORRUPT")
+        if not meta:
+            # Missing metadata in a pre-existing file could indicate
+            # deletion/corruption of the prior book, not a new one.
+            if not fresh_storage:
+                raise ValueError("BOOK_STATE_CORRUPT")
+            if (self._db.execute("SELECT 1 FROM buy_intents LIMIT 1").fetchone()
+                    or self._db.execute("SELECT 1 FROM hypothetical_fills LIMIT 1").fetchone()
+                    or self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone()):
+                raise ValueError("BOOK_STATE_CORRUPT")
+            self._db.executemany("INSERT INTO main.book_meta(key,value) VALUES(?,?)", [
+                ("session_id", session_id), ("starting_cash", str(starting_cash)),
+                ("cash", str(starting_cash)), ("halted", "0"),
+                ("risk_policy", policy.fingerprint()),
+            ])
+            fresh_bootstrap = True
+        elif (meta.get("session_id") != session_id or
+              _decimal(meta.get("starting_cash", "0")) != starting_cash or
+              (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+               or meta.get("risk_policy") != policy.fingerprint())):
+            raise ValueError("BOOK_REOPEN_MISMATCH")
+        # Migration of legacy single-session books. Do not silently
+        # recreate a missing guard on a versioned book: losing that
+        # row could otherwise erase an interrupted/FATAL observation.
+        self._db.execute(_BOOK_TABLE_DDL["reconciliation_guard"])
+        if schema_version == 0:
+            if self._db.execute(
+                    "SELECT COUNT(*) FROM main.reconciliation_guard"
+            ).fetchone()[0]:
+                raise ValueError("BOOK_STATE_CORRUPT")
+            # Upgrade existing v0 books into durable FATAL quarantine,
+            # including occupied, fully filled, cancelled, or flat
+            # portfolios. Prior reconciliation safety is unknowable.
+            # Accepted synthetic fills can still settle while guarded.
+            state = "CLEAR" if fresh_bootstrap else "FATAL"
+            self._db.execute(
+                "INSERT INTO main.reconciliation_guard(id,state,token) "
+                "VALUES(1,?,NULL)", (state,))
+            self._db.execute("PRAGMA user_version=1")
+        elif schema_version != 1:
+            raise ValueError("BOOK_STATE_CORRUPT")
+        # Reopening a corrupted persisted book must fail before any
+        # new reservations or hypothetical fills can be recorded.
+        self._guard_state()
+        self._snapshot()
 
     @contextmanager
     def _write(self):
@@ -220,14 +244,14 @@ class OfflineReservations:
         self._db.close()
 
     def _meta(self, key):
-        item = self._db.execute("SELECT value FROM book_meta WHERE key=?", (key,)).fetchone()
+        item = self._db.execute("SELECT value FROM main.book_meta WHERE key=?", (key,)).fetchone()
         if item is None:
             raise ValueError("BOOK_STATE_CORRUPT")
         return item[0]
 
     def _guard_state(self):
         rows = self._db.execute(
-            "SELECT id,state,token FROM reconciliation_guard").fetchall()
+            "SELECT id,state,token FROM main.reconciliation_guard").fetchall()
         if len(rows) != 1 or rows[0][0] != 1:
             raise ValueError("BOOK_STATE_CORRUPT")
         _ident, state, token = rows[0]
@@ -251,6 +275,27 @@ class OfflineReservations:
             self._db.execute("ROLLBACK")
             raise
 
+    def _persist_guard_in_transaction(self, *, previous_state, previous_token,
+                                      state, token):
+        """Verify the durable guard transition before allowing publication."""
+        if not self._db.in_transaction:
+            raise ValueError("GUARD_POSTCONDITION_FAILED")
+        # SQLite rowcount counts the direct UPDATE, not trigger side effects.
+        # Reject additional counted writes, including no-op updates. This is a
+        # narrow postcondition, not a substitute for trusted schema/connection
+        # admission or independent durable quarantine after a failed write.
+        changes_before = self._db.total_changes
+        cursor = self._db.execute(
+            "UPDATE main.reconciliation_guard SET state=?,token=? "
+            "WHERE id=1 AND state=? AND token IS ?",
+            (state, token, previous_state, previous_token))
+        if (cursor.rowcount != 1
+                or self._db.total_changes - changes_before != 1
+                or self._db.execute(
+                "SELECT id,state,token FROM main.reconciliation_guard"
+        ).fetchall() != [(1, state, token)]):
+            raise ValueError("GUARD_POSTCONDITION_FAILED")
+
     def begin_reconciliation(self):
         """Durably guard BUY dispatch BEFORE reading potentially divergent truth.
 
@@ -263,9 +308,9 @@ class OfflineReservations:
             self._snapshot()
             if self._guard_state()[0] != "CLEAR":
                 return None
-            self._db.execute(
-                "UPDATE reconciliation_guard SET state='CHECKING',token=? "
-                "WHERE id=1", (token,))
+            self._persist_guard_in_transaction(
+                previous_state="CLEAR", previous_token=None,
+                state="CHECKING", token=token)
         return token
 
     def finish_reconciliation(self, token, *, fatal):
@@ -281,17 +326,17 @@ class OfflineReservations:
         with self._write():
             state, existing = self._guard_state()
             if fatal:
-                self._db.execute(
-                    "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
-                    "WHERE id=1")
+                self._persist_guard_in_transaction(
+                    previous_state=state, previous_token=existing,
+                    state="FATAL", token=None)
                 return True
             if token is None:
                 return state != "CLEAR"
             if state != "CHECKING" or existing != token:
                 raise ValueError("RECONCILIATION_GUARD_CONFLICT")
-            self._db.execute(
-                "UPDATE reconciliation_guard SET state='CLEAR',token=NULL "
-                "WHERE id=1")
+            self._persist_guard_in_transaction(
+                previous_state=state, previous_token=existing,
+                state="CLEAR", token=None)
             return False
 
     def _snapshot(self):
@@ -415,6 +460,25 @@ class OfflineReservations:
                                  self._meta("session_id"),
                                  realized)
 
+    def _require_legacy_dispatch_namespace(self):
+        """Narrow admission containment, not full schema/continuity proof.
+
+        The five legacy book tables have no supported triggers. Independent
+        checkpoint tables do have legitimate immutability triggers; this check
+        does not attest them. Reject attached/temp namespaces as well. This
+        does not establish durable quarantine if a failed publication leaves
+        no persistent schema evidence.
+        """
+        tables = tuple(_BOOK_TABLE_DDL)
+        placeholders = ",".join("?" for _ in tables)
+        if ([row[1] for row in self._db.execute("PRAGMA database_list")] != ["main"]
+                or self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='trigger' "
+                    "AND lower(tbl_name) IN (" + placeholders + ") LIMIT 1",
+                    tables,
+                ).fetchone() is not None):
+            raise ValueError("LEGACY_DISPATCH_SCHEMA_UNVERIFIED")
+
     @contextmanager
     def local_dispatch_fence(self, *, reduce_only=False):
         """Serialize local venue admission with durable book guard writers.
@@ -427,9 +491,13 @@ class OfflineReservations:
         if type(reduce_only) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
         with self._write():
-            snapshot = self._snapshot()
+            # Preserve the stronger persisted guard verdict, even if an
+            # unexpected trigger is also present. Read the qualified guard
+            # before any unqualified book snapshot or other financial work.
             if self._guard_state()[0] != "CLEAR":
                 raise ValueError("RECONCILIATION_GUARDED")
+            self._require_legacy_dispatch_namespace()
+            snapshot = self._snapshot()
             if snapshot.halted and not reduce_only:
                 raise ValueError("PAPER_BOOK_HALTED")
             self._dispatch_fence_active = True
@@ -452,10 +520,25 @@ class OfflineReservations:
             self._db.execute("ROLLBACK")
             raise
 
+    def _persist_halt_in_transaction(self):
+        # The public snapshot also reports CHECKING/FATAL as halted. Verify
+        # the actual persisted flag, including an idempotent update of 1.
+        # A successful SQL return alone does not prove that a trigger did
+        # not suppress or reverse this write. Failure must unwind the
+        # caller's transaction; full schema admission is a separate gate.
+        if not self._db.in_transaction:
+            raise ValueError("HALT_POSTCONDITION_FAILED")
+        cursor = self._db.execute(
+            "UPDATE main.book_meta SET value='1' WHERE key='halted'")
+        if (cursor.rowcount != 1 or self._db.execute(
+                "SELECT value FROM main.book_meta WHERE key='halted'"
+        ).fetchall() != [("1",)]):
+            raise ValueError("HALT_POSTCONDITION_FAILED")
+
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
         with self._write():
-            self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+            self._persist_halt_in_transaction()
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False,
                            expected_snapshot: PaperBookSnapshot | None = None):
@@ -509,7 +592,7 @@ class OfflineReservations:
             # the one-way halt is persisted inside this SQLite transaction.
             if (account.halted or account.day_pnl <= loss_floor
                     or account.equity <= equity_floor):
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+                self._persist_halt_in_transaction()
                 return self._snapshot()
             # A finite Decimal can still overflow the active arithmetic
             # context, or round a near-boundary P&L comparison. Such marks
@@ -683,7 +766,7 @@ class OfflineReservations:
                 # not merely a rejection of this particular proposal.
                 # Commit the halt in the same transaction as the risk check;
                 # raising inside _write() would roll back the shutdown.
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+                self._persist_halt_in_transaction()
             else:
                 # A maximum synthetic fee is potential loss at the stop.
                 # The pre-trade guard checks price-to-stop risk alone, so
@@ -725,11 +808,11 @@ class OfflineReservations:
     def _raw_transaction_rows(self):
         """Capture raw evidence even if accounting reconstruction fails."""
         return (
-            tuple(self._db.execute("SELECT * FROM book_meta ORDER BY key")),
+            tuple(self._db.execute("SELECT * FROM main.book_meta ORDER BY key")),
             tuple(self._db.execute("SELECT * FROM buy_intents ORDER BY id")),
             tuple(self._db.execute("SELECT * FROM hypothetical_fills ORDER BY id")),
             tuple(self._db.execute("SELECT * FROM hypothetical_sells ORDER BY sequence")),
-            tuple(self._db.execute("SELECT * FROM reconciliation_guard ORDER BY id")),
+            tuple(self._db.execute("SELECT * FROM main.reconciliation_guard ORDER BY id")),
             self._db.execute("PRAGMA user_version").fetchone(),
         )
 
@@ -811,7 +894,7 @@ class OfflineReservations:
             (fill_id, intent_id, qty, str(price), str(fee)),
         )
         self._db.execute(
-            "UPDATE book_meta SET value=? WHERE key='cash'",
+            "UPDATE main.book_meta SET value=? WHERE key='cash'",
             (str(cash_after),),
         )
         self._db.execute(
@@ -943,7 +1026,7 @@ class OfflineReservations:
             (fill_id, next_sequence, symbol, qty, str(price),
              str(fee), str(retired)))
         self._db.execute(
-            "UPDATE book_meta SET value=? WHERE key='cash'",
+            "UPDATE main.book_meta SET value=? WHERE key='cash'",
             (str(new_cash),))
         return self._snapshot()
 
