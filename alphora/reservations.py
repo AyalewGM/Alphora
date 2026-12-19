@@ -43,6 +43,9 @@ class PaperBookSnapshot:
     halted: bool
     session_id: str
     realized_pnl: D = D("0")
+    # The only supported runtime session is the genesis session. Populated
+    # from the durable opening cash, never a caller-supplied account mark.
+    session_open_equity: D = INITIAL_EQUITY
 
 
 class OfflineReservations:
@@ -63,6 +66,7 @@ class OfflineReservations:
                 or not isinstance(policy, RiskPolicy)):
             raise ValueError("INVALID_PAPER_BOOK")
         self._policy = policy
+        self._session = session_id
         # Policy identity is pinned to a session; it cannot be loosened during
         # a running/reopened book without creating a new reviewed session.
         if not policy.fingerprint():
@@ -146,7 +150,20 @@ class OfflineReservations:
                 # Reopening a corrupted persisted book must fail before any
                 # new reservations or hypothetical fills can be recorded.
                 self._guard_state()
-                self._snapshot()
+                # The requested identity has matched the persisted metadata.
+                # If reconstruction observes corruption under a valid guard,
+                # persist FATAL before rejecting the reopen.
+                # A mismatched caller above must not invalidate a valid token.
+                snapshot, fault = self._snapshot_or_quarantine()
+                if fault is None:
+                    # Older books may have committed a final SELL before
+                    # the separate loss observer ran. The reconstructed flat
+                    # cash is sufficient evidence; do not wait for replay,
+                    # a runner, or a caller-provided mark to enforce the halt.
+                    # Failure rolls back this open and no handle is returned.
+                    self._halt_if_flat_loss(snapshot)
+            if fault is not None:
+                raise fault
         except BaseException:
             self._db.close()
             raise
@@ -185,16 +202,53 @@ class OfflineReservations:
             raise ValueError("BOOK_STATE_CORRUPT")
         return state, token
 
+    def _transaction_rows(self):
+        """Read-only exact book state; does not mutate or clear quarantine."""
+        self._snapshot()
+        self._guard_state()
+        return self._raw_transaction_rows()
+
+    def _raw_transaction_rows(self):
+        """Capture raw evidence even if accounting reconstruction fails."""
+        return (
+            tuple(self._db.execute("SELECT * FROM book_meta ORDER BY key")),
+            tuple(self._db.execute("SELECT * FROM buy_intents ORDER BY id")),
+            tuple(self._db.execute("SELECT * FROM hypothetical_fills ORDER BY id")),
+            tuple(self._db.execute("SELECT * FROM hypothetical_sells ORDER BY sequence")),
+            tuple(self._db.execute("SELECT * FROM reconciliation_guard ORDER BY id")),
+            self._db.execute("PRAGMA user_version").fetchone(),
+        )
+
+    def _persist_guard(self, state, token):
+        """Verify the exact guard-only delta, including corrupt raw evidence."""
+        # A FATAL transition can follow a failed snapshot reconstruction.
+        # Do not require a valid book to preserve its existing raw evidence.
+        self._guard_state()
+        before = self._raw_transaction_rows()
+        expected = before[:4] + (((1, state, token),),) + before[5:]
+        # SQLite total_changes includes trigger/FK side effects, unlike
+        # cursor.rowcount. A safety-only update must write exactly one row
+        # across the entire connection, even in another enrolled component.
+        changes_before = self._db.total_changes
+        updated = self._db.execute(
+            "UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
+            (state, token))
+        if (updated.rowcount != 1
+                or self._db.total_changes - changes_before != 1
+                or self._guard_state() != (state, token)
+                or self._raw_transaction_rows() != expected):
+            raise ValueError("RECONCILIATION_GUARD_WRITE_MISMATCH")
+
     def reconciliation_guarded(self):
-        """True for an unfinished reconciliation or a durably observed FATAL."""
-        self._db.execute("BEGIN")
-        try:
+        """Report reconciliation guard only after validating persisted state.
+
+        This status query is used during runner admission. Corruption observed
+        under a valid guard must persist FATAL, just as snapshot() does.
+        A subsequent repair cannot restore trusted CLEAR.
+        """
+        with self._validated_write():
             guarded = self._guard_state()[0] != "CLEAR"
-            self._db.execute("COMMIT")
-            return guarded
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
+        return guarded
 
     def begin_reconciliation(self):
         """Durably guard BUY dispatch BEFORE reading potentially divergent truth.
@@ -205,12 +259,13 @@ class OfflineReservations:
         """
         token = uuid4().hex
         with self._write():
-            self._snapshot()
-            if self._guard_state()[0] != "CLEAR":
-                return None
-            self._db.execute(
-                "UPDATE reconciliation_guard SET state='CHECKING',token=? "
-                "WHERE id=1", (token,))
+            _, fault = self._snapshot_or_quarantine()
+            if fault is None:
+                if self._guard_state()[0] != "CLEAR":
+                    return None
+                self._persist_guard("CHECKING", token)
+        if fault is not None:
+            raise fault
         return token
 
     def finish_reconciliation(self, token, *, fatal):
@@ -226,20 +281,86 @@ class OfflineReservations:
         with self._write():
             state, existing = self._guard_state()
             if fatal:
-                self._db.execute(
-                    "UPDATE reconciliation_guard SET state='FATAL',token=NULL "
-                    "WHERE id=1")
+                self._persist_guard("FATAL", None)
                 return True
-            if token is None:
-                return state != "CLEAR"
-            if state != "CHECKING" or existing != token:
+            if token is not None and (state != "CHECKING" or existing != token):
                 raise ValueError("RECONCILIATION_GUARD_CONFLICT")
-            self._db.execute(
-                "UPDATE reconciliation_guard SET state='CLEAR',token=NULL "
-                "WHERE id=1")
-            return False
+            # Even a caller without a token must not receive a safe guard
+            # status over corrupt accounting. Validate under the same lock
+            # and commit quarantine before propagating the fault.
+            _, fault = self._snapshot_or_quarantine()
+            if fault is None:
+                if token is None:
+                    return state != "CLEAR"
+                self._persist_guard("CLEAR", None)
+        if fault is not None:
+            raise fault
+        return False
+
+    def _snapshot_or_quarantine(self):
+        """Validate under the caller's write lock; commit observed FATAL first.
+
+        The caller must raise the returned fault only after committing.
+        This is local integrity containment, not authenticated storage.
+        """
+        try:
+            return self._snapshot(), None
+        except ValueError as fault:
+            # A malformed/missing guard is itself untrusted: do not reseed it.
+            # A valid CLEAR guard is no excuse to forget observed corruption.
+            if self._guard_state()[0] != "FATAL":
+                self._persist_guard("FATAL", None)
+            return None, fault
+
+    @contextmanager
+    def _validated_write(self, *, allow_terminal_halt=False,
+                         financial_mutation=False):
+        """Preflight and preserve safety state under the accounting lock.
+
+        If a valid guard observes existing corruption, commit ONLY the FATAL
+        guard before raising; no accounting operation has started. Errors
+        after yielding still roll back the entire accounting transaction.
+        Ordinary accounting (including allowed reduce-only SELL settlement)
+        must not alter either safety record. Only explicit halt paths may
+        change the permanent flag from zero to one, never the reverse.
+        """
+        with self._write():
+            snapshot, fault = self._snapshot_or_quarantine()
+            if fault is None:
+                # Fence standalone cash/receipt changes under the same write
+                # lock. Explicit safety observations and diagnostic reads may
+                # still persist quarantine or a one-way halt independently.
+                if financial_mutation and self._db.execute(
+                        "SELECT 1 FROM main.sqlite_master "
+                        "WHERE lower(name) IN ('ledger_meta', 'enrollment') LIMIT 1"
+                        ).fetchone() is not None:
+                    raise ValueError("COMBINED_BOOK_OWNER_REQUIRED")
+                guard_before = self._guard_state()
+                halt_before = self._meta("halted")
+                yield snapshot
+                halt_after = self._meta("halted")
+                if (self._guard_state() != guard_before
+                        or (halt_after != halt_before and not (
+                            allow_terminal_halt and halt_before == "0"
+                            and halt_after == "1"))):
+                    raise ValueError("ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH")
+        if fault is not None:
+            raise fault
 
     def _snapshot(self):
+        # The runtime is still single-session. A live handle must enforce
+        # the same immutable session/policy identity as a reopened handle.
+        # An edited metadata row cannot act as a rollover or policy apply.
+        meta = dict(self._db.execute("SELECT key,value FROM book_meta"))
+        if (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+                or meta["session_id"] != self._session
+                or meta["risk_policy"] != self._policy.fingerprint()):
+            raise ValueError("BOOK_STATE_CORRUPT")
+        opening = _decimal(meta["starting_cash"])
+        # The current schema has no authorized rollover. Do not interpret a
+        # modified genesis baseline as a new session, even on a live handle.
+        if not _money(opening, positive=True) or opening != INITIAL_EQUITY:
+            raise ValueError("BOOK_STATE_CORRUPT")
         cash = _decimal(self._meta("cash"))
         halted = self._meta("halted")
         if not _money(cash) or halted not in ("0", "1"):
@@ -350,30 +471,80 @@ class OfflineReservations:
                 available_cash = cash - reserved
         except DecimalException as exc:
             raise ValueError("BOOK_STATE_CORRUPT") from exc
-        if (reserved > cash or reconstructed_cash != INITIAL_EQUITY
+        if (reserved > cash or reconstructed_cash != opening
                 or any(fill_totals.get(ident, (0, D(0))) != (row[5], row[6])
                        for ident, row in intents.items())):
             raise ValueError("BOOK_STATE_CORRUPT")
         return PaperBookSnapshot(cash, reserved, available_cash,
                                  tuple((sym, *holdings[sym]) for sym in sorted(holdings)),
                                  tuple(active), (halted == "1" or self._guard_state()[0] != "CLEAR"),
-                                 self._meta("session_id"),
-                                 realized)
+                                 self._session,
+                                 realized, opening)
 
     def snapshot(self):
-        self._db.execute("BEGIN")
+        # Serialize validation with CLEAN guard release. Observed corruption
+        # must persist FATAL even when the bad metadata is later restored.
+        with self._write():
+            result, fault = self._snapshot_or_quarantine()
+        if fault is not None:
+            raise fault
+        return result
+
+    def terminal_halted(self):
+        """Read the permanent session halt, excluding temporary CHECKING.
+
+        This does not grant permission to dispatch or settle any order.
+        """
+        with self._validated_write():
+            return self._meta("halted") == "1"
+
+    def _persist_terminal_halt(self):
+        # snapshot().halted also includes CHECKING. It cannot prove that
+        # the permanent halt was written before a runner releases its guard.
+        guard_before = self._guard_state()
+        before = self._raw_transaction_rows()
+        expected_meta = tuple((key, "1" if key == "halted" else value)
+                              for key, value in before[0])
+        expected = (expected_meta,) + before[1:]
+        changes_before = self._db.total_changes
+        updated = self._db.execute(
+            "UPDATE book_meta SET value='1' WHERE key='halted'")
+        if (updated.rowcount != 1
+                or self._db.total_changes - changes_before != 1
+                or self._meta("halted") != "1"
+                or self._guard_state() != guard_before
+                or self._raw_transaction_rows() != expected):
+            raise ValueError("PAPER_BOOK_HALT_WRITE_MISMATCH")
+
+    def _halt_if_flat_loss(self, state):
+        """Persist a loss proven by settled cash, without a market mark.
+
+        Called under the accounting transaction, including on a SELL retry.
+        With no holdings, equity is cash; reserved cash is not a loss.
+        This does not authorize rollover or infer marks for open positions.
+        """
+        if state.positions or self._meta("halted") == "1":
+            return state
         try:
-            result = self._snapshot()
-            self._db.execute("COMMIT")
-            return result
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
+            with localcontext() as context:
+                context.prec = 80
+                context.traps[Inexact] = True
+                floor = state.session_open_equity * (
+                    D(1) - self._policy.daily_loss_fraction)
+        except DecimalException as exc:
+            raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
+        if state.cash <= floor:
+            self._persist_terminal_halt()
+            return self._snapshot()
+        return state
 
     def halt(self):
         """One-way manual pause for this session (including across restarts)."""
-        with self._write():
-            self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+        # A missing or corrupt halt row must not produce a successful pause
+        # acknowledgement. Validate before mutation and retain the FATAL
+        # quarantine on observed corruption, including after metadata repair.
+        with self._validated_write(allow_terminal_halt=True):
+            self._persist_terminal_halt()
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False):
         """Persist a one-way offline halt from a caller-asserted account mark.
@@ -385,8 +556,7 @@ class OfflineReservations:
         """
         if not isinstance(account, PaperAccount) or reconciled is not True:
             raise ValueError("INVALID_OR_UNRECONCILED_ACCOUNT")
-        with self._write():
-            snapshot = self._snapshot()
+        with self._validated_write(allow_terminal_halt=True) as snapshot:
             # The public snapshot is also halted while reconciliation is
             # CHECKING/FATAL. Only an already-persisted terminal halt may
             # skip the loss observer: the guard must not swallow a real
@@ -394,7 +564,7 @@ class OfflineReservations:
             if self._meta("halted") == "1":
                 return snapshot
             if (account.session_id != snapshot.session_id
-                    or account.session_open_equity != INITIAL_EQUITY
+                    or account.session_open_equity != snapshot.session_open_equity
                     or account.cash != snapshot.cash):
                 raise ValueError("UNRECONCILED_CASH_OR_SESSION")
             if (type(account.equity) is not D or not _money(account.equity, positive=True)
@@ -410,15 +580,15 @@ class OfflineReservations:
                 with localcontext() as context:
                     context.prec = 80
                     context.traps[Inexact] = True
-                    loss_floor = -(INITIAL_EQUITY * self._policy.daily_loss_fraction)
-                    equity_floor = INITIAL_EQUITY + loss_floor
+                    loss_floor = -(snapshot.session_open_equity * self._policy.daily_loss_fraction)
+                    equity_floor = snapshot.session_open_equity + loss_floor
             except DecimalException as exc:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
             # Compare absolute equity as well as caller-asserted day P&L;
             # the one-way halt is persisted inside this SQLite transaction.
             if (account.halted or account.day_pnl <= loss_floor
                     or account.equity <= equity_floor):
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
+                self._persist_terminal_halt()
                 return self._snapshot()
             # A finite Decimal can still overflow the active arithmetic
             # context, or round a near-boundary P&L comparison. Such marks
@@ -426,7 +596,7 @@ class OfflineReservations:
             try:
                 with localcontext() as context:
                     context.traps[Inexact] = True
-                    day_change = account.equity - INITIAL_EQUITY
+                    day_change = account.equity - snapshot.session_open_equity
                     pnl_gap = abs(day_change - account.day_pnl)
             except DecimalException as exc:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
@@ -456,149 +626,206 @@ class OfflineReservations:
         observed = self.observe_daily_loss(account, reconciled=reconciled)
         if observed.halted:
             raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
-        with self._write():
-            snapshot = self._snapshot()
-            if snapshot.halted:
-                raise ValueError("PAPER_BOOK_HALTED")
-            if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
-                raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
-            if (account.session_id != snapshot.session_id or
-                    account.session_open_equity != INITIAL_EQUITY or
-                    account.cash != snapshot.cash or account.halted):
-                raise ValueError("UNRECONCILED_CASH_OR_SESSION")
-            if not isinstance(proposal.symbol, str) or not _SYMBOL.fullmatch(proposal.symbol):
-                raise ValueError("INVALID_SYMBOL")
-            existing = self._db.execute(
-                "SELECT symbol,qty,limit_price,stop_price,fee_budget,status FROM buy_intents WHERE id=?",
-                (intent_id,)).fetchone()
-            fields = (proposal.symbol, proposal.quantity, proposal.price,
-                      proposal.stop_price, fee_budget)
-            if existing is not None:
-                old = (existing[0], D(existing[1]), D(existing[2]),
-                       D(existing[3]), D(existing[4]))
-                if old != fields:
-                    raise ValueError("CONFLICTING_INTENT_ID")
-                # A cancelled intent must never appear to have been reserved
-                # again: cancellation permanently releases its pending cash.
-                # Reuse a NEW id to request any subsequent virtual exposure.
-                if existing[5] == "CANCELLED":
-                    raise ValueError("CANCELLED_INTENT_ID")
-                return self._snapshot()  # stable dedupe, no second reservation
-            # Pre-canonical ENTRY keys hashed raw timezone and Decimal
-            # spellings. A semantically identical OPEN reservation might
-            # therefore have a different legacy ID after a restart/replay.
-            # Quarantine the ambiguity INSIDE the SQLite write transaction,
-            # before another cash hold can be created by concurrent callers.
-            # Preserve old IDs and their ledger/venue links unchanged.
-            # Cancelled/settled intents remain subject to their existing
-            # lifecycle rules; this is containment, not canonical migration.
-            for prior_id, prior_qty, prior_limit, prior_stop in self._db.execute(
-                    "SELECT id,qty,limit_price,stop_price FROM buy_intents "
-                    "WHERE symbol=? AND status='OPEN'", (proposal.symbol,)):
-                if (prior_id != intent_id
-                        and D(prior_qty) == proposal.quantity
-                        and D(prior_limit) == proposal.price
-                        and D(prior_stop) == proposal.stop_price):
-                    raise ValueError("RISK_VETO:AMBIGUOUS_LEGACY_ENTRY_INTENT")
-            if (not _money(proposal.existing_instrument_value)
-                    or not _money(proposal.pending_included_value)
-                    or not _money(proposal.price, positive=True)
-                    or proposal.pending_included_value > proposal.existing_instrument_value):
-                raise ValueError("INVALID_POSITION_VALUE")
-            # Without filled positions, the offline book is entirely cash.
-            # Outstanding BUYs reserve (but do not spend) that cash; they
-            # cannot create investment gains. Refuse a caller-attested
-            # equity increase/decrease that would invent a higher 10% cap
-            # or alter the planned-loss budget. Settled SELL history cannot
-            # bypass this check because new BUYs after SELLs are forbidden.
-            # This is a narrow cash-only integrity invariant, NOT a trusted
-            # mark receipt for a book that already holds any instruments.
-            if not snapshot.positions and account.equity != snapshot.cash:
-                raise ValueError("RISK_VETO:UNBACKED_ACCOUNT_EQUITY")
-            # A runner proposal includes its already-counted pending exposure.
-            # Direct callers may instead supply holdings only (pending=0).
-            # Reconstruct the independent, marked book components under the
-            # SQLite transaction. Never subtract pending from an unversioned
-            # caller aggregate without independently accounting for it.
+        with self._validated_write(allow_terminal_halt=True,
+                                   financial_mutation=True) as snapshot:
+            # Honor a committed checkpoint veto even before separate book
+            # halt propagation. This does not authorize legacy dispatch.
+            from .session_equity_history import reject_checkpoint_buy_veto
+            reject_checkpoint_buy_veto(self._db, snapshot, self._policy)
+            result = self._reserve_buy_under_lock(
+                intent_id, account, proposal, fee_budget, snapshot,
+                persist_loss=True)
+            if result is not None:
+                return result
+        # A terminal loss observation must commit before raising the veto.
+        raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
+
+    def _reserve_genesis_buy_locked(self, intent_id, account, proposal, *,
+                                    fee_budget=D(0), reconciled=False):
+        """Noncommitting flat-genesis fixture seam, NOT runtime authorization.
+
+        No loss observation is consumed here: an actual loss observation
+        must be durably handled separately before speculative admission.
+        The caller must own the serialized transaction and rollback failures.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        if (not isinstance(intent_id, str) or not _ID.fullmatch(intent_id)
+                or not isinstance(account, PaperAccount)
+                or not isinstance(proposal, BuyProposal)
+                or not _money(fee_budget) or reconciled is not True):
+            raise ValueError("INVALID_OR_UNRECONCILED_INTENT")
+        snapshot = self._snapshot()
+        if snapshot.halted or self._guard_state()[0] != "CLEAR":
+            raise ValueError("PAPER_BOOK_HALTED")
+        if (snapshot.positions or snapshot.cash != snapshot.session_open_equity
+                or not _money(account.equity, positive=True)
+                or account.equity != snapshot.cash
+                or type(account.day_pnl) is not D or account.day_pnl != D(0)
+                or account.halted is not False):
+            raise ValueError("GENESIS_FIXTURE_ACCOUNT_REQUIRED")
+        before = self._raw_transaction_rows()
+        result = self._reserve_buy_under_lock(
+            intent_id, account, proposal, fee_budget, snapshot,
+            persist_loss=False)
+        rows = before[1]
+        if not any(row[0] == intent_id for row in rows):
+            row = (intent_id, proposal.symbol, int(proposal.quantity),
+                   str(proposal.price), str(proposal.stop_price),
+                   str(fee_budget), 0, "0", "OPEN")
+            rows = tuple(sorted((*rows, row), key=lambda item: item[0]))
+        expected = before[:1] + (rows,) + before[2:]
+        if result is None or self._raw_transaction_rows() != expected:
+            raise ValueError("BUY_RESERVATION_WRITE_MISMATCH")
+        return result
+
+    def _reserve_buy_under_lock(self, intent_id, account, proposal, fee_budget,
+                                snapshot, *, persist_loss):
+        """Common existing reservation checks; caller owns transaction."""
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        if snapshot.halted:
+            raise ValueError("PAPER_BOOK_HALTED")
+        if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
+            raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
+        if (account.session_id != snapshot.session_id or
+                account.session_open_equity != snapshot.session_open_equity or
+                account.cash != snapshot.cash or account.halted):
+            raise ValueError("UNRECONCILED_CASH_OR_SESSION")
+        if not isinstance(proposal.symbol, str) or not _SYMBOL.fullmatch(proposal.symbol):
+            raise ValueError("INVALID_SYMBOL")
+        existing = self._db.execute(
+            "SELECT symbol,qty,limit_price,stop_price,fee_budget,status FROM buy_intents WHERE id=?",
+            (intent_id,)).fetchone()
+        fields = (proposal.symbol, proposal.quantity, proposal.price,
+                  proposal.stop_price, fee_budget)
+        if existing is not None:
+            old = (existing[0], D(existing[1]), D(existing[2]),
+                   D(existing[3]), D(existing[4]))
+            if old != fields:
+                raise ValueError("CONFLICTING_INTENT_ID")
+            # A cancelled intent must never appear to have been reserved
+            # again: cancellation permanently releases its pending cash.
+            # Reuse a NEW id to request any subsequent virtual exposure.
+            if existing[5] == "CANCELLED":
+                raise ValueError("CANCELLED_INTENT_ID")
+            return self._snapshot()  # stable dedupe, no second reservation
+        # Pre-canonical ENTRY keys hashed raw timezone and Decimal
+        # spellings. A semantically identical OPEN reservation might
+        # therefore have a different legacy ID after a restart/replay.
+        # Quarantine the ambiguity INSIDE the SQLite write transaction,
+        # before another cash hold can be created by concurrent callers.
+        # Preserve old IDs and their ledger/venue links unchanged.
+        # Cancelled/settled intents remain subject to their existing
+        # lifecycle rules; this is containment, not canonical migration.
+        for prior_id, prior_qty, prior_limit, prior_stop in self._db.execute(
+                "SELECT id,qty,limit_price,stop_price FROM buy_intents "
+                "WHERE symbol=? AND status='OPEN'", (proposal.symbol,)):
+            if (prior_id != intent_id
+                    and D(prior_qty) == proposal.quantity
+                    and D(prior_limit) == proposal.price
+                    and D(prior_stop) == proposal.stop_price):
+                raise ValueError("RISK_VETO:AMBIGUOUS_LEGACY_ENTRY_INTENT")
+        if (not _money(proposal.existing_instrument_value)
+                or not _money(proposal.pending_included_value)
+                or not _money(proposal.price, positive=True)
+                or proposal.pending_included_value > proposal.existing_instrument_value):
+            raise ValueError("INVALID_POSITION_VALUE")
+        # Without filled positions, the offline book is entirely cash.
+        # Outstanding BUYs reserve (but do not spend) that cash; they
+        # cannot create investment gains. Refuse a caller-attested
+        # equity increase/decrease that would invent a higher 10% cap
+        # or alter the planned-loss budget. Settled SELL history cannot
+        # bypass this check because new BUYs after SELLs are forbidden.
+        # This is a narrow cash-only integrity invariant, NOT a trusted
+        # mark receipt for a book that already holds any instruments.
+        if not snapshot.positions and account.equity != snapshot.cash:
+            raise ValueError("RISK_VETO:UNBACKED_ACCOUNT_EQUITY")
+        # A runner proposal includes its already-counted pending exposure.
+        # Direct callers may instead supply holdings only (pending=0).
+        # Reconstruct the independent, marked book components under the
+        # SQLite transaction. Never subtract pending from an unversioned
+        # caller aggregate without independently accounting for it.
+        try:
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                pending_symbol = sum(
+                    (max(row[3], D(row[2]) * proposal.price)
+                     for row in snapshot.pending if row[1] == proposal.symbol), D(0)
+                )
+                if proposal.pending_included_value > pending_symbol:
+                    # Book pending orders changed or the caller presented
+                    # a non-reconcilable pending witness. Require replan.
+                    raise ValueError("RISK_VETO:PENDING_RECEIPT_MISMATCH")
+                # Until a per-symbol, session-bound market mark is
+                # authenticated and checked inside this SQLite transaction,
+                # neither the caller's account equity nor the new BUY's
+                # limit can certify existing holdings. Do not create any
+                # NEW BUY reservation while even one position exists.
+                # This is temporary containment, not an implemented
+                # valuation-receipt protocol; it deliberately limits
+                # further paper allocation/diversification after fills.
+                if snapshot.positions:
+                    raise ValueError("RISK_VETO:INSTRUMENT_MARK_RECEIPT_REQUIRED")
+                # A cash-only book needs no holdings valuation. Still
+                # count pending BUYs from SQLite and never accept a
+                # caller's lower pending exposure as an allocation credit.
+                caller_held = (proposal.existing_instrument_value -
+                               proposal.pending_included_value)
+                exposure = max(caller_held, D(0)) + pending_symbol
+                exposure_with_fees = exposure + fee_budget
+        except DecimalException as exc:
+            raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
+        guard = validate_buy(
+            replace(account, cash=snapshot.available_cash),
+            # Reserve the *new* intent's fee budget against the
+            # instrument cap too. Earlier pending fees and filled fees
+            # are already included in exposure, but this intent's budget
+            # would otherwise be omitted from the 10% limit.
+            replace(proposal, existing_instrument_value=exposure_with_fees),
+            expected_session_id=snapshot.session_id, mode="paper",
+            policy=self._policy,
+        )
+        if not guard.permitted:
+            if guard.reason != "DAILY_LOSS_HALT":
+                raise ValueError(f"RISK_VETO:{guard.reason}")
+            # Crossing the 2% daily-loss limit is a one-way shutdown,
+            # not merely a rejection of this particular proposal.
+            # Commit the halt in the same transaction as the risk check;
+            # raising inside _write() would roll back the shutdown.
+            if not persist_loss:
+                raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
+            self._persist_terminal_halt()
+        else:
+            # A maximum synthetic fee is potential loss at the stop.
+            # The pre-trade guard checks price-to-stop risk alone, so
+            # including this budget prevents a fee-only risk-cap bypass.
             try:
                 with localcontext() as context:
                     context.traps[Inexact] = True
-                    pending_symbol = sum(
-                        (max(row[3], D(row[2]) * proposal.price)
-                         for row in snapshot.pending if row[1] == proposal.symbol), D(0)
-                    )
-                    if proposal.pending_included_value > pending_symbol:
-                        # Book pending orders changed or the caller presented
-                        # a non-reconcilable pending witness. Require replan.
-                        raise ValueError("RISK_VETO:PENDING_RECEIPT_MISMATCH")
-                    # Until a per-symbol, session-bound market mark is
-                    # authenticated and checked inside this SQLite transaction,
-                    # neither the caller's account equity nor the new BUY's
-                    # limit can certify existing holdings. Do not create any
-                    # NEW BUY reservation while even one position exists.
-                    # This is temporary containment, not an implemented
-                    # valuation-receipt protocol; it deliberately limits
-                    # further paper allocation/diversification after fills.
-                    if snapshot.positions:
-                        raise ValueError("RISK_VETO:INSTRUMENT_MARK_RECEIPT_REQUIRED")
-                    # A cash-only book needs no holdings valuation. Still
-                    # count pending BUYs from SQLite and never accept a
-                    # caller's lower pending exposure as an allocation credit.
-                    caller_held = (proposal.existing_instrument_value -
-                                   proposal.pending_included_value)
-                    exposure = max(caller_held, D(0)) + pending_symbol
-                    exposure_with_fees = exposure + fee_budget
+                    loss_with_fees = ((proposal.price - proposal.stop_price) *
+                                      proposal.quantity + fee_budget)
+                    maximum_loss = account.equity * self._policy.risk_per_trade_fraction
+                    reserve = proposal.quantity * proposal.price + fee_budget
             except DecimalException as exc:
                 raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
-            guard = validate_buy(
-                replace(account, cash=snapshot.available_cash),
-                # Reserve the *new* intent's fee budget against the
-                # instrument cap too. Earlier pending fees and filled fees
-                # are already included in exposure, but this intent's budget
-                # would otherwise be omitted from the 10% limit.
-                replace(proposal, existing_instrument_value=exposure_with_fees),
-                expected_session_id=snapshot.session_id, mode="paper",
-                policy=self._policy,
+            if loss_with_fees > maximum_loss:
+                raise ValueError("RISK_VETO:TRADE_RISK_EXCEEDED")
+            if proposal.quantity != proposal.quantity.to_integral_value():
+                raise ValueError("FRACTIONAL_SHARES")
+            quantity = int(proposal.quantity)
+            if not _integer_shares(quantity):
+                raise ValueError("INVALID_QUANTITY")
+            if reserve > snapshot.available_cash:
+                raise ValueError("INSUFFICIENT_UNRESERVED_CASH")
+            self._db.execute(
+                "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget) VALUES(?,?,?,?,?,?)",
+                (intent_id, proposal.symbol, quantity, str(proposal.price),
+                 str(proposal.stop_price), str(fee_budget)),
             )
-            if not guard.permitted:
-                if guard.reason != "DAILY_LOSS_HALT":
-                    raise ValueError(f"RISK_VETO:{guard.reason}")
-                # Crossing the 2% daily-loss limit is a one-way shutdown,
-                # not merely a rejection of this particular proposal.
-                # Commit the halt in the same transaction as the risk check;
-                # raising inside _write() would roll back the shutdown.
-                self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
-            else:
-                # A maximum synthetic fee is potential loss at the stop.
-                # The pre-trade guard checks price-to-stop risk alone, so
-                # including this budget prevents a fee-only risk-cap bypass.
-                try:
-                    with localcontext() as context:
-                        context.traps[Inexact] = True
-                        loss_with_fees = ((proposal.price - proposal.stop_price) *
-                                          proposal.quantity + fee_budget)
-                        maximum_loss = account.equity * self._policy.risk_per_trade_fraction
-                        reserve = proposal.quantity * proposal.price + fee_budget
-                except DecimalException as exc:
-                    raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc
-                if loss_with_fees > maximum_loss:
-                    raise ValueError("RISK_VETO:TRADE_RISK_EXCEEDED")
-                if proposal.quantity != proposal.quantity.to_integral_value():
-                    raise ValueError("FRACTIONAL_SHARES")
-                quantity = int(proposal.quantity)
-                if not _integer_shares(quantity):
-                    raise ValueError("INVALID_QUANTITY")
-                if reserve > snapshot.available_cash:
-                    raise ValueError("INSUFFICIENT_UNRESERVED_CASH")
-                self._db.execute(
-                    "INSERT INTO buy_intents(id,symbol,qty,limit_price,stop_price,fee_budget) VALUES(?,?,?,?,?,?)",
-                    (intent_id, proposal.symbol, quantity, str(proposal.price),
-                     str(proposal.stop_price), str(fee_budget)),
-                )
-                return self._snapshot()
-        # The only successful transaction without a reservation is the
-        # durable risk shutdown; keep the public veto contract unchanged.
-        raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
+            if self._meta("halted") != "0":
+                raise ValueError("ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH")
+            return self._snapshot()
 
     def record_hypothetical_fill(self, intent_id: str, fill_id: str,
                                  qty: int, price: D, *, fee: D = D(0),
@@ -609,10 +836,27 @@ class OfflineReservations:
         Validate it under the same write lock as the receipt, even on replay.
         This additional check never bypasses the halt or other book vetoes.
         """
-        with self._write():
+        with self._validated_write(financial_mutation=True):
             return self._record_buy_fill_locked(
                 intent_id, fill_id, qty, price, fee=fee,
                 expected_order=expected_order)
+
+    def _recover_terminal_buy_fill_batch(self, intent_id, fills, *, expected_order):
+        """Atomically replay a terminal BUY's already matched receipts.
+
+        Internal book operation: the manager checks ledger/venue identity.
+        This does not attest venue truth, authorize dispatch, or bypass the
+        permanent halt. A later receipt failure rolls back earlier receipts
+        in this batch, including cash, reservation and position changes.
+        """
+        if not fills:
+            raise ValueError("EMPTY_TERMINAL_BUY_RECEIPTS")
+        with self._validated_write(financial_mutation=True):
+            for fill in fills:
+                self._record_buy_fill_locked(
+                    intent_id, fill.fill_id, fill.qty, fill.price,
+                    fee=fill.fee, expected_order=expected_order)
+            return self._snapshot()
 
     def preflight_buy_fill_batch(self, intent_id, fills, *, expected_order):
         """Exercise the same BUY settlement checks in a rollback-only savepoint.
@@ -623,7 +867,7 @@ class OfflineReservations:
         """
         if not fills:
             return
-        with self._write():
+        with self._validated_write(financial_mutation=True):
             self._db.execute("SAVEPOINT buy_fill_preflight")
             try:
                 for fill in fills:
@@ -707,6 +951,49 @@ class OfflineReservations:
         return self._snapshot()
 
 
+    def _record_checked_buy_fill_locked(self, intent_id, fill_id, qty, price, *,
+                                        fee, expected_order):
+        """Checked provisional BUY fill for the disconnected shared owner.
+
+        Reuse the existing receipt arithmetic, but verify the entire intended
+        accounting delta. A valid reconstructed snapshot alone cannot detect
+        a sibling guard mutation or a different internally consistent fill.
+        The owner must still bind the venue receipt and ledger and roll back.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        if expected_order is None or self._guard_state()[0] != "CLEAR":
+            raise ValueError("CHECKED_BUY_FILL_PRECONDITION")
+        before = self._transaction_rows()
+        changes = self._db.total_changes
+        result = self._record_buy_fill_locked(
+            intent_id, fill_id, qty, price, fee=fee,
+            expected_order=expected_order)
+        if any(row[0] == fill_id for row in before[2]):
+            expected, count = before, 0
+        else:
+            row = next(row for row in before[1] if row[0] == intent_id)
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                cash = D(dict(before[0])["cash"]) - (qty * price + fee)
+                paid = D(row[7]) + fee
+            filled = row[6] + qty
+            successor = row[:6] + (filled, str(paid),
+                                   "FILLED" if filled == row[2] else "OPEN")
+            metadata = tuple((key, str(cash) if key == "cash" else value)
+                             for key, value in before[0])
+            intents = tuple(successor if item[0] == intent_id else item
+                            for item in before[1])
+            fills = tuple(sorted((*before[2],
+                                  (fill_id, intent_id, qty, str(price), str(fee))),
+                                 key=lambda item: item[0]))
+            expected = (metadata, intents, fills) + before[3:]
+            count = 3
+        if (self._db.total_changes - changes != count
+                or self._raw_transaction_rows() != expected):
+            raise ValueError("BUY_FILL_WRITE_MISMATCH")
+        return result
+
     def has_exact_sell_receipts(self, symbol, fills):
         """Read-only comparison of immutable local ledger SELL receipts.
 
@@ -714,9 +1001,7 @@ class OfflineReservations:
         intervening sales may change the cost-basis retirement sequence.
         This snapshot is not a cross-store lock or venue attestation.
         """
-        self._db.execute("BEGIN")
-        try:
-            self._snapshot()
+        with self._validated_write():
             for fill in fills:
                 row = self._db.execute(
                     "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
@@ -724,13 +1009,8 @@ class OfflineReservations:
                 if (row is None or row[0] != symbol or row[1] != fill.qty
                         or _decimal(row[2]) != fill.price
                         or _decimal(row[3]) != fill.fee):
-                    self._db.execute("COMMIT")
                     return False
-            self._db.execute("COMMIT")
             return True
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
 
     def record_hypothetical_sell(self, fill_id: str, symbol: str,
                                  qty: int, price: D, *, fee: D = D(0),
@@ -747,7 +1027,8 @@ class OfflineReservations:
         must never be bypassed by this bookkeeping option. Default denies it.
 
         """
-        with self._write():
+        with self._validated_write(allow_terminal_halt=True,
+                                   financial_mutation=True):
             return self._record_sell_fill_locked(
                 fill_id, symbol, qty, price, fee=fee, allow_halted=allow_halted)
 
@@ -759,7 +1040,7 @@ class OfflineReservations:
         """
         if not fills:
             return
-        with self._write():
+        with self._validated_write(financial_mutation=True):
             self._db.execute("SAVEPOINT sell_fill_preflight")
             try:
                 for fill in fills:
@@ -781,6 +1062,8 @@ class OfflineReservations:
                 or type(allow_halted) is not bool):
             raise ValueError("INVALID_SYNTHETIC_SELL")
         state = self._snapshot()
+        halt_before = self._meta("halted")
+        guard_before = self._guard_state()
         existing = self._db.execute(
             "SELECT symbol,qty,price,fee FROM hypothetical_sells WHERE id=?",
             (fill_id,)).fetchone()
@@ -789,7 +1072,7 @@ class OfflineReservations:
                     or _decimal(existing[2]) != price
                     or _decimal(existing[3]) != fee):
                 raise ValueError("CONFLICTING_SELL_FILL_ID")
-            return state
+            return self._halt_if_flat_loss(state)
         if state.halted and not allow_halted:
             raise ValueError("PAPER_BOOK_HALTED")
         if state.pending:
@@ -828,7 +1111,12 @@ class OfflineReservations:
         self._db.execute(
             "UPDATE book_meta SET value=? WHERE key='cash'",
             (str(new_cash),))
-        return self._snapshot()
+        # Only the explicit cash-proven halt may change the safety state.
+        # Check here as well as at commit: preflight rolls back its savepoint.
+        if (self._meta("halted") != halt_before
+                or self._guard_state() != guard_before):
+            raise ValueError("ACCOUNTING_SAFETY_STATE_WRITE_MISMATCH")
+        return self._halt_if_flat_loss(self._snapshot())
 
     def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None):
         """Release a hold; local rejection recovery supplies immutable identity.
@@ -838,7 +1126,7 @@ class OfflineReservations:
         """
         if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
             raise ValueError("INVALID_INTENT_ID")
-        with self._write():
+        with self._validated_write(financial_mutation=True):
             row = self._db.execute(
                 "SELECT status,symbol,qty,limit_price,stop_price,filled,fees_paid "
                 "FROM buy_intents WHERE id=?", (intent_id,)).fetchone()

@@ -63,6 +63,55 @@ class SessionEquityCheckpointTests(unittest.TestCase):
                                    reconciled=True, zero_pending=True,
                                    verified_calendar=True)
 
+    def test_checkpoint_shadow_cannot_mask_durable_halt(self):
+        self.initial()
+        tables = ("session_equity_checkpoint", "session_equity_genesis",
+                  "session_equity_marks", "session_equity_rollovers",
+                  "session_equity_halt_events")
+        # Capture a complete, shape-valid pre-loss snapshot.
+        before = {name: self.conn.execute(
+            f"SELECT * FROM main.{name}").fetchall() for name in tables}
+        halted = self.mark("98000")
+        self.assertTrue(halted.halted)
+        for name in tables:
+            self.conn.execute(f"CREATE TEMP TABLE {name} AS "
+                              f"SELECT * FROM main.{name} WHERE 0")
+            for row in before[name]:
+                marks = ",".join("?" for _ in row)
+                self.conn.execute(f"INSERT INTO temp.{name} VALUES ({marks})", row)
+        # SQLite resolves an unqualified read to the stale unhalted TEMP row.
+        self.assertEqual(self.conn.execute(
+            "SELECT halted FROM session_equity_checkpoint").fetchone(), (0,))
+        self.assertEqual(self.conn.execute(
+            "SELECT halted FROM main.session_equity_checkpoint").fetchone(), (1,))
+        for operation in (
+            self.store.snapshot, self.store.halt, self.initial,
+            lambda: self.store.observe(session_id=halted.session_id,
+                                       equity=D("100000"), receipt=C,
+                                       expected_revision=0, reconciled=True,
+                                       marks_verified=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA:TEMP_SHADOW"):
+                operation()
+            self.assertFalse(self.conn.in_transaction)
+        for name in tables:
+            self.conn.execute(f"DROP TABLE temp.{name}")
+        self.assertEqual(self.store.snapshot(), halted)
+        # Refuse shadowing inside the outer owner's transaction as well.
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.conn.execute("CREATE TEMP TABLE BOOK_EQUITY_ENROLLMENT(id INTEGER)")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA:TEMP_SHADOW"):
+            self.store.snapshot()
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.store.snapshot(), halted)
+        self.conn.execute("ATTACH DATABASE ':memory:' AS shadow")
+        with self.assertRaisesRegex(ValueError, "EQUITY_HISTORY_SCHEMA:ATTACHED_DATABASE"):
+            self.store.snapshot()
+        self.assertFalse(self.conn.in_transaction)
+        self.conn.execute("DETACH DATABASE shadow")
+        self.assertEqual(self.store.snapshot(), halted)
+
     def test_pristine_only_and_deleted_row_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "FRESH_BOOK_EVIDENCE_REQUIRED"):
             self.store.bootstrap("2026-11-02", D("100000"), A)
@@ -839,6 +888,114 @@ class SessionEquityCheckpointTests(unittest.TestCase):
             "UPDATE session_equity_marks SET revision=1 "
             "WHERE session_id='2026-11-02'")
         self.assertEqual(self.store.snapshot(), opened)
+
+    def _ignore_checkpoint_writes(self, tables):
+        for i, (event, table) in enumerate(tables):
+            self.conn.execute(
+                f"CREATE TRIGGER injected_ignore_{i} BEFORE {event} ON {table} "
+                "BEGIN SELECT RAISE(IGNORE); END")
+
+    def _remove_ignored_writes_and_reopen(self, count):
+        for i in range(count):
+            self.conn.execute(f"DROP TRIGGER injected_ignore_{i}")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+
+    def test_ignored_loss_checkpoint_writes_do_not_acknowledge_mark(self):
+        self.reach_next_open("105000")
+        old = self.store.snapshot()
+        self._ignore_checkpoint_writes((
+            ("INSERT", "session_equity_marks"),
+            ("INSERT", "session_equity_halt_events"),
+            ("UPDATE", "session_equity_checkpoint")))
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+            self.mark("102900.00")
+        self.assertTrue(self.conn.in_transaction)
+        self.assertEqual(self.store.snapshot(), old)
+        self.conn.execute("COMMIT")
+        self._remove_ignored_writes_and_reopen(3)
+        self.assertEqual(self.store.snapshot(), old)
+        stopped = self.mark("102900.00")
+        self.assertTrue(stopped.halted)
+        self.assertEqual(stopped.revision, old.revision + 1)
+        self.assertEqual(self.mark("102900.00"), stopped)
+
+    def test_ignored_rollover_writes_do_not_acknowledge_new_session(self):
+        self.initial()
+        old = self.mark("105000")
+        self._ignore_checkpoint_writes((
+            ("INSERT", "session_equity_rollovers"),
+            ("UPDATE", "session_equity_checkpoint")))
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+            self.rollover("105000")
+        self.assertEqual(self.store.snapshot(), old)
+        self._remove_ignored_writes_and_reopen(2)
+        self.assertEqual(self.store.snapshot(), old)
+        opened = self.rollover("105000")
+        self.assertEqual(opened.opening_equity, D("105000"))
+        self.assertEqual(opened.revision, old.revision + 1)
+        self.assertTrue(self.mark("102000").halted)
+
+    def test_ignored_manual_halt_writes_do_not_acknowledge_halt(self):
+        old = self.initial()
+        self._ignore_checkpoint_writes((
+            ("INSERT", "session_equity_halt_events"),
+            ("UPDATE", "session_equity_checkpoint")))
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+            self.store.halt()
+        self.assertEqual(self.store.snapshot(), old)
+        self._remove_ignored_writes_and_reopen(2)
+        self.assertEqual(self.store.snapshot(), old)
+        stopped = self.store.halt()
+        self.assertTrue(stopped.halted)
+        self.assertEqual(stopped.revision, old.revision + 1)
+        self.assertEqual(self.store.halt(), stopped)
+
+    def test_valid_but_rewritten_history_rejects_checkpoint_mutations(self):
+        self.initial()
+        self.mark("101000", B)
+        old = self.mark("105000", C)
+        # A privileged schema fault changes an earlier, non-breaching mark.
+        # The reconstructed current state remains valid without a write-set
+        # postcondition. This is not an unprivileged trigger-install exploit.
+        self.conn.execute("DROP TRIGGER session_equity_marks_no_update")
+        self.conn.execute("""
+            CREATE TRIGGER injected_history_change
+            AFTER UPDATE ON session_equity_checkpoint
+            BEGIN
+                UPDATE session_equity_marks SET equity='101001'
+                WHERE session_id='2026-11-02' AND receipt='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+            END
+        """)
+        for operation in (
+                lambda: self.mark("106000", "d" * 64),
+                lambda: self.mark("98000", "d" * 64),
+                lambda: self.rollover("105000", "e" * 64),
+                self.store.halt):
+            with self.subTest(operation=operation):
+                self.conn.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(
+                        ValueError, "SESSION_CHECKPOINT_WRITE_MISMATCH"):
+                    operation()
+                self.assertTrue(self.conn.in_transaction)
+                self.assertEqual(self.store.snapshot(), old)
+                self.assertEqual(self.conn.execute(
+                    "SELECT equity FROM session_equity_marks WHERE receipt=?",
+                    (B,)).fetchone(), ("101000",))
+                self.conn.execute("COMMIT")
+        self.conn.execute("DROP TRIGGER injected_history_change")
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), old)
+        opened = self.rollover("105000", "e" * 64)
+        self.assertEqual(opened.revision, old.revision + 1)
+        self.assertTrue(self.mark("102900.00", "d" * 64).halted)
+        self.assertEqual(self.conn.execute(
+            "SELECT equity FROM session_equity_marks WHERE receipt=?",
+            (B,)).fetchone(), ("101000",))
 
     def test_strict_decimal_and_session_id_input(self):
         for value in (D("1.001"), D("NaN"), -D("1"), 100000):

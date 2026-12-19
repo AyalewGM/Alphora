@@ -81,6 +81,93 @@ class ManagerTests(unittest.TestCase):
             finally:
                 other.close()
 
+    def test_legacy_manager_rejects_combined_store_and_cross_wired_handles(self):
+        root = Path(self.tmp.name)
+        combined_ledger = OrderLedger(root / "book.sqlite",
+                                      session_id="2026-11-02")
+        self.addCleanup(combined_ledger.close)
+        other_book = OfflineReservations(root / "other_book.sqlite",
+                                         session_id="2026-11-02")
+        self.addCleanup(other_book.close)
+        for book, ledger in ((self.book, combined_ledger),
+                             (self.book, self.ledger),
+                             (other_book, combined_ledger)):
+            with self.subTest(book=book, ledger=ledger):
+                with self.assertRaisesRegex(
+                        ValueError, "LEGACY_MANAGER_COMBINED_STORE_UNSUPPORTED"):
+                    PaperOrderManager(book=book, ledger=ledger,
+                                      adapter=self.venue)
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(combined_ledger.orders()), 0)
+        self.assertEqual(len(self.venue.open_orders()), 0)
+
+    def test_existing_legacy_manager_rejects_later_combined_schema(self):
+        recon = self.recon()
+        account = self.account()
+        combined_ledger = OrderLedger(Path(self.tmp.name) / "book.sqlite",
+                                      session_id="2026-11-02")
+        self.addCleanup(combined_ledger.close)
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.account_snapshot(), self.venue.open_orders())
+        calls = (
+            lambda: self.mgr.execute_entry(self.entry(), account, recon=recon,
+                                           now=at(), reconciled=True),
+            lambda: self.mgr.execute_exit(None, symbol="SPY",
+                                          limit_price=D("50"), recon=recon,
+                                          now=at()),
+            lambda: self.mgr.cancel(KEY, now=at()),
+            lambda: self.mgr.advance({"SPY": D("50")}, at=at()),
+            lambda: self.mgr.expire_session(at=at()),
+            lambda: self.mgr.sync(now=at()),
+        )
+        for call in calls:
+            with self.assertRaisesRegex(
+                    ValueError, "LEGACY_MANAGER_COMBINED_STORE_UNSUPPORTED"):
+                call()
+            self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                              self.venue.account_snapshot(),
+                              self.venue.open_orders()), before)
+
+    def test_checkpoint_bearing_legacy_advance_preserves_working_orders(self):
+        from unittest.mock import patch
+
+        order = self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(order.status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        for db in (self.book._db, self.ledger._db):
+            for name in ("session_equity_marks", "book_equity_enrollment"):
+                with self.subTest(name=name, book=db is self.book._db):
+                    db.execute(f"CREATE TABLE {name}(dummy INTEGER)")
+                    try:
+                        before = (self.book._raw_transaction_rows(),
+                                  self.ledger._transaction_rows(),
+                                  self.venue.account_snapshot(),
+                                  self.venue.open_orders())
+                        with patch.object(self.venue, "advance",
+                                          wraps=self.venue.advance) as advance:
+                            with self.assertRaisesRegex(
+                                    ValueError, "LEGACY_CHECKPOINT_DISPATCH_UNSUPPORTED"):
+                                self.mgr.advance({"SPY": D("49")}, at=at(1))
+                            advance.assert_not_called()
+                        self.assertEqual((self.book._raw_transaction_rows(),
+                                          self.ledger._transaction_rows(),
+                                          self.venue.account_snapshot(),
+                                          self.venue.open_orders()), before)
+                        self.assertEqual(self.venue.fills(order.broker_order_id), ())
+                        self.assertEqual(self.ledger.get(KEY), order)
+                    finally:
+                        db.execute(f"DROP TABLE {name}")
+
+        # Existing protective cancellation remains possible on a split store
+        # with a checkpoint marker: it must not generate a fresh fill.
+        self.ledger._db.execute("CREATE TABLE book_equity_enrollment(dummy INTEGER)")
+        self.assertEqual(self.mgr.cancel(KEY, now=at(2)).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.venue.fills(order.broker_order_id), ())
+
     def test_entry_end_to_end_book_ledger_venue_consistent(self):
         view = self.mgr.execute_entry(self.entry(), self.account(),
                                       recon=self.recon(), now=at(),
@@ -770,6 +857,89 @@ class ManagerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def _demonstrate_unfenced_dispatch(self, *, side, guard):
+        """Negative control ONLY: reproduce the known admission race.
+
+        The second SQLite handle commits after the last guard check but
+        before local venue dispatch. This passing control is NOT evidence
+        of safety; replace it with a no-dispatch regression with the fix.
+        """
+        from unittest.mock import patch
+
+        if side == "SELL":
+            self.mgr.execute_entry(self.entry(), self.account(),
+                                   recon=self.recon(), now=at(),
+                                   reconciled=True)
+            self.mgr.advance({"SPY": D("49")}, at=at(1))
+            key = "e" * 64
+            plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT",
+                            D("40"), key, "SPY")
+            now = at(2)
+        else:
+            key = KEY
+            now = at()
+        clean = self.recon(now)
+        self.assertEqual(clean.status, "CLEAN")
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        original = self.mgr._assert_dispatchable
+        dispatch = self.venue.dispatch
+        committed = []
+
+        def interleave(**kwargs):
+            original(**kwargs)
+            order = self.ledger.get(key)
+            if order is not None and order.status == "SENT":
+                self.assertFalse(committed)
+                if guard == "CHECKING":
+                    self.assertIsNotNone(other.begin_reconciliation())
+                else:
+                    self.assertTrue(other.finish_reconciliation(None, fatal=True))
+                self.assertTrue(other.reconciliation_guarded())
+                committed.append(guard)
+
+        def observe_dispatch(request, *, client_order_id):
+            self.assertEqual(committed, [guard])
+            self.assertTrue(other.reconciliation_guarded())
+            self.assertEqual(request.side, side)
+            self.assertEqual(client_order_id, key)
+            return dispatch(request, client_order_id=client_order_id)
+
+        try:
+            with patch.object(self.mgr, "_assert_dispatchable",
+                              side_effect=interleave), patch.object(
+                    self.venue, "dispatch", side_effect=observe_dispatch) as send:
+                if side == "BUY":
+                    result = self.mgr.execute_entry(
+                        self.entry(), self.account(), recon=clean, now=now,
+                        reconciled=True)
+                else:
+                    result = self.mgr.execute_exit(
+                        plan, symbol="SPY", limit_price=D("48"),
+                        recon=clean, now=now)
+                # Known defect: a new local venue order is admitted even
+                # though the competing guard was durably committed first.
+                send.assert_called_once()
+                self.assertEqual(result.status, "ACKED")
+                self.assertIsNotNone(self.venue.order_by_client(key))
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+            self.assertEqual(self.ledger.get(key).status, "ACKED")
+        finally:
+            other.close()
+
+    def test_known_dispatch_fence_gap_buy_checking(self):
+        self._demonstrate_unfenced_dispatch(side="BUY", guard="CHECKING")
+
+    def test_known_dispatch_fence_gap_buy_fatal(self):
+        self._demonstrate_unfenced_dispatch(side="BUY", guard="FATAL")
+
+    def test_known_dispatch_fence_gap_sell_checking(self):
+        self._demonstrate_unfenced_dispatch(side="SELL", guard="CHECKING")
+
+    def test_known_dispatch_fence_gap_sell_fatal(self):
+        self._demonstrate_unfenced_dispatch(side="SELL", guard="FATAL")
+
     def test_sync_during_dispatch_does_not_release_hold(self):
         from unittest.mock import patch
 
@@ -825,6 +995,53 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot(), settled)
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
 
+    def test_terminal_buy_batch_recovery_rolls_back_later_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        receipt, = self.venue.advance({"SPY": D("49")}, at=at(1))
+        # The current simulator fills in one event. Split the same economic
+        # fill into two synthetic receipts to exercise the recovery boundary.
+        first = replace(receipt, qty=40)
+        second = replace(receipt, fill_id="second-terminal-buy", qty=60)
+        for fill in (first, second):
+            self.ledger.record_fill(
+                KEY, fill.fill_id, fill.qty, fill.price, fee=fill.fee,
+                occurred_at=fill.occurred_at, now=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        before = self.book.snapshot()
+        prior_receipts = self.ledger.fills(KEY)
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute("""CREATE TRIGGER fail_second_terminal_buy
+                    BEFORE INSERT ON hypothetical_fills
+                    WHEN NEW.id='second-terminal-buy'
+                    BEGIN SELECT RAISE(ABORT, 'INJECTED_SECOND_RECEIPT'); END""")
+        with patch.object(self.venue, "fills", return_value=(first, second)):
+            with self.assertRaisesRegex(sqlite3.IntegrityError,
+                                        "INJECTED_SECOND_RECEIPT"):
+                self.mgr.sync(now=at(2))
+            self.reopen()
+            self.assertEqual(self.book.snapshot(), before)
+            self.assertEqual(self.ledger.fills(KEY), prior_receipts)
+            with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+                self.assertEqual(db.execute(
+                    "SELECT COUNT(*) FROM hypothetical_fills").fetchone(), (0,))
+                with db:
+                    db.execute("DROP TRIGGER fail_second_terminal_buy")
+            self.mgr.sync(now=at(3))
+            settled = self.book.snapshot()
+            self.assertEqual(settled.cash, D("95100"))
+            self.assertEqual(settled.reserved_cash, D(0))
+            self.assertEqual(settled.positions, (("SPY", 100, D("4900")),))
+            self.reopen()
+            self.mgr.sync(now=at(4))
+            self.assertEqual(self.book.snapshot(), settled)
+            self.assertEqual(self.ledger.fills(KEY), prior_receipts)
+
     def test_terminal_buy_recovery_rejects_conflicting_venue_receipt(self):
         from unittest.mock import patch
 
@@ -842,10 +1059,80 @@ class ManagerTests(unittest.TestCase):
                           return_value=(replace(receipt, price=D("48.99")),)):
             with self.assertRaisesRegex(RuntimeError, "TERMINAL_BUY_FILL_DIVERGENCE"):
                 self.mgr.sync(now=at(2))
-        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
         self.mgr.sync(now=at(3))
         self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_terminal_buy_recovery_requires_both_venue_order_indexes(self):
+        from unittest.mock import patch
+
+        cached = self.recon()
+        self.assertEqual(cached.status, "CLEAN")
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=cached, now=at(), reconciled=True)
+        with patch.object(OfflineReservations, "record_hypothetical_fill",
+                          side_effect=RuntimeError("INJECTED_BOOK_WRITE_FAILURE")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_BOOK_WRITE_FAILURE"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.reopen()
+        before = self.book.snapshot()
+        ledger_before = self.ledger.fills(KEY)
+        venue_before = self.venue.account_snapshot()
+        actual = self.venue.order_by_client(KEY)
+        self.assertEqual(actual.status, "FILLED")
+        # Another handle acquired CHECKING before the mismatch. Its older
+        # CLEAN completion must not clear the later FATAL.
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        self.addCleanup(other.close)
+        token = other.begin_reconciliation()
+        self.assertIsNotNone(token)
+        for inconsistent in (None, replace(actual, limit_price=D("51"))):
+            with self.subTest(inconsistent=inconsistent):
+                with patch.object(self.venue, "order_by_client",
+                                  return_value=inconsistent):
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "TERMINAL_BUY_ORDER_DIVERGENCE"):
+                        self.mgr.sync(now=at(2))
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.ledger.fills(KEY), ledger_before)
+                self.assertEqual(self.venue.account_snapshot(), venue_before)
+                self.reopen()
+                self.assertTrue(self.book.reconciliation_guarded())
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+            other.finish_reconciliation(token, fatal=False)
+        self.assertTrue(other.reconciliation_guarded())
+        # Exact receipts may repair accounting via existing replay but
+        # must not release quarantine or authorize new orders.
+        self.mgr.sync(now=at(3))
+        settled = self.book.snapshot()
+        self.assertEqual(settled.cash, D("95100"))
+        self.assertEqual(settled.reserved_cash, D(0))
+        self.assertEqual(settled.positions, (("SPY", 100, D("4900")),))
+        self.mgr.sync(now=at(4))
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertEqual(self.ledger.fills(KEY), ledger_before)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertTrue(self.book.snapshot().halted)
+        orders = self.ledger.orders()
+        exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("1"),
+                             "c" * 64, "SPY")
+        with patch.object(self.venue, "dispatch", wraps=self.venue.dispatch) as dispatch:
+            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                self.mgr.execute_entry(self.entry(key="b" * 64), self.account(),
+                                       recon=cached, now=at(4), reconciled=True)
+            with self.assertRaisesRegex(ValueError, "PAPER_RECONCILIATION_GUARDED"):
+                self.mgr.execute_exit(exit_plan, symbol="SPY", limit_price=D("49"),
+                                      recon=cached, now=at(4))
+            dispatch.assert_not_called()
+        self.assertEqual(self.ledger.orders(), orders)
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertEqual(self.venue.account_snapshot(), venue_before)
 
     def _assert_terminal_buy_reservation_divergence(self, field, value):
         import sqlite3
@@ -1211,6 +1498,86 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(snapshot.halted)
         self.assertEqual(snapshot.positions, (("SPY", 60, D("2940")),))
         self.assertEqual(snapshot.cash, D("97020"))
+
+    def test_loss_halt_unfilled_buy_cancel_recovery_allows_protective_sell(self):
+        """Supervised zero-fill cancellation, not a post-halt BUY fill bypass."""
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        # Admit both distinct-symbol orders while the book is still flat.
+        # A new BUY after any holding exists needs a trusted mark receipt;
+        # the test must not bypass that production risk veto.
+        pending_key = "b" * 64
+        pending = self.mgr.execute_entry(
+            self.entry(pending_key, symbol="QQQ"), self.account(),
+            recon=self.recon(at(1)), now=at(1), reconciled=True)
+        self.assertEqual(pending.status, "ACKED")
+        flat = self.book.snapshot()
+        self.assertEqual(flat.positions, ())
+        self.assertEqual(flat.cash, D("100000"))
+        self.assertEqual(flat.reserved_cash, D("10000"))
+        fills = self.mgr.advance({"SPY": D("49"), "QQQ": D("51")}, at=at(2))
+        self.assertEqual(len(fills), 1)
+        self.assertEqual((self.ledger.get(KEY).status, self.ledger.get(KEY).filled),
+                         ("FILLED", 100))
+        self.assertEqual((self.ledger.get(pending_key).status,
+                          self.ledger.get(pending_key).filled), ("ACKED", 0))
+        self.assertEqual(self.mgr.advance(
+            {"SPY": D("29"), "QQQ": D("51")}, at=at(3)), ())
+        self.assertEqual(self.recon(at(3)).status, "CLEAN")
+        before = self.book.snapshot()
+        self.assertEqual(before.cash, D("95100"))
+        self.assertEqual(before.positions, (("SPY", 100, D("4900")),))
+        self.assertEqual(before.reserved_cash, D("5000"))
+        equity = before.cash + D("29") * 100
+        self.assertEqual(equity, D("98000"))
+        halted = self.book.observe_daily_loss(
+            self.account(equity=equity, day_pnl=equity-D("100000")),
+            reconciled=True)
+        self.assertTrue(halted.halted)
+        # Simulate interruption after the venue and order ledger record an
+        # unfilled cancellation but before the book releases its cash hold.
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("CANCEL_RELEASE_INTERRUPTED")):
+            with self.assertRaisesRegex(OSError, "CANCEL_RELEASE_INTERRUPTED"):
+                self.mgr.cancel(pending_key, now=at(4))
+        self.assertEqual(self.book.snapshot(), halted)
+        cancelled = self.ledger.get(pending_key)
+        self.assertEqual((cancelled.status, cancelled.filled), ("CANCELLED", 0))
+        self.assertEqual(self.venue.fills(pending.broker_order_id), ())
+        # Only book/ledger are reopened: the local venue remains in memory.
+        self.reopen()
+        self.mgr.sync(now=at(5))
+        after = self.book.snapshot()
+        self.assertTrue(after.halted)
+        self.assertEqual(after.reserved_cash, D(0))
+        self.assertEqual(after.cash, before.cash)
+        self.assertEqual(after.positions, before.positions)
+        self.mgr.cancel(pending_key, now=at(5))
+        self.assertEqual(self.book.snapshot(), after)
+        self.assertEqual(self.recon(at(5)).status, "CLEAN")
+        with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+            self.mgr.execute_entry(self.entry("c" * 64),
+                                   self.account(equity=equity,
+                                                day_pnl=equity-D("100000")),
+                                   recon=self.recon(at(5)), now=at(5),
+                                   reconciled=True)
+        self.assertIsNone(self.ledger.get("c" * 64))
+        exit_plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT", D("40"),
+                             "e" * 64, "SPY")
+        self.mgr.execute_exit(exit_plan, symbol="SPY", limit_price=D("29"),
+                              recon=self.recon(at(5)), now=at(5))
+        self.mgr.advance({"SPY": D("29")}, at=at(6))
+        final = self.book.snapshot()
+        self.assertTrue(final.halted)
+        self.assertEqual(final.cash, D("96260"))
+        self.assertEqual(final.positions, (("SPY", 60, D("2940")),))
+        self.assertEqual(final.reserved_cash, D(0))
+        self.assertEqual(self.recon(at(6)).status, "CLEAN")
+        self.reopen()
+        self.mgr.sync(now=at(7))
+        self.assertEqual(self.book.snapshot(), final)
 
     def test_manual_halt_file_blocks_reducing_sell(self):
         from alphora.killswitch import KillSwitch
