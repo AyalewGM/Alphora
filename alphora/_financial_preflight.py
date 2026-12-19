@@ -6,6 +6,8 @@ execution permission. Callers must not treat success as operational admission.
 from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
+import hashlib
+import json
 import sqlite3
 from tempfile import TemporaryDirectory
 
@@ -89,6 +91,73 @@ def _require_provisional_checkpoint_genesis(db, *, session_id, opening_receipt):
 def _genesis_table_query(name):
     # Identifiers come only from the independently built reference catalog.
     return 'SELECT * FROM main."' + name.replace('"', '""') + '"'
+
+
+
+# Versioned, exact SQLite storage evidence; this is not authentication.
+_FINANCIAL_COMMITMENT_VERSION = b"alphora-financial-state-v1"
+
+
+def _commitment_row(row):
+    def cell(value):
+        if value is None:
+            return ["null", None]
+        if type(value) is int:
+            return ["integer", str(value)]
+        if type(value) is str:
+            return ["text", value]
+        if type(value) is bytes:
+            return ["blob", value.hex()]
+        # Never silently round or normalize a REAL financial value.
+        raise ValueError("FINANCIAL_COMMITMENT_STORAGE_TYPE")
+
+    return json.dumps([cell(value) for value in row], ensure_ascii=True,
+                      separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _financial_state_commitment_locked(db, expected_catalog):
+    """Hash all catalog entries and table row multisets on one transaction.
+
+    The catalog must come from trusted reference code. The caller owns the
+    transaction and must separately verify financial invariants and pin the
+    commitment outside the financial store. No authorization, recovery,
+    mutation, new connection or external I/O. Exact decimal TEXT is preserved
+    verbatim (even equivalent rewrites differ); REAL storage is rejected.
+    Implicit rowids, filesystem identity, SQLite page layout and journal mode
+    are not represented. V1 sorts encoded rows in memory per table; large
+    history performance and bounded resource usage are not yet accepted.
+    """
+    if (not db.in_transaction or db.row_factory is not None
+            or db.text_factory is not str or [row[1] for row in db.execute(
+                "PRAGMA database_list")] != ["main"]):
+        raise ValueError("FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED")
+    actual = _catalog(db)
+    if actual != expected_catalog:
+        raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
+    digest = hashlib.sha256()
+
+    def frame(payload):
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+
+    frame(_FINANCIAL_COMMITMENT_VERSION)
+    frame(_commitment_row(actual[0]))
+    frame(_commitment_row(actual[1]))
+    frame(str(len(actual[2])).encode("ascii"))
+    for entry in actual[2]:
+        frame(_commitment_row(entry))
+    for kind, name, _, _ in actual[2]:
+        if kind != "table":
+            continue
+        frame(_commitment_row((name,)))
+        rows = sorted(_commitment_row(row) for row in db.execute(
+            _genesis_table_query(name)))
+        frame(str(len(rows)).encode("ascii"))
+        for row in rows:
+            frame(row)
+    if not db.in_transaction:
+        raise ValueError("FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED")
+    return digest.hexdigest()
 
 
 def _require_pristine_genesis_rows(db, expected_rows):
