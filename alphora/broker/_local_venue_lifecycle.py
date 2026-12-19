@@ -92,7 +92,7 @@ class _LocalVenueLifecycle:
                                      limit_price)
         row = (seq, event_id, broker_id, "ACCEPTED", at, None, None)
         if old is not None:
-            if old != row or self._journal.bind_order(binding):
+            if old != row or self._journal.bind_order(binding, require_existing=True):
                 raise ValueError("LOCAL_VENUE_ACCEPT_REPLAY_CONFLICT")
             return binding
         if not self._journal.bind_order(binding):
@@ -129,8 +129,8 @@ class _LocalVenueLifecycle:
         if old is not None:
             if old[:6] != row:
                 raise ValueError("LOCAL_VENUE_TRANSITION_REPLAY_CONFLICT")
-            if fill is not None and self._journal.record_fill(binding, fill):
-                raise ValueError("LOCAL_VENUE_MISSING_COMMITTED_FILL")
+            if fill is not None:
+                self._journal.record_fill(binding, fill, require_existing=True)
             digest = self._receipt_digest(fill_id) if fill is not None else None
             if len(old) != 7 or old[6] != digest:
                 raise ValueError("LOCAL_VENUE_FILL_DIGEST_MISMATCH")

@@ -122,8 +122,8 @@ class _LocalVenueEvents:
                 "SELECT * FROM local_venue_fill_v1 ORDER BY fill_id")),
         )
 
-    def bind_order(self, binding):
-        """Persist immutable order identity before acknowledging acceptance."""
+    def bind_order(self, binding, *, require_existing=False):
+        """Persist immutable order identity; require_existing forbids insertion."""
         _require_writer(self._db)
         if type(binding) is not _LocalOrderBinding:
             raise ValueError("INVALID_LOCAL_VENUE_ORDER")
@@ -135,13 +135,16 @@ class _LocalVenueEvents:
             if len(old) == 1 and tuple(old[0]) == row:
                 return False
             raise ValueError("LOCAL_VENUE_ORDER_ID_CONFLICT")
+        if require_existing:
+            raise ValueError("LOCAL_VENUE_ACCEPT_REPLAY_CONFLICT")
         self._db.execute(
             "INSERT INTO local_venue_order_v1 VALUES (?,?,?,?,?,?,?,?)", row)
         return True
 
-    def record_fill(self, binding, event):
+    def record_fill(self, binding, event, *, require_existing=False):
         """Record exact receipt; return provisional inserted/exact-replay bool.
 
+        With require_existing=True, validate exact replay without insertion.
         Never reject an otherwise identity-bound incurred receipt merely for
         breaching a planned stop, fee budget, or limit. Those are projection
         and quarantine concerns, not authorization to discard evidence.
@@ -170,6 +173,8 @@ class _LocalVenueEvents:
             if tuple(old) == row:
                 return False
             raise ValueError("LOCAL_VENUE_FILL_ID_CONFLICT")
+        if require_existing:
+            raise ValueError("LOCAL_VENUE_MISSING_COMMITTED_FILL")
         # Do not infer that exceeding the bound order quantity authorizes a
         # projection. The owner must retain such evidence in quarantine.
         prior = self._db.execute(
