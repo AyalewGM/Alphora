@@ -82,8 +82,9 @@ class _SqlScope:
 
 
 class _ScopedFinancialWrite:
-    def __init__(self, tx, guard, tables):
+    def __init__(self, tx, guard, tables, registered_snapshots=None):
         self._tx, self._guard, self._tables = tx, guard, tables
+        self._registered_snapshots = dict(registered_snapshots or {})
 
     def check(self, operation, *args, **kwargs):
         return self._tx.check(self._guard.call, (), operation, *args, **kwargs)
@@ -122,14 +123,15 @@ def _scoped_financial_write(db, snapshots, write_tables):
         seen.update(n.lower() for n in names)
         tables[component] = names
     guard = _SqlScope(db)
+    registered = dict(snapshots)
     wrapped = {name: (lambda read=read: guard.call((), read))
-               for name, read in snapshots.items()}
+               for name, read in registered.items()}
     db.set_authorizer(guard.authorize)
     try:
         db.set_progress_handler(guard.progress, 1)
         with _financial_write(db, wrapped) as tx:
             with guard.scope():
-                yield _ScopedFinancialWrite(tx, guard, tables)
+                yield _ScopedFinancialWrite(tx, guard, tables, registered)
     finally:
         db.set_progress_handler(None, 0)
         db.set_authorizer(None)

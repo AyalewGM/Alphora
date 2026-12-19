@@ -6,6 +6,7 @@ Session/policy pins are caller assertions, not authenticated provenance.
 No dispatch, recovery during a halt, migration, SELL or partial fill support.
 """
 from decimal import Decimal as D
+from types import MethodType
 
 from ._financial_transaction import FinancialTransactionError
 from ._financial_connection_policy import verify_financial_connection
@@ -59,6 +60,35 @@ def _paired_buy_state(book, ledger, order_id, session, receipt):
 
 
 
+def _local_settlement_scope(book, ledger, venue):
+    """Canonical read and write registrations for restricted full settlement."""
+    reads = {"book": book._transaction_rows, "ledger": ledger._transaction_rows,
+             "venue": venue.snapshot}
+    tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
+                       "hypothetical_sells", "reconciliation_guard"),
+              "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
+              "venue": ()}
+    return reads, tables
+
+
+def _has_local_settlement_scope(tx, book, ledger, venue):
+    """Check actual registered readers and exact table sets, not just names.
+
+    This remains a trusted Python contract, not protection against a caller
+    that mutates private owner state or replaces methods. Extra disjoint
+    components (e.g. an eventual cursor) may be registered.
+    """
+    reads, tables = _local_settlement_scope(book, ledger, venue)
+    for name, expected in reads.items():
+        actual = tx._registered_snapshots.get(name)
+        if (type(actual) is not MethodType or type(expected) is not MethodType
+                or actual.__self__ is not expected.__self__
+                or actual.__func__ is not expected.__func__
+                or tx._tables.get(name) != frozenset(tables[name])):
+            return False
+    return True
+
+
 def _post_local_full_buy(book, ledger, venue, order_id, *, terminal_event_id,
                          expected_session, expected_policy_revision,
                          expected_receipt, now):
@@ -79,12 +109,7 @@ def _post_local_full_buy(book, ledger, venue, order_id, *, terminal_event_id,
     # Require the existing owner connection policy before acquiring a writer.
     # Never silently repair unsafe settings or admit a partially owned database.
     verify_financial_connection(db)
-    reads = {"book": book._transaction_rows, "ledger": ledger._transaction_rows,
-             "venue": venue.snapshot}
-    tables = {"book": ("book_meta", "buy_intents", "hypothetical_fills",
-                       "hypothetical_sells", "reconciliation_guard"),
-              "ledger": ("orders", "order_events", "order_fills", "ledger_meta"),
-              "venue": ()}
+    reads, tables = _local_settlement_scope(book, ledger, venue)
 
     with _scoped_financial_write(db, reads, tables) as tx:
         result, state = _apply_local_full_buy_locked(
@@ -115,7 +140,7 @@ def _apply_local_full_buy_locked(tx, book, ledger, venue, order_id, *,
              and type(expected_receipt) is FillView
              and ledger._db is book._db and venue._db is book._db
              and tx._guard.db is book._db
-             and {"book", "ledger", "venue"} <= tx._tables.keys())
+             and _has_local_settlement_scope(tx, book, ledger, venue))
     db = book._db
     receipt = tx.check(
         _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
