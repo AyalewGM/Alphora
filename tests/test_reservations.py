@@ -586,6 +586,33 @@ class OfflineReservationTests(unittest.TestCase):
         self.assertTrue(self.book.observe_daily_loss(
             self.account(halted=True), reconciled=True).halted)
 
+    def test_snapshot_bound_loss_observation_rejects_same_cash_pending_change(self):
+        original = self.book.snapshot()
+        loss = self.account(equity=D("98000"), day_pnl=D("-2000"))
+        other = OfflineReservations(self.path, session_id="2026-11-02")
+        try:
+            other.reserve_buy("other", self.account(), self.proposal(qty="1"),
+                              reconciled=True)
+            changed = other.snapshot()
+            self.assertEqual(changed.cash, original.cash)
+            self.assertNotEqual(changed.pending, original.pending)
+            with self.assertRaisesRegex(ValueError, "STALE_RECONCILED_BOOK_SNAPSHOT"):
+                self.book.observe_daily_loss(
+                    loss, reconciled=True, expected_snapshot=original)
+            self.assertEqual(other.snapshot(), changed)
+            self.assertFalse(changed.halted)
+            # The fresh snapshot permits a synthetic asserted loss at the
+            # exact threshold, without dropping the other reservation.
+            observed = self.book.observe_daily_loss(
+                loss, reconciled=True, expected_snapshot=changed)
+            self.assertTrue(observed.halted)
+            self.assertEqual(observed.pending, changed.pending)
+        finally:
+            other.close()
+        self.book.close()
+        self.book = OfflineReservations(self.path, session_id="2026-11-02")
+        self.assertTrue(self.book.snapshot().halted)
+
     def test_daily_loss_observer_rejects_unrepresentable_marks_without_mutation(self):
         # A finite Decimal can overflow on subtraction. A just-above-limit
         # equity can instead round to an apparent $2,000 loss at default

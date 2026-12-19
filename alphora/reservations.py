@@ -419,18 +419,27 @@ class OfflineReservations:
         with self._write():
             self._db.execute("UPDATE book_meta SET value='1' WHERE key='halted'")
 
-    def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False):
+    def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False,
+                           expected_snapshot: PaperBookSnapshot | None = None):
         """Persist a one-way offline halt from a caller-asserted account mark.
 
         This is an explicit observation operation, NOT a live monitoring feed.
         Reconciliation and mark authenticity remain the caller's responsibility.
         It must also run on idempotent reservation retries, which otherwise skip
-        the pre-trade risk gate.
+        the pre-trade risk gate. A supplied snapshot is a bounded stale-state
+        check, not a monotonic revision or cross-store reconciliation receipt.
         """
         if not isinstance(account, PaperAccount) or reconciled is not True:
             raise ValueError("INVALID_OR_UNRECONCILED_ACCOUNT")
+        if (expected_snapshot is not None
+                and type(expected_snapshot) is not PaperBookSnapshot):
+            raise ValueError("INVALID_EXPECTED_BOOK_SNAPSHOT")
         with self._write():
             snapshot = self._snapshot()
+            if expected_snapshot is not None and (
+                    snapshot != expected_snapshot
+                    or self._guard_state()[0] != "CLEAR"):
+                raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
             # The public snapshot is also halted while reconciliation is
             # CHECKING/FATAL. Only an already-persisted terminal halt may
             # skip the loss observer: the guard must not swallow a real
