@@ -198,6 +198,7 @@ class SessionEquityCheckpoint:
         if proven_new_book is not True:
             raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
         with self._atomic():
+            self._require_no_attached_databases()
             self._require_no_temp_objects()
             if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                 "AND name='session_equity_checkpoint'").fetchone():
@@ -306,6 +307,7 @@ class SessionEquityCheckpoint:
         if self._db.in_transaction:
             raise ValueError("SESSION_SCHEMA_MAINTENANCE_TRANSACTION_REQUIRED")
         with self._atomic():
+            self._require_no_attached_databases()
             version = self._halt_schema_version()
             # Maintenance is deliberately closed to TEMP objects: they can
             # shadow unqualified evidence reads or add connection-local
@@ -377,6 +379,14 @@ class SessionEquityCheckpoint:
         except sqlite3.Error as exc:
             raise ValueError("SESSION_CHECKPOINT_CORRUPT") from exc
 
+    def _require_no_attached_databases(self):
+        # Missing main evidence must never resolve to an attached schema.
+        # Check under the same transaction before reads or writes. TEMP is
+        # separately validated; maintenance may initialize an empty TEMP DB.
+        if any(row[1] not in ("main", "temp")
+               for row in self._db.execute("PRAGMA database_list")):
+            raise ValueError("SESSION_CHECKPOINT_ATTACHED_DATABASE")
+
     def _require_no_temp_objects(self):
         # Unqualified evidence SQL must never resolve to connection-local
         # shadow tables, views or triggers. Match the maintenance restriction.
@@ -387,6 +397,7 @@ class SessionEquityCheckpoint:
                 raise ValueError("SESSION_CHECKPOINT_TEMP_OBJECTS")
 
     def _read(self):
+        self._require_no_attached_databases()
         self._require_no_temp_objects()
         self._require_halt_schema()
         # Policy decoding also uses Decimal operations; isolate the whole read.
