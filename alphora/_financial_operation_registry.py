@@ -1,0 +1,176 @@
+"""V3 replacement registry prerequisite; NOT execution authority.
+
+Only an externally provisioned, independently trusted registry is supported.
+No enrollment, migration, activation, finalization, recovery or retry.
+V2 and the OMS do not consume this format. Do not call these functions while
+holding a lock on the same registry. Filesystem evidence is not authentication;
+the eventual common owner must bind the actual connection and trusted digest.
+"""
+from contextlib import closing
+from pathlib import Path
+import os
+import re
+
+from ._independent_veto_prepare import _identity, _open
+
+_ERROR = "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"
+_OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    portfolio TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    authority_path TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    veto TEXT,
+    financial_path TEXT NOT NULL,
+    financial_device INTEGER NOT NULL CHECK (financial_device>=0),
+    financial_inode INTEGER NOT NULL CHECK (financial_inode>0),
+    revision INTEGER NOT NULL CHECK (revision>=0),
+    commitment TEXT NOT NULL,
+    operation TEXT,
+    expected TEXT,
+    CHECK (expected IS NULL OR operation IS NOT NULL)
+)"""
+
+
+def _digest(value):
+    if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError(_ERROR)
+    return value
+
+
+def _revision(value):
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError(_ERROR)
+    return value
+
+
+def _path(raw):
+    if (type(raw) is not str or not raw or not os.path.isabs(raw)
+            or os.path.normpath(raw) != raw):
+        raise ValueError(_ERROR)
+    return Path(raw)
+
+
+def _read(db, identity):
+    if not db.in_transaction or db.execute(
+            "SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY name"
+            ).fetchall() != [("table", "veto_registry_v3", "veto_registry_v3", _OPERATION_DDL)]:
+        raise ValueError(_ERROR)
+    rows = db.execute("SELECT * FROM main.veto_registry_v3 LIMIT 2").fetchall()
+    if len(rows) != 1:
+        raise ValueError(_ERROR)
+    row = rows[0]
+    if row[:3] != (1, *identity[:2]) or row[4] != identity[2]:
+        raise ValueError(_ERROR)
+    _path(row[3])
+    _path(row[6])
+    if type(row[7]) is not int or row[7] < 0 or type(row[8]) is not int or row[8] <= 0:
+        raise ValueError(_ERROR)
+    _revision(row[9])
+    _digest(row[10])
+    for token in (row[5], row[11]):
+        if token is not None:
+            _identity(token)
+    if row[12] is not None:
+        _digest(row[12])
+        if row[11] is None or row[12] == row[10]:
+            raise ValueError(_ERROR)
+    return row
+
+
+def _store(registry, row, store):
+    authority, expected = _path(row[3]), _path(row[6])
+    actual = Path(store).absolute()
+    if (actual != expected or actual.resolve(strict=True) != actual
+            or authority.resolve(strict=True) != authority
+            or authority.samefile(registry) or actual.samefile(registry)
+            or actual.samefile(authority)):
+        raise ValueError(_ERROR)
+    stat = actual.stat()
+    if not actual.is_file() or (stat.st_dev, stat.st_ino) != row[7:9]:
+        raise ValueError(_ERROR)
+
+
+def _transition(registry, identity, transform, store=None):
+    """Exact pre/post verification and cold readback; failure means uncertainty."""
+    identity = tuple(map(_identity, identity))
+    if identity[0] == identity[1]:
+        raise ValueError(_ERROR)
+    registry = Path(registry).absolute()
+    if registry.resolve(strict=True) != registry:
+        raise ValueError(_ERROR)
+    with closing(_open(registry)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        old = _read(db, identity)
+        if store is not None:
+            _store(registry, old, store)
+        sql, args, new = transform(old)
+        before = db.total_changes
+        cursor = db.execute(sql, args)
+        if (cursor.rowcount != 1 or db.total_changes - before != 1
+                or _read(db, identity) != new):
+            raise ValueError(_ERROR)
+        if store is not None:
+            _store(registry, new, store)
+        db.commit()
+    with closing(_open(registry)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _read(db, identity) != new:
+            raise ValueError(_ERROR)
+        if store is not None:
+            _store(registry, new, store)
+    return new
+
+
+def _prearm_operation(registry, *, portfolio, authority, epoch, store,
+                      revision, prior, operation):
+    """Durable PENDING before financial mutation; does not authorize a write."""
+    _revision(revision)
+    _digest(prior)
+    _identity(operation)
+    if store is None:
+        raise ValueError(_ERROR)
+
+    def transform(row):
+        if row[5] is not None or row[9:] != (revision, prior, None, None):
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET operation=? WHERE id=1 "
+                "AND revision=? AND commitment=? AND veto IS NULL "
+                "AND operation IS NULL AND expected IS NULL",
+                (operation, revision, prior), row[:11] + (operation, None))
+
+    return _transition(registry, (portfolio, authority, epoch), transform, store)
+
+
+def _stage_expected(registry, *, portfolio, authority, epoch, store,
+                    revision, prior, operation, expected):
+    """One-time staging before financial COMMIT; no-op digest is ambiguous."""
+    _revision(revision)
+    _digest(prior)
+    _identity(operation)
+    _digest(expected)
+    if store is None or expected == prior:
+        raise ValueError(_ERROR)
+
+    def transform(row):
+        if row[5] is not None or row[9:] != (revision, prior, operation, None):
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET expected=? WHERE id=1 "
+                "AND revision=? AND commitment=? AND operation=? "
+                "AND veto IS NULL AND expected IS NULL",
+                (expected, revision, prior, operation), row[:12] + (expected,))
+
+    return _transition(registry, (portfolio, authority, epoch), transform, store)
+
+
+def _publish_loss(registry, *, portfolio, authority, epoch, token):
+    """Sticky independent veto; preserve pending evidence even if store is absent."""
+    _identity(token)
+
+    def transform(row):
+        if row[5] is not None:
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET veto=? WHERE id=1 AND veto IS NULL",
+                (token,), row[:5] + (token,) + row[6:])
+
+    return _transition(registry, (portfolio, authority, epoch), transform)
