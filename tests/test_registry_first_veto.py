@@ -102,3 +102,83 @@ class RegistryFirstVetoTests(unittest.TestCase):
                         raise RuntimeError("caller failed")
                 self.assertEqual(_registry_prepare(registry, **PIN, token="first"),
                                  (1, "PENDING", "first"))
+
+
+class RegistryColdFailureDiagnostics(unittest.TestCase):
+    """Known-bad prototype characterization, never a financial acceptance gate.
+
+    A diagnostic PASS records missing durable evidence, not permission to
+    admit exposure. Replace these assertions on the protected-owner fix.
+    """
+
+    def _child(self, registry, program):
+        import subprocess
+        import sys
+
+        result = subprocess.run(
+            [sys.executable, "-c", program, str(registry), PORTFOLIO, AUTHORITY],
+            capture_output=True, text=True, timeout=30,
+        )
+        return result
+
+    def test_cold_busy_prearm_loses_required_restriction_diagnostic(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                registry, authority, _ = provision(Path(tmp), journal)
+                # Parent owns the competing writer while child attempts pre-arm.
+                # Exit immediately on SQLITE_BUSY; no cleanup/retry by caller.
+                with _registry_clear_scope(registry, **PIN):
+                    result = self._child(registry, """
+import os, sqlite3, sys
+from alphora._registered_veto_registry import _registry_prepare
+try:
+    _registry_prepare(sys.argv[1], portfolio=sys.argv[2],
+                      authority=sys.argv[3], token="interrupted")
+except sqlite3.OperationalError as exc:
+    if exc.sqlite_errorcode & 255 != sqlite3.SQLITE_BUSY:
+        raise
+    os._exit(71)
+os._exit(99)
+""")
+                    self.assertEqual(result.returncode, 71, result.stderr)
+                # Actual component reopens after child death and lock release.
+                # Both records still CLEAR; this is the known-bad observation.
+                with _registry_clear_scope(registry, **PIN):
+                    pass
+                with _registered_clear_scope(authority, **PIN, minimum_generation=0):
+                    pass
+
+    def test_cold_registry_restore_loses_only_committed_veto_diagnostic(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                registry, authority, _ = provision(root, journal)
+                prior = root / "registry-before.sqlite"
+                with closing(sqlite3.connect(registry)) as source:
+                    with closing(sqlite3.connect(prior)) as backup:
+                        source.backup(backup)
+                result = self._child(registry, """
+import os, sys
+from unittest.mock import patch
+from alphora._registered_veto_registry import _registry_prepare
+with patch("alphora._registered_veto_registry._prepare_registered_veto",
+           side_effect=lambda *a, **k: os._exit(72)):
+    _registry_prepare(sys.argv[1], portfolio=sys.argv[2],
+                      authority=sys.argv[3], token="interrupted")
+os._exit(99)
+""")
+                self.assertEqual(result.returncode, 72, result.stderr)
+                # Positive control: committed registry alone blocks the scope.
+                with self.assertRaises(ValueError):
+                    with _registry_clear_scope(registry, **PIN):
+                        self.fail("committed veto ignored")
+                with _registered_clear_scope(authority, **PIN, minimum_generation=0):
+                    pass
+                # Restore a consistent old registry using SQLite's backup API
+                # with all prior application connections closed.
+                with closing(sqlite3.connect(prior)) as source:
+                    with closing(sqlite3.connect(registry)) as target:
+                        source.backup(target)
+                # Known-bad under violated registry continuity assumption.
+                with _registry_clear_scope(registry, **PIN):
+                    pass
