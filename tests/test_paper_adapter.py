@@ -84,6 +84,110 @@ class PaperAdapterTests(unittest.TestCase):
         self.assertEqual(conflict.reason, "CLIENT_ORDER_ID_CONFLICT")
         self.assertEqual(len(self.venue.open_orders()), 1)
 
+    def test_cash_refusal_is_terminal_after_cash_becomes_available(self):
+        venue = PaperBrokerAdapter()
+        held = venue.dispatch(buy(qty=1, limit="100000"), client_order_id="hold")
+        req = buy(qty=1, limit="50")
+        refused = venue.dispatch(req, client_order_id="refused")
+        self.assertEqual((refused.accepted, refused.broker_order_id, refused.reason),
+                         (False, None, "INSUFFICIENT_CASH"))
+        venue.cancel(held.broker_order_id)
+        before = venue.account_snapshot()
+        self.assertEqual(before.available_cash, D("100000"))
+        self.assertEqual(venue.dispatch(req, client_order_id="refused"), refused)
+        for changed in (buy(qty=2), buy(symbol="QQQ", qty=1),
+                        buy(qty=1, limit="49"), sell(qty=1)):
+            conflict = venue.dispatch(changed, client_order_id="refused")
+            self.assertEqual((conflict.accepted, conflict.reason),
+                             (False, "CLIENT_ORDER_ID_CONFLICT"))
+        self.assertEqual(venue.account_snapshot(), before)
+        self.assertEqual(venue.open_orders(), ())
+        self.assertIsNone(venue.order_by_client("refused"))
+        self.assertEqual(venue.advance({"SPY": D("50")}, at=at()), ())
+        # A fresh intent remains allowed; no global admission freeze.
+        fresh = venue.dispatch(req, client_order_id="fresh")
+        self.assertEqual(fresh.broker_order_id, "paper-00000002")
+
+    def test_share_refusal_is_terminal_after_shares_become_available(self):
+        venue = PaperBrokerAdapter()
+        req = sell(qty=1)
+        refused = venue.dispatch(req, client_order_id="refused")
+        self.assertEqual((refused.accepted, refused.broker_order_id, refused.reason),
+                         (False, None, "INSUFFICIENT_SHARES"))
+        venue.dispatch(buy(qty=1), client_order_id="fund")
+        venue.advance({"SPY": D("50")}, at=at())
+        before = venue.account_snapshot()
+        positions = venue.positions()
+        self.assertEqual(positions, (BrokerPosition("SPY", 1, D("50")),))
+        self.assertEqual(venue.dispatch(req, client_order_id="refused"), refused)
+        conflict = venue.dispatch(sell(qty=1, limit="49"), client_order_id="refused")
+        self.assertEqual((conflict.accepted, conflict.reason),
+                         (False, "CLIENT_ORDER_ID_CONFLICT"))
+        self.assertEqual(venue.open_orders(), ())
+        self.assertEqual(venue.advance({"SPY": D("50")}, at=at(1)), ())
+        self.assertEqual(venue.account_snapshot(), before)
+        self.assertEqual(venue.positions(), positions)
+        self.assertTrue(venue.dispatch(req, client_order_id="fresh").accepted)
+
+    def test_negative_net_sell_is_terminally_refused_at_zero_cash(self):
+        # Adapter-only counterexample, not an approved portfolio admission.
+        venue = PaperBrokerAdapter(fee_per_order=D("1"))
+        self.assertTrue(venue.dispatch(buy(qty=1, limit="99999"),
+                                       client_order_id="b").accepted)
+        venue.advance({"SPY": D("99999")}, at=at())
+        venue.advance({"SPY": D("0.01")}, at=at(1))
+        before = venue.account_snapshot()
+        positions = venue.positions()
+        self.assertEqual(before.cash, D(0))
+        req = sell(qty=1, limit="0.01")
+        refused = venue.dispatch(req, client_order_id="s")
+        self.assertEqual((refused.accepted, refused.broker_order_id, refused.reason),
+                         (False, None, "SELL_FEE_EXCEEDS_PROCEEDS"))
+        self.assertEqual(venue.advance({"SPY": D("0.01")}, at=at(2)), ())
+        self.assertEqual(venue.account_snapshot(), before)
+        self.assertEqual(venue.positions(), positions)
+        self.assertEqual(venue.open_orders(), ())
+        self.assertEqual(venue.dispatch(req, client_order_id="s"), refused)
+        self.assertEqual(venue.dispatch(sell(qty=1, limit="1"),
+                                       client_order_id="s").reason,
+                         "CLIENT_ORDER_ID_CONFLICT")
+        # A fresh zero-net SELL is permitted even at zero cash.
+        fresh = venue.dispatch(sell(qty=1, limit="1"), client_order_id="fresh")
+        self.assertTrue(fresh.accepted)
+        self.assertEqual(len(venue.advance({"SPY": D("1")}, at=at(3))), 1)
+        self.assertEqual(venue.account_snapshot().cash, D(0))
+        self.assertEqual(venue.positions(), ())
+
+    def test_sell_fee_floor_preserves_pending_buy_cash_at_low_precision(self):
+        # Conservative book-compatible refusal even if a later mark improves
+        # or unreserved cash could pay the fee; no fee cash-hold contract yet.
+        for precision in (3, 6, 28, 80):
+            with self.subTest(precision=precision):
+                venue = PaperBrokerAdapter(fee_per_order=D("1000"))
+                venue.dispatch(buy(qty=1, limit="1000"), client_order_id="b")
+                venue.advance({"SPY": D("1000")}, at=at())
+                pending = venue.dispatch(buy(symbol="QQQ", qty=1, limit="97000"),
+                                         client_order_id="pending")
+                self.assertTrue(pending.accepted)
+                before = venue.account_snapshot()
+                self.assertEqual(before.available_cash, D(0))
+                with localcontext() as ctx:
+                    ctx.prec = precision
+                    refused = venue.dispatch(sell(qty=1, limit="999.99"),
+                                             client_order_id="s")
+                self.assertEqual((refused.accepted, refused.reason),
+                                 (False, "SELL_FEE_EXCEEDS_PROCEEDS"))
+                self.assertEqual(venue.account_snapshot(), before)
+                self.assertEqual(venue.open_orders(),
+                                 (venue.order_status(pending.broker_order_id),))
+                fresh = venue.dispatch(sell(qty=1, limit="1000"),
+                                       client_order_id="fresh")
+                self.assertTrue(fresh.accepted)
+                self.assertEqual(len(venue.advance({"SPY": D("1000.01")}, at=at(1))), 1)
+                after = venue.account_snapshot()
+                self.assertEqual(after.reserved_cash, D("98000"))
+                self.assertEqual(after.available_cash, D("0.01"))
+
     def test_buy_reserves_limit_plus_fee_and_bounds_cash(self):
         venue = PaperBrokerAdapter(fee_per_order=D("5"))
         ack = venue.dispatch(buy(qty=100, limit="50"), client_order_id="a")
