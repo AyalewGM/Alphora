@@ -601,32 +601,67 @@ class OrderLedger:
         if mode != "paper":
             raise ValueError("REAL_TRADING_DISABLED")
         with self._write():
-            self._verify()
-            row = self._db.execute(
-                "SELECT symbol,side,qty,order_type,limit_price,stop_price,"
-                "time_in_force FROM orders WHERE client_order_id=?",
-                (client_order_id,)).fetchone()
-            if row is not None:
-                existing = (row[0], row[1], row[2], row[3], _decimal(row[4]),
-                            _decimal(row[5]) if row[5] is not None else None, row[6])
-                if existing == (symbol, side, qty, "LIMIT", limit_price,
-                                stop_price, time_in_force):
-                    return self._order_row(client_order_id)
-                raise ValueError("CONFLICTING_ORDER_ID")
-            self._db.execute(
-                "INSERT INTO orders(client_order_id,symbol,side,qty,order_type,"
-                "limit_price,stop_price,time_in_force,status,session_id,mode,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (client_order_id, symbol, side, qty, "LIMIT", str(limit_price),
-                 str(stop_price) if stop_price is not None else None,
-                 time_in_force, "CREATED", self._session, "paper",
-                 _iso(now), _iso(now)))
-            self._append_event(client_order_id, "CREATED", {
-                "symbol": symbol, "side": side, "qty": qty,
-                "limit_price": str(limit_price),
-                "stop_price": str(stop_price) if stop_price is not None else None,
-                "time_in_force": time_in_force}, now)
-            return self._order_row(client_order_id)
+            return self._create_locked(
+                client_order_id, symbol=symbol, side=side, qty=qty,
+                limit_price=limit_price, stop_price=stop_price,
+                time_in_force=time_in_force, now=now, mode=mode)
+
+    def _create_locked(self, client_order_id, *, symbol, side, qty, limit_price,
+                       stop_price=None, time_in_force="DAY", now, mode="paper"):
+        """Checked provisional CREATED record; no commit or dispatch."""
+        if not self._db.in_transaction:
+            raise RuntimeError("LEDGER_TRANSACTION_REQUIRED")
+        if (not isinstance(client_order_id, str)
+                or not _ORDER_ID.fullmatch(client_order_id)):
+            raise ValueError("INVALID_ORDER_ID")
+        if (not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
+                or side not in _SIDES or not _shares(qty)
+                or time_in_force not in _TIF or not _money(limit_price)
+                or (stop_price is not None and not _money(stop_price))
+                or (side == "BUY" and stop_price is not None
+                    and stop_price >= limit_price)):
+            raise ValueError("INVALID_ORDER")
+        if not _aware(now):
+            raise ValueError("INVALID_TIMESTAMP")
+        if mode != "paper":
+            raise ValueError("REAL_TRADING_DISABLED")
+        self._verify()
+        row = self._db.execute(
+            "SELECT symbol,side,qty,order_type,limit_price,stop_price,"
+            "time_in_force FROM orders WHERE client_order_id=?",
+            (client_order_id,)).fetchone()
+        if row is not None:
+            existing = (row[0], row[1], row[2], row[3], _decimal(row[4]),
+                        _decimal(row[5]) if row[5] is not None else None, row[6])
+            if existing == (symbol, side, qty, "LIMIT", limit_price,
+                            stop_price, time_in_force):
+                return self._order_row(client_order_id)
+            raise ValueError("CONFLICTING_ORDER_ID")
+        before = self._capture_unchanged_rows(client_order_id)
+        self._db.execute(
+            "INSERT INTO orders(client_order_id,symbol,side,qty,order_type,"
+            "limit_price,stop_price,time_in_force,status,session_id,mode,"
+            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (client_order_id, symbol, side, qty, "LIMIT", str(limit_price),
+             str(stop_price) if stop_price is not None else None,
+             time_in_force, "CREATED", self._session, "paper",
+             _iso(now), _iso(now)))
+        detail = {
+            "symbol": symbol, "side": side, "qty": qty,
+            "limit_price": str(limit_price),
+            "stop_price": str(stop_price) if stop_price is not None else None,
+            "time_in_force": time_in_force}
+        self._append_event(client_order_id, "CREATED", detail, now)
+        actual = self._order_row(client_order_id)
+        stamp = now.astimezone(timezone.utc)
+        expected = OrderView(client_order_id, symbol, side, qty, "LIMIT",
+                             limit_price, stop_price, time_in_force, "CREATED",
+                             0, None, None, self._session, "paper", stamp, stamp)
+        if actual != expected:
+            raise LedgerIntegrityError("LEDGER_WRITE_MISMATCH")
+        self._verify_unchanged_rows(client_order_id, before, "CREATED", detail, now)
+        self._verify()
+        return actual
 
     def mark_sent(self, client_order_id, *, now, require_dispatch_slot=False):
         """Assert handoff; manager claims an exclusive unresolved dispatch slot.
