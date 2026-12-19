@@ -139,8 +139,63 @@ class MountedPaperMonitor(unittest.TestCase):
                     self.assertTrue(journal.evaluate("(el) => el.scrollWidth > el.clientWidth"))
                     journal.press("ArrowRight")
                     page.wait_for_function("(el) => el.scrollLeft > 0", arg=journal.element_handle())
-                # The settings preview has a separate pending reflow fix (#174).
-                # This check intentionally covers monitor containment, not whole-app WCAG conformance.
+                # Separate composed settings test checks document reflow; not whole-app WCAG conformance.
+
+    def test_composed_settings_accessible_names_and_preview_reflow(self):
+        for width in (320, 390, 768, 1024, 1280):
+            with self.subTest(width=width):
+                page, reads = self.open_app(width)
+                initial_reads = len(reads)
+                settings = page.get_by_role("region", name="Draft paper-risk settings")
+                fields = (
+                    ("textbox", "Starting capital for a new simulated portfolio (USD)", "startingEquityUsd", "100000"),
+                    ("textbox", "Planned risk per trade (%)", "perTradePct", "0.5"),
+                    ("textbox", "Maximum per-instrument allocation (%)", "allocationPct", "10"),
+                    ("textbox", "Daily-loss shutdown (%)", "dailyLossPct", "2"),
+                    ("combobox", "Rebalancing cadence", "rebalanceFrequency", "daily"),
+                )
+                for role, label, name, default in fields:
+                    field = settings.get_by_role(role, name=label, exact=True)
+                    expect(field).to_have_attribute("name", name)
+                    expect(field).to_have_value(default)
+                def assert_reflow():
+                    self.assertTrue(page.evaluate(
+                        "() => document.documentElement.scrollWidth <= innerWidth + 1"
+                    ), "Whole document overflows at width %s" % width)
+                    self.assertTrue(settings.evaluate(
+                        "(el) => el.scrollWidth <= el.clientWidth + 1"
+                    ), "Settings panel overflows at width %s" % width)
+                assert_reflow()
+                risk = settings.get_by_role("textbox", name="Planned risk per trade (%)", exact=True)
+                validate = settings.get_by_role("button", name="Validate preview")
+                risk.fill("0.5001")
+                validate.click()
+                expect(risk).to_be_focused()
+                expect(risk).to_have_attribute("aria-invalid", "true")
+                expect(risk).to_have_attribute("aria-describedby", "draft-limit-note draft-error")
+                expect(settings.get_by_role("alert")).to_be_visible()
+                risk.fill("0.25")
+                starting = settings.get_by_role("textbox", name="Starting capital for a new simulated portfolio (USD)", exact=True)
+                starting.fill("123456789012345678.12")
+                validate.click()
+                expect(settings.get_by_text("Validated local preview — NOT APPLIED", exact=True)).to_be_visible()
+                expect(settings.get_by_text("Fee and slippage cost basis not yet finalized. Planned risk is not a guaranteed realized-loss limit.", exact=True)).to_be_visible()
+                assert_reflow()
+                region = settings.get_by_role("region", name="Draft risk comparison table, horizontally scrollable")
+                region.focus()
+                expect(region).to_be_focused()
+                if width <= 390:
+                    self.assertTrue(region.evaluate("(el) => el.scrollWidth > el.clientWidth"))
+                    region.press("ArrowRight")
+                    page.wait_for_function("(el) => el.scrollLeft > 0", arg=region.element_handle())
+                settings.get_by_role("button", name="Reset local draft inputs only").click()
+                expect(starting).to_have_value("100000")
+                expect(risk).to_have_value("0.5")
+                expect(region).to_have_count(0)
+                assert_reflow()
+                self.assertEqual(len(reads), initial_reads)
+                self.assertEqual(page.evaluate("() => [localStorage.length, sessionStorage.length]"), [0, 0])
+                self.assert_disconnected_monitor(page)
 
     def test_local_proposal_rejects_looser_limits_and_never_applies(self):
         page, reads = self.open_app()
