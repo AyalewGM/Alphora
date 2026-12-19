@@ -248,14 +248,20 @@ class OfflinePortfolioMarkTests(unittest.TestCase):
             session_verified=True).valid)
         self.assertNotEqual(summer.utcoffset(), AS_OF.utcoffset())
 
-    def test_extreme_money_precision_veto_and_no_broker_surface(self):
+    def test_exact_supported_money_and_out_of_domain_veto_no_broker_surface(self):
         snap = replace(book(), cash=D("1e60"),
                        session_open_equity=D("1e60"),
                        positions=(HeldPosition("SPY", 1),))
         result = marked(snapshot=snap, quotes=(quote(bid=D("1"), ask=D("1.001")),))
-        self.assertFalse(result.valid)
-        self.assertEqual(result.reason, "UNREPRESENTABLE_VALUATION")
-        self.assertIsNone(result.account)
+        # The reviewed draft domain now supports this exact value; the
+        # prior 50-digit arithmetic rejection is not a safety limit.
+        self.assertTrue(result.valid)
+        self.assertEqual(result.account.day_pnl, D("1"))
+        self.assertFalse(result.halt_required)
+        # A value beyond the computational cash cap must still fail closed.
+        rejected = marked(snapshot=replace(snap, cash=D("1e78")),
+                          quotes=(quote(bid=D("1"), ask=D("1.001")),))
+        self.assertEqual(rejected, MarkResult(False, "UNREPRESENTABLE_VALUATION"))
         import alphora.offline_portfolio_mark as module
         for name in ("submit_order", "execute_trade", "connect_alpaca",
                      "poll_market_data", "record_paper_fill", "start_scheduler"):
