@@ -101,16 +101,30 @@ def _financial_write(db, snapshots):
     """
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
-    db.execute("BEGIN IMMEDIATE")
     tx = None
     try:
+        db.execute("BEGIN IMMEDIATE")
         tx = _FinancialWrite(db, snapshots)
         yield tx
         tx._verify()
         db.execute("COMMIT")
-    except BaseException:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
+    except BaseException as original:
+        if tx is not None:
+            tx._poisoned = True
+        # BEGIN or COMMIT may execute before its acknowledgement raises.
+        # An exception is not proof of no effect; require durable recovery.
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except BaseException as rollback:
+            original.add_note(f"Financial rollback/state check failed: {rollback!r}")
+            try:
+                db.close()
+            except BaseException as disposal:
+                # Trusted caller must quarantine the entire owner; this
+                # local seam is not a protected operation registry.
+                original.add_note(f"Financial connection close failed: {disposal!r}")
+                raise original from disposal
         raise
     finally:
         if tx is not None:
