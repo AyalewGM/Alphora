@@ -107,6 +107,28 @@ def _positive_finite(value: Decimal) -> bool:
     return isinstance(value, Decimal) and value.is_finite() and value > 0
 
 
+def _validated_policy_snapshot(policy: RiskPolicy) -> RiskPolicy:
+    """Copy and revalidate explicit scalar fields at the pure guard boundary.
+
+    This is not evidence of an effective durable policy or session revision.
+    The transaction owner must independently bind that identity before admission.
+    """
+    if type(policy) is not RiskPolicy:
+        raise ValueError("INVALID_RISK_POLICY")
+    fields = vars(policy)
+    if type(fields) is not dict:
+        raise ValueError("INVALID_RISK_POLICY")
+    # Never read class defaults for missing instance fields, or continue to
+    # consume a caller-owned object after checking its values.
+    fields = fields.copy()
+    try:
+        return RiskPolicy(fields["risk_per_trade_fraction"],
+                          fields["max_instrument_fraction"],
+                          fields["daily_loss_fraction"])
+    except KeyError as exc:
+        raise ValueError("INVALID_RISK_POLICY") from exc
+
+
 def validate_buy(
     account: PaperAccount,
     proposal: BuyProposal,
@@ -121,7 +143,9 @@ def validate_buy(
     """
     if mode != "paper":
         return Decision(False, "REAL_TRADING_DISABLED")
-    if not isinstance(policy, RiskPolicy):
+    try:
+        policy = _validated_policy_snapshot(policy)
+    except (ValueError, DecimalException):
         return Decision(False, "INVALID_RISK_POLICY")
     # Invalid/untyped paper snapshots must never be interpreted as an
     # affirmative risk decision. In particular, `0`/None are not a valid
