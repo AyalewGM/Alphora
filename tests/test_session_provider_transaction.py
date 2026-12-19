@@ -1,4 +1,5 @@
 """Offline provider transaction tests, no runtime or authority credentials."""
+from decimal import Decimal
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 from alphora.session_authority_checkpoint_admission import (
     CheckpointGuardedProviderStore, CheckpointTicket,
 )
+from alphora.session_equity import SessionEquityCheckpoint
 from alphora.session_provider_transaction import SQLiteCheckpointProviderStore
 
 
@@ -117,3 +119,43 @@ class ProviderTransactionTests(unittest.TestCase):
                     missing, expected_schema=self.schema).transaction():
                 self.fail("missing database admitted")
         self.assertFalse(missing.exists())
+
+    def test_exact_pinned_equity_trigger_schema_remains_ineligible(self):
+        # Characterize the current composition boundary, not a desired
+        # permanent limitation. The provider's v1 schema policy excludes
+        # triggers even when every definition is pinned exactly. Never
+        # drop the equity checkpoint's immutable witnesses to admit it.
+        path = self.path.with_name("equity.sqlite")
+        db = sqlite3.connect(path)
+        try:
+            checkpoint = SessionEquityCheckpoint(db)
+            checkpoint.bootstrap("2026-12-07", Decimal("100000"), "a" * 64,
+                                 proven_new_book=True)
+            checkpoint.observe(session_id="2026-12-07",
+                               equity=Decimal("98000"), receipt="b" * 64,
+                               expected_revision=0, reconciled=True,
+                               marks_verified=True)
+            self.assertTrue(checkpoint.snapshot().halted)
+            pinned = tuple(db.execute(
+                "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+                "ORDER BY type COLLATE BINARY,name COLLATE BINARY"))
+            self.assertTrue(any(row[0] == "trigger" for row in pinned))
+            before = tuple(db.iterdump())
+        finally:
+            db.close()
+
+        store = SQLiteCheckpointProviderStore(path, expected_schema=pinned)
+        with self.assertRaisesRegex(ValueError, "SCHEMA_MISMATCH"):
+            with store.transaction():
+                self.fail("trigger-bearing checkpoint unexpectedly admitted")
+
+        reopened = sqlite3.connect(path)
+        try:
+            self.assertEqual(tuple(reopened.iterdump()), before)
+            state = SessionEquityCheckpoint(reopened).snapshot()
+            self.assertTrue(state.halted)
+            self.assertEqual(state.opening_equity, Decimal("100000"))
+            self.assertEqual(state.last_equity, Decimal("98000"))
+            self.assertEqual(state.revision, 1)
+        finally:
+            reopened.close()

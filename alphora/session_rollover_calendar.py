@@ -82,6 +82,12 @@ def verify_rollover_calendar(
     prior, successor = pair
     if prior.venue_halts or successor.venue_halts:
         raise ValueError("ROLLOVER_VENUE_HALT_UNSUPPORTED")
+    # A full-day halt or emergency closure between the two open sessions
+    # is not an ordinary holiday/weekend gap. Until independently reconciled,
+    # do not allow it to disappear from this conservative preflight.
+    if any(previous < day.day < following and day.closure_reason in
+           ("FULL_DAY_HALT", "EMERGENCY_CLOSURE") for day in verified.days):
+        raise ValueError("ROLLOVER_VENUE_HALT_UNSUPPORTED")
     close = _instant(prior.closes_at)
     opening = _instant(successor.opens_at)
     if available > decision:
