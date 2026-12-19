@@ -44,6 +44,15 @@ def _revision(value):
     return value
 
 
+def _advanceable_revision(value):
+    # A pending operation must have a representable successor revision.
+    # Reading exhausted state and publishing LOSS remain available.
+    _revision(value)
+    if value == 2**63 - 1:
+        raise ValueError(_ERROR)
+    return value
+
+
 def _path(raw):
     if (type(raw) is not str or not raw or not os.path.isabs(raw)
             or os.path.normpath(raw) != raw):
@@ -126,7 +135,7 @@ def _transition(registry, identity, transform, store=None):
 def _prearm_operation(registry, *, portfolio, authority, epoch, store,
                       revision, prior, operation):
     """Durable PENDING before financial mutation; does not authorize a write."""
-    _revision(revision)
+    _advanceable_revision(revision)
     _digest(prior)
     _identity(operation)
     if store is None:
@@ -146,7 +155,7 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
 def _stage_expected(registry, *, portfolio, authority, epoch, store,
                     revision, prior, operation, expected):
     """One-time staging before financial COMMIT; no-op digest is ambiguous."""
-    _revision(revision)
+    _advanceable_revision(revision)
     _digest(prior)
     _identity(operation)
     _digest(expected)

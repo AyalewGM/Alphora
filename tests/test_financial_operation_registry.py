@@ -125,5 +125,39 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                     self.assertEqual(self.read(registry), halted)
 
 
+    def test_revision_exhaustion_blocks_new_work_but_preserves_loss(self):
+        maximum = 2**63 - 1
+        for journal in ("DELETE", "WAL"):
+            for pending in (None, "op"):
+                with (self.subTest(journal=journal, pending=pending),
+                      tempfile.TemporaryDirectory() as directory):
+                    registry, _, identity, op = self.fixture(directory, journal)
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("UPDATE veto_registry_v3 SET revision=?, operation=?",
+                                   (maximum, pending))
+                        db.commit()
+                    original = self.read(registry)
+                    exhausted = dict(op, revision=maximum)
+                    with self.assertRaises(ValueError):
+                        _prearm_operation(registry, **exhausted)
+                    with self.assertRaises(ValueError):
+                        _stage_expected(registry, **exhausted, expected="b"*64)
+                    self.assertEqual(self.read(registry), original)
+                    halted = _publish_loss(registry, **identity, token="loss")
+                    self.assertEqual(halted[5], "loss")
+                    self.assertEqual(halted[9:], original[9:])
+                    self.assertEqual(self.read(registry), halted)
+            with (self.subTest(journal=journal, boundary="last"),
+                  tempfile.TemporaryDirectory() as directory):
+                registry, _, _, op = self.fixture(directory, journal)
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute("UPDATE veto_registry_v3 SET revision=?", (maximum-1,))
+                    db.commit()
+                last = dict(op, revision=maximum-1)
+                _prearm_operation(registry, **last)
+                staged = _stage_expected(registry, **last, expected="b"*64)
+                self.assertEqual(staged[9:], (maximum-1, "a"*64, "op", "b"*64))
+
+
 if __name__ == "__main__":
     unittest.main()
