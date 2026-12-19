@@ -4,6 +4,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from alphora._financial_preflight import (
     _catalog, _financial_state_commitment_locked, _reference_financial_catalog,
@@ -112,3 +113,42 @@ class FinancialStateCommitmentTests(unittest.TestCase):
             db.row_factory = sqlite3.Row
             with self.assertRaisesRegex(ValueError, "FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED"):
                 read_commitment(db, expected)
+
+
+    def test_evidence_budget_fails_closed_without_truncation(self):
+        module = "alphora._financial_preflight."
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute("CREATE TABLE a(value)")
+            db.execute("CREATE TABLE b(value)")
+            db.execute("INSERT INTO a VALUES ('alpha')")
+            db.execute("INSERT INTO b VALUES ('beta')")
+            expected = _catalog(db)
+            baseline = read_commitment(db, expected)
+            with patch(module + "_COMMITMENT_MAX_ROWS", 2):
+                self.assertEqual(read_commitment(db, expected), baseline)
+            with patch(module + "_COMMITMENT_MAX_ROWS", 1):
+                with self.assertRaisesRegex(ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                    read_commitment(db, expected)
+            with patch(module + "_COMMITMENT_MAX_ENCODED_BYTES", 1):
+                with self.assertRaisesRegex(ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                    read_commitment(db, expected)
+            db.execute("INSERT INTO b VALUES (?)", ("x" * 4096,))
+            with patch(module + "_COMMITMENT_MAX_CELL_UNITS", 1024):
+                with self.assertRaisesRegex(ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                    read_commitment(db, expected)
+            with patch(module + "_COMMITMENT_MAX_ENCODED_BYTES", 2048):
+                with self.assertRaisesRegex(ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                    read_commitment(db, expected)
+            self.assertEqual(db.execute("SELECT count(*) FROM b").fetchone(), (2,))
+            db.execute("DELETE FROM b WHERE length(value)=4096")
+            self.assertEqual(read_commitment(db, expected), baseline)
+
+    def test_autoincrement_sequence_is_committed_evidence(self):
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute("CREATE TABLE holds(id INTEGER PRIMARY KEY AUTOINCREMENT, amount TEXT)")
+            db.execute("INSERT INTO holds(amount) VALUES ('1.00')")
+            expected = _catalog(db)
+            before = read_commitment(db, expected)
+            db.execute("UPDATE sqlite_sequence SET seq=2 WHERE name='holds'")
+            self.assertEqual(db.execute("SELECT * FROM holds").fetchall(), [(1, "1.00")])
+            self.assertNotEqual(read_commitment(db, expected), before)
