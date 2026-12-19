@@ -164,6 +164,13 @@ class FinancialPreflightTests(unittest.TestCase):
                         sells.reverse()
                     for fid, qty in sells:
                         book.record_hypothetical_sell(fid, "SPY", qty, D(30))
+                    # Synthetic fixture only: independently seed the expected
+                    # cursor from terminal events, not the production verifier.
+                    _, _, events = venue.snapshot()
+                    db.executemany(
+                        "INSERT INTO local_settlement_cursor_v1 VALUES (?,?,?,?,?,?)",
+                        [(e[0], e[1], e[5], e[6], SESSION, "r1")
+                         for e in events if e[3] == "FILLED"])
                     return book.snapshot()
 
     def test_settled_preflight_binds_sell_posting_order(self):
@@ -224,3 +231,47 @@ class FinancialPreflightTests(unittest.TestCase):
             self.check(bad, settled_policy_revision="r1")
         self.assertEqual(self.dump(good), good_rows)
         self.assertEqual(self.dump(bad), bad_rows)
+
+    def test_settled_preflight_requires_every_cursor_tuple_without_repair(self):
+        mutations = (
+            "DELETE FROM local_settlement_cursor_v1 WHERE sequence=2",
+            "UPDATE local_settlement_cursor_v1 SET sequence=1 WHERE sequence=2",
+            "UPDATE local_settlement_cursor_v1 SET event_id='wrong-event' WHERE sequence=2",
+            "UPDATE local_settlement_cursor_v1 SET fill_digest='" + "0" * 64
+            + "' WHERE sequence=2",
+            "UPDATE local_settlement_cursor_v1 SET session_id='2026-12-17' WHERE sequence=2",
+            "UPDATE local_settlement_cursor_v1 SET policy_revision='other' WHERE sequence=2",
+        )
+        for i, sql in enumerate(mutations):
+            with self.subTest(sql=sql):
+                path = self.create(f"cursor-{i}.db")
+                self.seed_full_fill_history(path)
+                before = self.dump(path)
+                self.assertIsNone(self.check(path, settled_policy_revision="r1"))
+                self.assertEqual(self.dump(path), before)
+                self.mutate(path, sql)
+                before = self.dump(path)
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute(
+                        "PRAGMA integrity_check").fetchall(), [("ok",)])
+                    self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                self.assertIsNone(self.check(path))
+                with self.assertRaisesRegex(
+                        FinancialTransactionError, "LOCAL_SETTLEMENT_CURSOR_MISMATCH"):
+                    self.check(path, settled_policy_revision="r1")
+                self.assertEqual(self.dump(path), before)
+
+    def test_settled_preflight_empty_and_legacy_cursorless_store(self):
+        empty = self.create("empty-cursor.db")
+        before = self.dump(empty)
+        self.assertIsNone(self.check(empty, settled_policy_revision="r1"))
+        self.assertEqual(self.dump(empty), before)
+        legacy = self.create("legacy-cursorless.db")
+        self.seed_full_fill_history(legacy)
+        self.mutate(legacy, "DROP TABLE local_settlement_cursor_v1")
+        before = self.dump(legacy)
+        for kwargs in ({}, {"settled_policy_revision": "r1"}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, "FINANCIAL_STORE_SCHEMA_MISMATCH"):
+                    self.check(legacy, **kwargs)
+                self.assertEqual(self.dump(legacy), before)
