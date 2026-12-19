@@ -1,0 +1,205 @@
+"""Read-only preflight of a complete local financial store.
+
+No registration, repair, migration, continuity proof, manager capability or
+execution permission. Callers must not treat success as operational admission.
+"""
+from collections import Counter
+from contextlib import closing, contextmanager
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+
+from ._financial_genesis import _create_financial_store
+from ._financial_connection_policy import verify_financial_connection
+from ._scoped_financial_transaction import _scoped_financial_write
+from ._local_fill_evidence import _require_posted_full_fill_concordance_locked
+from ._local_settlement_cursor import (
+    _SettlementCursor, _observed_rows, _verify_posted_ids,
+)
+from .broker._local_venue_lifecycle import _LocalVenueLifecycle
+from .reservations import OfflineReservations
+from .orders import OrderLedger
+from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
+from .session_equity import SessionEquityCheckpoint, _receipt
+from .paper_config import PaperRiskConfig
+from .broker._local_venue_config import _LocalVenueConfiguration
+
+
+def _catalog(db):
+    return (
+        db.execute("PRAGMA main.user_version").fetchone(),
+        db.execute("PRAGMA main.application_id").fetchone(),
+        tuple(db.execute(
+            "SELECT type,name,tbl_name,sql FROM main.sqlite_master "
+            "ORDER BY type,name,tbl_name")),
+    )
+
+
+def _preflight_existing_financial_store(path, *, session_id, venue_config,
+                                        settled_policy_revision=None,
+                                        checkpoint_opening_receipt=None):
+    """Reject incomplete or incompatible stores without repairing target rows.
+
+    Compare the entire catalog to a fresh reference built by trusted current
+    code, never by the target's metadata. Read a single target snapshot.
+    A trusted directory and separately pinned identity/revision are still
+    required. SQLite may manage WAL/SHM sidecars; no target SQL writes.
+    With an explicit settled_policy_revision, also require exact paired full
+    fill receipts and the complete observed settlement cursor in this snapshot.
+    An explicit checkpoint receipt selects the provisional genesis catalog
+    and checks its revision-zero identity and exact pristine store contents;
+    it grants no operational authority or externally authenticated continuity.
+    The default remains structural inspection
+    for unresolved-history recovery, never operational readiness.
+    """
+    if (not isinstance(path, (str, Path)) or not str(path).strip()
+            or str(path).lower().startswith("file:")
+            or str(path) == ":memory:" or "\x00" in str(path)):
+        raise ValueError("INVALID_FINANCIAL_PREFLIGHT_PATH")
+    target = Path(path).absolute().as_uri() + "?mode=ro"
+    expected, genesis_rows = _reference_financial_evidence(
+        session_id=session_id, venue_config=venue_config,
+        checkpoint_opening_receipt=checkpoint_opening_receipt)
+    with closing(sqlite3.connect(target, uri=True, timeout=5,
+                                 isolation_level=None)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        _require_financial_snapshot_locked(
+            db, expected, session_id=session_id, venue_config=venue_config,
+            settled_policy_revision=settled_policy_revision)
+        if checkpoint_opening_receipt is not None:
+            _require_provisional_checkpoint_genesis(
+                db, session_id=session_id, opening_receipt=checkpoint_opening_receipt)
+            _require_pristine_genesis_rows(db, genesis_rows)
+        db.execute("ROLLBACK")
+
+
+def _require_provisional_checkpoint_genesis(db, *, session_id, opening_receipt):
+    """Cold inspection of revision-zero checkpoint only; no risk authority."""
+    _receipt(opening_receipt)
+    state = SessionEquityCheckpoint(db)._snapshot_in_transaction()
+    if (state.session_id != session_id or state.opening_receipt != opening_receipt
+            or state.opening_equity != INITIAL_EQUITY or state.last_equity != INITIAL_EQUITY
+            or state.policy != PaperRiskConfig() or state.revision != 0
+            or state.observations != 0 or state.halted):
+        raise ValueError("FINANCIAL_CHECKPOINT_GENESIS_MISMATCH")
+
+
+def _genesis_table_query(name):
+    # Identifiers come only from the independently built reference catalog.
+    return 'SELECT * FROM main."' + name.replace('"', '""') + '"'
+
+
+def _require_pristine_genesis_rows(db, expected_rows):
+    """Compare all canonical rows, including empty journals and guard state.
+
+    Only for cold provisional genesis inspection after exact catalog checks.
+    No proof of absence of prior use: an exact stale restore could still pass.
+    """
+    for name, expected in expected_rows:
+        actual = Counter(db.execute(_genesis_table_query(name) + " LIMIT ?",
+                                    (sum(expected.values()) + 1,)))
+        if actual != expected:
+            raise ValueError("FINANCIAL_PROVISIONAL_GENESIS_ROWS_MISMATCH")
+
+
+def _reference_financial_catalog(*, session_id, venue_config,
+                                 checkpoint_opening_receipt=None):
+    """Build the trusted catalog outside the target financial write lock."""
+    catalog, _ = _reference_financial_evidence(
+        session_id=session_id, venue_config=venue_config,
+        checkpoint_opening_receipt=checkpoint_opening_receipt)
+    return catalog
+
+
+def _reference_financial_evidence(*, session_id, venue_config,
+                                  checkpoint_opening_receipt=None):
+    """Capture pristine rows only for the explicit provisional genesis path."""
+    with TemporaryDirectory() as directory:
+        reference = Path(directory) / "reference.db"
+        _create_financial_store(reference, session_id=session_id,
+                                venue_config=venue_config,
+                                checkpoint_opening_receipt=checkpoint_opening_receipt)
+        with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
+                                     uri=True)) as db:
+            catalog = _catalog(db)
+            rows = ()
+            if checkpoint_opening_receipt is not None:
+                rows = tuple((name, Counter(db.execute(_genesis_table_query(name))))
+                             for kind, name, _, _ in catalog[2] if kind == "table")
+            return catalog, rows
+
+
+def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config,
+                                       settled_policy_revision=None):
+    """Reuse the cold preflight checks on the caller's single transaction.
+
+    For a writer, call through the scoped owner's read-only check after
+    acquiring BEGIN IMMEDIATE. No independent connection, transaction control,
+    repair or admission authority. The caller supplies the trusted reference
+    and must establish connection ownership, protected history, pending-order
+    concordance and risk authority separately.
+    """
+    if (not db.in_transaction or [row[1] for row in db.execute(
+            "PRAGMA database_list")] != ["main"]):
+        raise ValueError("FINANCIAL_PREFLIGHT_TRANSACTION_REQUIRED")
+    if _catalog(db) != expected:
+        raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
+    if (db.execute("PRAGMA main.foreign_key_check").fetchall()
+            or db.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
+        raise ValueError("FINANCIAL_STORE_INTEGRITY_UNVERIFIED")
+    meta = dict(db.execute("SELECT key,value FROM main.book_meta"))
+    if (set(meta) != {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+            or meta["session_id"] != session_id
+            or meta["starting_cash"] != str(INITIAL_EQUITY)
+            or meta["risk_policy"] != DEFAULT_RISK_POLICY.fingerprint()):
+        raise ValueError("FINANCIAL_STORE_BOOK_IDENTITY_MISMATCH")
+    book = OfflineReservations.__new__(OfflineReservations)
+    book._db = db
+    book._policy = DEFAULT_RISK_POLICY
+    book._dispatch_fence_active = False
+    book._guard_state()
+    book._snapshot()
+    ledger = OrderLedger.__new__(OrderLedger)
+    ledger._db = db
+    ledger._session = session_id
+    ledger._verify()
+    _LocalVenueConfiguration(db).require(venue_config)
+    if settled_policy_revision is not None:
+        venue = _LocalVenueLifecycle(db)
+        _require_posted_full_fill_concordance_locked(
+            db, ledger, venue, expected_session=session_id,
+            expected_policy_revision=settled_policy_revision)
+        # Do not infer posted cursor progress from matching aggregates.
+        # Verify every tuple against the same observed snapshot, including
+        # a genuinely empty history. This does not authenticate continuity.
+        _verify_posted_ids(
+            _SettlementCursor(db),
+            _observed_rows(venue, session_id, settled_policy_revision))
+
+
+@contextmanager
+def _verified_settled_financial_write(db, snapshots, write_tables, *,
+                                      session_id, venue_config,
+                                      settled_policy_revision):
+    """Compose connection policy and full settled preflight before yielding.
+
+    For an exclusively owned, trusted local connection only. The reference
+    is built outside the target lock, the connection policy is checked before
+    SQL handlers or BEGIN, and the full preflight runs on the actual writer.
+    This is a restricted manager integration seam, not an admission authority:
+    callers still owe protected operation enrollment, pending-order/risk
+    checks, operation-specific final invariants and uncertain-outcome recovery.
+    """
+    if (type(settled_policy_revision) is not str
+            or not settled_policy_revision.strip()):
+        raise ValueError("FINANCIAL_SETTLED_POLICY_REQUIRED")
+    expected = _reference_financial_catalog(
+        session_id=session_id, venue_config=venue_config)
+    verify_financial_connection(db)
+    with _scoped_financial_write(db, snapshots, write_tables) as tx:
+        tx.check(_require_financial_snapshot_locked, db, expected,
+                 session_id=session_id, venue_config=venue_config,
+                 settled_policy_revision=settled_policy_revision)
+        yield tx

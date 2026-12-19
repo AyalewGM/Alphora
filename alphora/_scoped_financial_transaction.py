@@ -31,6 +31,12 @@ class _SqlScope:
         if action == sqlite3.SQLITE_PRAGMA and arg2 is None and arg1 in (
                 "database_list", "user_version"):
             return sqlite3.SQLITE_OK
+        # Explicit main-schema, argument-free integrity/catalog reads only.
+        # Do not broaden this to PRAGMA setters or arbitrary schema names.
+        if (action == sqlite3.SQLITE_PRAGMA and arg2 is None
+                and database == "main" and arg1 in (
+                    "application_id", "foreign_key_check", "integrity_check")):
+            return sqlite3.SQLITE_OK
         if (action == sqlite3.SQLITE_TRANSACTION and self.owner
                 and arg1 in ("BEGIN", "COMMIT", "ROLLBACK")):
             return sqlite3.SQLITE_OK
@@ -82,8 +88,24 @@ class _SqlScope:
 
 
 class _ScopedFinancialWrite:
-    def __init__(self, tx, guard, tables):
+    def __init__(self, tx, guard, tables, registered_snapshots=None):
         self._tx, self._guard, self._tables = tx, guard, tables
+        self._registered_snapshots = dict(registered_snapshots or {})
+        self._final_checks = []
+
+    def require_at_commit(self, operation, *args, **kwargs):
+        """Register a trusted read-only invariant for the end of this owner.
+
+        Check immediately as well as after all caller writes, before COMMIT.
+        Capture immutable arguments; callbacks must raise on mismatch.
+        This is not a protected operation registry or runtime authority.
+        """
+        self.check(operation, *args, **kwargs)
+        self._final_checks.append((operation, args, kwargs))
+
+    def _verify_final_checks(self):
+        for operation, args, kwargs in tuple(self._final_checks):
+            self.check(operation, *args, **kwargs)
 
     def check(self, operation, *args, **kwargs):
         return self._tx.check(self._guard.call, (), operation, *args, **kwargs)
@@ -122,14 +144,17 @@ def _scoped_financial_write(db, snapshots, write_tables):
         seen.update(n.lower() for n in names)
         tables[component] = names
     guard = _SqlScope(db)
+    registered = dict(snapshots)
     wrapped = {name: (lambda read=read: guard.call((), read))
-               for name, read in snapshots.items()}
+               for name, read in registered.items()}
     try:
         db.set_authorizer(guard.authorize)
         db.set_progress_handler(guard.progress, 1)
         with _financial_write(db, wrapped) as tx:
             with guard.scope():
-                yield _ScopedFinancialWrite(tx, guard, tables)
+                scoped = _ScopedFinancialWrite(tx, guard, tables, registered)
+                yield scoped
+                scoped._verify_final_checks()
     except BaseException as original:
         # The common owner may have closed the connection. Attempt both
         # removals without replacing the initiating error.
