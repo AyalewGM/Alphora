@@ -124,6 +124,7 @@ class PaperOrderManager:
                 raise ValueError("KILL_SWITCH_ENGAGED:HALT_FILE")
             if not reduce_only:
                 self._switch.assert_clear()
+        self._book._require_legacy_dispatch_namespace()
         if self._book.snapshot().halted and not reduce_only:
             raise ValueError("PAPER_BOOK_HALTED")
 
