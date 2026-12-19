@@ -453,6 +453,25 @@ class OfflineReservations:
                                  self._meta("session_id"),
                                  realized)
 
+    def _require_legacy_dispatch_namespace(self):
+        """Narrow admission containment, not full schema/continuity proof.
+
+        The five legacy book tables have no supported triggers. Independent
+        checkpoint tables do have legitimate immutability triggers; this check
+        does not attest them. Reject attached/temp namespaces as well. This
+        does not establish durable quarantine if a failed publication leaves
+        no persistent schema evidence.
+        """
+        tables = tuple(_BOOK_TABLE_DDL)
+        placeholders = ",".join("?" for _ in tables)
+        if ([row[1] for row in self._db.execute("PRAGMA database_list")] != ["main"]
+                or self._db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='trigger' "
+                    "AND lower(tbl_name) IN (" + placeholders + ") LIMIT 1",
+                    tables,
+                ).fetchone() is not None):
+            raise ValueError("LEGACY_DISPATCH_SCHEMA_UNVERIFIED")
+
     @contextmanager
     def local_dispatch_fence(self, *, reduce_only=False):
         """Serialize local venue admission with durable book guard writers.
@@ -465,9 +484,13 @@ class OfflineReservations:
         if type(reduce_only) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
         with self._write():
-            snapshot = self._snapshot()
+            # Preserve the stronger persisted guard verdict, even if an
+            # unexpected trigger is also present. Read the qualified guard
+            # before any unqualified book snapshot or other financial work.
             if self._guard_state()[0] != "CLEAR":
                 raise ValueError("RECONCILIATION_GUARDED")
+            self._require_legacy_dispatch_namespace()
+            snapshot = self._snapshot()
             if snapshot.halted and not reduce_only:
                 raise ValueError("PAPER_BOOK_HALTED")
             self._dispatch_fence_active = True
