@@ -489,8 +489,14 @@ class OfflineReservations:
 
     def reserve_buy(self, intent_id: str, account: PaperAccount,
                     proposal: BuyProposal, *, fee_budget: D = D(0),
-                    reconciled: bool = False):
-        """Reserve virtual cash; NEVER communicate this intent to any venue."""
+                    reconciled: bool = False,
+                    expected_snapshot: PaperBookSnapshot | None = None):
+        """Reserve virtual cash; NEVER communicate this intent to any venue.
+
+        When supplied, the caller's book snapshot must match both the loss
+        observation and the reservation writer. This is a bounded equality
+        fence, not an ABA-safe or cross-store reconciliation receipt.
+        """
         if not isinstance(account, PaperAccount) or reconciled is not True:
             raise ValueError("INVALID_OR_UNRECONCILED_INTENT")
         # Preserve the established already-halted rejection contract while
@@ -500,9 +506,11 @@ class OfflineReservations:
             # but must not swallow a reconciled breach on this entry path.
             # The observer skips an already-persisted terminal halt and
             # commits any new one before we raise outside its transaction.
-            self.observe_daily_loss(account, reconciled=reconciled)
+            self.observe_daily_loss(account, reconciled=reconciled,
+                                    expected_snapshot=expected_snapshot)
             raise ValueError("PAPER_BOOK_HALTED")
-        observed = self.observe_daily_loss(account, reconciled=reconciled)
+        observed = self.observe_daily_loss(account, reconciled=reconciled,
+                                           expected_snapshot=expected_snapshot)
         if observed.halted:
             raise ValueError("RISK_VETO:DAILY_LOSS_HALT")
         # The existing reconciled observation commits before validation of a
@@ -515,6 +523,8 @@ class OfflineReservations:
             snapshot = self._snapshot()
             if snapshot.halted:
                 raise ValueError("PAPER_BOOK_HALTED")
+            if expected_snapshot is not None and snapshot != expected_snapshot:
+                raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
             if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
                 raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
             if (account.session_id != snapshot.session_id or

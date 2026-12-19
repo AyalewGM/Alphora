@@ -430,6 +430,7 @@ class PaperSessionRunner:
                     actions.append(f"ENTRY_VETO:{sym}:{exc}")
                     break
                 stop = executable_stops.get(sym, D(0))
+                account = self._account(snap, marks)
                 plan = propose_entry(
                     account,
                     EntryCandidate(sym, marks[sym], stop, now,
@@ -447,8 +448,8 @@ class PaperSessionRunner:
                     # attempted dispatch, not merely once per daily mark.
                     recon = self._reconcile_observed(at=now)
                     view = self._mgr.execute_entry(
-                        plan, self._account(snap, marks), recon=recon,
-                        fee_budget=self._fee, now=now, reconciled=True)
+                        plan, account, recon=recon, fee_budget=self._fee,
+                        now=now, reconciled=True, expected_snapshot=snap)
                     actions.append(f"ENTRY:{sym}:{view.status}")
                 except ValueError as exc:
                     actions.append(f"ENTRY_VETO:{sym}:{exc}")

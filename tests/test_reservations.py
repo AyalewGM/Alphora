@@ -613,6 +613,35 @@ class OfflineReservationTests(unittest.TestCase):
         self.book = OfflineReservations(self.path, session_id="2026-11-02")
         self.assertTrue(self.book.snapshot().halted)
 
+    def test_snapshot_bound_reservation_rechecks_after_loss_observer_commit(self):
+        from unittest.mock import patch
+
+        original = self.book.snapshot()
+        account = self.account()
+        observer = self.book.observe_daily_loss
+        other = OfflineReservations(self.path, session_id="2026-11-02")
+        try:
+            def observe_then_compete(*args, **kwargs):
+                result = observer(*args, **kwargs)
+                other.reserve_buy("competing", account,
+                                  self.proposal(symbol="QQQ", qty="1"),
+                                  reconciled=True)
+                return result
+
+            with patch.object(self.book, "observe_daily_loss",
+                              side_effect=observe_then_compete):
+                with self.assertRaisesRegex(
+                        ValueError, "^STALE_RECONCILED_BOOK_SNAPSHOT$"):
+                    self.reserve("ours", expected_snapshot=original)
+            changed = other.snapshot()
+            self.assertEqual(changed.cash, original.cash)
+            self.assertEqual(changed.pending, (("competing", "QQQ", 1, D("50")),))
+            self.assertFalse(changed.halted)
+            fresh = self.reserve("ours", expected_snapshot=changed)
+            self.assertEqual(fresh.reserved_cash, D("5050"))
+        finally:
+            other.close()
+
     def test_daily_loss_observer_rejects_unrepresentable_marks_without_mutation(self):
         # A finite Decimal can overflow on subtraction. A just-above-limit
         # equity can instead round to an apparent $2,000 loss at default
