@@ -1016,3 +1016,98 @@ os._exit(73)
         self.assertEqual(_post_genesis_buy_fixture(
             self.book, self.ledger, self.venue(), order_id, **args), original)
         self.assertEqual(self.dump(), settled)
+
+
+    def test_persisted_full_sell_atomic_accounting_and_rollback_fixture(self):
+        from alphora._local_fill_evidence import (
+            _post_genesis_buy_fixture, _read_local_full_fill_locked,
+        )
+        from datetime import timedelta
+
+        # Restricted, synthetic single-position fixture. Seed both the
+        # ledger and book from the same durable BUY receipt, not a fake
+        # holdings row. No runtime dispatch or halt override is authorized.
+        buy_args = self._stage_restricted_buy_recovery()
+        buy_id = self.intent.order_id
+        buy_result = _post_genesis_buy_fixture(
+            self.book, self.ledger, self.venue(), buy_id, **buy_args)
+        self.assertEqual(buy_result.status, "FILLED")
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D(5001)),))
+        self.assertEqual(self.book.snapshot().cash, D(94999))
+
+        sell_id = "b" * 64
+        sent = buy_args["now"] + timedelta(minutes=1)
+        occurred = sent + timedelta(minutes=1)
+        ack_at = occurred + timedelta(minutes=1)
+        processed = ack_at + timedelta(minutes=1)
+        dispatch = json.dumps(["dispatch", sell_id, "SPY", "SELL", 100, "55"],
+                              separators=(",", ":"))
+        advance = json.dumps(["advance", {"SPY": "55"}, occurred.isoformat()],
+                             separators=(",", ":"))
+        with self.owner() as tx:
+            tx.apply("ledger", self.ledger._create_locked, sell_id,
+                     symbol="SPY", side="SELL", qty=100, limit_price=D(55), now=sent)
+            tx.apply("ledger", self.ledger._mark_sent_locked, sell_id,
+                     now=sent, require_dispatch_slot=True)
+            ack = tx.apply("venue", self.replay._execute_in_transaction,
+                           self.db, "sell-posting-dispatch", dispatch, transition=False)
+            self.assertTrue(ack["accepted"])
+            receipt = tx.apply("venue", self.replay._execute_in_transaction,
+                               self.db, "sell-posting-fill", advance, transition=False)
+            self.assertEqual(len(receipt), 1)
+            tx.apply("ledger", self.ledger._mark_acked_locked, sell_id,
+                     ack["broker_order_id"], now=ack_at)
+
+        venue_pin = self.venue().checkpoint_digest_fixture()
+        evidence = dict(operation_id="sell-posting-fill", command_json=advance,
+                        expected_enrollment_digest=buy_args["expected_enrollment_digest"])
+
+        def post(tx):
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.venue(), sell_id, **evidence)
+            self.assertEqual((fill.side, fill.qty, fill.price, fill.fee),
+                             ("SELL", 100, D(55), D(1)))
+            state = tx.apply("book", self.book._record_checked_sell_fill_locked,
+                             fill.fill_id, fill.symbol, fill.qty, fill.price,
+                             fee=fill.fee)
+            result = tx.apply("ledger", self.ledger._record_fill_locked,
+                              sell_id, fill.fill_id, fill.qty, fill.price,
+                              fee=fill.fee, occurred_at=fill.occurred_at,
+                              now=processed)
+            self.assertEqual(state.cash, D(100498))
+            self.assertEqual(state.positions, ())
+            self.assertEqual(state.realized_pnl, D(498))
+            self.assertEqual(result.status, "FILLED")
+            self.assertEqual(result.updated_at, processed)
+            return result
+
+        before = self.dump()
+        # Both provisional writes must disappear on an outer rollback.
+        with self.assertRaisesRegex(RuntimeError, "sell posting abort"):
+            with self.owner() as tx:
+                post(tx)
+                raise RuntimeError("sell posting abort")
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.ledger.get(sell_id).status, "ACKED")
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+
+        # Retry accounting for the existing receipt, not venue execution.
+        with self.owner() as tx:
+            result = post(tx)
+        self.assertEqual(self.ledger.get(sell_id), result)
+        self.assertEqual(self.ledger.get(buy_id), buy_result)
+        self.assertEqual(self.book.snapshot().cash, D(100498))
+        self.assertEqual(self.book.snapshot().realized_pnl, D(498))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, ())
+        fills = self.ledger.fills(sell_id)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].occurred_at, occurred)
+        self.assertEqual(self.venue().checkpoint_digest_fixture(), venue_pin)
+        settled = self.dump()
+        with self.owner() as tx:
+            fill = tx.check(_read_local_full_fill_locked, self.db, self.ledger,
+                            self.venue(), sell_id, _allow_settled=True, **evidence)
+            self.assertEqual(fill.fill_id, fills[0].fill_id)
+        self.assertEqual(self.dump(), settled)
