@@ -31,6 +31,12 @@ class _SqlScope:
         if action == sqlite3.SQLITE_PRAGMA and arg2 is None and arg1 in (
                 "database_list", "user_version"):
             return sqlite3.SQLITE_OK
+        # Explicit main-schema, argument-free integrity/catalog reads only.
+        # Do not broaden this to PRAGMA setters or arbitrary schema names.
+        if (action == sqlite3.SQLITE_PRAGMA and arg2 is None
+                and database == "main" and arg1 in (
+                    "application_id", "foreign_key_check", "integrity_check")):
+            return sqlite3.SQLITE_OK
         if (action == sqlite3.SQLITE_TRANSACTION and self.owner
                 and arg1 in ("BEGIN", "COMMIT", "ROLLBACK")):
             return sqlite3.SQLITE_OK
