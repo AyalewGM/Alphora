@@ -192,6 +192,70 @@ class SessionEquityCheckpoint:
                 self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
             raise
 
+    def _require_locally_pristine_book(self):
+        """Negative evidence only: a locally unused book is not authenticated."""
+        try:
+            tables = ("buy_intents", "hypothetical_fills", "hypothetical_sells",
+                      "reconciliation_guard")
+            for table in tables:
+                rows = self._db.execute(
+                    "SELECT type,name,tbl_name FROM main.sqlite_master "
+                    "WHERE lower(name)=?", (table,)).fetchall()
+                if rows != [("table", table, table)]:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+            for table in tables[:3]:
+                # Names are fixed internal constants, never caller input.
+                if self._db.execute(
+                        f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() is not None:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+            meta_rows = self._db.execute(
+                "SELECT key,value FROM main.book_meta").fetchall()
+            meta = dict(meta_rows)
+            # A co-located ledger can have durable order history even when
+            # the reservation book itself is pristine. Missing members of a
+            # detected ledger schema are ambiguous, not proof of freshness.
+            ledger_tables = ("ledger_meta", "orders", "order_events", "order_fills")
+            ledger_rows = {
+                table: self._db.execute(
+                    "SELECT type,name,tbl_name FROM main.sqlite_master "
+                    "WHERE lower(name)=?", (table,)).fetchall()
+                for table in ledger_tables
+            }
+            if any(ledger_rows.values()):
+                for table in ledger_tables:
+                    if ledger_rows[table] != [("table", table, table)]:
+                        raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+                if self._db.execute(
+                        "SELECT key,value FROM main.ledger_meta"
+                ).fetchall() != [("session_id", meta.get("session_id"))]:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+                for table in ledger_tables[1:]:
+                    if self._db.execute(
+                            f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() is not None:
+                        raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+                # The supported ledger uses AUTOINCREMENT for order events.
+                # Residual sequence history is additional negative evidence.
+                if self._db.execute(
+                        "SELECT 1 FROM main.sqlite_sequence "
+                        "WHERE lower(name)='order_events' LIMIT 1"
+                ).fetchone() is not None:
+                    raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+            if (len(meta_rows) != 5 or set(meta) !=
+                    {"session_id", "starting_cash", "cash", "halted", "risk_policy"}
+                    or meta["halted"] != "0"
+                    or type(meta["cash"]) is not str or len(meta["cash"]) > 64
+                    or type(meta["starting_cash"]) is not str
+                    or len(meta["starting_cash"]) > 64
+                    or _amount(D(meta["cash"]), positive=True)
+                    != _amount(D(meta["starting_cash"]), positive=True)
+                    or self._db.execute("PRAGMA main.user_version").fetchone() != (1,)
+                    or self._db.execute(
+                        "SELECT id,state,token FROM main.reconciliation_guard"
+                    ).fetchall() != [(1, "CLEAR", None)]):
+                raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED")
+        except (sqlite3.Error, DecimalException, ValueError) as exc:
+            raise ValueError("FRESH_BOOK_EVIDENCE_REQUIRED") from exc
+
     def bootstrap(self, session_id, opening_equity, opening_receipt, *,
                   proven_new_book=False, policy=None):
         """Only the book constructor may provide a proven fresh-book gate.
@@ -222,6 +286,7 @@ class SessionEquityCheckpoint:
                 raise ValueError("BOOK_EQUITY_ENROLLMENT_EXISTS")
             book_backed = _book_metadata_present(self._db)
             if book_backed:
+                self._require_locally_pristine_book()
                 self._db.execute("""CREATE TABLE book_equity_enrollment (
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     genesis_receipt TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -593,6 +658,27 @@ class SessionEquityCheckpoint:
         ).fetchall()
         if genesis is None or witness != [(1, genesis[0], state.revision, int(state.halted))]:
             raise ValueError("BOOK_EQUITY_ENROLLMENT_MISMATCH")
+        # The present reservation book is single-session: the checkpoint
+        # may not enroll or advance independently of its pinned identity.
+        # Matching a local witness is not independent proof of enrollment.
+        rows = self._db.execute(
+            "SELECT key,value FROM main.book_meta "
+            "WHERE key IN ('session_id','starting_cash','risk_policy')"
+        ).fetchall()
+        meta = dict(rows)
+        try:
+            cash = meta.get("starting_cash")
+            if type(cash) is not str or len(cash) > 64:
+                raise ValueError("INVALID_SESSION_EQUITY")
+            opening = _amount(D(cash), positive=True)
+        except (DecimalException, ValueError) as exc:
+            raise ValueError("BOOK_EQUITY_SESSION_POLICY_MISMATCH") from exc
+        if (len(rows) != 3 or len(meta) != 3
+                or meta.get("session_id") != state.session_id
+                or opening != state.opening_equity
+                or opening != state.policy.starting_equity_usd
+                or meta.get("risk_policy") != state.policy.risk_policy().fingerprint()):
+            raise ValueError("BOOK_EQUITY_SESSION_POLICY_MISMATCH")
         return True
 
     def _require_written_state(self, expected, history, *, book_enrolled=False):
@@ -717,6 +803,13 @@ class SessionEquityCheckpoint:
         with self._atomic():
             old = self._read()
             book_enrolled = self._book_enrollment(old)
+            # A checkpoint-only transition would advance the durable risk
+            # epoch while the single-session book, ledger and venue remain
+            # pinned to the predecessor. Caller booleans cannot establish
+            # common ownership or verified settlement. Until the integrated
+            # owner exists, even an apparent replay cannot authorize this.
+            if book_enrolled:
+                raise ValueError("BOOK_ROLLOVER_REQUIRES_COMMON_OWNER")
             if old.session_id == next_session:
                 # A retry is valid only for the exact, previously committed
                 # transition. Matching the active opening alone mistakenly

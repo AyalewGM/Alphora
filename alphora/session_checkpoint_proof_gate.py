@@ -38,6 +38,9 @@ class ProofBoundCheckpointGate:
     Both responses must be authenticated under the independently pinned
     identity, with a fresh locally generated challenge. An unverified or
     ambiguous response poisons this instance; no retry/reset is provided.
+    A live instance also pins the last confirmed revision and digest:
+    a freshly authenticated but contradictory BEGIN cannot authorize work.
+    A second writer advancing the authority is likewise an unresolved conflict.
     Cold recovery still requires the independent authority to retain its
     pending/committed state and reconcile ambiguity before accepting work.
     Proof of a response is not proof that the service actually retains its
@@ -55,6 +58,7 @@ class ProofBoundCheckpointGate:
         self._lock = Lock()
         self._unresolved = False
         self._claim = None
+        self._confirmed = None
 
     def _authority(self, authority_id):
         if _digest(authority_id) != self._identity.authority_id:
@@ -77,6 +81,12 @@ class ProofBoundCheckpointGate:
             claim, proof = self._transport.begin(self._identity, challenge)
             message = checkpoint_reply_bytes(self._identity, challenge, claim)
             self._authenticate(message, proof)
+            if (self._confirmed is not None
+                    and (claim.revision, claim.expected_digest) != self._confirmed):
+                # Even a valid proof with a fresh challenge may describe a
+                # restored or independently advanced authority. Do not enter
+                # the financial store or attempt to clear the pending ticket.
+                raise ValueError("CHECKPOINT_PROOF_CONTINUITY_MISMATCH")
             self._claim = claim
             return claim
 
@@ -96,5 +106,6 @@ class ProofBoundCheckpointGate:
             proof = self._transport.confirm(self._identity, challenge, claim,
                                             successor_digest)
             self._authenticate(message, proof)
+            self._confirmed = (claim.revision + 1, successor_digest)
             self._unresolved = False
             return True
