@@ -3,6 +3,8 @@ from AlgorithmImports import *
 
 class AlphoraSpyBaseline(QCAlgorithm):
     def initialize(self):
+        if self.live_mode:
+            raise RuntimeError("LEAN_BACKTEST_ONLY")
         self.set_start_date(2020, 1, 2)
         self.set_end_date(2023, 12, 29)
         self.set_cash(100000)
@@ -14,6 +16,8 @@ class AlphoraSpyBaseline(QCAlgorithm):
         self.set_warm_up(30, Resolution.DAILY)
 
     def on_data(self, data: Slice):
+        if self.live_mode:
+            raise RuntimeError("LEAN_BACKTEST_ONLY")
         if self.is_warming_up or not data.contains_key(self.symbol):
             return
         # 10% allocation is a constrained research example, NOT a full SPY benchmark.
