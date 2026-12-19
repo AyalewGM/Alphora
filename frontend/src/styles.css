@@ -10,7 +10,7 @@
 .import-panel .import-error{flex-basis:100%;color:#f2a3ac;margin:0}
 .import-panel .import-progress{flex-basis:100%;color:#a8c8ed;margin:0}
 
-.risk-draft-panel{margin-bottom:16px;padding:18px;display:grid;gap:12px}
+.risk-draft-panel{margin-bottom:16px;padding:18px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 .risk-draft-panel h2{font-size:15px;margin:0 0 7px}
 .risk-draft-panel p{font-size:11px;line-height:1.6;color:#a6b7ca;margin:0}
 .risk-draft-panel form{display:flex;flex-wrap:wrap;align-items:end;gap:12px}
