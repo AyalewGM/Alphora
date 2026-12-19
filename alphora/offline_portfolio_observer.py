@@ -83,11 +83,7 @@ def observe_offline_portfolio_mark(
             # Defense in depth against mismatched local accounting inputs.
             return ObservedPortfolioMark(False, "ACCOUNT_RECONCILIATION_FAILED")
         if mark.halt_required and not persistent_halt:
-            cursor = book._db.execute(
-                "UPDATE book_meta SET value='1' WHERE key='halted' AND value='0'"
-            )
-            if cursor.rowcount != 1:
-                raise ValueError("PERSISTENT_HALT_UPDATE_FAILED")
+            book._persist_halt_in_transaction()
         confirmed = book._snapshot()
         if mark.halt_required and book._meta("halted") != "1":
             # A CHECKING/FATAL guard cannot prove the terminal loss halt
