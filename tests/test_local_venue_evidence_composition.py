@@ -86,6 +86,42 @@ class LocalVenueEvidenceCompositionTests(unittest.TestCase):
         finally:
             cold.close()
 
+    def test_capacity_failure_poisons_composed_writer_even_if_caught(self):
+        db = self.connect()
+        self.addCleanup(db.close)
+        venue = _LocalVenueEvents(db)
+        quarantine = _LocalVenueQuarantine(db, budget=(1, 4, 4))
+        fields = dict(capture_id="capture-a", captured_at=self.at,
+                      envelope_format="test-v1", reason="UNVERIFIED",
+                      payload=b"abcd")
+        with self.writer(db, venue, quarantine) as tx:
+            self.assertTrue(tx.apply("quarantine", quarantine.record, **fields))
+        saved = quarantine.snapshot()
+        order = _LocalOrderBinding("paper-a", "client-a", "session-a",
+                                   "policy-a", "ABC", "BUY", 1, Decimal("50"))
+        # A caught capacity error cannot commit an earlier provisional
+        # venue mutation or erase previously committed opaque evidence.
+        with self.assertRaisesRegex(RuntimeError, "FINANCIAL_TRANSACTION_UNUSABLE"):
+            with self.writer(db, venue, quarantine) as tx:
+                self.assertTrue(tx.apply("venue", venue.bind_order, order))
+                with self.assertRaisesRegex(ValueError, "BUDGET_EXCEEDED"):
+                    tx.apply("quarantine", quarantine.record,
+                             **dict(fields, capture_id="capture-b", payload=b""))
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(venue.snapshot(), ((), ()))
+        self.assertEqual(quarantine.snapshot(), saved)
+        cold = self.connect()
+        try:
+            self.assertEqual(_LocalVenueEvents(cold).snapshot(), ((), ()))
+            q = _LocalVenueQuarantine(cold, budget=(1, 4, 4))
+            self.assertEqual(q.snapshot(), saved)
+            with self.writer(cold, _LocalVenueEvents(cold), q) as tx:
+                self.assertFalse(tx.apply("quarantine", q.record, **fields))
+            self.assertEqual(cold.execute("PRAGMA integrity_check").fetchone(),
+                             ("ok",))
+        finally:
+            cold.close()
+
     def test_capture_survives_abrupt_exit_only_after_commit(self):
         child = r"""
 import os

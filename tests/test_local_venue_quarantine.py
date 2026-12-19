@@ -92,6 +92,59 @@ class LocalVenueQuarantineTests(unittest.TestCase):
                     self.record(tx, **fields)
             self.assertEqual(self.quarantine.snapshot(), ())
 
+    def test_budget_exact_replay_and_new_capture_at_capacity(self):
+        self.quarantine = _LocalVenueQuarantine(self.db, budget=(2, 4, 5))
+        with self.writer() as tx:
+            self.assertTrue(self.record(tx, payload=b"abcd"))
+            self.assertTrue(self.record(tx, payload=b"e"))
+        saved = self.quarantine.snapshot()
+        with self.writer() as tx:
+            self.assertFalse(self.record(tx, payload=b"abcd"))
+        for fields in ({"payload": b""}, {"payload": b"abcdef"}):
+            with self.assertRaisesRegex(ValueError, "BUDGET_EXCEEDED"):
+                with self.writer() as tx:
+                    self.record(tx, **fields)
+            self.assertEqual(saved, self.quarantine.snapshot())
+        self.db.close()
+        self.reopen()
+        self.quarantine = _LocalVenueQuarantine(self.db, budget=(2, 4, 5))
+        self.assertEqual(saved, self.quarantine.snapshot())
+
+    def test_budget_total_and_oversized_existing_evidence_fail_closed(self):
+        self.quarantine = _LocalVenueQuarantine(self.db, budget=(4, 4, 5))
+        with self.writer() as tx:
+            self.record(tx, payload=b"abcd")
+        saved = self.quarantine.snapshot()
+        with self.assertRaisesRegex(ValueError, "BUDGET_EXCEEDED"):
+            with self.writer() as tx:
+                self.record(tx, payload=b"ef")
+        self.assertEqual(saved, self.quarantine.snapshot())
+        for budget in ((4, 3, 5), (4, 2, 2)):
+            self.quarantine = _LocalVenueQuarantine(self.db, budget=budget)
+            with self.assertRaisesRegex(ValueError, "BUDGET_EXCEEDED"):
+                self.quarantine.snapshot()
+            with self.assertRaisesRegex(ValueError, "BUDGET_EXCEEDED"):
+                with self.writer():
+                    self.fail("owner opened despite existing over-budget evidence")
+            self.assertFalse(self.db.in_transaction)
+        self.quarantine = _LocalVenueQuarantine(self.db, budget=(4, 4, 5))
+        self.assertEqual(saved, self.quarantine.snapshot())
+
+    def test_budget_existing_row_and_aggregate_limits_and_invalid_inputs(self):
+        with self.writer() as tx:
+            self.record(tx, payload=b"abc")
+            self.record(tx, payload=b"def")
+        saved = self.quarantine.snapshot()
+        for budget in ((1, 3, 6), (2, 3, 5)):
+            bounded = _LocalVenueQuarantine(self.db, budget=budget)
+            with self.assertRaisesRegex(ValueError, "BUDGET_EXCEEDED"):
+                bounded.snapshot()
+        for budget in ((True, 3, 6), (1, 4, 3), (0, 3, 6),
+                       (1, 3, 2**31), (1, 3), [1, 3, 6]):
+            with self.assertRaisesRegex(ValueError, "INVALID_LOCAL_VENUE_CAPTURE_BUDGET"):
+                _LocalVenueQuarantine(self.db, budget=budget)
+        self.assertEqual(saved, self.quarantine.snapshot())
+
 
 if __name__ == "__main__":
     unittest.main()
