@@ -68,19 +68,35 @@ class _SqlScope:
         self.owner = False
         self.allowed = frozenset(tables)
         # Reauthorize cached prepared statements at every scope boundary.
-        self.db.set_authorizer(self.authorize)
+        # Failed acknowledgement is not proof the callback was not installed.
+        failure = None
         try:
-            self.require_clean()
-            yield
-            self.require_clean()
-        except sqlite3.DatabaseError:
-            # Normalize a guard-caused interrupt to the existing owner error.
-            # Preserve ordinary SQLite exceptions when the guard is clean.
-            self.require_clean()
+            try:
+                self.db.set_authorizer(self.authorize)
+            except BaseException:
+                self.denied = True
+                raise
+            try:
+                self.require_clean()
+                yield
+                self.require_clean()
+            except sqlite3.DatabaseError:
+                # Normalize a guard-caused interrupt to the existing owner error.
+                # Preserve ordinary SQLite exceptions when the guard is clean.
+                self.require_clean()
+                raise
+        except BaseException as original:
+            failure = original
             raise
         finally:
             self.owner, self.allowed = previous
-            self.db.set_authorizer(self.authorize)
+            try:
+                self.db.set_authorizer(self.authorize)
+            except BaseException as restoration:
+                self.denied = True
+                if failure is None:
+                    raise
+                failure.add_note(f"Financial SQL scope restoration failed: {restoration!r}")
 
     def call(self, tables, fn, *args, **kwargs):
         with self.scope(tables):
