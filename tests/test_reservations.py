@@ -147,6 +147,55 @@ class OfflineReservationTests(unittest.TestCase):
                             "SELECT type,name,sql FROM sqlite_master ORDER BY name"
                         ).fetchall(), before)
 
+    def test_versioned_book_rejects_same_name_weakened_schema(self):
+        # A table name alone does not attest receipt identity or constraints.
+        cases = (
+            ("book_meta", "key TEXT PRIMARY KEY", "key TEXT"),
+            ("buy_intents", "id TEXT PRIMARY KEY", "id TEXT"),
+            ("hypothetical_fills", "id TEXT PRIMARY KEY", "id TEXT"),
+            ("hypothetical_fills", " REFERENCES buy_intents(id)", ""),
+            ("hypothetical_sells", " NOT NULL UNIQUE", " NOT NULL"),
+            ("reconciliation_guard", " CHECK(id=1)", ""),
+        )
+        for index, (table, original, replacement) in enumerate(cases):
+            for mode in (None, "reopen"):
+                with self.subTest(table=table, constraint=original, mode=mode):
+                    path = Path(self.tmp.name) / f"weakened-{index}-{mode}.sqlite"
+                    book = OfflineReservations(path, session_id="2026-11-02",
+                                               storage_mode="create")
+                    book.finish_reconciliation(book.begin_reconciliation(), fatal=True)
+                    book.close()
+                    with sqlite3.connect(path) as db:
+                        ddl = db.execute(
+                            "SELECT sql FROM sqlite_master WHERE name=?", (table,)
+                        ).fetchone()[0]
+                        self.assertIn(original, ddl)
+                        rows = db.execute(f"SELECT * FROM {table}").fetchall()
+                        db.execute(f"DROP TABLE {table}")
+                        db.execute(ddl.replace(original, replacement, 1))
+                        if rows:
+                            placeholders = ",".join("?" for _ in rows[0])
+                            db.executemany(f"INSERT INTO {table} VALUES({placeholders})", rows)
+                        before = db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall()
+                        metadata = db.execute("SELECT * FROM book_meta ORDER BY key").fetchall()
+                        guard = db.execute("SELECT * FROM reconciliation_guard").fetchall()
+                    # Close any unexpectedly admitted book even on baseline.
+                    with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
+                        reopened = OfflineReservations(path, session_id="2026-11-02",
+                                                       storage_mode=mode)
+                        reopened.close()
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+                        self.assertEqual(db.execute(
+                            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
+                        ).fetchall(), before)
+                        self.assertEqual(db.execute(
+                            "SELECT * FROM book_meta ORDER BY key").fetchall(), metadata)
+                        self.assertEqual(db.execute(
+                            "SELECT * FROM reconciliation_guard").fetchall(), guard)
+
     def test_initial_zero_reservations_and_defaults(self):
         state = self.book.snapshot()
         self.assertEqual(state.cash, INITIAL_EQUITY)
@@ -683,6 +732,87 @@ class OfflineReservationTests(unittest.TestCase):
         self.book.close()
         self.book = OfflineReservations(self.path, session_id="2026-11-02")
         self.assertTrue(self.book.snapshot().halted)
+
+    def test_halt_postcondition_rejects_suppressed_or_reversed_write(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        triggers = (
+            ("ignore", "BEFORE UPDATE ON book_meta WHEN NEW.key='halted' "
+             "AND NEW.value='1' BEGIN SELECT RAISE(IGNORE); END"),
+            ("reset", "AFTER UPDATE ON book_meta WHEN NEW.key='halted' "
+             "AND NEW.value='1' BEGIN UPDATE book_meta SET value='0' "
+             "WHERE key='halted'; END"),
+        )
+        cases = (("manual", False), ("manual", True),
+                 ("observe", False), ("observe", True), ("reserve", False))
+        for route, fatal in cases:
+            for name, trigger in triggers + (("canonical", None),):
+                with self.subTest(route=route, fatal=fatal, trigger=name):
+                    path = Path(self.tmp.name) / f"halt-{route}-{fatal}-{name}.sqlite"
+                    book = OfflineReservations(path, session_id="2026-11-02")
+                    try:
+                        account = PaperAccount(D("100000"), D("100000"),
+                                               D("100000"), D(0), "2026-11-02")
+                        book.reserve_buy("existing", account, self.proposal(qty="1"),
+                                         reconciled=True)
+                        if fatal:
+                            token = book.begin_reconciliation()
+                            book.finish_reconciliation(token, fatal=True)
+                        before = book.snapshot()
+                        if trigger is not None:
+                            # Introduce unexpected DDL after opening the book.
+                            # Full trusted schema admission remains a separate gate.
+                            with sqlite3.connect(path) as db:
+                                db.execute("CREATE TRIGGER injected_halt " + trigger)
+
+                        def invoke():
+                            if route == "manual":
+                                book.halt()
+                            elif route == "observe":
+                                book.observe_daily_loss(
+                                    replace(account, equity=D("98000"),
+                                            day_pnl=D("-2000")), reconciled=True)
+                            else:
+                                # Exercise the defensive second risk gate directly:
+                                # the normal observer already handles a real breach.
+                                with patch("alphora.reservations.validate_buy",
+                                           return_value=SimpleNamespace(
+                                               permitted=False, reason="DAILY_LOSS_HALT")):
+                                    book.reserve_buy("veto", account,
+                                                     self.proposal(symbol="QQQ"),
+                                                     reconciled=True)
+
+                        if trigger is not None:
+                            with self.assertRaisesRegex(ValueError, "HALT_POSTCONDITION_FAILED"):
+                                invoke()
+                        elif route == "reserve":
+                            with self.assertRaisesRegex(ValueError, "RISK_VETO:DAILY_LOSS_HALT"):
+                                invoke()
+                        else:
+                            invoke()
+                        with sqlite3.connect(path) as db:
+                            self.assertEqual(db.execute(
+                                "SELECT value FROM book_meta WHERE key='halted'"
+                            ).fetchall(), [("0" if trigger is not None else "1",)])
+                            if trigger is not None:
+                                db.execute("DROP TRIGGER injected_halt")
+                        after = book.snapshot()
+                        self.assertEqual(after.pending, before.pending)
+                        self.assertEqual(after.cash, before.cash)
+                        self.assertEqual(after.halted, fatal or trigger is None)
+                    finally:
+                        book.close()
+                    reopened = OfflineReservations(path, session_id="2026-11-02",
+                                                   storage_mode="reopen")
+                    try:
+                        self.assertEqual(reopened.snapshot(), after)
+                        self.assertEqual(reopened.reconciliation_guarded(), fatal)
+                        if trigger is None:
+                            reopened.halt()  # repeated halt must remain durable
+                            self.assertTrue(reopened.snapshot().halted)
+                    finally:
+                        reopened.close()
 
     def test_observer_rejects_unreconciled_and_inconsistent_marks(self):
         with self.assertRaisesRegex(ValueError, "INVALID_OR_UNRECONCILED_ACCOUNT"):
