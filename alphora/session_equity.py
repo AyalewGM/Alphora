@@ -158,23 +158,79 @@ class SessionEquityCheckpoint:
         # exception and later commits unrelated book work.
         own = not self._db.in_transaction
         savepoint = None if own else f"alphora_session_checkpoint_{next(_SAVEPOINT_SEQUENCE)}"
-        if own:
-            self._db.execute("BEGIN IMMEDIATE")
-        else:
-            # Generated internally, never user-controlled SQL.
-            self._db.execute(f"SAVEPOINT {savepoint}")
+        entry_acknowledged = False
         try:
+            # Entry acknowledgements can fail after SQLite executed BEGIN
+            # or SAVEPOINT. Include entry in the same recovery boundary as
+            # release/commit; otherwise an unexpected transaction escapes.
+            if own:
+                self._db.execute("BEGIN IMMEDIATE")
+            else:
+                # Generated internally, never user-controlled SQL.
+                self._db.execute(f"SAVEPOINT {savepoint}")
+            entry_acknowledged = True
             yield
             if own:
                 self._db.execute("COMMIT")
             else:
                 self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
-        except BaseException:
+        except BaseException as original:
+            # SQLite authorizer denial at entry is a known non-execution,
+            # not an uncertain acknowledgement. The enclosing scoped owner
+            # has already latched the denial and must perform its own
+            # rollback. Do not attempt unauthorized cleanup or close its
+            # shared connection. All other entry errors remain uncertain.
+            if (not own and not entry_acknowledged
+                    and isinstance(original, sqlite3.DatabaseError)
+                    and getattr(original, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH):
+                raise
             if own:
-                self._db.execute("ROLLBACK")
+                # COMMIT can complete before its acknowledgement raises.
+                # Do not mask that uncertainty with a second error from
+                # ROLLBACK on an already closed transaction. The original
+                # exception is not proof of no effect: reopen and verify
+                # durable evidence before classifying or replaying.
+                try:
+                    if self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
+                except BaseException as rollback:
+                    # Neither failed state inspection nor an unacknowledged
+                    # rollback proves that provisional changes are gone.
+                    # Discard the connection and preserve the first error.
+                    original.add_note(
+                        f"Checkpoint rollback/state check failed: {rollback!r}")
+                    try:
+                        self._db.close()
+                    except BaseException as close_error:
+                        original.add_note(
+                            f"Checkpoint connection close failed: {close_error!r}")
+                        raise original from close_error
             else:
-                self._db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                try:
+                    self._db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                except BaseException as cleanup:
+                    # RELEASE may already have removed the savepoint. A
+                    # failed cleanup cannot prove the operation was undone.
+                    # Abort the entire still-provisional outer transaction
+                    # rather than leave effects available for caller COMMIT.
+                    original.add_note(
+                        f"Checkpoint savepoint cleanup failed: {cleanup!r}")
+                    try:
+                        if self._db.in_transaction:
+                            self._db.execute("ROLLBACK")
+                    except BaseException as rollback:
+                        # If rollback cannot be acknowledged, discard the
+                        # connection. The trusted caller must recover using
+                        # fresh durable evidence, never retry blindly.
+                        original.add_note(
+                            f"Outer checkpoint rollback failed: {rollback!r}")
+                        try:
+                            self._db.close()
+                        except BaseException as close_error:
+                            original.add_note(
+                                f"Checkpoint connection close failed: {close_error!r}")
+                            raise original from close_error
             raise
 
     def bootstrap(self, session_id, opening_equity, opening_receipt, *,
