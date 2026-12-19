@@ -66,6 +66,9 @@ class FinancialStateCommitmentTests(unittest.TestCase):
                                      identity)
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),
                                      [("ok",)])
+                # integrity_check may materialize a TEMP schema. Use a fresh
+                # exclusively owned connection for the restored evidence.
+                with closing(fixture.connect(path, journal)) as db:
                     restored = read_commitment(db, expected)
                     self.assertEqual(restored, original)
                     self.assertNotEqual(restored, committed)
