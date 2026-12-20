@@ -133,7 +133,7 @@ class _ScopedFinancialWrite:
 
 
 @contextmanager
-def _scoped_financial_write(db, snapshots, write_tables):
+def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None):
     """Allow only explicitly registered main-table DML per component.
 
     Snapshots, comparisons and the caller between apply operations are
@@ -143,6 +143,8 @@ def _scoped_financial_write(db, snapshots, write_tables):
     connection must not have a preexisting authorizer or progress handler.
     The per-instruction progress fence is intentionally conservative and
     may be expensive; schema and callback trust remain mandatory.
+    An explicit restricted V3 fence is forwarded to the same transaction
+    owner; this does not authenticate or activate operational admission.
     """
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
@@ -166,7 +168,7 @@ def _scoped_financial_write(db, snapshots, write_tables):
     try:
         db.set_authorizer(guard.authorize)
         db.set_progress_handler(guard.progress, 1)
-        with _financial_write(db, wrapped) as tx:
+        with _financial_write(db, wrapped, commit_fence=commit_fence) as tx:
             with guard.scope():
                 scoped = _ScopedFinancialWrite(tx, guard, tables, registered)
                 yield scoped

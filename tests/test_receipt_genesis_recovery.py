@@ -17,6 +17,7 @@ from alphora._financial_preflight import (
     _reference_financial_catalog,
 )
 from alphora._financial_transaction import _financial_write
+from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.broker._local_venue_config import _LocalVenueConfig
 
 GENESIS = dict(session_id="2026-12-16",
@@ -61,6 +62,15 @@ class ReceiptGenesisRecoveryTests(unittest.TestCase):
                     self.assertEqual(tuple(db.iterdump()), before)
 
     def test_real_genesis_receipt_finalization_does_not_reopen_as_pristine(self):
+        self._exercise_receipt_recovery(scoped=False)
+
+    def test_scoped_receipt_commit_and_finalization(self):
+        self._exercise_receipt_recovery(scoped=True)
+
+    def test_scoped_receipt_rolls_back_when_loss_arrives_after_append(self):
+        self._exercise_receipt_recovery(scoped=True, late_loss=True)
+
+    def _exercise_receipt_recovery(self, *, scoped, late_loss=False):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -100,10 +110,46 @@ class ReceiptGenesisRecoveryTests(unittest.TestCase):
                 with closing(sqlite3.connect(store, isolation_level=None)) as db:
                     fence = registry_module._StagedCommitFence(
                         registry, **op, expected=expected, expected_catalog=catalog)
-                    with _financial_write(db, {"receipts": lambda: _receipt_history_locked(db, catalog)},
-                                          commit_fence=fence) as tx:
-                        self.assertEqual(tx.apply("receipts", partial(
-                            _append_receipt_locked, db, catalog, **args)), receipt)
+                    def owner(fence):
+                        reads = {"receipts": lambda: _receipt_history_locked(db, catalog)}
+                        if scoped:
+                            return _scoped_financial_write(
+                                db, reads, {"receipts": {"financial_operation_receipts_v1"}},
+                                commit_fence=fence)
+                        return _financial_write(db, reads, commit_fence=fence)
+
+                    def attempt():
+                        with owner(fence) as tx:
+                            self.assertEqual(tx.apply("receipts", partial(
+                                _append_receipt_locked, db, catalog, **args)), receipt)
+                            if late_loss:
+                                # Publish through the actual registry after provisional
+                                # append and before the financial owner's final fence.
+                                registry_module._publish_loss(
+                                    registry, **IDENTITY, token="loss")
+
+                    if late_loss:
+                        with self.assertRaises(ValueError):
+                            attempt()
+                        self.assertFalse(db.in_transaction)
+                        fresh = registry_module._StagedCommitFence(
+                            registry, **op, expected=expected, expected_catalog=catalog)
+                        with self.assertRaises(ValueError):
+                            with owner(fresh):
+                                self.fail("known LOSS reached a fresh callback")
+                        self.assertFalse(db.in_transaction)
+                    else:
+                        attempt()
+                if late_loss:
+                    with closing(sqlite3.connect(store, isolation_level=None)) as cold:
+                        cold.execute("BEGIN IMMEDIATE")
+                        self.assertEqual(_receipt_history_locked(cold, catalog), ())
+                        self.assertEqual(_financial_state_commitment_locked(cold, catalog), prior)
+                        cold.execute("ROLLBACK")
+                    with closing(sqlite3.connect(registry)) as cold:
+                        row = cold.execute("SELECT * FROM veto_registry_v3").fetchone()
+                    self.assertEqual(row, staged[:5] + ("loss",) + staged[6:])
+                    continue
                 registry_module._publish_loss(registry, **IDENTITY, token="loss")
                 final_args = dict(store=store, expected_catalog=catalog,
                                   expected=expected, required_loss="loss", **args)
