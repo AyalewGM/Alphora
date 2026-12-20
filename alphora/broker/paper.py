@@ -65,6 +65,12 @@ def _cent_average(total, qty):
         return _cents(total / qty)
 
 
+def _slippage_factors(bps):
+    """Construct both factors inside the caller's bounded exact venue context."""
+    adjustment = bps / _BPS_DENOMINATOR
+    return D(1) + adjustment, D(1) - adjustment
+
+
 def _adjusted_price(mark, factor):
     """Exact rational product with one intentional HALF_EVEN cent rounding.
 
@@ -145,6 +151,13 @@ class PaperBrokerAdapter:
         if (starting_cash != _cents(starting_cash)
                 or fee_per_order != _cents(fee_per_order)):
             raise ValueError("INVALID_PAPER_VENUE_CONFIG")
+        # A configuration accepted here must support the exact factors used
+        # by matching, before any simulated order can reserve cash or shares.
+        try:
+            with localcontext(_venue_arithmetic_context(exact=True)):
+                _slippage_factors(slippage_bps)
+        except DecimalException as exc:
+            raise ValueError("INVALID_PAPER_VENUE_CONFIG") from exc
         self._cash = _cents(starting_cash)
         self._session_open_equity = self._cash
         self._reserved = D(0)
@@ -439,8 +452,7 @@ class PaperBrokerAdapter:
         # Explicit cent quantization below intentionally rounds venue prices;
         # the whole fill sequence otherwise runs in a stable local context.
         with localcontext(_venue_arithmetic_context(exact=True)):
-            buy_adjust = D(1) + self._slippage_bps / _BPS_DENOMINATOR
-            sell_adjust = D(1) - self._slippage_bps / _BPS_DENOMINATOR
+            buy_adjust, sell_adjust = _slippage_factors(self._slippage_bps)
             events = []
             for ident in self._sequence:
                 order = self._orders[ident]
