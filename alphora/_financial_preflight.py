@@ -6,6 +6,8 @@ execution permission. Callers must not treat success as operational admission.
 from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
+import hashlib
+import json
 import sqlite3
 from tempfile import TemporaryDirectory
 
@@ -37,7 +39,8 @@ def _catalog(db):
 
 def _preflight_existing_financial_store(path, *, session_id, venue_config,
                                         settled_policy_revision=None,
-                                        checkpoint_opening_receipt=None):
+                                        checkpoint_opening_receipt=None,
+                                        receipt_bearing=False):
     """Reject incomplete or incompatible stores without repairing target rows.
 
     Compare the entire catalog to a fresh reference built by trusted current
@@ -47,8 +50,10 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
     With an explicit settled_policy_revision, also require exact paired full
     fill receipts and the complete observed settlement cursor in this snapshot.
     An explicit checkpoint receipt selects the provisional genesis catalog
-    and checks its revision-zero identity and exact pristine store contents;
-    it grants no operational authority or externally authenticated continuity.
+    and checks its revision-zero identity and exact pristine store contents.
+    Explicit receipt_bearing=True includes an empty operation receipt table
+    in the independent reference and pristine-row comparison. Neither mode
+    grants operational authority or externally authenticated continuity.
     The default remains structural inspection
     for unresolved-history recovery, never operational readiness.
     """
@@ -59,7 +64,8 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
     target = Path(path).absolute().as_uri() + "?mode=ro"
     expected, genesis_rows = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
-        checkpoint_opening_receipt=checkpoint_opening_receipt)
+        checkpoint_opening_receipt=checkpoint_opening_receipt,
+        receipt_bearing=receipt_bearing)
     with closing(sqlite3.connect(target, uri=True, timeout=5,
                                  isolation_level=None)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -91,6 +97,99 @@ def _genesis_table_query(name):
     return 'SELECT * FROM main."' + name.replace('"', '""') + '"'
 
 
+
+# Versioned, exact SQLite storage evidence; this is not authentication.
+_FINANCIAL_COMMITMENT_VERSION = b"alphora-financial-state-v1"
+# Conservative internal evidence budget, not an operationally tuned limit.
+# A larger history must fail closed; never hash a truncated prefix.
+_COMMITMENT_MAX_ROWS = 100_000
+_COMMITMENT_MAX_ENCODED_BYTES = 32 * 1024 * 1024
+_COMMITMENT_MAX_CELL_UNITS = 256 * 1024
+
+
+def _commitment_row(row):
+    def cell(value):
+        if value is None:
+            return ["null", None]
+        if type(value) is int:
+            return ["integer", str(value)]
+        if type(value) in (str, bytes) and len(value) > _COMMITMENT_MAX_CELL_UNITS:
+            raise ValueError("FINANCIAL_COMMITMENT_BUDGET_EXCEEDED")
+        if type(value) is str:
+            return ["text", value]
+        if type(value) is bytes:
+            return ["blob", value.hex()]
+        # Never silently round or normalize a REAL financial value.
+        raise ValueError("FINANCIAL_COMMITMENT_STORAGE_TYPE")
+
+    return json.dumps([cell(value) for value in row], ensure_ascii=True,
+                      separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _financial_state_commitment_locked(db, expected_catalog):
+    """Hash all catalog entries and table row multisets on one transaction.
+
+    The catalog must come from trusted reference code. The caller owns the
+    transaction and must separately verify financial invariants and pin the
+    commitment outside the financial store. No authorization, recovery,
+    mutation, new connection or external I/O. Exact decimal TEXT is preserved
+    verbatim (even equivalent rewrites differ); REAL storage is rejected.
+    Implicit rowids, filesystem identity, SQLite page layout and journal mode
+    are not represented. V1 sorts encoded rows in memory per table; large
+    history performance is not yet accepted. Fixed row/cell/encoded-byte
+    budgets reject oversized evidence without returning a partial digest.
+    They do not bound SQLite read cost, Python object overhead or wall time.
+    """
+    if (not db.in_transaction or db.row_factory is not None
+            or db.text_factory is not str or [row[1] for row in db.execute(
+                "PRAGMA database_list")] != ["main"]):
+        raise ValueError("FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED")
+    actual = _catalog(db)
+    if actual != expected_catalog:
+        raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
+    digest = hashlib.sha256()
+    encoded_bytes = 0
+    total_rows = 0
+
+    def charge(payload):
+        nonlocal encoded_bytes
+        encoded_bytes += len(payload) + 8
+        if encoded_bytes > _COMMITMENT_MAX_ENCODED_BYTES:
+            raise ValueError("FINANCIAL_COMMITMENT_BUDGET_EXCEEDED")
+
+    def frame(payload, *, charged=False):
+        if not charged:
+            charge(payload)
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+
+    frame(_FINANCIAL_COMMITMENT_VERSION)
+    frame(_commitment_row(actual[0]))
+    frame(_commitment_row(actual[1]))
+    frame(str(len(actual[2])).encode("ascii"))
+    for entry in actual[2]:
+        frame(_commitment_row(entry))
+    for kind, name, _, _ in actual[2]:
+        if kind != "table":
+            continue
+        frame(_commitment_row((name,)))
+        rows = []
+        for row in db.execute(_genesis_table_query(name)):
+            total_rows += 1
+            if total_rows > _COMMITMENT_MAX_ROWS:
+                raise ValueError("FINANCIAL_COMMITMENT_BUDGET_EXCEEDED")
+            encoded = _commitment_row(row)
+            charge(encoded)
+            rows.append(encoded)
+        rows.sort()
+        frame(str(len(rows)).encode("ascii"))
+        for row in rows:
+            frame(row, charged=True)
+    if not db.in_transaction:
+        raise ValueError("FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED")
+    return digest.hexdigest()
+
+
 def _require_pristine_genesis_rows(db, expected_rows):
     """Compare all canonical rows, including empty journals and guard state.
 
@@ -105,22 +204,26 @@ def _require_pristine_genesis_rows(db, expected_rows):
 
 
 def _reference_financial_catalog(*, session_id, venue_config,
-                                 checkpoint_opening_receipt=None):
+                                 checkpoint_opening_receipt=None,
+                                 receipt_bearing=False):
     """Build the trusted catalog outside the target financial write lock."""
     catalog, _ = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
-        checkpoint_opening_receipt=checkpoint_opening_receipt)
+        checkpoint_opening_receipt=checkpoint_opening_receipt,
+        receipt_bearing=receipt_bearing)
     return catalog
 
 
 def _reference_financial_evidence(*, session_id, venue_config,
-                                  checkpoint_opening_receipt=None):
+                                  checkpoint_opening_receipt=None,
+                                  receipt_bearing=False):
     """Capture pristine rows only for the explicit provisional genesis path."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
         _create_financial_store(reference, session_id=session_id,
                                 venue_config=venue_config,
-                                checkpoint_opening_receipt=checkpoint_opening_receipt)
+                                checkpoint_opening_receipt=checkpoint_opening_receipt,
+                                receipt_bearing=receipt_bearing)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
             catalog = _catalog(db)

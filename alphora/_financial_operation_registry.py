@@ -1,0 +1,331 @@
+"""V3 replacement registry prerequisite; NOT execution authority.
+
+Only an externally provisioned, independently trusted registry is supported.
+No enrollment, migration, activation, finalization, recovery or retry.
+V2 and the OMS do not consume this format. Do not call these functions while
+holding a lock on the same registry. Filesystem evidence is not authentication;
+the eventual common owner must bind the actual connection and trusted digest.
+"""
+from contextlib import closing, contextmanager
+from pathlib import Path
+import os
+import re
+
+from ._independent_veto_prepare import _identity, _open
+
+_ERROR = "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"
+_OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    portfolio TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    authority_path TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    veto TEXT,
+    financial_path TEXT NOT NULL,
+    financial_device INTEGER NOT NULL CHECK (financial_device>=0),
+    financial_inode INTEGER NOT NULL CHECK (financial_inode>0),
+    revision INTEGER NOT NULL CHECK (revision>=0),
+    commitment TEXT NOT NULL,
+    operation TEXT,
+    expected TEXT,
+    commit_started INTEGER NOT NULL CHECK (commit_started IN (0,1)),
+    CHECK (expected IS NULL OR operation IS NOT NULL),
+    CHECK (commit_started=0 OR expected IS NOT NULL)
+)"""
+
+
+def _digest(value):
+    if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError(_ERROR)
+    return value
+
+
+def _revision(value):
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError(_ERROR)
+    return value
+
+
+def _advanceable_revision(value):
+    # A pending operation must have a representable successor revision.
+    # Reading exhausted state and publishing LOSS remain available.
+    _revision(value)
+    if value == 2**63 - 1:
+        raise ValueError(_ERROR)
+    return value
+
+
+def _path(raw):
+    if (type(raw) is not str or not raw or not os.path.isabs(raw)
+            or os.path.normpath(raw) != raw):
+        raise ValueError(_ERROR)
+    return Path(raw)
+
+
+def _read(db, identity):
+    if not db.in_transaction or db.execute(
+            "SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY name"
+            ).fetchall() != [("table", "veto_registry_v3", "veto_registry_v3", _OPERATION_DDL)]:
+        raise ValueError(_ERROR)
+    rows = db.execute("SELECT * FROM main.veto_registry_v3 LIMIT 2").fetchall()
+    if len(rows) != 1:
+        raise ValueError(_ERROR)
+    row = rows[0]
+    if row[:3] != (1, *identity[:2]) or row[4] != identity[2]:
+        raise ValueError(_ERROR)
+    _path(row[3])
+    _path(row[6])
+    if type(row[7]) is not int or row[7] < 0 or type(row[8]) is not int or row[8] <= 0:
+        raise ValueError(_ERROR)
+    _revision(row[9])
+    _digest(row[10])
+    for token in (row[5], row[11]):
+        if token is not None:
+            _identity(token)
+    if row[12] is not None:
+        _digest(row[12])
+        if row[11] is None or row[12] == row[10]:
+            raise ValueError(_ERROR)
+    if type(row[13]) is not int or row[13] not in (0, 1) or (row[13] and row[12] is None):
+        raise ValueError(_ERROR)
+    return row
+
+
+def _store(registry, row, store):
+    authority, expected = _path(row[3]), _path(row[6])
+    actual = Path(store).absolute()
+    if (actual != expected or actual.resolve(strict=True) != actual
+            or authority.resolve(strict=True) != authority
+            or not authority.is_file()
+            or authority.samefile(registry) or actual.samefile(registry)
+            or actual.samefile(authority)):
+        raise ValueError(_ERROR)
+    stat = actual.stat()
+    if not actual.is_file() or (stat.st_dev, stat.st_ino) != row[7:9]:
+        raise ValueError(_ERROR)
+
+
+def _transition(registry, identity, transform, store=None):
+    """Exact pre/post verification and cold readback; failure means uncertainty."""
+    identity = tuple(map(_identity, identity))
+    if identity[0] == identity[1]:
+        raise ValueError(_ERROR)
+    registry = Path(registry).absolute()
+    if registry.resolve(strict=True) != registry:
+        raise ValueError(_ERROR)
+    with closing(_open(registry)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        old = _read(db, identity)
+        if store is not None:
+            _store(registry, old, store)
+        sql, args, new = transform(old)
+        before = db.total_changes
+        cursor = db.execute(sql, args)
+        if (cursor.rowcount != 1 or db.total_changes - before != 1
+                or _read(db, identity) != new):
+            raise ValueError(_ERROR)
+        if store is not None:
+            _store(registry, new, store)
+        db.commit()
+    with closing(_open(registry)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _read(db, identity) != new:
+            raise ValueError(_ERROR)
+        if store is not None:
+            _store(registry, new, store)
+    return new
+
+
+def _prearm_operation(registry, *, portfolio, authority, epoch, store,
+                      revision, prior, operation):
+    """Durable PENDING before financial mutation; does not authorize a write."""
+    _advanceable_revision(revision)
+    _digest(prior)
+    _identity(operation)
+    if store is None:
+        raise ValueError(_ERROR)
+
+    def transform(row):
+        if row[5] is not None or row[9:] != (revision, prior, None, None, 0):
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET operation=? WHERE id=1 "
+                "AND revision=? AND commitment=? AND veto IS NULL "
+                "AND operation IS NULL AND expected IS NULL AND commit_started=0",
+                (operation, revision, prior), row[:11] + (operation, None, 0))
+
+    return _transition(registry, (portfolio, authority, epoch), transform, store)
+
+
+def _stage_expected(registry, *, portfolio, authority, epoch, store,
+                    revision, prior, operation, expected):
+    """One-time staging before financial COMMIT; no-op digest is ambiguous."""
+    _advanceable_revision(revision)
+    _digest(prior)
+    _identity(operation)
+    _digest(expected)
+    if store is None or expected == prior:
+        raise ValueError(_ERROR)
+
+    def transform(row):
+        if row[5] is not None or row[9:] != (revision, prior, operation, None, 0):
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET expected=? WHERE id=1 "
+                "AND revision=? AND commitment=? AND operation=? "
+                "AND veto IS NULL AND expected IS NULL AND commit_started=0",
+                (expected, revision, prior, operation), row[:12] + (expected, 0))
+
+    return _transition(registry, (portfolio, authority, epoch), transform, store)
+
+
+def _publish_loss(registry, *, portfolio, authority, epoch, token):
+    """Sticky independent veto; preserve pending evidence even if store is absent."""
+    _identity(token)
+
+    def transform(row):
+        if row[5] is not None:
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET veto=? WHERE id=1 AND veto IS NULL",
+                (token,), row[:5] + (token,) + row[6:])
+
+    return _transition(registry, (portfolio, authority, epoch), transform)
+
+
+class _StagedCommitFence:
+    """Restricted V3 COMMIT/LOSS serialization, not admission authority.
+
+    Only the common financial owner may consume this fence. The caller must
+    independently authenticate registry, financial connection and staged
+    digest. All participating loss writers must use this same registry.
+    Lock order for this slice: financial writer then V3 registry; do not
+    nest inside V2 epoch or call registry mutations while the fence is held.
+    PENDING remains durable on either outcome. The first eligible fence
+    durably consumes the staged attempt before financial COMMIT. A crash,
+    refusal or uncertain acknowledgement after consumption requires recovery;
+    a fresh fence cannot retry. No finalization or authentication here.
+    An optional independently supplied catalog binds both digests to the
+    actual common-owner connection. Unbound fixtures remain experimental;
+    neither mode authenticates enrollment or enables the runtime. Receipt-bearing
+    catalogs additionally require exactly one matching successor receipt with an
+    unchanged predecessor history before durable attempt consumption. The
+    receipt-bearing mode requires a separately trusted request digest;
+    the caller must authenticate it, not derive it from provisional rows.
+    The fence is for a single trusted owner, not a shared thread-safe handle.
+    """
+
+    def __init__(self, registry, *, portfolio, authority, epoch, store,
+                 revision, prior, operation, expected, expected_catalog=None,
+                 trusted_request_digest=None):
+        self._registry = Path(registry).absolute()
+        self._identity = tuple(map(_identity, (portfolio, authority, epoch)))
+        if self._identity[0] == self._identity[1] or store is None:
+            raise ValueError(_ERROR)
+        self._store_path = Path(store).absolute()
+        self._state = (_advanceable_revision(revision), _digest(prior),
+                       _identity(operation), _digest(expected))
+        if self._state[1] == self._state[3]:
+            raise ValueError(_ERROR)
+        self._used = False
+        self._expected_catalog = expected_catalog
+        self._bound_db = None
+        self._prior_receipts = None
+        self._trusted_request_digest = (None if trusted_request_digest is None
+                                        else _digest(trusted_request_digest))
+
+    def _verify_commitment(self, financial_db, expected):
+        from ._financial_preflight import _financial_state_commitment_locked
+        if _financial_state_commitment_locked(
+                financial_db, self._expected_catalog) != expected:
+            raise ValueError(_ERROR)
+
+    def _require_connection(self, financial_db):
+        # Connection path evidence is not rollback-resistant authentication.
+        rows = financial_db.execute("PRAGMA database_list").fetchall()
+        if (not financial_db.in_transaction or len(rows) != 1
+                or rows[0][1] != "main" or not rows[0][2]
+                or Path(rows[0][2]).absolute() != self._store_path
+                or self._registry.resolve(strict=True) != self._registry):
+            raise ValueError(_ERROR)
+    def _require_unconsumed(self, financial_db):
+        """Reject stale attempts before the common owner exposes callbacks.
+
+        This is an eligibility check, not a reservation or authorization.
+        Release the registry lock before returning; hold() must still consume
+        and recheck, including LOSS that arrives after this check.
+        """
+        if self._used:
+            raise ValueError(_ERROR)
+        self._require_connection(financial_db)
+        with closing(_open(self._registry)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _read(db, self._identity)
+            _store(self._registry, row, self._store_path)
+            if row[5] is not None or row[9:] != (*self._state, 0):
+                raise ValueError(_ERROR)
+        if self._expected_catalog is not None:
+            if self._bound_db is not None:
+                raise ValueError(_ERROR)
+            self._verify_commitment(financial_db, self._state[1])
+            # A receipt-bearing catalog must carry the exact predecessor history.
+            # Legacy synthetic catalogs without receipts remain restricted fixtures.
+            from ._financial_operation_receipt import _receipt_history_locked
+            if any(row[0] == "table" and row[1] == "financial_operation_receipts_v1"
+                   for row in self._expected_catalog[2]):
+                if self._trusted_request_digest is None:
+                    raise ValueError(_ERROR)
+                history = _receipt_history_locked(financial_db, self._expected_catalog)
+                if (len(history) != self._state[0]
+                        or any(row[1:3] != self._identity[:2] for row in history)):
+                    raise ValueError(_ERROR)
+                self._prior_receipts = history
+            self._bound_db = financial_db
+
+    @contextmanager
+    def hold(self, financial_db):
+        # A fence is one-shot even on rejection or uncertain acknowledgement.
+        if self._used:
+            raise ValueError(_ERROR)
+        self._used = True
+        self._require_connection(financial_db)
+        if self._expected_catalog is not None:
+            if self._bound_db is not financial_db:
+                raise ValueError(_ERROR)
+            self._verify_commitment(financial_db, self._state[3])
+            if self._prior_receipts is not None:
+                from ._financial_operation_receipt import _receipt_history_locked
+                history = _receipt_history_locked(financial_db, self._expected_catalog)
+                revision, prior, operation, _ = self._state
+                # The staged digest alone does not establish receipt semantics.
+                # Require one exact successor, with unchanged predecessor rows.
+                if (len(history) != revision + 1
+                        or history[:-1] != self._prior_receipts
+                        or history[-1] != (revision + 1, *self._identity,
+                                           operation, prior, self._trusted_request_digest)):
+                    raise ValueError(_ERROR)
+        # Burn the attempt durably before allowing any financial COMMIT.
+        # Never reset the marker, even when the financial write rolls back.
+        # The intervening unlocked interval is safe for cooperating LOSS
+        # writers: the next transaction rechecks the complete consumed row.
+        def consume(row):
+            if row[5] is not None or row[9:] != (*self._state, 0):
+                raise ValueError(_ERROR)
+            return ("UPDATE main.veto_registry_v3 SET commit_started=1 "
+                    "WHERE id=1 AND commit_started=0 AND veto IS NULL",
+                    (), row[:13] + (1,))
+
+        consumed = _transition(self._registry, self._identity, consume,
+                               self._store_path)
+        with closing(_open(self._registry)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _read(db, self._identity)
+            _store(self._registry, row, self._store_path)
+            if row != consumed or row[5] is not None or row[9:] != (*self._state, 1):
+                raise ValueError(_ERROR)
+            # No registry connection escapes. The same-registry LOSS writer
+            # cannot commit while this lock is held. A busy LOSS attempt is
+            # not durable publication and must not be reported as one.
+            yield
+            if _read(db, self._identity) != row:
+                raise ValueError(_ERROR)
+            _store(self._registry, row, self._store_path)
+            # Closing releases the read-only transaction. An error here
+            # after financial COMMIT means uncertainty, never a blind retry.
