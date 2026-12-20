@@ -13,23 +13,29 @@ from pathlib import Path
 from ._financial_operation_registry import _digest, _read, _store
 from ._financial_operation_receipt import _receipt_row, _receipt_history_locked
 from ._financial_preflight import _financial_state_commitment_locked
-from ._independent_veto_prepare import _open
+from ._independent_veto_prepare import _identity, _open
 
 _ERROR = "FINANCIAL_OPERATION_FINALIZATION_UNVERIFIED"
 
 
 def _finalize_committed_operation(registry, *, store, expected_catalog,
-                                  expected, **operation_identity):
+                                  expected, required_loss=None, **operation_identity):
     """Advance only a consumed, durably committed exact successor.
 
     Own a fresh financial write lock (no financial DML), then the registry
     lock. Repeat of the immediately finalized operation is read-only. LOSS
     is sticky even when published after financial COMMIT. On uncertainty
     the caller must quarantine; never infer permission to retry a mutation.
+    If an independently trusted witness already records LOSS, required_loss
+    pins that exact token before any registry DML and during cold readback.
+    None means no external LOSS assertion, NOT proof of CLEAR. This helper
+    cannot authenticate, fetch or protect the witness itself.
     """
     receipt = _receipt_row(**operation_identity)
     successor, portfolio, authority, epoch, operation, prior, _ = receipt
     expected = _digest(expected)
+    if required_loss is not None:
+        required_loss = _identity(required_loss)
     if expected_catalog is None or expected == prior or store is None:
         raise ValueError(_ERROR)
     identity = (portfolio, authority, epoch)
@@ -56,6 +62,8 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
             db.execute("BEGIN IMMEDIATE")
             old = _read(db, identity)
             _store(registry, old, store)
+            if required_loss is not None and old[5] != required_loss:
+                raise ValueError(_ERROR)
             if old[9:] == pending:
                 new = old[:9] + finalized
                 before = db.total_changes
@@ -82,6 +90,7 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
             observed = _read(db, identity)
             _store(registry, observed, store)
             if (observed[:5] != new[:5] or observed[6:] != new[6:]
-                    or (new[5] is not None and observed[5] != new[5])):
+                    or (new[5] is not None and observed[5] != new[5])
+                    or (required_loss is not None and observed[5] != required_loss)):
                 raise ValueError(_ERROR)
         return observed

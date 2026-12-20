@@ -148,3 +148,49 @@ class FinalizationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _finalize_committed_operation(registry, **args)
                 self.assertEqual(self.read(registry), halted)
+
+    def test_independent_loss_pin_refuses_restored_registry_without_dml(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+                registry, store, catalog, identity, prior = self.fixture(directory, journal)
+                op, receipt, expected = self.prepare(
+                    registry, store, catalog, identity, prior, 0, "5001.00")
+                self.commit(registry, store, catalog, op, receipt, expected, "5001.00")
+                args = dict(store=store, expected_catalog=catalog,
+                            expected=expected, **receipt)
+                pending_copy = Path(directory) / "pending-copy.db"
+                finalized_copy = Path(directory) / "finalized-copy.db"
+                inode = (registry.stat().st_dev, registry.stat().st_ino)
+
+                def copy(source, target):
+                    with closing(sqlite3.connect(source)) as a, closing(sqlite3.connect(target)) as b:
+                        a.backup(b)
+
+                copy(registry, pending_copy)
+                pending = self.read(registry)
+                with self.assertRaises(ValueError):
+                    _finalize_committed_operation(registry, required_loss="loss", **args)
+                self.assertEqual(self.read(registry), pending)
+                _finalize_committed_operation(registry, **args)
+                copy(registry, finalized_copy)
+                _publish_loss(registry, **identity, token="loss")
+                halted = self.read(registry)
+                self.assertEqual(_finalize_committed_operation(
+                    registry, required_loss="loss", **args), halted)
+                with self.assertRaises(ValueError):
+                    _finalize_committed_operation(registry, required_loss="wrong", **args)
+                self.assertEqual(self.read(registry), halted)
+                for snapshot in (pending_copy, finalized_copy):
+                    copy(snapshot, registry)
+                    self.assertEqual((registry.stat().st_dev, registry.stat().st_ino), inode)
+                    restored = self.read(registry)
+                    self.assertIsNone(restored[5])
+                    with self.assertRaises(ValueError):
+                        _finalize_committed_operation(registry, required_loss="loss", **args)
+                    self.assertEqual(self.read(registry), restored)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                    with closing(sqlite3.connect(store)) as db:
+                        self.assertEqual(db.execute("SELECT amount FROM obligations").fetchall(),
+                                         [("5001.00",)])
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
