@@ -202,11 +202,14 @@ class _StagedCommitFence:
     durably consumes the staged attempt before financial COMMIT. A crash,
     refusal or uncertain acknowledgement after consumption requires recovery;
     a fresh fence cannot retry. No finalization or authentication here.
+    An optional independently supplied catalog binds both digests to the
+    actual common-owner connection. Unbound fixtures remain experimental;
+    neither mode authenticates enrollment or enables the runtime.
     The fence is for a single trusted owner, not a shared thread-safe handle.
     """
 
     def __init__(self, registry, *, portfolio, authority, epoch, store,
-                 revision, prior, operation, expected):
+                 revision, prior, operation, expected, expected_catalog=None):
         self._registry = Path(registry).absolute()
         self._identity = tuple(map(_identity, (portfolio, authority, epoch)))
         if self._identity[0] == self._identity[1] or store is None:
@@ -217,6 +220,14 @@ class _StagedCommitFence:
         if self._state[1] == self._state[3]:
             raise ValueError(_ERROR)
         self._used = False
+        self._expected_catalog = expected_catalog
+        self._bound_db = None
+
+    def _verify_commitment(self, financial_db, expected):
+        from ._financial_preflight import _financial_state_commitment_locked
+        if _financial_state_commitment_locked(
+                financial_db, self._expected_catalog) != expected:
+            raise ValueError(_ERROR)
 
     def _require_connection(self, financial_db):
         # Connection path evidence is not rollback-resistant authentication.
@@ -242,6 +253,11 @@ class _StagedCommitFence:
             _store(self._registry, row, self._store_path)
             if row[5] is not None or row[9:] != (*self._state, 0):
                 raise ValueError(_ERROR)
+        if self._expected_catalog is not None:
+            if self._bound_db is not None:
+                raise ValueError(_ERROR)
+            self._verify_commitment(financial_db, self._state[1])
+            self._bound_db = financial_db
 
     @contextmanager
     def hold(self, financial_db):
@@ -250,6 +266,10 @@ class _StagedCommitFence:
             raise ValueError(_ERROR)
         self._used = True
         self._require_connection(financial_db)
+        if self._expected_catalog is not None:
+            if self._bound_db is not financial_db:
+                raise ValueError(_ERROR)
+            self._verify_commitment(financial_db, self._state[3])
         # Burn the attempt durably before allowing any financial COMMIT.
         # Never reset the marker, even when the financial write rolls back.
         # The intervening unlocked interval is safe for cooperating LOSS

@@ -11,6 +11,7 @@ from alphora._financial_operation_registry import (
     _StagedCommitFence,
 )
 from alphora._financial_transaction import _financial_write
+from alphora._financial_preflight import _catalog, _financial_state_commitment_locked
 
 
 class FinancialOperationRegistryTests(unittest.TestCase):
@@ -275,6 +276,65 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                     self.assertEqual(halted[5], "loss")
                     self.assertEqual(halted[9:], consumed[9:])
 
+
+
+    def test_bound_fence_checks_actual_prior_and_expected_commitments(self):
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("valid", "stale_prior", "wrong_expected", "skip_precheck"):
+                with (self.subTest(journal=journal, scenario=scenario),
+                      tempfile.TemporaryDirectory() as directory):
+                    registry, financial, _, op = self.fixture(directory, journal)
+                    with closing(sqlite3.connect(financial, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        catalog = _catalog(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        db.execute("INSERT INTO evidence VALUES ('obligation')")
+                        expected = _financial_state_commitment_locked(db, catalog)
+                        db.execute("ROLLBACK")
+                        op = dict(op, prior=prior)
+                        with closing(sqlite3.connect(registry)) as r:
+                            r.execute("UPDATE veto_registry_v3 SET commitment=?", (prior,))
+                            r.commit()
+                        _prearm_operation(registry, **op)
+                        staged = _stage_expected(registry, **op, expected=expected)
+                        fence = _StagedCommitFence(registry, **op, expected=expected,
+                                                   expected_catalog=catalog)
+                        snapshot = lambda: tuple(db.execute("SELECT value FROM evidence"))
+                        if scenario == "stale_prior":
+                            db.execute("INSERT INTO evidence VALUES ('stale')")
+                        if scenario == "skip_precheck":
+                            db.execute("BEGIN IMMEDIATE")
+                            db.execute("INSERT INTO evidence VALUES ('obligation')")
+                            with self.assertRaises(ValueError):
+                                with fence.hold(db):
+                                    self.fail("bound fence without prior verification")
+                            db.execute("ROLLBACK")
+                        else:
+                            def attempt():
+                                with _financial_write(db, {"evidence": snapshot},
+                                                      commit_fence=fence) as tx:
+                                    if scenario == "stale_prior":
+                                        self.fail("stale prior reached callback")
+                                    tx.apply("evidence", db.execute,
+                                             "INSERT INTO evidence VALUES (?)",
+                                             ("wrong" if scenario == "wrong_expected"
+                                              else "obligation",))
+                            if scenario == "valid":
+                                attempt()
+                            else:
+                                with self.assertRaises(ValueError):
+                                    attempt()
+                        self.assertFalse(db.in_transaction)
+                    with closing(sqlite3.connect(financial)) as cold:
+                        rows = cold.execute("SELECT value FROM evidence").fetchall()
+                        self.assertEqual(rows, [("obligation",)] if scenario == "valid"
+                                         else [("stale",)] if scenario == "stale_prior"
+                                         else [])
+                        self.assertEqual(cold.execute("PRAGMA integrity_check").fetchone(),
+                                         ("ok",))
+                    self.assertEqual(self.read(registry),
+                                     staged[:13] + (1,) if scenario == "valid" else staged)
 
 if __name__ == "__main__":
     unittest.main()
