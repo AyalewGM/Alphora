@@ -218,19 +218,38 @@ class _StagedCommitFence:
             raise ValueError(_ERROR)
         self._used = False
 
-    @contextmanager
-    def hold(self, financial_db):
-        # A fence is one-shot even on rejection or uncertain acknowledgement.
+    def _require_connection(self, financial_db):
         # Connection path evidence is not rollback-resistant authentication.
-        if self._used:
-            raise ValueError(_ERROR)
-        self._used = True
         rows = financial_db.execute("PRAGMA database_list").fetchall()
         if (not financial_db.in_transaction or len(rows) != 1
                 or rows[0][1] != "main" or not rows[0][2]
                 or Path(rows[0][2]).absolute() != self._store_path
                 or self._registry.resolve(strict=True) != self._registry):
             raise ValueError(_ERROR)
+    def _require_unconsumed(self, financial_db):
+        """Reject stale attempts before the common owner exposes callbacks.
+
+        This is an eligibility check, not a reservation or authorization.
+        Release the registry lock before returning; hold() must still consume
+        and recheck, including LOSS that arrives after this check.
+        """
+        if self._used:
+            raise ValueError(_ERROR)
+        self._require_connection(financial_db)
+        with closing(_open(self._registry)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _read(db, self._identity)
+            _store(self._registry, row, self._store_path)
+            if row[5] is not None or row[9:] != (*self._state, 0):
+                raise ValueError(_ERROR)
+
+    @contextmanager
+    def hold(self, financial_db):
+        # A fence is one-shot even on rejection or uncertain acknowledgement.
+        if self._used:
+            raise ValueError(_ERROR)
+        self._used = True
+        self._require_connection(financial_db)
         # Burn the attempt durably before allowing any financial COMMIT.
         # Never reset the marker, even when the financial write rolls back.
         # The intervening unlocked interval is safe for cooperating LOSS

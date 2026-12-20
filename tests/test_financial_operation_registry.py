@@ -184,8 +184,12 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                                          "INSERT INTO evidence VALUES ('obligation')")
 
                         if loss_first:
+                            changes = db.total_changes
                             with self.assertRaises(ValueError):
-                                attempt()
+                                with _financial_write(db, {"evidence": snapshot},
+                                                      commit_fence=fence):
+                                    self.fail("persisted LOSS reached financial callback")
+                            self.assertEqual(db.total_changes, changes)
                             self.assertEqual(snapshot(), ())
                         else:
                             attempt()
@@ -255,11 +259,14 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                     with closing(sqlite3.connect(financial, isolation_level=None)) as db:
                         snapshot = lambda: tuple(db.execute("SELECT value FROM evidence"))
                         fresh = _StagedCommitFence(registry, **op, expected="b"*64)
+                        changes = db.total_changes
+                        def forbidden_snapshot():
+                            self.fail("consumed attempt reached financial snapshots")
                         with self.assertRaises(ValueError):
-                            with _financial_write(db, {"evidence": snapshot},
-                                                  commit_fence=fresh) as tx:
-                                tx.apply("evidence", db.execute,
-                                         "INSERT INTO evidence VALUES ('duplicate')")
+                            with _financial_write(db, {"evidence": forbidden_snapshot},
+                                                  commit_fence=fresh):
+                                self.fail("consumed attempt reached financial callback")
+                        self.assertEqual(db.total_changes, changes)
                         self.assertFalse(db.in_transaction)
                         self.assertEqual(snapshot(), (("first",),) if commit else ())
                         self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))

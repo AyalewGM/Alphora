@@ -132,7 +132,8 @@ def _financial_write(db, snapshots, *, commit_fence=None):
     Callbacks must not issue transaction-control SQL or bypass apply.
     All snapshots must be read-only, immutable and use the same connection.
     No external I/O is permitted under the lock except the explicitly
-    supplied restricted V3 registry fence around the sole COMMIT.
+    supplied restricted V3 registry eligibility check before callbacks and
+    fence around the sole COMMIT.
     That fence is not a runtime authorization or recovery mechanism.
     """
     if commit_fence is not None:
@@ -144,6 +145,8 @@ def _financial_write(db, snapshots, *, commit_fence=None):
     tx = None
     try:
         db.execute("BEGIN IMMEDIATE")
+        if commit_fence is not None:
+            commit_fence._require_unconsumed(db)
         tx = _FinancialWrite(db, snapshots)
         yield tx
         tx._verify()
