@@ -1,4 +1,5 @@
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -41,8 +42,8 @@ class FinancialOperationReceiptTests(unittest.TestCase):
                         prior = tx.check(_financial_state_commitment_locked, db, catalog)
                         tx.apply("obligations", db.execute,
                                  "INSERT INTO obligations VALUES ('5001.00')")
-                        first = tx.apply("receipts", _append_receipt_locked, db, catalog,
-                                         **self.arguments(0, prior, "op1"))
+                        first = tx.apply("receipts", partial(_append_receipt_locked, db, catalog,
+                                                     **self.arguments(0, prior, "op1")))
                         successor = tx.check(_financial_state_commitment_locked, db, catalog)
                         self.assertNotEqual(prior, successor)
                     with self.assertRaisesRegex(RuntimeError, "interrupt"):
@@ -51,8 +52,8 @@ class FinancialOperationReceiptTests(unittest.TestCase):
                                                       db, catalog), successor)
                             tx.apply("obligations", db.execute,
                                      "INSERT INTO obligations VALUES ('1000.00')")
-                            tx.apply("receipts", _append_receipt_locked, db, catalog,
-                                     **self.arguments(1, successor, "op2"))
+                            tx.apply("receipts", partial(_append_receipt_locked, db, catalog,
+                                                     **self.arguments(1, successor, "op2")))
                             raise RuntimeError("interrupt")
                     with _financial_write(db, components) as tx:
                         self.assertEqual(tx.check(_financial_state_commitment_locked,
@@ -60,8 +61,8 @@ class FinancialOperationReceiptTests(unittest.TestCase):
                         self.assertEqual(receipts(), (first,))
                         tx.apply("obligations", db.execute,
                                  "INSERT INTO obligations VALUES ('1000.00')")
-                        second = tx.apply("receipts", _append_receipt_locked, db, catalog,
-                                          **self.arguments(1, successor, "op2"))
+                        second = tx.apply("receipts", partial(_append_receipt_locked, db, catalog,
+                                                     **self.arguments(1, successor, "op2")))
                         final = tx.check(_financial_state_commitment_locked, db, catalog)
                 with closing(sqlite3.connect(path, isolation_level=None)) as cold:
                     cold.execute("BEGIN")
