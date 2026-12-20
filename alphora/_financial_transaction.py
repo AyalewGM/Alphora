@@ -91,6 +91,40 @@ class _FinancialWrite:
             self._applying = False
 
 
+def _recover_failed_write(db, original):
+    """Preserve the initiating error; discard connection on uncertain cleanup."""
+    try:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+    except BaseException as rollback:
+        original.add_note(f"Financial rollback/state check failed: {rollback!r}")
+        try:
+            db.close()
+        except BaseException as disposal:
+            # Trusted caller must quarantine the entire owner; this
+            # local seam is not a protected operation registry.
+            original.add_note(f"Financial connection close failed: {disposal!r}")
+            raise original from disposal
+
+
+@contextmanager
+def _legacy_financial_write(db):
+    """Contain acknowledgements for standalone writers; not admission authority.
+
+    Legacy callers remain outside protected financial continuity. Never retry
+    an ambiguous commit here or roll back a pre-existing caller transaction.
+    """
+    if db.in_transaction:
+        raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        yield
+        db.execute("COMMIT")
+    except BaseException as original:
+        _recover_failed_write(db, original)
+        raise
+
+
 @contextmanager
 def _financial_write(db, snapshots):
     """Own BEGIN IMMEDIATE, final component checks and the sole commit.
@@ -113,18 +147,7 @@ def _financial_write(db, snapshots):
             tx._poisoned = True
         # BEGIN or COMMIT may execute before its acknowledgement raises.
         # An exception is not proof of no effect; require durable recovery.
-        try:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-        except BaseException as rollback:
-            original.add_note(f"Financial rollback/state check failed: {rollback!r}")
-            try:
-                db.close()
-            except BaseException as disposal:
-                # Trusted caller must quarantine the entire owner; this
-                # local seam is not a protected operation registry.
-                original.add_note(f"Financial connection close failed: {disposal!r}")
-                raise original from disposal
+        _recover_failed_write(db, original)
         raise
     finally:
         if tx is not None:

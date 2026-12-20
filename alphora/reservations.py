@@ -16,6 +16,8 @@ from ._exact_valuation import UNIT, cash_scaled, quote_scaled
 from .risk import (BuyProposal, PaperAccount, RiskPolicy, DEFAULT_RISK_POLICY,
                    INITIAL_EQUITY, validate_buy)
 
+from ._financial_transaction import _legacy_financial_write
+
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z")
 
@@ -232,13 +234,8 @@ class OfflineReservations:
 
     @contextmanager
     def _write(self):
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
+        with _legacy_financial_write(self._db):
             yield
-            self._db.execute("COMMIT")
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
 
     def close(self):
         self._db.close()
