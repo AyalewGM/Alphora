@@ -64,7 +64,8 @@ class FinalizationTests(unittest.TestCase):
 
     def commit(self, registry, store, catalog, op, receipt, expected, amount):
         fence = _StagedCommitFence(registry, store=store, expected=expected,
-                                   expected_catalog=catalog, **op)
+                                   expected_catalog=catalog,
+                                   trusted_request_digest="a"*64, **op)
         with closing(sqlite3.connect(store, isolation_level=None)) as db:
             snapshots = {
                 "obligations": lambda: tuple(db.execute("SELECT amount FROM obligations")),
@@ -199,7 +200,7 @@ class FinalizationTests(unittest.TestCase):
         # Deliberately stage the digest of an invalid successor. Exact digest
         # equality is necessary, but cannot substitute for receipt semantics.
         for journal in ("DELETE", "WAL"):
-            for defect in ("missing", "wrong_operation", "wrong_epoch", "wrong_prior"):
+            for defect in ("missing", "wrong_operation", "wrong_epoch", "wrong_prior", "wrong_request"):
                 with self.subTest(journal=journal, defect=defect), tempfile.TemporaryDirectory() as directory:
                     registry, store, catalog, identity, prior = self.fixture(directory, journal)
                     op = dict(**identity, revision=0, prior=prior, operation="op0")
@@ -210,6 +211,8 @@ class FinalizationTests(unittest.TestCase):
                         receipt["epoch"] = "other"
                     elif defect == "wrong_prior":
                         receipt["prior"] = "b"*64
+                    elif defect == "wrong_request":
+                        receipt["request_digest"] = "b"*64
                     with closing(sqlite3.connect(store, isolation_level=None)) as db:
                         db.execute("BEGIN IMMEDIATE")
                         db.execute("INSERT INTO obligations VALUES ('5001.00')")
@@ -221,7 +224,17 @@ class FinalizationTests(unittest.TestCase):
                         _stage_expected(registry, store=store, expected=expected, **op)
                         staged = self.read(registry)
                         fence = _StagedCommitFence(registry, store=store, expected=expected,
-                                                   expected_catalog=catalog, **op)
+                                                   expected_catalog=catalog,
+                                   trusted_request_digest="a"*64, **op)
+                        # A missing independent request must fail before callbacks.
+                        missing_pin = _StagedCommitFence(registry, store=store, expected=expected,
+                                                         expected_catalog=catalog, **op)
+                        def forbidden():
+                            self.fail("missing trusted request reached callback")
+                        with self.assertRaises(ValueError):
+                            with _financial_write(db, {"obligations": forbidden},
+                                                  commit_fence=missing_pin):
+                                self.fail("missing trusted request admitted")
                         reads = {"obligations": lambda: tuple(db.execute("SELECT amount FROM obligations")),
                                  "receipts": lambda: _receipt_history_locked(db, catalog)}
                         with self.assertRaises(ValueError):

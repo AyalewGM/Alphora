@@ -206,12 +206,15 @@ class _StagedCommitFence:
     actual common-owner connection. Unbound fixtures remain experimental;
     neither mode authenticates enrollment or enables the runtime. Receipt-bearing
     catalogs additionally require exactly one matching successor receipt with an
-    unchanged predecessor history before durable attempt consumption.
+    unchanged predecessor history before durable attempt consumption. The
+    receipt-bearing mode requires a separately trusted request digest;
+    the caller must authenticate it, not derive it from provisional rows.
     The fence is for a single trusted owner, not a shared thread-safe handle.
     """
 
     def __init__(self, registry, *, portfolio, authority, epoch, store,
-                 revision, prior, operation, expected, expected_catalog=None):
+                 revision, prior, operation, expected, expected_catalog=None,
+                 trusted_request_digest=None):
         self._registry = Path(registry).absolute()
         self._identity = tuple(map(_identity, (portfolio, authority, epoch)))
         if self._identity[0] == self._identity[1] or store is None:
@@ -225,6 +228,8 @@ class _StagedCommitFence:
         self._expected_catalog = expected_catalog
         self._bound_db = None
         self._prior_receipts = None
+        self._trusted_request_digest = (None if trusted_request_digest is None
+                                        else _digest(trusted_request_digest))
 
     def _verify_commitment(self, financial_db, expected):
         from ._financial_preflight import _financial_state_commitment_locked
@@ -265,6 +270,8 @@ class _StagedCommitFence:
             from ._financial_operation_receipt import _receipt_history_locked
             if any(row[0] == "table" and row[1] == "financial_operation_receipts_v1"
                    for row in self._expected_catalog[2]):
+                if self._trusted_request_digest is None:
+                    raise ValueError(_ERROR)
                 history = _receipt_history_locked(financial_db, self._expected_catalog)
                 if (len(history) != self._state[0]
                         or any(row[1:3] != self._identity[:2] for row in history)):
@@ -291,8 +298,8 @@ class _StagedCommitFence:
                 # Require one exact successor, with unchanged predecessor rows.
                 if (len(history) != revision + 1
                         or history[:-1] != self._prior_receipts
-                        or history[-1][:6] != (revision + 1, *self._identity,
-                                                operation, prior)):
+                        or history[-1] != (revision + 1, *self._identity,
+                                           operation, prior, self._trusted_request_digest)):
                     raise ValueError(_ERROR)
         # Burn the attempt durably before allowing any financial COMMIT.
         # Never reset the marker, even when the financial write rolls back.
