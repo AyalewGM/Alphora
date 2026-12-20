@@ -10,7 +10,8 @@ from alphora._financial_operation_registry import (
     _OPERATION_DDL, _prearm_operation, _stage_expected, _publish_loss,
     _StagedCommitFence,
 )
-from alphora._financial_transaction import _financial_write
+from alphora._financial_transaction import _financial_write, FinancialTransactionError
+from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._financial_preflight import _catalog, _financial_state_commitment_locked
 
 
@@ -335,6 +336,63 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                                          ("ok",))
                     self.assertEqual(self.read(registry),
                                      staged[:13] + (1,) if scenario == "valid" else staged)
+
+
+    def test_scoped_owner_composes_bound_commit_fence(self):
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("valid", "wrong_expected", "loss", "unscoped_write"):
+                with (self.subTest(journal=journal, scenario=scenario),
+                      tempfile.TemporaryDirectory() as directory):
+                    registry, financial, identity, op = self.fixture(directory, journal)
+                    with closing(sqlite3.connect(financial, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        catalog = _catalog(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        db.execute("INSERT INTO evidence VALUES ('obligation')")
+                        expected = _financial_state_commitment_locked(db, catalog)
+                        db.execute("ROLLBACK")
+                        op = dict(op, prior=prior)
+                        with closing(sqlite3.connect(registry)) as r:
+                            r.execute("UPDATE veto_registry_v3 SET commitment=?", (prior,))
+                            r.commit()
+                        _prearm_operation(registry, **op)
+                        staged = _stage_expected(registry, **op, expected=expected)
+                        fence = _StagedCommitFence(registry, **op, expected=expected,
+                                                   expected_catalog=catalog)
+                        snapshot = lambda: tuple(db.execute("SELECT value FROM evidence"))
+                        if scenario == "loss":
+                            _publish_loss(registry, **identity, token="loss")
+
+                        def attempt():
+                            with _scoped_financial_write(
+                                    db, {"evidence": snapshot},
+                                    {"evidence": {"evidence"}}, commit_fence=fence) as tx:
+                                if scenario == "loss":
+                                    self.fail("known LOSS reached callback")
+                                if scenario == "unscoped_write":
+                                    db.execute("INSERT INTO evidence VALUES ('forbidden')")
+                                tx.apply("evidence", db.execute,
+                                         "INSERT INTO evidence VALUES (?)",
+                                         ("wrong" if scenario == "wrong_expected"
+                                          else "obligation",))
+
+                        if scenario == "valid":
+                            attempt()
+                        else:
+                            with self.assertRaises((ValueError, FinancialTransactionError,
+                                                    sqlite3.DatabaseError)):
+                                attempt()
+                        self.assertFalse(db.in_transaction)
+                    with closing(sqlite3.connect(financial)) as cold:
+                        self.assertEqual(cold.execute("SELECT value FROM evidence").fetchall(),
+                                         [("obligation",)] if scenario == "valid" else [])
+                        self.assertEqual(cold.execute("PRAGMA integrity_check").fetchone(),
+                                         ("ok",))
+                    row = self.read(registry)
+                    self.assertEqual(row[13], int(scenario == "valid"))
+                    self.assertEqual(row[5], "loss" if scenario == "loss" else None)
+                    self.assertEqual(row[9:13], staged[9:13])
 
 if __name__ == "__main__":
     unittest.main()
