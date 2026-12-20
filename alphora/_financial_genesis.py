@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 
 from ._financial_connection_policy import verify_financial_connection
+from ._financial_operation_receipt import _RECEIPT_DDL
 from ._local_settlement_cursor import _install_local_settlement_cursor
 from .reservations import OfflineReservations
 from .orders import OrderLedger, _session_date
@@ -25,12 +26,14 @@ from .broker._local_venue_config import (
 
 
 def _create_financial_store(path, *, session_id, venue_config,
-                            checkpoint_opening_receipt=None):
+                            checkpoint_opening_receipt=None, receipt_bearing=False):
     """Explicit genesis only; return no connection or execution capability.
 
     An explicit synthetic opening receipt selects the provisional checkpoint
-    schema. It is not authenticated source evidence or operational enrollment.
-    The legacy schema remains available for existing offline fixtures.
+    schema. Explicit receipt_bearing=True additionally provisions the empty V3
+    financial receipt table in that same fresh-store transaction. Neither
+    option authenticates enrollment or permits execution. Legacy fixtures
+    retain their original catalogs; existing stores are never migrated.
     """
     if (not isinstance(path, (str, Path)) or not str(path).strip()
             or str(path).lower().startswith("file:")
@@ -38,6 +41,9 @@ def _create_financial_store(path, *, session_id, venue_config,
             or not _session_date(session_id)
             or type(venue_config) is not _LocalVenueConfig):
         raise ValueError("INVALID_FINANCIAL_GENESIS")
+    if (type(receipt_bearing) is not bool
+            or (receipt_bearing and checkpoint_opening_receipt is None)):
+        raise ValueError("INVALID_FINANCIAL_GENESIS_RECEIPT_MODE")
     if checkpoint_opening_receipt is not None:
         _receipt(checkpoint_opening_receipt)
     venue_config.row()
@@ -105,6 +111,8 @@ def _create_financial_store(path, *, session_id, venue_config,
                     raise ValueError("FINANCIAL_GENESIS_UNVERIFIED")
                 ledger._verify()
                 config.require(venue_config)
+            if receipt_bearing:
+                _install_financial_receipts(db)
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -112,3 +120,17 @@ def _create_financial_store(path, *, session_id, venue_config,
             raise
     finally:
         db.close()
+
+
+def _install_financial_receipts(db):
+    """Install only an empty trusted-code receipt schema within fresh genesis."""
+    if not db.in_transaction:
+        raise ValueError("FINANCIAL_GENESIS_TRANSACTION_REQUIRED")
+    db.execute(_RECEIPT_DDL)
+    if (db.execute("SELECT type,name,tbl_name,sql FROM main.sqlite_master "
+                   "WHERE name='financial_operation_receipts_v1'").fetchall()
+            != [("table", "financial_operation_receipts_v1",
+                 "financial_operation_receipts_v1", _RECEIPT_DDL)]
+            or db.execute("SELECT 1 FROM main.financial_operation_receipts_v1 "
+                          "LIMIT 1").fetchone() is not None):
+        raise ValueError("FINANCIAL_GENESIS_RECEIPTS_UNVERIFIED")

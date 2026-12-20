@@ -39,7 +39,8 @@ def _catalog(db):
 
 def _preflight_existing_financial_store(path, *, session_id, venue_config,
                                         settled_policy_revision=None,
-                                        checkpoint_opening_receipt=None):
+                                        checkpoint_opening_receipt=None,
+                                        receipt_bearing=False):
     """Reject incomplete or incompatible stores without repairing target rows.
 
     Compare the entire catalog to a fresh reference built by trusted current
@@ -49,8 +50,10 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
     With an explicit settled_policy_revision, also require exact paired full
     fill receipts and the complete observed settlement cursor in this snapshot.
     An explicit checkpoint receipt selects the provisional genesis catalog
-    and checks its revision-zero identity and exact pristine store contents;
-    it grants no operational authority or externally authenticated continuity.
+    and checks its revision-zero identity and exact pristine store contents.
+    Explicit receipt_bearing=True includes an empty operation receipt table
+    in the independent reference and pristine-row comparison. Neither mode
+    grants operational authority or externally authenticated continuity.
     The default remains structural inspection
     for unresolved-history recovery, never operational readiness.
     """
@@ -61,7 +64,8 @@ def _preflight_existing_financial_store(path, *, session_id, venue_config,
     target = Path(path).absolute().as_uri() + "?mode=ro"
     expected, genesis_rows = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
-        checkpoint_opening_receipt=checkpoint_opening_receipt)
+        checkpoint_opening_receipt=checkpoint_opening_receipt,
+        receipt_bearing=receipt_bearing)
     with closing(sqlite3.connect(target, uri=True, timeout=5,
                                  isolation_level=None)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -200,22 +204,26 @@ def _require_pristine_genesis_rows(db, expected_rows):
 
 
 def _reference_financial_catalog(*, session_id, venue_config,
-                                 checkpoint_opening_receipt=None):
+                                 checkpoint_opening_receipt=None,
+                                 receipt_bearing=False):
     """Build the trusted catalog outside the target financial write lock."""
     catalog, _ = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
-        checkpoint_opening_receipt=checkpoint_opening_receipt)
+        checkpoint_opening_receipt=checkpoint_opening_receipt,
+        receipt_bearing=receipt_bearing)
     return catalog
 
 
 def _reference_financial_evidence(*, session_id, venue_config,
-                                  checkpoint_opening_receipt=None):
+                                  checkpoint_opening_receipt=None,
+                                  receipt_bearing=False):
     """Capture pristine rows only for the explicit provisional genesis path."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
         _create_financial_store(reference, session_id=session_id,
                                 venue_config=venue_config,
-                                checkpoint_opening_receipt=checkpoint_opening_receipt)
+                                checkpoint_opening_receipt=checkpoint_opening_receipt,
+                                receipt_bearing=receipt_bearing)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
             catalog = _catalog(db)
