@@ -28,7 +28,9 @@ _OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
     commitment TEXT NOT NULL,
     operation TEXT,
     expected TEXT,
-    CHECK (expected IS NULL OR operation IS NOT NULL)
+    commit_started INTEGER NOT NULL CHECK (commit_started IN (0,1)),
+    CHECK (expected IS NULL OR operation IS NOT NULL),
+    CHECK (commit_started=0 OR expected IS NOT NULL)
 )"""
 
 
@@ -84,6 +86,8 @@ def _read(db, identity):
         _digest(row[12])
         if row[11] is None or row[12] == row[10]:
             raise ValueError(_ERROR)
+    if type(row[13]) is not int or row[13] not in (0, 1) or (row[13] and row[12] is None):
+        raise ValueError(_ERROR)
     return row
 
 
@@ -142,12 +146,12 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
         raise ValueError(_ERROR)
 
     def transform(row):
-        if row[5] is not None or row[9:] != (revision, prior, None, None):
+        if row[5] is not None or row[9:] != (revision, prior, None, None, 0):
             raise ValueError(_ERROR)
         return ("UPDATE main.veto_registry_v3 SET operation=? WHERE id=1 "
                 "AND revision=? AND commitment=? AND veto IS NULL "
-                "AND operation IS NULL AND expected IS NULL",
-                (operation, revision, prior), row[:11] + (operation, None))
+                "AND operation IS NULL AND expected IS NULL AND commit_started=0",
+                (operation, revision, prior), row[:11] + (operation, None, 0))
 
     return _transition(registry, (portfolio, authority, epoch), transform, store)
 
@@ -163,12 +167,12 @@ def _stage_expected(registry, *, portfolio, authority, epoch, store,
         raise ValueError(_ERROR)
 
     def transform(row):
-        if row[5] is not None or row[9:] != (revision, prior, operation, None):
+        if row[5] is not None or row[9:] != (revision, prior, operation, None, 0):
             raise ValueError(_ERROR)
         return ("UPDATE main.veto_registry_v3 SET expected=? WHERE id=1 "
                 "AND revision=? AND commitment=? AND operation=? "
-                "AND veto IS NULL AND expected IS NULL",
-                (expected, revision, prior, operation), row[:12] + (expected,))
+                "AND veto IS NULL AND expected IS NULL AND commit_started=0",
+                (expected, revision, prior, operation), row[:12] + (expected, 0))
 
     return _transition(registry, (portfolio, authority, epoch), transform, store)
 
@@ -194,7 +198,10 @@ class _StagedCommitFence:
     digest. All participating loss writers must use this same registry.
     Lock order for this slice: financial writer then V3 registry; do not
     nest inside V2 epoch or call registry mutations while the fence is held.
-    PENDING remains durable on either outcome. No finalization or retry.
+    PENDING remains durable on either outcome. The first eligible fence
+    durably consumes the staged attempt before financial COMMIT. A crash,
+    refusal or uncertain acknowledgement after consumption requires recovery;
+    a fresh fence cannot retry. No finalization or authentication here.
     The fence is for a single trusted owner, not a shared thread-safe handle.
     """
 
@@ -224,11 +231,24 @@ class _StagedCommitFence:
                 or Path(rows[0][2]).absolute() != self._store_path
                 or self._registry.resolve(strict=True) != self._registry):
             raise ValueError(_ERROR)
+        # Burn the attempt durably before allowing any financial COMMIT.
+        # Never reset the marker, even when the financial write rolls back.
+        # The intervening unlocked interval is safe for cooperating LOSS
+        # writers: the next transaction rechecks the complete consumed row.
+        def consume(row):
+            if row[5] is not None or row[9:] != (*self._state, 0):
+                raise ValueError(_ERROR)
+            return ("UPDATE main.veto_registry_v3 SET commit_started=1 "
+                    "WHERE id=1 AND commit_started=0 AND veto IS NULL",
+                    (), row[:13] + (1,))
+
+        consumed = _transition(self._registry, self._identity, consume,
+                               self._store_path)
         with closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = _read(db, self._identity)
             _store(self._registry, row, self._store_path)
-            if row[5] is not None or row[9:] != self._state:
+            if row != consumed or row[5] is not None or row[9:] != (*self._state, 1):
                 raise ValueError(_ERROR)
             # No registry connection escapes. The same-registry LOSS writer
             # cannot commit while this lock is held. A busy LOSS attempt is

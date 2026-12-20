@@ -26,9 +26,9 @@ class FinancialOperationRegistryTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone()[0],
                              journal.lower())
             db.execute(_OPERATION_DDL)
-            db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (1, "portfolio", "authority", str(authority), "epoch", None,
-                        str(financial), stat.st_dev, stat.st_ino, 0, "a"*64, None, None))
+                        str(financial), stat.st_dev, stat.st_ino, 0, "a"*64, None, None, 0))
             db.commit()
         identity = dict(portfolio="portfolio", authority="authority", epoch="epoch")
         op = dict(**identity, store=financial, revision=0, prior="a"*64, operation="op")
@@ -45,7 +45,7 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                 registry, _, identity, op = self.fixture(directory, journal)
                 pending = _prearm_operation(registry, **op)
                 self.assertEqual(self.read(registry), pending)
-                self.assertEqual(pending[9:], (0, "a"*64, "op", None))
+                self.assertEqual(pending[9:], (0, "a"*64, "op", None, 0))
                 for wrong in (op, dict(op, operation="other")):
                     with self.assertRaises(ValueError):
                         _prearm_operation(registry, **wrong)
@@ -158,7 +158,7 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                 last = dict(op, revision=maximum-1)
                 _prearm_operation(registry, **last)
                 staged = _stage_expected(registry, **last, expected="b"*64)
-                self.assertEqual(staged[9:], (maximum-1, "a"*64, "op", "b"*64))
+                self.assertEqual(staged[9:], (maximum-1, "a"*64, "op", "b"*64, 0))
 
 
     def test_staged_commit_fence_orders_loss_and_preserves_pending(self):
@@ -201,7 +201,8 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                         self.assertEqual(cold.execute("PRAGMA integrity_check").fetchone(), ("ok",))
                     halted = self.read(registry)
                     self.assertEqual(halted[5], "loss")
-                    self.assertEqual(halted[9:], staged[9:])
+                    self.assertEqual(halted[9:13], staged[9:13])
+                    self.assertEqual(halted[13], 0 if loss_first else 1)
 
     def test_fence_holds_same_registry_writer_lock_and_rejects_wrong_store(self):
         for journal in ("DELETE", "WAL"):
@@ -218,7 +219,8 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                             with self.assertRaises(sqlite3.OperationalError):
                                 other.execute("BEGIN IMMEDIATE")
                         db.execute("COMMIT")
-                    self.assertEqual(self.read(registry), staged)
+                    consumed = staged[:13] + (1,)
+                    self.assertEqual(self.read(registry), consumed)
                 wrong = financial.with_name("authority.db")
                 other_fence = _StagedCommitFence(registry, **op, expected="b"*64)
                 with closing(sqlite3.connect(wrong, isolation_level=None)) as db:
@@ -227,8 +229,44 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                         with other_fence.hold(db):
                             self.fail("wrong store admitted")
                     db.execute("ROLLBACK")
-                self.assertEqual(self.read(registry), staged)
+                self.assertEqual(self.read(registry), consumed)
                 _publish_loss(registry, **identity, token="loss")
+
+    def test_fresh_fence_cannot_replay_consumed_attempt_after_reopen(self):
+        for journal in ("DELETE", "WAL"):
+            for commit in (True, False):
+                with (self.subTest(journal=journal, commit=commit),
+                      tempfile.TemporaryDirectory() as directory):
+                    registry, financial, identity, op = self.fixture(directory, journal)
+                    _prearm_operation(registry, **op)
+                    staged = _stage_expected(registry, **op, expected="b"*64)
+                    fence = _StagedCommitFence(registry, **op, expected="b"*64)
+                    with closing(sqlite3.connect(financial, isolation_level=None)) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone()[0],
+                                         journal.lower())
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("INSERT INTO evidence VALUES ('first')")
+                        with fence.hold(db):
+                            db.execute("COMMIT" if commit else "ROLLBACK")
+                    consumed = staged[:13] + (1,)
+                    self.assertEqual(self.read(registry), consumed)
+                    # New object and connection, no LOSS yet. Neither a
+                    # successful commit nor a rolled-back attempt may replay.
+                    with closing(sqlite3.connect(financial, isolation_level=None)) as db:
+                        snapshot = lambda: tuple(db.execute("SELECT value FROM evidence"))
+                        fresh = _StagedCommitFence(registry, **op, expected="b"*64)
+                        with self.assertRaises(ValueError):
+                            with _financial_write(db, {"evidence": snapshot},
+                                                  commit_fence=fresh) as tx:
+                                tx.apply("evidence", db.execute,
+                                         "INSERT INTO evidence VALUES ('duplicate')")
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(snapshot(), (("first",),) if commit else ())
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                    self.assertEqual(self.read(registry), consumed)
+                    halted = _publish_loss(registry, **identity, token="loss")
+                    self.assertEqual(halted[5], "loss")
+                    self.assertEqual(halted[9:], consumed[9:])
 
 
 if __name__ == "__main__":
