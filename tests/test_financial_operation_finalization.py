@@ -194,3 +194,50 @@ class FinalizationTests(unittest.TestCase):
                         self.assertEqual(db.execute("SELECT amount FROM obligations").fetchall(),
                                          [("5001.00",)])
                         self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_matching_digest_cannot_commit_missing_or_misidentified_receipt(self):
+        # Deliberately stage the digest of an invalid successor. Exact digest
+        # equality is necessary, but cannot substitute for receipt semantics.
+        for journal in ("DELETE", "WAL"):
+            for defect in ("missing", "wrong_operation", "wrong_epoch", "wrong_prior"):
+                with self.subTest(journal=journal, defect=defect), tempfile.TemporaryDirectory() as directory:
+                    registry, store, catalog, identity, prior = self.fixture(directory, journal)
+                    op = dict(**identity, revision=0, prior=prior, operation="op0")
+                    receipt = dict(**op, request_digest="a"*64)
+                    if defect == "wrong_operation":
+                        receipt["operation"] = "other"
+                    elif defect == "wrong_epoch":
+                        receipt["epoch"] = "other"
+                    elif defect == "wrong_prior":
+                        receipt["prior"] = "b"*64
+                    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("INSERT INTO obligations VALUES ('5001.00')")
+                        if defect != "missing":
+                            _append_receipt_locked(db, catalog, **receipt)
+                        expected = _financial_state_commitment_locked(db, catalog)
+                        db.execute("ROLLBACK")
+                        _prearm_operation(registry, store=store, **op)
+                        _stage_expected(registry, store=store, expected=expected, **op)
+                        staged = self.read(registry)
+                        fence = _StagedCommitFence(registry, store=store, expected=expected,
+                                                   expected_catalog=catalog, **op)
+                        reads = {"obligations": lambda: tuple(db.execute("SELECT amount FROM obligations")),
+                                 "receipts": lambda: _receipt_history_locked(db, catalog)}
+                        with self.assertRaises(ValueError):
+                            with _financial_write(db, reads, commit_fence=fence) as tx:
+                                tx.apply("obligations", db.execute,
+                                         "INSERT INTO obligations VALUES ('5001.00')")
+                                if defect != "missing":
+                                    tx.apply("receipts", partial(_append_receipt_locked, db, catalog, **receipt))
+                                self.assertEqual(tx.check(_financial_state_commitment_locked,
+                                                          db, catalog), expected)
+                        self.assertFalse(db.in_transaction)
+                    self.assertEqual(self.read(registry), staged)
+                    with closing(sqlite3.connect(store, isolation_level=None)) as cold:
+                        cold.execute("BEGIN")
+                        self.assertEqual(_financial_state_commitment_locked(cold, catalog), prior)
+                        self.assertEqual(_receipt_history_locked(cold, catalog), ())
+                        self.assertEqual(cold.execute("SELECT amount FROM obligations").fetchall(), [])
+                        self.assertEqual(cold.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                        cold.execute("ROLLBACK")
