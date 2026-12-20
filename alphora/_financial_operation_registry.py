@@ -6,7 +6,7 @@ V2 and the OMS do not consume this format. Do not call these functions while
 holding a lock on the same registry. Filesystem evidence is not authentication;
 the eventual common owner must bind the actual connection and trusted digest.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import os
 import re
@@ -184,3 +184,58 @@ def _publish_loss(registry, *, portfolio, authority, epoch, token):
                 (token,), row[:5] + (token,) + row[6:])
 
     return _transition(registry, (portfolio, authority, epoch), transform)
+
+
+class _StagedCommitFence:
+    """Restricted V3 COMMIT/LOSS serialization, not admission authority.
+
+    Only the common financial owner may consume this fence. The caller must
+    independently authenticate registry, financial connection and staged
+    digest. All participating loss writers must use this same registry.
+    Lock order for this slice: financial writer then V3 registry; do not
+    nest inside V2 epoch or call registry mutations while the fence is held.
+    PENDING remains durable on either outcome. No finalization or retry.
+    The fence is for a single trusted owner, not a shared thread-safe handle.
+    """
+
+    def __init__(self, registry, *, portfolio, authority, epoch, store,
+                 revision, prior, operation, expected):
+        self._registry = Path(registry).absolute()
+        self._identity = tuple(map(_identity, (portfolio, authority, epoch)))
+        if self._identity[0] == self._identity[1] or store is None:
+            raise ValueError(_ERROR)
+        self._store_path = Path(store).absolute()
+        self._state = (_advanceable_revision(revision), _digest(prior),
+                       _identity(operation), _digest(expected))
+        if self._state[1] == self._state[3]:
+            raise ValueError(_ERROR)
+        self._used = False
+
+    @contextmanager
+    def hold(self, financial_db):
+        # A fence is one-shot even on rejection or uncertain acknowledgement.
+        # Connection path evidence is not rollback-resistant authentication.
+        if self._used:
+            raise ValueError(_ERROR)
+        self._used = True
+        rows = financial_db.execute("PRAGMA database_list").fetchall()
+        if (not financial_db.in_transaction or len(rows) != 1
+                or rows[0][1] != "main" or not rows[0][2]
+                or Path(rows[0][2]).absolute() != self._store_path
+                or self._registry.resolve(strict=True) != self._registry):
+            raise ValueError(_ERROR)
+        with closing(_open(self._registry)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _read(db, self._identity)
+            _store(self._registry, row, self._store_path)
+            if row[5] is not None or row[9:] != self._state:
+                raise ValueError(_ERROR)
+            # No registry connection escapes. The same-registry LOSS writer
+            # cannot commit while this lock is held. A busy LOSS attempt is
+            # not durable publication and must not be reported as one.
+            yield
+            if _read(db, self._identity) != row:
+                raise ValueError(_ERROR)
+            _store(self._registry, row, self._store_path)
+            # Closing releases the read-only transaction. An error here
+            # after financial COMMIT means uncertainty, never a blind retry.

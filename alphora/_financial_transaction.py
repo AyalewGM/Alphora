@@ -126,13 +126,19 @@ def _legacy_financial_write(db):
 
 
 @contextmanager
-def _financial_write(db, snapshots):
+def _financial_write(db, snapshots, *, commit_fence=None):
     """Own BEGIN IMMEDIATE, final component checks and the sole commit.
 
     Callbacks must not issue transaction-control SQL or bypass apply.
     All snapshots must be read-only, immutable and use the same connection.
-    No external I/O is permitted under the lock.
+    No external I/O is permitted under the lock except the explicitly
+    supplied restricted V3 registry fence around the sole COMMIT.
+    That fence is not a runtime authorization or recovery mechanism.
     """
+    if commit_fence is not None:
+        from ._financial_operation_registry import _StagedCommitFence
+        if type(commit_fence) is not _StagedCommitFence:
+            raise FinancialTransactionError("INVALID_FINANCIAL_COMMIT_FENCE")
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
     tx = None
@@ -141,7 +147,11 @@ def _financial_write(db, snapshots):
         tx = _FinancialWrite(db, snapshots)
         yield tx
         tx._verify()
-        db.execute("COMMIT")
+        if commit_fence is None:
+            db.execute("COMMIT")
+        else:
+            with commit_fence.hold(db):
+                db.execute("COMMIT")
     except BaseException as original:
         if tx is not None:
             tx._poisoned = True

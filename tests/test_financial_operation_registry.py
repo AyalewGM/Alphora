@@ -8,7 +8,9 @@ import unittest
 
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _prearm_operation, _stage_expected, _publish_loss,
+    _StagedCommitFence,
 )
+from alphora._financial_transaction import _financial_write
 
 
 class FinancialOperationRegistryTests(unittest.TestCase):
@@ -157,6 +159,76 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                 _prearm_operation(registry, **last)
                 staged = _stage_expected(registry, **last, expected="b"*64)
                 self.assertEqual(staged[9:], (maximum-1, "a"*64, "op", "b"*64))
+
+
+    def test_staged_commit_fence_orders_loss_and_preserves_pending(self):
+        for journal in ("DELETE", "WAL"):
+            for loss_first in (True, False):
+                with (self.subTest(journal=journal, loss_first=loss_first),
+                      tempfile.TemporaryDirectory() as directory):
+                    registry, financial, identity, op = self.fixture(directory, journal)
+                    _prearm_operation(registry, **op)
+                    staged = _stage_expected(registry, **op, expected="b"*64)
+                    if loss_first:
+                        _publish_loss(registry, **identity, token="loss")
+                    fence = _StagedCommitFence(registry, **op, expected="b"*64)
+                    with closing(sqlite3.connect(financial, isolation_level=None)) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone()[0],
+                                         journal.lower())
+                        snapshot = lambda: tuple(db.execute("SELECT value FROM evidence"))
+
+                        def attempt():
+                            with _financial_write(db, {"evidence": snapshot},
+                                                  commit_fence=fence) as tx:
+                                tx.apply("evidence", db.execute,
+                                         "INSERT INTO evidence VALUES ('obligation')")
+
+                        if loss_first:
+                            with self.assertRaises(ValueError):
+                                attempt()
+                            self.assertEqual(snapshot(), ())
+                        else:
+                            attempt()
+                            self.assertEqual(snapshot(), (("obligation",),))
+                            _publish_loss(registry, **identity, token="loss")
+                        self.assertFalse(db.in_transaction)
+                        with self.assertRaises(ValueError):
+                            attempt()
+                        self.assertFalse(db.in_transaction)
+                    with closing(sqlite3.connect(financial)) as cold:
+                        self.assertEqual(cold.execute("SELECT value FROM evidence").fetchall(),
+                                         [] if loss_first else [("obligation",)])
+                        self.assertEqual(cold.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                    halted = self.read(registry)
+                    self.assertEqual(halted[5], "loss")
+                    self.assertEqual(halted[9:], staged[9:])
+
+    def test_fence_holds_same_registry_writer_lock_and_rejects_wrong_store(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+                registry, financial, identity, op = self.fixture(directory, journal)
+                _prearm_operation(registry, **op)
+                staged = _stage_expected(registry, **op, expected="b"*64)
+                fence = _StagedCommitFence(registry, **op, expected="b"*64)
+                with closing(sqlite3.connect(financial, isolation_level=None)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    with fence.hold(db):
+                        with closing(sqlite3.connect(registry, timeout=0,
+                                                     isolation_level=None)) as other:
+                            with self.assertRaises(sqlite3.OperationalError):
+                                other.execute("BEGIN IMMEDIATE")
+                        db.execute("COMMIT")
+                    self.assertEqual(self.read(registry), staged)
+                wrong = financial.with_name("authority.db")
+                other_fence = _StagedCommitFence(registry, **op, expected="b"*64)
+                with closing(sqlite3.connect(wrong, isolation_level=None)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    with self.assertRaises(ValueError):
+                        with other_fence.hold(db):
+                            self.fail("wrong store admitted")
+                    db.execute("ROLLBACK")
+                self.assertEqual(self.read(registry), staged)
+                _publish_loss(registry, **identity, token="loss")
 
 
 if __name__ == "__main__":
