@@ -170,3 +170,100 @@ class ReceiptGenesisRecoveryTests(unittest.TestCase):
                     genesis._create_financial_store(store, **GENESIS)
                 with closing(sqlite3.connect(store)) as db:
                     self.assertEqual(tuple(db.iterdump()), before)
+
+
+    def test_staged_digest_does_not_authenticate_request_characterization(self):
+        """Restricted seam characterization, NOT acceptance of wrong request.
+
+        Replace with a pre-COMMIT rejection regression when trusted request
+        binding is mandatory. Finalization must never legitimize this receipt.
+        """
+        self._exercise_adversarial_successor(rewrite=False)
+
+    def test_matching_staged_digest_cannot_rewrite_predecessor_receipt(self):
+        self._exercise_adversarial_successor(rewrite=True)
+
+    def _exercise_adversarial_successor(self, *, rewrite):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                store, registry, authority = (root / "financial.db", root / "registry.db",
+                                              root / "authority.db")
+                genesis._create_financial_store(store, **GENESIS)
+                catalog = _reference_financial_catalog(**GENESIS)
+                with closing(sqlite3.connect(authority)) as db:
+                    db.execute("CREATE TABLE evidence (value TEXT)")
+                    db.commit()
+                with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                     (journal.lower(),))
+                    db.execute("BEGIN IMMEDIATE")
+                    # Seed one structurally valid predecessor in this fixture only.
+                    initial = _financial_state_commitment_locked(db, catalog)
+                    previous = _append_receipt_locked(
+                        db, catalog, **IDENTITY, revision=0, prior=initial,
+                        operation="previous", request_digest="a" * 64)
+                    db.execute("COMMIT")
+                    db.execute("BEGIN IMMEDIATE")
+                    prior = _financial_state_commitment_locked(db, catalog)
+                    op = dict(**IDENTITY, store=store, revision=1, prior=prior, operation="next")
+                    trusted = {k: v for k, v in op.items() if k != "store"}
+                    trusted["request_digest"] = "c" * 64
+                    submitted = dict(trusted, request_digest=("c" if rewrite else "d") * 64)
+
+                    def mutate():
+                        if rewrite:
+                            db.execute("UPDATE main.financial_operation_receipts_v1 "
+                                       "SET request_digest=? WHERE successor=1", ("b" * 64,))
+                        return _append_receipt_locked(db, catalog, **submitted)
+
+                    receipt = mutate()
+                    expected = _financial_state_commitment_locked(db, catalog)
+                    self.assertNotEqual(expected, prior)
+                    db.execute("ROLLBACK")
+                    stat = store.stat()
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                         (journal.lower(),))
+                        reg.execute(registry_module._OPERATION_DDL)
+                        reg.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    (1, "portfolio", "authority", str(authority), "epoch", None,
+                                     str(store), stat.st_dev, stat.st_ino, 1, prior, None, None, 0))
+                        reg.commit()
+                    registry_module._prearm_operation(registry, **op)
+                    staged = registry_module._stage_expected(registry, **op, expected=expected)
+                    fence = registry_module._StagedCommitFence(
+                        registry, **op, expected=expected, expected_catalog=catalog)
+
+                    def attempt():
+                        reads = {"receipts": lambda: _receipt_history_locked(db, catalog)}
+                        with _financial_write(db, reads, commit_fence=fence) as tx:
+                            self.assertEqual(tx.apply("receipts", mutate), receipt)
+
+                    if rewrite:
+                        with self.assertRaises(ValueError):
+                            attempt()
+                    else:
+                        # Current restricted fence only binds the first six fields.
+                        # The wrong request is deliberately characterized, not approved.
+                        attempt()
+                    self.assertFalse(db.in_transaction)
+                with closing(sqlite3.connect(store, isolation_level=None)) as cold:
+                    cold.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(_receipt_history_locked(cold, catalog),
+                                     (previous,) if rewrite else (previous, receipt))
+                    self.assertEqual(_financial_state_commitment_locked(cold, catalog),
+                                     prior if rewrite else expected)
+                    cold.execute("ROLLBACK")
+                with closing(sqlite3.connect(registry)) as reg:
+                    row = reg.execute("SELECT * FROM veto_registry_v3").fetchone()
+                    self.assertEqual(row, staged if rewrite else staged[:13] + (1,))
+                if not rewrite:
+                    registry_module._publish_loss(registry, **IDENTITY, token="loss")
+                    with self.assertRaises(ValueError):
+                        _finalize_committed_operation(
+                            registry, store=store, expected_catalog=catalog,
+                            expected=expected, required_loss="loss", **trusted)
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         staged[:5] + ("loss",) + staged[6:13] + (1,))

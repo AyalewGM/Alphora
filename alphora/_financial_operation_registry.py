@@ -204,7 +204,9 @@ class _StagedCommitFence:
     a fresh fence cannot retry. No finalization or authentication here.
     An optional independently supplied catalog binds both digests to the
     actual common-owner connection. Unbound fixtures remain experimental;
-    neither mode authenticates enrollment or enables the runtime.
+    neither mode authenticates enrollment or enables the runtime. Receipt-bearing
+    catalogs additionally require exactly one matching successor receipt with an
+    unchanged predecessor history before durable attempt consumption.
     The fence is for a single trusted owner, not a shared thread-safe handle.
     """
 
@@ -222,6 +224,7 @@ class _StagedCommitFence:
         self._used = False
         self._expected_catalog = expected_catalog
         self._bound_db = None
+        self._prior_receipts = None
 
     def _verify_commitment(self, financial_db, expected):
         from ._financial_preflight import _financial_state_commitment_locked
@@ -257,6 +260,16 @@ class _StagedCommitFence:
             if self._bound_db is not None:
                 raise ValueError(_ERROR)
             self._verify_commitment(financial_db, self._state[1])
+            # A receipt-bearing catalog must carry the exact predecessor history.
+            # Legacy synthetic catalogs without receipts remain restricted fixtures.
+            from ._financial_operation_receipt import _receipt_history_locked
+            if any(row[0] == "table" and row[1] == "financial_operation_receipts_v1"
+                   for row in self._expected_catalog[2]):
+                history = _receipt_history_locked(financial_db, self._expected_catalog)
+                if (len(history) != self._state[0]
+                        or any(row[1:3] != self._identity[:2] for row in history)):
+                    raise ValueError(_ERROR)
+                self._prior_receipts = history
             self._bound_db = financial_db
 
     @contextmanager
@@ -270,6 +283,17 @@ class _StagedCommitFence:
             if self._bound_db is not financial_db:
                 raise ValueError(_ERROR)
             self._verify_commitment(financial_db, self._state[3])
+            if self._prior_receipts is not None:
+                from ._financial_operation_receipt import _receipt_history_locked
+                history = _receipt_history_locked(financial_db, self._expected_catalog)
+                revision, prior, operation, _ = self._state
+                # The staged digest alone does not establish receipt semantics.
+                # Require one exact successor, with unchanged predecessor rows.
+                if (len(history) != revision + 1
+                        or history[:-1] != self._prior_receipts
+                        or history[-1][:6] != (revision + 1, *self._identity,
+                                                operation, prior)):
+                    raise ValueError(_ERROR)
         # Burn the attempt durably before allowing any financial COMMIT.
         # Never reset the marker, even when the financial write rolls back.
         # The intervening unlocked interval is safe for cooperating LOSS
