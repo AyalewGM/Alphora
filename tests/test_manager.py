@@ -1947,6 +1947,88 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
+
+    def _asserted_venue_rejection(self):
+        # Synthetic acknowledged order followed by an asserted venue rejection;
+        # PaperBrokerAdapter does not itself generate this terminal transition.
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        return replace(self.venue.order_by_client(KEY), status="REJECTED")
+
+    def test_venue_terminal_rejection_matching_hold_releases_once(self):
+        from unittest.mock import patch
+
+        venue = self._asserted_venue_rejection()
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(1))
+            self.reopen()
+            self.mgr.sync(now=at(2))
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.terminal_reason),
+                         ("REJECTED", "VENUE_REJECTED"))
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+
+    def test_venue_terminal_rejection_mismatched_hold_retains_cash(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        venue = self._asserted_venue_rejection()
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute("UPDATE buy_intents SET stop_price='47' WHERE id=?", (KEY,))
+        self.reopen()
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue):
+            for moment in (at(1), at(2)):
+                with self.assertRaisesRegex(ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+                    self.mgr.sync(now=moment)
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_venue_terminal_rejection_missing_client_evidence_preserves_hold(self):
+        from unittest.mock import patch
+
+        venue = self._asserted_venue_rejection()
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(1))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_venue_terminal_rejection_interrupted_release_recovers_without_dispatch(self):
+        from unittest.mock import patch
+
+        venue = self._asserted_venue_rejection()
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            with patch.object(self.book, "cancel_remaining", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    self.mgr.sync(now=at(1))
+            self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            self.reopen()
+            self.assertTrue(self.book.reconciliation_guarded())
+            self.mgr.sync(now=at(2))
+            self.mgr.sync(now=at(3))
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_ordinary_cancel_preserves_mismatched_zero_fill_hold(self):
         import sqlite3
         from contextlib import closing

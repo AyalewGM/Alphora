@@ -589,9 +589,12 @@ class PaperOrderManager:
                 self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("VENUE_LEDGER_DIVERGENCE")
             elif venue.status == "REJECTED":
-                self._ledger.mark_rejected(view.client_order_id,
-                                           "VENUE_REJECTED", now=now)
-                self._release_reservation(view)
+                terminal = self._ledger.mark_rejected(
+                    view.client_order_id, "VENUE_REJECTED", now=now)
+                if terminal.side == "BUY":
+                    self._release_unfilled_venue_terminal_hold(terminal)
+                else:
+                    self._release_reservation(terminal)
                 actions.append(f"REJECTED:{view.client_order_id}")
             elif venue.status == "EXPIRED":
                 terminal = self._ledger.mark_expired(view.client_order_id, now=now)
@@ -604,7 +607,8 @@ class PaperOrderManager:
 
     def _validated_sync_receipts(self, view, venue, *,
                                  order_error="SYNC_RECEIPT_DIVERGENCE",
-                                 fill_error="SYNC_RECEIPT_DIVERGENCE"):
+                                 fill_error="SYNC_RECEIPT_DIVERGENCE",
+                                 allow_terminal_rejection=False):
         """Preflight a complete asserted local order/fill batch before posting.
 
         Compare existing immutable ledger receipts without changing their
@@ -634,7 +638,11 @@ class PaperOrderManager:
                 or (venue.status in ("ACCEPTED", "REJECTED") and venue.filled != 0)
                 or (venue.status == "PARTIALLY_FILLED" and venue.filled == 0)
                 or (venue.status == "REJECTED"
-                    and view.status not in ("SENT", "ACKED"))):
+                    and not (view.status in ("SENT", "ACKED")
+                             or (allow_terminal_rejection
+                                 and view.status == "REJECTED"
+                                 and view.terminal_reason == "VENUE_REJECTED"
+                                 and view.broker_order_id is not None))))):
             diverged(order_error)
 
         receipts = self._inspect_venue(self._adapter.fills, venue.broker_order_id)
@@ -747,7 +755,7 @@ class PaperOrderManager:
                 self._recover_local_cancellation_hold(view)
 
     def _recover_unfilled_venue_terminal_holds(self):
-        """Replay acknowledged cancellation/expiry holds.
+        """Replay acknowledged cancellation/expiry and venue rejection holds.
 
         Positive terminal evidence must agree by both venue identifiers.
         Partial terminal release checks complete already-settled receipts;
@@ -760,10 +768,13 @@ class PaperOrderManager:
             return
         for view in self._ledger.orders():
             if (view.client_order_id not in pending or view.side != "BUY"
-                    or view.status not in ("CANCELLED", "EXPIRED")
+                    or view.status not in ("CANCELLED", "EXPIRED", "REJECTED")
                     or view.broker_order_id is None):
                 continue
-            self._release_venue_cancel_or_expiry(view)
+            if view.status == "REJECTED":
+                self._release_unfilled_venue_terminal_hold(view)
+            else:
+                self._release_venue_cancel_or_expiry(view)
 
     def _release_venue_cancel_or_expiry(self, view):
         """Require matching terminal evidence on normal BUY release and replay."""
@@ -810,7 +821,10 @@ class PaperOrderManager:
             raise
 
     def _release_unfilled_venue_terminal_hold(self, view):
-        if (view.side != "BUY" or view.status not in ("CANCELLED", "EXPIRED")
+        if (view.side != "BUY"
+                or view.status not in ("CANCELLED", "EXPIRED", "REJECTED")
+                or (view.status == "REJECTED"
+                    and view.terminal_reason != "VENUE_REJECTED")
                 or view.broker_order_id is None or view.filled != 0):
             self._book.finish_reconciliation(None, fatal=True)
             raise RuntimeError("VENUE_TERMINAL_HOLD_DIVERGENCE")
@@ -829,7 +843,8 @@ class PaperOrderManager:
             self._book.finish_reconciliation(None, fatal=True)
             raise RuntimeError(error)
         receipts = self._validated_sync_receipts(
-            view, venue, order_error=error, fill_error=error)
+            view, venue, order_error=error, fill_error=error,
+            allow_terminal_rejection=(view.status == "REJECTED"))
         if receipts or self._ledger.get(view.client_order_id) != view:
             self._book.finish_reconciliation(None, fatal=True)
             raise RuntimeError(error)
@@ -838,8 +853,13 @@ class PaperOrderManager:
                 view.client_order_id,
                 expected_unfilled_order=(view.symbol, view.qty,
                                          view.limit_price, view.stop_price))
-        except ValueError:
-            self._book.finish_reconciliation(None, fatal=True)
+        except Exception as exc:
+            if isinstance(exc, ValueError) or view.status == "REJECTED":
+                try:
+                    self._book.finish_reconciliation(None, fatal=True)
+                except Exception as persistence_error:
+                    raise VenueInspectionGuardPersistenceError(
+                        exc, persistence_error) from persistence_error
             raise
 
     def _recover_terminal_buy_fills(self):
