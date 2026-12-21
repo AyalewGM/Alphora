@@ -2612,5 +2612,113 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().cash, D("100000"))
         self.assertTrue(self.book.reconciliation_guarded())
 
+    def _assert_ordinary_buy_hold_identity(self, field, value, *, partial=False):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        from alphora.broker.base import FillEvent
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.assertIn(field, ("symbol", "qty", "stop_price"))
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute(f"UPDATE buy_intents SET {field}=? WHERE id=?",
+                           (value, KEY))
+        self.reopen()
+        before = self.book.snapshot()
+        self.assertFalse(before.halted)
+        self.assertEqual(self.ledger.fills(KEY), ())
+        if partial:
+            # Explicit synthetic partial receipt; local venue normally fills
+            # the whole order. The book price/fee are otherwise admissible.
+            venue = self.venue.order_by_client(KEY)
+            fill = FillEvent("ordinary-partial", venue.broker_order_id, KEY,
+                             "SPY", "BUY", 40, D("49"), D("0"), at(1))
+            observed = replace(venue, status="PARTIALLY_FILLED", filled=40,
+                               avg_fill_price=D("49"))
+            with patch.object(self.venue, "order_status", return_value=observed), \
+                    patch.object(self.venue, "fills", return_value=(fill,)):
+                for moment in (at(1), at(2)):
+                    with self.assertRaisesRegex(
+                            ValueError, "^TERMINAL_BUY_RESERVATION_DIVERGENCE$"):
+                        self.mgr.sync(now=moment)
+        else:
+            with self.assertRaisesRegex(
+                    ValueError, "^TERMINAL_BUY_RESERVATION_DIVERGENCE$"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        ledger = self.ledger.get(KEY)
+        self.assertEqual((ledger.status, ledger.filled),
+                         ("PARTIALLY_FILLED", 40) if partial else ("FILLED", 100))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+
+    def test_ordinary_full_buy_rejects_wrong_book_symbol(self):
+        self._assert_ordinary_buy_hold_identity("symbol", "QQQ")
+
+    def test_ordinary_full_buy_rejects_wrong_book_quantity(self):
+        self._assert_ordinary_buy_hold_identity("qty", 101)
+
+    def test_ordinary_partial_buy_rejects_wrong_book_stop(self):
+        self._assert_ordinary_buy_hold_identity("stop_price", "47", partial=True)
+
+    def test_ordinary_partial_buy_interrupted_write_replays_once(self):
+        from unittest.mock import patch
+        from alphora.broker.base import FillEvent
+
+        self.mgr.execute_entry(self.entry(), self.account(), fee_budget=D("10"),
+                               recon=self.recon(), now=at(), reconciled=True)
+        venue = self.venue.order_by_client(KEY)
+        fill = FillEvent("ordinary-partial", venue.broker_order_id, KEY,
+                         "SPY", "BUY", 40, D("49"), D("2"), at(1))
+        observed = replace(venue, status="PARTIALLY_FILLED", filled=40,
+                           avg_fill_price=D("49"))
+        before = self.book.snapshot()
+        with patch.object(self.venue, "order_status", return_value=observed), \
+                patch.object(self.venue, "fills", return_value=(fill,)):
+            with patch.object(self.book, "record_hypothetical_fill",
+                              side_effect=OSError("ordinary book write interrupted")):
+                with self.assertRaisesRegex(OSError, "ordinary book write interrupted"):
+                    self.mgr.sync(now=at(1))
+            self.assertEqual(self.ledger.get(KEY).status, "PARTIALLY_FILLED")
+            self.assertEqual(len(self.ledger.fills(KEY)), 1)
+            self.assertEqual(self.book.snapshot(), before)
+            self.reopen()
+            with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+                self.mgr.sync(now=at(2))
+                settled = self.book.snapshot()
+                self.mgr.sync(now=at(3))
+            self.assertEqual(self.book.snapshot(), settled)
+        self.reopen()
+        self.assertEqual(self.book.snapshot(), settled)
+        self.assertEqual(settled.cash, D("98038"))
+        self.assertEqual(settled.reserved_cash, D("3008"))
+        self.assertEqual(settled.positions, (("SPY", 40, D("1962")),))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+
+    def test_ordinary_buy_identity_and_guard_failure_preserve_both_causes(self):
+        from unittest.mock import patch
+        from alphora.broker.manager import BuySettlementGuardPersistenceError
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        before = self.book.snapshot()
+        mismatch = ValueError("TERMINAL_BUY_RESERVATION_DIVERGENCE")
+        guard_failure = OSError("injected guard write failure")
+        with patch.object(self.book, "record_hypothetical_fill", side_effect=mismatch), \
+                patch.object(self.book, "finish_reconciliation", side_effect=guard_failure):
+            with self.assertRaises(BuySettlementGuardPersistenceError) as caught:
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+        self.assertIs(caught.exception.settlement_error, mismatch)
+        self.assertIs(caught.exception.persistence_error, guard_failure)
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

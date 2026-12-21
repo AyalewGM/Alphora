@@ -76,6 +76,15 @@ class LocalCancellationReceiptGuardPersistenceError(RuntimeError):
         self.persistence_error = persistence_error
 
 
+class BuySettlementGuardPersistenceError(RuntimeError):
+    """Accepted BUY could not settle and quarantine publication failed."""
+
+    def __init__(self, settlement_error, persistence_error):
+        super().__init__("BUY_SETTLEMENT_GUARD_PERSISTENCE_FAILED")
+        self.settlement_error = settlement_error
+        self.persistence_error = persistence_error
+
+
 class PaperOrderManager:
     """Drives paper order intents through book, ledger and venue."""
 
@@ -929,9 +938,22 @@ class PaperOrderManager:
                                  fill.price, fee=fill.fee,
                                  occurred_at=fill.occurred_at, now=now)
         if view.side == "BUY":
-            self._book.record_hypothetical_fill(view.client_order_id,
-                                                fill.fill_id, fill.qty,
-                                                fill.price, fee=fill.fee)
+            try:
+                self._book.record_hypothetical_fill(
+                    view.client_order_id, fill.fill_id, fill.qty,
+                    fill.price, fee=fill.fee,
+                    expected_order=(view.symbol, view.qty, view.limit_price,
+                                    view.stop_price))
+            except ValueError as exc:
+                if str(exc) == "TERMINAL_BUY_RESERVATION_DIVERGENCE":
+                    # Accepted ledger evidence survives the rolled-back book
+                    # write. Never settle against conflicting immutable terms.
+                    try:
+                        self._book.finish_reconciliation(None, fatal=True)
+                    except Exception as persistence_error:
+                        raise BuySettlementGuardPersistenceError(
+                            exc, persistence_error) from persistence_error
+                raise
         else:
             self._book.record_hypothetical_sell(fill.fill_id, fill.symbol,
                                                 fill.qty, fill.price,
