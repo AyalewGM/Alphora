@@ -2446,6 +2446,64 @@ class ManagerTests(unittest.TestCase):
     def test_all_new_partial_terminal_second_book_write_rolls_back_batch(self):
         self._exercise_all_new_partial_terminal("second-write")
 
+    def _exercise_mixed_terminal_ledger_ahead_quarantine(self, status):
+        """Legacy recovery must retain accepted obligations if book posting fails.
+
+        Reopening the book and ledger is not a cold venue restart. The
+        independent financial authority must eventually resolve this gap;
+        do not infer settlement or release from the legacy stores alone.
+        """
+        from unittest.mock import patch
+        from alphora.broker.base import FillEvent
+
+        venue, prior = self._partial_terminal_fixture(status)
+        fresh = FillEvent("mixed-terminal-interrupted", venue.broker_order_id,
+                          KEY, "SPY", "BUY", 20, D("49"), D("1"), at(2))
+        venue = replace(venue, filled=60)
+        before = self.book.snapshot()
+        self.assertEqual(before.cash, D("98038"))
+        self.assertEqual(before.reserved_cash, D("3008"))
+        original = self.book._record_buy_fill_locked
+
+        def interrupted(intent_id, fill_id, *args, **kwargs):
+            if fill_id == fresh.fill_id:
+                # Fail after the book mutation, before its commit.
+                original(intent_id, fill_id, *args, **kwargs)
+                raise OSError("mixed terminal book write interrupted")
+            return original(intent_id, fill_id, *args, **kwargs)
+
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(prior, fresh)), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            with patch.object(self.book, "_record_buy_fill_locked",
+                              side_effect=interrupted):
+                with self.assertRaisesRegex(OSError, "mixed terminal book write interrupted"):
+                    self.mgr.sync(now=at(3))
+            self.reopen()
+            self.assertEqual(self.ledger.get(KEY).filled, 60)
+            accepted = self.ledger.fills(KEY)
+            self.assertEqual({f.fill_id for f in accepted},
+                             {prior.fill_id, fresh.fill_id})
+            self.assertEqual(self.book.snapshot(), before)
+            self.assertEqual(self.book._guard_state()[0], "FATAL")
+            for moment in (at(4), at(5)):
+                with self.assertRaisesRegex(ValueError,
+                                            "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                    self.mgr.sync(now=moment)
+                self.reopen()
+                self.assertEqual(self.ledger.get(KEY).status, status)
+                self.assertEqual(self.ledger.get(KEY).filled, 60)
+                self.assertEqual(self.ledger.fills(KEY), accepted)
+                self.assertEqual(self.book.snapshot(), before)
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
+
+    def test_mixed_cancel_ledger_ahead_retains_obligation_after_restart(self):
+        self._exercise_mixed_terminal_ledger_ahead_quarantine("CANCELLED")
+
+    def test_mixed_expiry_ledger_ahead_retains_obligation_after_restart(self):
+        self._exercise_mixed_terminal_ledger_ahead_quarantine("EXPIRED")
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
