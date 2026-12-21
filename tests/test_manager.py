@@ -1947,6 +1947,47 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
+    def test_ordinary_cancel_preserves_mismatched_zero_fill_hold(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute("UPDATE buy_intents SET stop_price=? WHERE id=?",
+                           ("47", KEY))
+        self.reopen()
+        with self.assertRaisesRegex(ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+            self.mgr.cancel(KEY, now=at(1))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_ordinary_expiry_preserves_hold_on_missing_client_evidence(self):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        with patch.object(self.venue, "order_by_client", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.expire_session(at=at(100))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(101))
+            self.mgr.sync(now=at(102))
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
