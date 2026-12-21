@@ -535,8 +535,42 @@ class PaperOrderManager:
                 {receipt.fill_id for receipt in self._ledger.fills(view.client_order_id)}
                 if (view.side == "BUY" and venue.status in ("CANCELLED", "EXPIRED")
                     and 0 < venue.filled < view.qty) else set())
-            for fill in receipts:
-                if fill.fill_id not in recorded_ids:
+            new_receipts = tuple(fill for fill in receipts
+                                 if fill.fill_id not in recorded_ids)
+            if recorded_ids and new_receipts:
+                # Retain accepted ledger evidence, but never post new book
+                # fills against a conflicting prior receipt set. The book
+                # checks the complete prefix and posts the batch under one
+                # write transaction. This is not cross-store atomicity.
+                prior = tuple(sorted(
+                    (f.fill_id, f.qty, f.price, f.fee)
+                    for f in receipts if f.fill_id in recorded_ids))
+                incoming = tuple((f.fill_id, f.qty, f.price, f.fee)
+                                 for f in new_receipts)
+                try:
+                    if self._inspect_venue(self._adapter.order_by_client,
+                                           view.client_order_id) != venue:
+                        raise ValueError("TERMINAL_BUY_RESERVATION_DIVERGENCE")
+                    for fill in new_receipts:
+                        self._ledger.record_fill(
+                            view.client_order_id, fill.fill_id, fill.qty,
+                            fill.price, fee=fill.fee,
+                            occurred_at=fill.occurred_at, now=now)
+                    view = self._ledger.get(view.client_order_id)
+                    self._book.record_mixed_terminal_buy_fills(
+                        view.client_order_id,
+                        expected_order=(view.symbol, view.qty, view.limit_price,
+                                        view.stop_price),
+                        prior_receipts=prior, new_receipts=incoming)
+                except Exception as exc:
+                    try:
+                        self._book.finish_reconciliation(None, fatal=True)
+                    except Exception as persistence_error:
+                        raise VenueInspectionGuardPersistenceError(
+                            exc, persistence_error) from persistence_error
+                    raise
+            else:
+                for fill in new_receipts:
                     self._record_fill(view, fill, now)
                     view = self._ledger.get(view.client_order_id)
             if (venue.status == "CANCELLED" and view.status

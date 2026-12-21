@@ -883,6 +883,43 @@ class OfflineReservations:
                 intent_id, fill_id, qty, price, fee=fee,
                 expected_order=expected_order)
 
+    def record_mixed_terminal_buy_fills(self, intent_id, *, expected_order,
+                                        prior_receipts, new_receipts):
+        """Check the prior settled prefix and post a new synthetic batch.
+
+        The book prefix must match the ledger's already recorded receipts
+        exactly. Do not guess which missing/substituted receipt was settled.
+        The lock covers validation and all book writes, not the separate
+        ledger or venue. Failure retains the original book state.
+        """
+        error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+        if not prior_receipts or not new_receipts:
+            raise ValueError(error)
+        with self._write():
+            self._snapshot()
+            row = self._db.execute(
+                "SELECT symbol,qty,limit_price,stop_price,filled,status "
+                "FROM main.buy_intents WHERE id=?", (intent_id,)).fetchone()
+            actual = tuple(
+                (fill_id, qty, _decimal(price), _decimal(fee))
+                for fill_id, qty, price, fee in self._db.execute(
+                    "SELECT id,qty,price,fee FROM main.hypothetical_fills "
+                    "WHERE intent_id=? ORDER BY id", (intent_id,)))
+            all_ids = [f[0] for f in (*prior_receipts, *new_receipts)]
+            if (row is None or row[5] != "OPEN"
+                    or (row[0], row[1], _decimal(row[2]), _decimal(row[3]))
+                        != expected_order
+                    or actual != prior_receipts
+                    or row[4] != sum(f[1] for f in prior_receipts)
+                    or len(set(all_ids)) != len(all_ids)
+                    or not 0 < row[4] + sum(f[1] for f in new_receipts) < row[1]):
+                raise ValueError(error)
+            for fill_id, qty, price, fee in new_receipts:
+                self._record_buy_fill_locked(
+                    intent_id, fill_id, qty, price, fee=fee,
+                    expected_order=expected_order)
+            return self._snapshot()
+
     def _record_buy_fill_locked(self, intent_id, fill_id, qty, price, *,
                                 fee, expected_order):
         """Shared synthetic settlement; caller owns rollback and commit."""

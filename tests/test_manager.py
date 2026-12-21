@@ -2089,6 +2089,66 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().cash, D("100000"))
         self.assertTrue(self.book.reconciliation_guarded())
 
+    def _exercise_mixed_partial_terminal(self, conflict):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        from alphora.broker.base import FillEvent
+
+        venue, prior = self._partial_terminal_fixture(
+            "EXPIRED", settle_book=conflict != "missing")
+        if conflict in ("terms", "substituted"):
+            with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+                with db:
+                    if conflict == "terms":
+                        db.execute("UPDATE buy_intents SET stop_price='47' WHERE id=?",
+                                   (KEY,))
+                    else:
+                        db.execute("UPDATE hypothetical_fills SET id='other-partial' "
+                                   "WHERE id=?", (prior.fill_id,))
+        self.reopen()
+        before = self.book.snapshot()
+        fresh = FillEvent("test-new-partial", venue.broker_order_id, KEY,
+                          "SPY", "BUY", 20, D("49"), D("1"), at(2))
+        venue = replace(venue, filled=60)
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(prior, fresh)), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            if conflict:
+                for moment in (at(3), at(4)):
+                    with self.assertRaisesRegex(ValueError,
+                                                "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                        self.mgr.sync(now=moment)
+                    self.reopen()
+                    after = self.book.snapshot()
+                    self.assertEqual(after.cash, before.cash)
+                    self.assertEqual(after.reserved_cash, before.reserved_cash)
+                    self.assertEqual(after.positions, before.positions)
+                    self.assertTrue(self.book.reconciliation_guarded())
+            else:
+                self.mgr.sync(now=at(3))
+                self.reopen()
+                self.mgr.sync(now=at(4))
+                self.assertEqual(self.book.snapshot().cash, D("97057"))
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+                self.assertEqual(self.book.snapshot().positions,
+                                 (("SPY", 60, D("2943")),))
+            self.assertEqual(len(self.ledger.fills(KEY)), 2)
+            self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+
+    def test_mixed_partial_terminal_matching_batch(self):
+        self._exercise_mixed_partial_terminal(None)
+
+    def test_mixed_partial_terminal_mismatched_terms_no_book_mutation(self):
+        self._exercise_mixed_partial_terminal("terms")
+
+    def test_mixed_partial_terminal_substituted_receipt_no_book_mutation(self):
+        self._exercise_mixed_partial_terminal("substituted")
+
+    def test_mixed_partial_terminal_missing_receipt_no_book_mutation(self):
+        self._exercise_mixed_partial_terminal("missing")
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
