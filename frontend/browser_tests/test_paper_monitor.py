@@ -51,7 +51,7 @@ class MountedPaperMonitor(unittest.TestCase):
         cls.browser = cls.playwright.chromium.launch()
         cls.addClassCleanup(cls.browser.close)
 
-    def open_app(self, width=1280, invalid_reference=False):
+    def open_app(self, width=1280, invalid_reference=False, unexpected_reference_path=None):
         context = self.browser.new_context(
             viewport={"width": width, "height": 900}, service_workers="block"
         )
@@ -73,6 +73,13 @@ class MountedPaperMonitor(unittest.TestCase):
                 payload = dict(REFERENCES[url.path])
                 if invalid_reference and url.path == "/v1/system/capabilities":
                     payload["paper_orders_enabled"] = True
+                if url.path == unexpected_reference_path:
+                    # Deliberately unsupported fields, NOT a proposed account API.
+                    payload["unexpected_test_only_account_claim"] = {
+                        "marker": "UNTRUSTED_ACCOUNT_CANARY",
+                        "available_cash": "98765.43", "guard": "CLEAR",
+                        "settlement": "VERIFIED", "execution_authorized": True,
+                    }
                 route.fulfill(status=200, json=payload)
             elif url.path == "/" or url.path.startswith("/assets/") or url.path == "/favicon.ico":
                 route.continue_()
@@ -83,7 +90,8 @@ class MountedPaperMonitor(unittest.TestCase):
         context.route("**/*", route_request)
         page.goto(self.origin, wait_until="load")
         status = ("Offline preview — reference GET endpoints unavailable or unverified"
-                  if invalid_reference else "Reference GET checks passed — portfolio unverified")
+                  if invalid_reference or unexpected_reference_path
+                  else "Reference GET checks passed — portfolio unverified")
         expect(page.get_by_text(status, exact=True)).to_be_visible()
         self.assertEqual(set(reference_reads), set(REFERENCES))
         self.addCleanup(lambda: self.assertEqual(errors, [], "Unhandled browser errors"))
@@ -118,6 +126,31 @@ class MountedPaperMonitor(unittest.TestCase):
         self.assert_disconnected_monitor(page)
         bad_page, _ = self.open_app(invalid_reference=True)
         self.assert_disconnected_monitor(bad_page)
+
+    def test_unexpected_reference_account_claim_cannot_attest_settlement_or_authority(self):
+        # Even an HTTP 200 from either known reference route cannot supply
+        # account or execution authority. These are hostile extra fields,
+        # not a mock of a future authenticated account schema.
+        for path in REFERENCES:
+            with self.subTest(path=path):
+                page, reads = self.open_app(unexpected_reference_path=path)
+                initial_reads = len(reads)
+                monitor = self.assert_disconnected_monitor(page)
+                expect(page.get_by_text(
+                    "Reference GET checks passed — portfolio unverified", exact=True
+                )).to_have_count(0)
+                expect(monitor.get_by_text("UNTRUSTED_ACCOUNT_CANARY")).to_have_count(0)
+                expect(monitor.get_by_text("98765.43")).to_have_count(0)
+                settings = page.get_by_role("region", name="Draft paper-risk settings")
+                settings.get_by_role("button", name="Validate preview").click()
+                expect(settings.get_by_text(
+                    "Validated local preview — NOT APPLIED", exact=True
+                )).to_be_visible()
+                self.assert_disconnected_monitor(page)
+                self.assertEqual(len(reads), initial_reads)
+                self.assertEqual(page.evaluate(
+                    "() => [localStorage.length, sessionStorage.length]"
+                ), [0, 0])
 
     def test_monitor_mobile_and_keyboard_table_navigation(self):
         for width in (320, 390, 768, 1024, 1280):
