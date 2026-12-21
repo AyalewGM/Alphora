@@ -642,7 +642,7 @@ class PaperOrderManager:
                              or (allow_terminal_rejection
                                  and view.status == "REJECTED"
                                  and view.terminal_reason == "VENUE_REJECTED"
-                                 and view.broker_order_id is not None))))):
+                                 and view.broker_order_id is not None)))):
             diverged(order_error)
 
         receipts = self._inspect_venue(self._adapter.fills, venue.broker_order_id)
