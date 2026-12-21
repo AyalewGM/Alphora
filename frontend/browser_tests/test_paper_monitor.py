@@ -307,5 +307,49 @@ class MountedPaperMonitor(unittest.TestCase):
         self.assert_disconnected_monitor(page)
 
 
+    def test_reload_discards_local_preview_without_attesting_execution_authority(self):
+        # Browser reload is not backend restart recovery. Even successful
+        # reference checks on a fresh document cannot carry execution authority
+        # or make a previously validated local proposal an effective revision.
+        page, reads = self.open_app()
+        settings = page.get_by_role("region", name="Draft paper-risk settings")
+        settings.locator('[name="startingEquityUsd"]').fill("120000")
+        settings.locator('[name="perTradePct"]').fill("0.25")
+        settings.get_by_role("button", name="Validate preview").click()
+        expect(settings.get_by_text(
+            "Validated local preview — NOT APPLIED", exact=True
+        )).to_be_visible()
+        self.assert_disconnected_monitor(page)
+        initial_reads = len(reads)
+        self.assertEqual(page.evaluate(
+            "() => [localStorage.length, sessionStorage.length]"
+        ), [0, 0])
+
+        page.reload(wait_until="load")
+        expect(page.get_by_text(
+            "Reference GET checks passed — portfolio unverified", exact=True
+        )).to_be_visible()
+        self.assertEqual(set(reads[initial_reads:]), set(REFERENCES))
+        for name, default in (
+            ("startingEquityUsd", "100000"), ("perTradePct", "0.5"),
+            ("allocationPct", "10"), ("dailyLossPct", "2"),
+            ("rebalanceFrequency", "daily"),
+        ):
+            expect(settings.locator(f'[name="{name}"]')).to_have_value(default)
+        expect(settings.get_by_text(
+            "Draft not validated or applied.", exact=True
+        )).to_be_visible()
+        expect(settings.get_by_text(
+            "Validated local preview — NOT APPLIED", exact=True
+        )).to_have_count(0)
+        expect(settings.get_by_role(
+            "region", name="Draft risk comparison table, horizontally scrollable"
+        )).to_have_count(0)
+        self.assert_disconnected_monitor(page)
+        self.assertEqual(page.evaluate(
+            "() => [localStorage.length, sessionStorage.length]"
+        ), [0, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
