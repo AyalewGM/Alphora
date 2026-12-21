@@ -1811,5 +1811,54 @@ class ManagerTests(unittest.TestCase):
             self.assertFalse(hasattr(self.mgr, banned), banned)
 
 
+    def test_wrong_positive_ack_keeps_true_accepted_order_recoverable(self):
+        from unittest.mock import patch
+        cert = self.recon()
+        dispatch = self.venue.dispatch
+        def wrong_id(req, *, client_order_id):
+            actual = dispatch(req, client_order_id=client_order_id)
+            return replace(actual, broker_order_id="paper-99999999")
+        with patch.object(self.venue, "dispatch", side_effect=wrong_id):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(), recon=cert,
+                                       now=at(), reconciled=True)
+        actual = self.venue.order_by_client(KEY)
+        self.assertIsNotNone(actual)
+        self.assertEqual(actual.broker_order_id, "paper-00000001")
+        self.reopen()
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id, view.filled),
+                         ("SENT", None, 0))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(1))
+            self.mgr.sync(now=at(2))
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id, view.filled),
+                         ("ACKED", actual.broker_order_id, 0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(len(self.venue.open_orders()), 1)
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_positive_ack_without_venue_order_retains_sent_hold(self):
+        from unittest.mock import patch
+        cert = self.recon()
+        fabricated = DispatchAck(KEY, "paper-99999999", True, "ACCEPTED")
+        with patch.object(self.venue, "dispatch", return_value=fabricated):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(), recon=cert,
+                                       now=at(), reconciled=True)
+        self.reopen()
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id, view.filled),
+                         ("SENT", None, 0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertIsNone(self.venue.order_by_client(KEY))
+
 if __name__ == "__main__":
     unittest.main()

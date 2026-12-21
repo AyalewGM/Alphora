@@ -351,6 +351,20 @@ class PaperOrderManager:
                                        ack.reason, now=now)
             self._release_reservation(view)
             return self._ledger.get(view.client_order_id)
+        # A positive acknowledgement is not sufficient to bind the ledger
+        # recovery selector. Verify the asserted local order and its terms
+        # before recording the venue ID; leave SENT recoverable on ambiguity.
+        # This preflight is not a durable, authenticated dispatch receipt.
+        venue = self._inspect_venue(
+            self._adapter.order_by_client, view.client_order_id)
+        if (not isinstance(venue, BrokerOrderView)
+                or venue.broker_order_id != ack.broker_order_id
+                or venue.status == "REJECTED"):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("VENUE_ACK_IDENTITY_DIVERGENCE")
+        self._validated_sync_receipts(
+            view, venue, order_error="VENUE_ACK_IDENTITY_DIVERGENCE",
+            fill_error="VENUE_ACK_IDENTITY_DIVERGENCE")
         return self._ledger.mark_acked(view.client_order_id,
                                        ack.broker_order_id, now=now)
 
