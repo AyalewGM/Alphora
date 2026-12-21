@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from alphora.broker.base import DispatchAck, DispatchRequest
 from alphora.broker.manager import (PaperOrderManager,
+                                    LocalCancellationReceiptGuardPersistenceError,
                                     VenueInspectionGuardPersistenceError)
 from alphora.broker.paper import PaperBrokerAdapter
 from alphora.decision import (EntryCandidate, EntryPlan, ExitPlan, propose_entry,
@@ -1811,6 +1812,86 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
         self.assertEqual(self.book.snapshot().cash, D("100000"))
         self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_local_cancel_receipt_read_failure_latches_guard_after_accepted_fill(self):
+        from unittest.mock import patch
+        other = "d" * 64
+        self.mgr.execute_entry(self.entry(other, symbol="QQQ"),
+                               self.account(), recon=self.recon(),
+                               now=at(), reconciled=True)
+        self._created_for_local_rejection()
+        self.ledger.request_cancel(KEY, now=at(1), require_created=True)
+        self.venue.advance({"QQQ": D("49")}, at=at(2))
+        read_error = OSError("local receipt read interrupted")
+        with patch.object(self.ledger, "local_cancellation_receipt",
+                          side_effect=read_error):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^LOCAL_CANCEL_RECEIPT_INSPECTION_FAILED$") as raised:
+                self.mgr.sync(now=at(3))
+        self.assertIs(raised.exception.__cause__, read_error)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.ledger.get(other).status, "FILLED")
+        self.assertEqual(len(self.ledger.fills(other)), 1)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(4))
+            self.mgr.sync(now=at(5))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(len(self.ledger.fills(other)), 1)
+
+    def test_direct_local_cancel_receipt_read_failure_retains_hold(self):
+        from unittest.mock import patch
+        self._created_for_local_rejection()
+        read_error = OSError("local receipt unreadable")
+        with patch.object(self.ledger, "local_cancellation_receipt",
+                          side_effect=read_error):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^LOCAL_CANCEL_RECEIPT_INSPECTION_FAILED$") as raised:
+                self.mgr.cancel(KEY, now=at(1))
+        self.assertIs(raised.exception.__cause__, read_error)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIsNone(self.venue.order_by_client(KEY))
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.cancel(KEY, now=at(2))
+            self.mgr.cancel(KEY, now=at(3))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_local_cancel_receipt_and_guard_failure_preserve_both_causes(self):
+        from unittest.mock import patch
+        self._created_for_local_rejection()
+        self.ledger.request_cancel(KEY, now=at(1), require_created=True)
+        # Existing durable CHECKING is a fixture, not proof of pre-read fencing.
+        self.assertIsNotNone(self.book.begin_reconciliation())
+        read_error = OSError("local receipt unreadable")
+        persistence_error = OSError("guard write interrupted")
+        with patch.object(self.ledger, "local_cancellation_receipt",
+                          side_effect=read_error), patch.object(
+                              self.book, "finish_reconciliation",
+                              side_effect=persistence_error):
+            with self.assertRaisesRegex(
+                    LocalCancellationReceiptGuardPersistenceError,
+                    "^LOCAL_CANCEL_RECEIPT_GUARD_PERSISTENCE_FAILED$") as raised:
+                self.mgr.sync(now=at(2))
+        self.assertIs(raised.exception.read_error, read_error)
+        self.assertIs(raised.exception.persistence_error, persistence_error)
+        self.assertIs(raised.exception.__cause__, persistence_error)
+        self.assertIs(persistence_error.__context__, read_error)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertIsNone(self.venue.order_by_client(KEY))
 
     def test_unsent_cancel_recovery_excludes_sent_absence(self):
         self._created_for_local_rejection()

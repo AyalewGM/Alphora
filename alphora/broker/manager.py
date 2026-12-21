@@ -67,6 +67,15 @@ class VenueInspectionGuardPersistenceError(RuntimeError):
         self.persistence_error = persistence_error
 
 
+class LocalCancellationReceiptGuardPersistenceError(RuntimeError):
+    """Local cancellation receipt read and durable guard publication failed."""
+
+    def __init__(self, read_error, persistence_error):
+        super().__init__("LOCAL_CANCEL_RECEIPT_GUARD_PERSISTENCE_FAILED")
+        self.read_error = read_error
+        self.persistence_error = persistence_error
+
+
 class PaperOrderManager:
     """Drives paper order intents through book, ledger and venue."""
 
@@ -640,12 +649,24 @@ class PaperOrderManager:
                         is not None):
                 self._release_proven_local_rejection(view)
 
+    def _inspect_local_cancellation_receipt(self, client_order_id):
+        """An unreadable local proof is not evidence of absence or release."""
+        try:
+            return self._ledger.local_cancellation_receipt(client_order_id)
+        except Exception as exc:
+            try:
+                self._book.finish_reconciliation(None, fatal=True)
+            except Exception as persistence_error:
+                raise LocalCancellationReceiptGuardPersistenceError(
+                    exc, persistence_error) from persistence_error
+            raise RuntimeError("LOCAL_CANCEL_RECEIPT_INSPECTION_FAILED") from exc
+
     def _release_proven_local_cancellation(self, view):
         # Receipt proof is necessary; conflicting asserted venue history or
         # immutable hold terms forbid release. The guarded venue reader
         # preserves both read and guard-persistence failures.
         if (view.session_id != self._ledger.session_id or view.mode != "paper"
-                or self._ledger.local_cancellation_receipt(view.client_order_id) != view):
+                or self._inspect_local_cancellation_receipt(view.client_order_id) != view):
             self._book.finish_reconciliation(None, fatal=True)
             raise RuntimeError("LOCAL_CANCEL_DIVERGENCE")
         if self._inspect_venue(self._adapter.order_by_client,
@@ -662,7 +683,7 @@ class PaperOrderManager:
             raise
 
     def _recover_local_cancellation_hold(self, view):
-        receipt = self._ledger.local_cancellation_receipt(view.client_order_id)
+        receipt = self._inspect_local_cancellation_receipt(view.client_order_id)
         if receipt is not None:
             self._release_proven_local_cancellation(receipt)
 
