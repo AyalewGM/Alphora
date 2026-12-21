@@ -700,14 +700,12 @@ class PaperOrderManager:
                 self._recover_local_cancellation_hold(view)
 
     def _recover_unfilled_venue_terminal_holds(self):
-        """Replay acknowledged zero-fill cancellation/expiry holds only.
+        """Replay acknowledged cancellation/expiry holds.
 
-        Adapt #109 to the current typed receipt preflight and guarded reads.
-        Positive terminal evidence must agree by both venue identifiers;
-        missing history is not a release receipt. The book checks immutable
-        order terms and zero fills/fees atomically with release. This does
-        not replace the common financial owner or authenticate venue history
-        across process loss, and does not recover partial fills or rejections.
+        Positive terminal evidence must agree by both venue identifiers.
+        Partial terminal release checks complete already-settled receipts;
+        missing or conflicting evidence retains the hold. Separate stores
+        and a nonpersistent simulated venue still require a common owner.
         """
         snapshot = self._book.snapshot()
         pending = {ident for ident, _sym, _qty, _value in snapshot.pending}
@@ -716,20 +714,53 @@ class PaperOrderManager:
         for view in self._ledger.orders():
             if (view.client_order_id not in pending or view.side != "BUY"
                     or view.status not in ("CANCELLED", "EXPIRED")
-                    or view.broker_order_id is None or view.filled != 0):
+                    or view.broker_order_id is None):
                 continue
-            self._release_unfilled_venue_terminal_hold(view)
+            self._release_venue_cancel_or_expiry(view)
 
     def _release_venue_cancel_or_expiry(self, view):
-        """Use the same zero-fill receipt proof for normal release and replay.
-
-        Partial-fill terminal settlement remains on the legacy path until
-        a common financial owner can validate complete settled receipts.
-        """
-        if view.side == "BUY" and view.filled == 0:
+        """Require matching terminal evidence on normal BUY release and replay."""
+        if view.side != "BUY":
+            self._release_reservation(view)
+        elif view.filled == 0:
             self._release_unfilled_venue_terminal_hold(view)
         else:
-            self._release_reservation(view)
+            self._release_partial_venue_terminal_hold(view)
+
+    def _release_partial_venue_terminal_hold(self, view):
+        error = "VENUE_TERMINAL_HOLD_DIVERGENCE"
+        if (view.side != "BUY" or view.status not in ("CANCELLED", "EXPIRED")
+                or view.broker_order_id is None or not 0 < view.filled < view.qty):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError(error)
+        venue = self._inspect_venue(self._adapter.order_status,
+                                    view.broker_order_id)
+        by_client = self._inspect_venue(self._adapter.order_by_client,
+                                        view.client_order_id)
+        if (view.session_id != self._ledger.session_id
+                or view.session_id != self._book.snapshot().session_id
+                or view.mode != "paper"
+                or not isinstance(venue, BrokerOrderView)
+                or not isinstance(by_client, BrokerOrderView)
+                or venue != by_client or venue.status != view.status
+                or venue.filled != view.filled or not _money(venue.avg_fill_price)):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError(error)
+        receipts = self._validated_sync_receipts(
+            view, venue, order_error=error, fill_error=error)
+        if self._ledger.get(view.client_order_id) != view:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError(error)
+        settled = tuple(sorted(
+            (fill.fill_id, fill.qty, fill.price, fill.fee) for fill in receipts))
+        try:
+            self._book.cancel_remaining(
+                view.client_order_id,
+                expected_settled_order=((view.symbol, view.qty, view.limit_price,
+                                         view.stop_price), settled))
+        except ValueError:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
 
     def _release_unfilled_venue_terminal_hold(self, view):
         if (view.side != "BUY" or view.status not in ("CANCELLED", "EXPIRED")

@@ -1988,6 +1988,89 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().cash, D("100000"))
         self.assertTrue(self.book.reconciliation_guarded())
 
+    def _partial_terminal_fixture(self, status):
+        # PaperBrokerAdapter only matches full orders. These are explicitly
+        # asserted synthetic partial receipts, not actual adapter executions.
+        from alphora.broker.base import FillEvent
+        self.mgr.execute_entry(self.entry(), self.account(), fee_budget=D("10"),
+                               recon=self.recon(), now=at(), reconciled=True)
+        venue = self.venue.order_by_client(KEY)
+        fill = FillEvent("test-partial", venue.broker_order_id, KEY, "SPY", "BUY",
+                         40, D("49"), D("2"), at(1))
+        self.ledger.record_fill(KEY, fill.fill_id, fill.qty, fill.price,
+                                fee=fill.fee, occurred_at=fill.occurred_at, now=at(1))
+        self.book.record_hypothetical_fill(KEY, fill.fill_id, fill.qty,
+                                           fill.price, fee=fill.fee)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
+        return replace(venue, status=status, filled=40, avg_fill_price=D("49")), fill
+
+    def test_partial_cancel_mismatched_terms_retains_remaining_hold(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        venue, fill = self._partial_terminal_fixture("CANCELLED")
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute("UPDATE buy_intents SET stop_price='47' WHERE id=?", (KEY,))
+        self.reopen()
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(fill,)):
+            for moment in (at(2), at(3)):
+                with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                    self.mgr.sync(now=moment)
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
+        self.assertEqual(self.book.snapshot().cash, D("98038"))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 40, D("1962")),))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_partial_expiry_interrupted_release_recovers_exactly_once(self):
+        from unittest.mock import patch
+
+        venue, fill = self._partial_terminal_fixture("EXPIRED")
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(fill,)):
+            with patch.object(self.book, "cancel_remaining", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    self.mgr.sync(now=at(2))
+            self.reopen()
+            self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+            self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
+            with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+                self.mgr.sync(now=at(3))
+                self.mgr.sync(now=at(4))
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("98038"))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 40, D("1962")),))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+
+    def test_partial_expiry_mismatched_book_fill_id_retains_hold(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        venue, fill = self._partial_terminal_fixture("EXPIRED")
+        with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+            with db:
+                db.execute("UPDATE hypothetical_fills SET id='other-partial' WHERE id=?",
+                           (fill.fill_id,))
+        self.reopen()
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(fill,)):
+            with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
+        self.assertEqual(self.book.snapshot().cash, D("98038"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),

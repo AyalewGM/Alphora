@@ -1122,11 +1122,13 @@ class OfflineReservations:
             raise ValueError("SELL_FILL_WRITE_MISMATCH")
         return result
 
-    def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None):
-        """Release a hold; local rejection recovery supplies immutable identity.
+    def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None,
+                         expected_settled_order=None):
+        """Release a hold; checked paths bind immutable identity and receipts.
 
-        The optional identity check is atomic with release and forbids any
-        recorded fill. Ordinary venue cancellation behavior is unchanged.
+        Partial terminal release requires every already-settled book receipt
+        to match the caller's validated ledger/venue receipts under this write
+        lock. It does not authenticate the caller or settle a missing fill.
         """
         if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
             raise ValueError("INVALID_INTENT_ID")
@@ -1141,6 +1143,36 @@ class OfflineReservations:
                 if (identity != expected_unfilled_order or row[5] != 0
                         or _decimal(row[6]) != 0 or row[0] == "FILLED"):
                     raise ValueError("LOCAL_REJECTION_RESERVATION_DIVERGENCE")
+            if expected_settled_order is not None:
+                error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+                if expected_unfilled_order is not None:
+                    raise ValueError(error)
+                identity, receipts = expected_settled_order
+                self._snapshot()
+                before = self._raw_transaction_rows()
+                actual = tuple(
+                    (fill_id, qty, _decimal(price), _decimal(fee))
+                    for fill_id, qty, price, fee in self._db.execute(
+                        "SELECT id,qty,price,fee FROM main.hypothetical_fills "
+                        "WHERE intent_id=? ORDER BY id", (intent_id,)))
+                if ((row[1], row[2], _decimal(row[3]), _decimal(row[4])) != identity
+                        or row[0] not in ("OPEN", "CANCELLED")
+                        or not 0 < row[5] < row[2]
+                        or sum(fill[1] for fill in receipts) != row[5]
+                        or actual != receipts):
+                    raise ValueError(error)
+                changes = self._db.total_changes
+                if row[0] == "OPEN":
+                    self._db.execute(
+                        "UPDATE main.buy_intents SET status='CANCELLED' WHERE id=?",
+                        (intent_id,))
+                expected = (before[0], tuple(
+                    (*entry[:-1], "CANCELLED") if entry[0] == intent_id else entry
+                    for entry in before[1])) + before[2:]
+                if (self._db.total_changes - changes != (row[0] == "OPEN")
+                        or self._raw_transaction_rows() != expected):
+                    raise ValueError(error)
+                return self._snapshot()
             if row[0] == "OPEN":
                 self._db.execute("UPDATE buy_intents SET status='CANCELLED' WHERE id=?", (intent_id,))
             return self._snapshot()
