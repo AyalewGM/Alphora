@@ -592,6 +592,16 @@ class PaperOrderManager:
                         raise VenueInspectionGuardPersistenceError(
                             exc, persistence_error) from persistence_error
                     raise
+            elif view.side == "BUY" and not partial_terminal_buy and receipts:
+                # Persist accepted obligations first. Validate the complete
+                # book receipt subset before applying any additional debit.
+                for fill in receipts:
+                    self._ledger.record_fill(
+                        view.client_order_id, fill.fill_id, fill.qty,
+                        fill.price, fee=fill.fee,
+                        occurred_at=fill.occurred_at, now=now)
+                view = self._ledger.get(view.client_order_id)
+                self._settle_verified_buy_batch(view, receipts)
             else:
                 for fill in new_receipts:
                     self._record_fill(view, fill, now)
@@ -916,21 +926,33 @@ class PaperOrderManager:
                 view, venue, order_error="TERMINAL_BUY_ORDER_DIVERGENCE",
                 fill_error="TERMINAL_BUY_FILL_DIVERGENCE")
             recorded = self._ledger.fills(view.client_order_id)
-            # All receipts were checked before any write. Existing receipts
-            # are harmless replays; an unapplied receipt consumes its hold.
-            for receipt in recorded:
+            self._settle_verified_buy_batch(view, recorded)
+
+    def _settle_verified_buy_batch(self, view, receipts):
+        """Settle a verified local receipt set in one book write transaction.
+
+        Ledger/venue preflight is not independent cross-store authentication.
+        Preserve ledger-ahead recovery and the existing halt veto.
+        """
+        batch = tuple((f.fill_id, f.qty, f.price, f.fee) for f in receipts)
+        if not batch:
+            raise ValueError("TERMINAL_BUY_RESERVATION_DIVERGENCE")
+        try:
+            first_id, qty, price, fee = batch[0]
+            self._book.record_hypothetical_fill(
+                view.client_order_id, first_id, qty, price, fee=fee,
+                expected_order=(view.symbol, view.qty, view.limit_price,
+                                view.stop_price),
+                verified_batch=batch)
+        except ValueError as exc:
+            if str(exc) in ("TERMINAL_BUY_RESERVATION_DIVERGENCE",
+                            "CONFLICTING_FILL_ID"):
                 try:
-                    self._book.record_hypothetical_fill(
-                        view.client_order_id, receipt.fill_id, receipt.qty,
-                        receipt.price, fee=receipt.fee,
-                        expected_order=(view.symbol, view.qty, view.limit_price,
-                                        view.stop_price))
-                except ValueError as exc:
-                    if str(exc) == "TERMINAL_BUY_RESERVATION_DIVERGENCE":
-                        # The failed book write rolled back. Latch the existing
-                        # reconciliation guard so subsequent dispatch is denied.
-                        self._book.finish_reconciliation(None, fatal=True)
-                    raise
+                    self._book.finish_reconciliation(None, fatal=True)
+                except Exception as persistence_error:
+                    raise BuySettlementGuardPersistenceError(
+                        exc, persistence_error) from persistence_error
+            raise
 
     def _record_fill(self, view, fill, now):
         """Record a venue fill in ledger then book; both dedupe by fill id."""

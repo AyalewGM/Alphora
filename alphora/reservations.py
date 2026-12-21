@@ -871,17 +871,54 @@ class OfflineReservations:
 
     def record_hypothetical_fill(self, intent_id: str, fill_id: str,
                                  qty: int, price: D, *, fee: D = D(0),
-                                 expected_order=None):
+                                 expected_order=None, verified_batch=None):
         """Record an *invented offline simulation fill*, not a broker event.
 
-        Terminal recovery supplies the ledger's immutable order identity.
-        Validate it under the same write lock as the receipt, even on replay.
-        This additional check never bypasses the halt or other book vetoes.
+        With a verified_batch, the caller supplies the complete asserted
+        ledger/venue receipt set (including the anchor receipt). Existing
+        book receipts must be a matching subset, not necessarily equal:
+        ledger-ahead recovery is allowed. Check the subset and settle the
+        entire batch under one book writer. No cross-store authentication
+        or bypass of the existing halt and financial vetoes is implied.
         """
         with self._write():
-            return self._record_buy_fill_locked(
-                intent_id, fill_id, qty, price, fee=fee,
-                expected_order=expected_order)
+            if verified_batch is None:
+                return self._record_buy_fill_locked(
+                    intent_id, fill_id, qty, price, fee=fee,
+                    expected_order=expected_order)
+            error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+            if (expected_order is None or type(verified_batch) is not tuple
+                    or not verified_batch
+                    or (fill_id, qty, price, fee) not in verified_batch):
+                raise ValueError(error)
+            self._snapshot()
+            identity = self._db.execute(
+                "SELECT symbol,qty,limit_price,stop_price FROM main.buy_intents "
+                "WHERE id=?", (intent_id,)).fetchone()
+            if (identity is None or
+                    (identity[0], identity[1], _decimal(identity[2]),
+                     _decimal(identity[3])) != expected_order):
+                raise ValueError(error)
+            accepted = {}
+            for rid, count, amount, cost in verified_batch:
+                if (not isinstance(rid, str) or not _ID.fullmatch(rid)
+                        or rid in accepted or not _integer_shares(count)
+                        or not _money(amount, positive=True) or not _money(cost)):
+                    raise ValueError(error)
+                accepted[rid] = (count, amount, cost)
+            if sum(row[0] for row in accepted.values()) > identity[1]:
+                raise ValueError(error)
+            actual = self._db.execute(
+                "SELECT id,qty,price,fee FROM main.hypothetical_fills "
+                "WHERE intent_id=?", (intent_id,)).fetchall()
+            for rid, count, amount, cost in actual:
+                if accepted.get(rid) != (count, _decimal(amount), _decimal(cost)):
+                    raise ValueError(error)
+            for rid, count, amount, cost in verified_batch:
+                self._record_buy_fill_locked(
+                    intent_id, rid, count, amount, fee=cost,
+                    expected_order=expected_order)
+            return self._snapshot()
 
     def record_mixed_terminal_buy_fills(self, intent_id, *, expected_order,
                                         prior_receipts, new_receipts):

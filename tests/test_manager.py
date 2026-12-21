@@ -2719,6 +2719,81 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(KEY).status, "FILLED")
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
 
+    def _exercise_ordinary_receipt_set(self, *, full, substituted=False,
+                                       interrupted=False):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        from alphora.broker.base import FillEvent
+
+        venue, prior = self._partial_terminal_fixture(
+            "PARTIALLY_FILLED", settle_book=substituted or not interrupted)
+        if substituted:
+            with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+                with db:
+                    db.execute("UPDATE hypothetical_fills SET id='substituted-prior' "
+                               "WHERE id=?", (prior.fill_id,))
+        self.reopen()
+        before = self.book.snapshot()
+        new_qty = 60 if full else 20
+        fresh = FillEvent("ordinary-fresh", venue.broker_order_id, KEY, "SPY",
+                          "BUY", new_qty, D("49"), D("3" if full else "1"), at(2))
+        venue = replace(venue, status="FILLED" if full else "PARTIALLY_FILLED",
+                        filled=40 + new_qty)
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(prior, fresh)), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            if substituted:
+                for moment in (at(3), at(4)):
+                    with self.assertRaisesRegex(ValueError,
+                                                "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                        self.mgr.sync(now=moment)
+                    self.reopen()
+                    self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                    self.assertTrue(self.book.reconciliation_guarded())
+            else:
+                if interrupted:
+                    original = OfflineReservations._record_buy_fill_locked
+                    def fail_second(book, intent_id, fill_id, *args, **kwargs):
+                        if fill_id == fresh.fill_id:
+                            raise OSError("second receipt write interrupted")
+                        return original(book, intent_id, fill_id, *args, **kwargs)
+                    with patch.object(OfflineReservations, "_record_buy_fill_locked",
+                                      fail_second):
+                        with self.assertRaisesRegex(OSError, "second receipt write interrupted"):
+                            self.mgr.sync(now=at(3))
+                    self.assertEqual(self.book.snapshot(), before)
+                    self.assertEqual(len(self.ledger.fills(KEY)), 2)
+                    self.reopen()
+                self.mgr.sync(now=at(4))
+                settled = self.book.snapshot()
+                self.reopen()
+                self.mgr.sync(now=at(5))
+                self.assertEqual(self.book.snapshot(), settled)
+                self.assertEqual(settled.cash, D("95095" if full else "97057"))
+                self.assertEqual(settled.reserved_cash, D("0" if full else "2007"))
+                self.assertEqual(settled.positions,
+                                 (("SPY", 100 if full else 60,
+                                   D("4905" if full else "2943")),))
+            self.assertEqual(len(self.ledger.fills(KEY)), 2)
+            self.assertEqual(self.ledger.get(KEY).status,
+                             "FILLED" if full else "PARTIALLY_FILLED")
+
+    def test_ordinary_partial_substituted_receipt_set_no_debit(self):
+        self._exercise_ordinary_receipt_set(full=False, substituted=True)
+
+    def test_ordinary_full_substituted_receipt_set_no_debit(self):
+        self._exercise_ordinary_receipt_set(full=True, substituted=True)
+
+    def test_ordinary_partial_matching_receipt_set(self):
+        self._exercise_ordinary_receipt_set(full=False)
+
+    def test_ordinary_full_batch_rollback_and_ledger_ahead_recovery(self):
+        self._exercise_ordinary_receipt_set(full=True, interrupted=True)
+
+    def test_ordinary_partial_batch_rollback_and_ledger_ahead_recovery(self):
+        self._exercise_ordinary_receipt_set(full=False, interrupted=True)
+
 
 if __name__ == "__main__":
     unittest.main()
