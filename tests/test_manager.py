@@ -1988,7 +1988,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().cash, D("100000"))
         self.assertTrue(self.book.reconciliation_guarded())
 
-    def _partial_terminal_fixture(self, status):
+    def _partial_terminal_fixture(self, status, *, settle_book=True):
         # PaperBrokerAdapter only matches full orders. These are explicitly
         # asserted synthetic partial receipts, not actual adapter executions.
         from alphora.broker.base import FillEvent
@@ -1999,9 +1999,11 @@ class ManagerTests(unittest.TestCase):
                          40, D("49"), D("2"), at(1))
         self.ledger.record_fill(KEY, fill.fill_id, fill.qty, fill.price,
                                 fee=fill.fee, occurred_at=fill.occurred_at, now=at(1))
-        self.book.record_hypothetical_fill(KEY, fill.fill_id, fill.qty,
-                                           fill.price, fee=fill.fee)
-        self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
+        if settle_book:
+            self.book.record_hypothetical_fill(KEY, fill.fill_id, fill.qty,
+                                               fill.price, fee=fill.fee)
+        self.assertEqual(self.book.snapshot().reserved_cash,
+                         D("3008") if settle_book else D("5010"))
         return replace(venue, status=status, filled=40, avg_fill_price=D("49")), fill
 
     def test_partial_cancel_mismatched_terms_retains_remaining_hold(self):
@@ -2069,6 +2071,22 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
         self.assertEqual(self.book.snapshot().cash, D("98038"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_partial_expiry_missing_book_receipt_is_not_guessed(self):
+        from unittest.mock import patch
+
+        venue, fill = self._partial_terminal_fixture("EXPIRED", settle_book=False)
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(fill,)):
+            with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                self.mgr.sync(now=at(2))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5010"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
         self.assertTrue(self.book.reconciliation_guarded())
 
     def test_sync_is_idempotent_and_reports_once(self):

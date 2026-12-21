@@ -525,9 +525,20 @@ class PaperOrderManager:
                 view = self._ledger.mark_acked(view.client_order_id,
                                                venue.broker_order_id, now=now)
                 actions.append(f"ACKED:{view.client_order_id}")
+            # For a partially filled terminal BUY, never blindly reapply
+            # previously ledger-recorded fills. A missing book receipt may
+            # instead be a substituted ID with the same settled amount.
+            # The checked terminal release compares the entire settled
+            # receipt set; incomplete evidence retains the hold and vetoes
+            # admission, rather than attempting unsafe financial repair.
+            recorded_ids = (
+                {receipt.fill_id for receipt in self._ledger.fills(view.client_order_id)}
+                if (view.side == "BUY" and venue.status in ("CANCELLED", "EXPIRED")
+                    and 0 < venue.filled < view.qty) else set())
             for fill in receipts:
-                self._record_fill(view, fill, now)
-                view = self._ledger.get(view.client_order_id)
+                if fill.fill_id not in recorded_ids:
+                    self._record_fill(view, fill, now)
+                    view = self._ledger.get(view.client_order_id)
             if (venue.status == "CANCELLED" and view.status
                     in ("ACKED", "PARTIALLY_FILLED", "CANCEL_PENDING")):
                 # The ledger forbids ACKED->CANCELLED directly; land the
