@@ -364,6 +364,114 @@ class ManagerTests(unittest.TestCase):
             mgr.execute_entry(plan, self.account(), recon=self.recon(at(1)),
                               now=at(1), reconciled=True)
 
+    def test_foreign_dispatch_ack_preserves_sent_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck("b" * 64, "paper-00000001", True, "ACCEPTED")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id), ("SENT", None))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_foreign_dispatch_rejection_preserves_sent_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck("b" * 64, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id), ("SENT", None))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_same_key_negative_ack_with_live_order_preserves_hold(self):
+        from unittest.mock import patch
+        dispatch = self.venue.dispatch
+
+        def accept_then_reject(req, *, client_order_id):
+            dispatch(req, client_order_id=client_order_id)
+            return DispatchAck(client_order_id, None, False,
+                               "INSUFFICIENT_CASH")
+
+        with patch.object(self.venue, "dispatch", side_effect=accept_then_reject):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_REJECTION_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertIsNone(self.ledger.get(KEY).broker_order_id)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertIsNotNone(self.venue.order_by_client(KEY))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_ambiguous_negative_ack_without_lookup_preserves_hold(self):
+        from unittest.mock import patch
+        bad = DispatchAck(KEY, None, False, "CLIENT_ORDER_ID_CONFLICT")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_REJECTION_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(),
+                                       recon=self.recon(), now=at(),
+                                       reconciled=True)
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_negative_ack_lookup_failure_retains_sent_hold_across_reopen(self):
+        from unittest.mock import patch
+
+        cert = self.recon()
+        bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        read_error = OSError("injected refusal evidence read failure")
+        with patch.object(self.venue, "dispatch", return_value=bad), \
+                patch.object(self.venue, "order_by_client", side_effect=read_error):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_INSPECTION_FAILED") as caught:
+                self.mgr.execute_entry(self.entry(), self.account(), recon=cert,
+                                       now=at(), reconciled=True)
+        self.assertIs(caught.exception.__cause__, read_error)
+        self.reopen()
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id, view.filled),
+                         ("SENT", None, 0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_negative_ack_lookup_and_guard_failure_preserve_both_causes(self):
+        from unittest.mock import patch
+        import sqlite3
+
+        cert = self.recon()
+        bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        read_error = OSError("injected refusal evidence read failure")
+        guard_error = sqlite3.OperationalError("injected quarantine write failure")
+        with patch.object(self.venue, "dispatch", return_value=bad), \
+                patch.object(self.venue, "order_by_client", side_effect=read_error), \
+                patch.object(self.book, "finish_reconciliation", side_effect=guard_error):
+            with self.assertRaises(VenueInspectionGuardPersistenceError) as caught:
+                self.mgr.execute_entry(self.entry(), self.account(), recon=cert,
+                                       now=at(), reconciled=True)
+        self.assertIs(caught.exception.read_error, read_error)
+        self.assertIs(caught.exception.persistence_error, guard_error)
+        self.assertIs(caught.exception.__cause__, guard_error)
+        self.reopen()
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id, view.filled),
+                         ("SENT", None, 0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.fills(KEY), ())
+
     def _created_for_local_rejection(self):
         plan = self.entry()
         self.book.reserve_buy(KEY, self.account(), plan.proposal,

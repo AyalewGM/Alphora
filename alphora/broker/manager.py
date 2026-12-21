@@ -25,8 +25,8 @@ from ..orders import OrderLedger
 from ..reconcile import Reconciliation
 from ..reservations import OfflineReservations
 from ..risk import PaperAccount, validate_buy
-from .base import (BrokerAdapter, BrokerOrderView, DispatchRequest, FillEvent,
-                   VENUE_STATUSES)
+from .base import (BrokerAdapter, BrokerOrderView, DispatchAck, DispatchRequest,
+                   FillEvent, VENUE_STATUSES)
 from .paper import PaperBrokerAdapter, _venue_arithmetic_context
 
 MAX_RECON_AGE_SECONDS = 120
@@ -326,9 +326,29 @@ class PaperOrderManager:
                 DispatchRequest(view.symbol, view.side, view.qty,
                                 view.limit_price),
                 client_order_id=view.client_order_id)
+        # A malformed or foreign acknowledgement is not a terminal receipt.
+        # Preserve SENT and its reservation until authoritative reconciliation.
+        if (not isinstance(ack, DispatchAck)
+                or ack.client_order_id != view.client_order_id
+                or type(ack.accepted) is not bool
+                or (ack.accepted and (not isinstance(ack.broker_order_id, str)
+                                      or not ack.broker_order_id))
+                or (not ack.accepted and ack.broker_order_id is not None)):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("VENUE_ACK_IDENTITY_DIVERGENCE")
         if not ack.accepted:
+            # Only a matching explicit local refusal with no contradictory
+            # order is eligible for the existing release path. This is
+            # immediate containment, not a durable dispatch-attempt receipt.
+            expected_reason = ("INSUFFICIENT_CASH" if view.side == "BUY"
+                               else "INSUFFICIENT_SHARES")
+            existing = self._inspect_venue(
+                self._adapter.order_by_client, view.client_order_id)
+            if ack.reason != expected_reason or existing is not None:
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE")
             self._ledger.mark_rejected(view.client_order_id,
-                                       ack.reason or "VENUE_REJECTED", now=now)
+                                       ack.reason, now=now)
             self._release_reservation(view)
             return self._ledger.get(view.client_order_id)
         return self._ledger.mark_acked(view.client_order_id,
