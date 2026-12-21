@@ -1773,6 +1773,78 @@ class ManagerTests(unittest.TestCase):
         self.assertIsNone(self.venue.order_by_client(KEY))
         self.assertEqual(self.mgr.cancel(KEY, now=at(2)), result)
 
+    def test_unsent_cancel_interrupted_release_recovers_without_dispatch(self):
+        from unittest.mock import patch
+        self._created_for_local_rejection()
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("local release interrupted")):
+            with self.assertRaisesRegex(OSError, "local release interrupted"):
+                self.mgr.cancel(KEY, now=at(1))
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.local_cancellation_receipt(KEY),
+                         self.ledger.get(KEY))
+        with patch.object(self.venue, "dispatch",
+                          side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(2))
+            self.mgr.sync(now=at(3))
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertIsNone(self.venue.order_by_client(KEY))
+
+    def test_unsent_cancel_direct_retry_preserves_guard_and_releases_once(self):
+        from unittest.mock import patch
+        self._created_for_local_rejection()
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("local release interrupted")):
+            with self.assertRaisesRegex(OSError, "local release interrupted"):
+                self.mgr.cancel(KEY, now=at(1))
+        self.book.finish_reconciliation(None, fatal=True)
+        self.reopen()
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.cancel(KEY, now=at(2))
+            self.mgr.cancel(KEY, now=at(3))
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_unsent_cancel_recovery_excludes_sent_absence(self):
+        self._created_for_local_rejection()
+        self.ledger.mark_sent(KEY, now=at(1))
+        self.ledger.mark_cancelled(KEY, now=at(2), confirmed_absent=True)
+        self.reopen()
+        self.mgr.sync(now=at(3))
+        self.mgr.cancel(KEY, now=at(4))
+        self.assertIsNone(self.ledger.local_cancellation_receipt(KEY))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+
+    def test_unsent_cancel_mismatched_hold_preserves_unrelated_fill(self):
+        other = "d" * 64
+        self.mgr.execute_entry(self.entry(other, symbol="QQQ"),
+                               self.account(), recon=self.recon(),
+                               now=at(), reconciled=True)
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal, reconciled=True)
+        self.ledger.create(KEY, symbol="SPY", side="BUY", qty=100,
+                           limit_price=D("50"), stop_price=D("47"), now=at())
+        self.ledger.request_cancel(KEY, now=at(1), require_created=True)
+        self.reopen()
+        self.assertEqual(len(self.venue.advance({"QQQ": D("49")}, at=at(2))), 1)
+        for now in (at(3), at(4)):
+            with self.assertRaisesRegex(ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+                self.mgr.sync(now=now)
+        self.reopen()
+        self.assertEqual(self.ledger.get(other).status, "FILLED")
+        self.assertEqual(len(self.ledger.fills(other)), 1)
+        self.assertEqual(self.book.snapshot().positions, (("QQQ", 100, D("4900")),))
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_cancel_order_venue_path_releases_reservation(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),

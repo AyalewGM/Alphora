@@ -449,11 +449,19 @@ class PaperOrderManager:
                     or cancelled.broker_order_id is not None
                     or cancelled.filled != 0):
                 raise RuntimeError("UNCONFIRMED_LOCAL_CANCEL")
-            self._release_reservation(cancelled)
+            if cancelled.side == "BUY":
+                self._release_proven_local_cancellation(cancelled)
+            else:
+                self._release_reservation(cancelled)
         elif view.status in ("ACKED", "PARTIALLY_FILLED"):
             self._ledger.request_cancel(client_order_id, now=now)
             self._adapter.cancel(view.broker_order_id)
             self.sync(now=now)
+        elif (view.status == "CANCELLED" and view.side == "BUY"
+                and view.broker_order_id is None
+                and any(ident == client_order_id for ident, *_rest
+                        in self._book.snapshot().pending)):
+            self._recover_local_cancellation_hold(view)
         return self._ledger.get(client_order_id)
 
     # ---- venue events / recovery ---------------------------------------------
@@ -533,6 +541,9 @@ class PaperOrderManager:
                 self._ledger.mark_expired(view.client_order_id, now=now)
                 self._release_reservation(view)
                 actions.append(f"EXPIRED:{view.client_order_id}")
+        # A local cancellation conflict must not prevent previously accepted
+        # unrelated open-order fills from settling. No dispatch occurs here.
+        self._recover_local_cancellation_holds()
         return tuple(actions)
 
     def _validated_sync_receipts(self, view, venue, *,
@@ -628,6 +639,44 @@ class PaperOrderManager:
                     and self._ledger.local_rejection_receipt(view.client_order_id)
                         is not None):
                 self._release_proven_local_rejection(view)
+
+    def _release_proven_local_cancellation(self, view):
+        # Receipt proof is necessary; conflicting asserted venue history or
+        # immutable hold terms forbid release. The guarded venue reader
+        # preserves both read and guard-persistence failures.
+        if (view.session_id != self._ledger.session_id or view.mode != "paper"
+                or self._ledger.local_cancellation_receipt(view.client_order_id) != view):
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("LOCAL_CANCEL_DIVERGENCE")
+        if self._inspect_venue(self._adapter.order_by_client,
+                               view.client_order_id) is not None:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise RuntimeError("LOCAL_CANCEL_DIVERGENCE")
+        try:
+            self._book.cancel_remaining(
+                view.client_order_id,
+                expected_unfilled_order=(view.symbol, view.qty,
+                                         view.limit_price, view.stop_price))
+        except ValueError:
+            self._book.finish_reconciliation(None, fatal=True)
+            raise
+
+    def _recover_local_cancellation_hold(self, view):
+        receipt = self._ledger.local_cancellation_receipt(view.client_order_id)
+        if receipt is not None:
+            self._release_proven_local_cancellation(receipt)
+
+    def _recover_local_cancellation_holds(self):
+        """Repair only CREATED-only local cancellations; not SENT absence."""
+        pending = {ident for ident, _sym, _qty, _value
+                   in self._book.snapshot().pending}
+        if not pending:
+            return
+        for view in self._ledger.orders():
+            if (view.client_order_id in pending and view.side == "BUY"
+                    and view.status == "CANCELLED"
+                    and view.broker_order_id is None):
+                self._recover_local_cancellation_hold(view)
 
     def _recover_unfilled_venue_terminal_holds(self):
         """Replay acknowledged zero-fill cancellation/expiry holds only.

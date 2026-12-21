@@ -945,6 +945,43 @@ class OrderLedger:
             self._db.execute("ROLLBACK")
             raise
 
+    def local_cancellation_receipt(self, client_order_id):
+        """Return a proven never-dispatched local BUY cancellation.
+
+        Read the validated event chain and immutable order in one snapshot.
+        Venue absence and any prior SENT are deliberately excluded.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            events = [json.loads(row[0]) for row in self._db.execute(
+                "SELECT canonical FROM order_events WHERE client_order_id=? "
+                "ORDER BY sequence", (client_order_id,))]
+            receipt = None
+            if (view.side == "BUY" and view.status == "CANCELLED"
+                    and view.filled == 0 and view.broker_order_id is None
+                    and len(events) == 2
+                    and [event["kind"] for event in events] == ["CREATED", "CANCELLED"]
+                    and events[1]["detail"] == {"venue": "local"}):
+                created = {
+                    "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                    "limit_price": str(view.limit_price),
+                    "stop_price": str(view.stop_price) if view.stop_price is not None else None,
+                    "time_in_force": view.time_in_force,
+                }
+                if (events[0]["detail"] != created
+                        or view.terminal_reason is not None
+                        or events[0]["occurred_at"] != _iso(view.created_at)
+                        or events[1]["occurred_at"] != _iso(view.updated_at)):
+                    raise LedgerIntegrityError("LOCAL_CANCEL_DIVERGENCE")
+                receipt = view
+            self._db.execute("COMMIT")
+            return receipt
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
     def open_orders(self):
         return self._select(_OPEN)
 
