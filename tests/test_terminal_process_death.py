@@ -15,7 +15,7 @@ from decimal import Decimal as D
 from pathlib import Path
 from unittest.mock import patch
 
-from alphora.broker.base import FillEvent
+from alphora.broker.base import BrokerOrderView, FillEvent
 from alphora.broker.manager import PaperOrderManager
 from alphora.broker.paper import PaperBrokerAdapter
 from alphora.decision import EntryPlan
@@ -43,7 +43,7 @@ def account(cash):
     return PaperAccount(D("100000"), D("100000"), cash, D("0"), SESSION)
 
 
-def crash_during_book_write(root, status):
+def crash_during_book_write(root, status, *, should_crash=True):
     book = OfflineReservations(root / "book.sqlite", session_id=SESSION)
     ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
     venue = PaperBrokerAdapter()
@@ -65,7 +65,7 @@ def crash_during_book_write(root, status):
 
     def die_after_write(intent_id, fill_id, *args, **kwargs):
         result = original(intent_id, fill_id, *args, **kwargs)
-        if fill_id == fresh.fill_id:
+        if should_crash and fill_id == fresh.fill_id:
             # Accepted receipt must already be durable; no Python cleanup,
             # rollback handler or FATAL publication is allowed to run.
             assert ledger.get(KEY).filled == 60
@@ -78,7 +78,10 @@ def crash_during_book_write(root, status):
             patch.object(venue, "dispatch", side_effect=AssertionError("redispatch")), \
             patch.object(book, "_record_buy_fill_locked", side_effect=die_after_write):
         manager.sync(now=at(3))
-    raise AssertionError("crash point not reached")
+    if should_crash:
+        raise AssertionError("crash point not reached")
+    book.close()
+    ledger.close()
 
 
 class TerminalProcessDeathTests(unittest.TestCase):
@@ -133,6 +136,103 @@ class TerminalProcessDeathTests(unittest.TestCase):
                 finally:
                     book.close()
                     ledger.close()
+
+
+    def test_healthy_terminal_control_settles_once(self):
+        """Same fixture without death: the legacy path is not universally vetoed."""
+        for status in ("CANCELLED", "EXPIRED"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                crash_during_book_write(root, status, should_crash=False)
+                book = OfflineReservations(root / "book.sqlite", session_id=SESSION,
+                                           storage_mode="reopen")
+                ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+                try:
+                    state = book.snapshot()
+                    self.assertEqual(state.cash, D("97057"))
+                    self.assertEqual(state.reserved_cash, D("0"))
+                    self.assertEqual(state.positions, (("SPY", 60, D("2943")),))
+                    self.assertFalse(state.halted)
+                    self.assertEqual(ledger.get(KEY).status, status)
+                    self.assertEqual(ledger.get(KEY).filled, 60)
+                    self.assertEqual(len(ledger.fills(KEY)), 2)
+                finally:
+                    book.close()
+                    ledger.close()
+
+    def test_cold_asserted_receipts_do_not_authorize_legacy_repair(self):
+        """Matching readbacks are not independent durable recovery evidence.
+
+        Characterize legacy containment only; do not use reconstructed venue
+        assertions as authentication or a substitute for a protected operation
+        receipt. A future authenticated settlement-only owner must have its
+        own positive recovery test.
+        """
+        for status in ("CANCELLED", "EXPIRED"):
+            for variant in ("matching", "missing", "changed_fee"):
+                with self.subTest(status=status, variant=variant), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    child = subprocess.run(
+                        [sys.executable, str(Path(__file__).resolve()), "--crash", tmp, status],
+                        capture_output=True, text=True, timeout=60, check=False)
+                    self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+                    book = OfflineReservations(root / "book.sqlite", session_id=SESSION,
+                                               storage_mode="reopen")
+                    ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+                    try:
+                        before = book.snapshot()
+                        self.assertEqual(before.cash, D("98038"))
+                        self.assertEqual(before.reserved_cash, D("3008"))
+                        self.assertEqual(before.positions, (("SPY", 40, D("1962")),))
+                        accepted = ledger.fills(KEY)
+                        order = ledger.get(KEY)
+                        self.assertEqual(order.filled, 60)
+                        self.assertEqual(len(accepted), 2)
+                        terminal = BrokerOrderView(order.broker_order_id, KEY, "SPY",
+                                                   "BUY", 100, D("50"), status,
+                                                   60, D("49"))
+                        receipts = (
+                            FillEvent("test-partial", order.broker_order_id, KEY,
+                                      "SPY", "BUY", 40, D("49"), D("2"), at(1)),
+                            FillEvent("mixed-terminal-interrupted", order.broker_order_id,
+                                      KEY, "SPY", "BUY", 20, D("49"), D("1"), at(2)),
+                        )
+                        if variant == "missing":
+                            receipts = receipts[:1]
+                        elif variant == "changed_fee":
+                            receipts = (receipts[0], replace(receipts[1], fee=D("2")))
+                        venue = PaperBrokerAdapter()
+                        manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
+                        expected_error = (ValueError if variant == "matching" else RuntimeError)
+                        expected_message = ("TERMINAL_BUY_RESERVATION_DIVERGENCE"
+                                            if variant == "matching" else "SYNC_RECEIPT_DIVERGENCE")
+                        with patch.object(venue, "order_status", return_value=terminal), \
+                                patch.object(venue, "order_by_client", return_value=terminal), \
+                                patch.object(venue, "fills", return_value=receipts), \
+                                patch.object(venue, "dispatch",
+                                             side_effect=AssertionError("redispatch")) as dispatch:
+                            for moment in (at(4), at(5)):
+                                with self.assertRaisesRegex(expected_error, expected_message):
+                                    manager.sync(now=moment)
+                                self.assertEqual(book.snapshot(), replace(before, halted=True))
+                                self.assertEqual(ledger.fills(KEY), accepted)
+                                self.assertEqual(book._guard_state()[0], "FATAL")
+                            dispatch.assert_not_called()
+                        self.assertIsNone(ledger.get(FRESH_KEY))
+                    finally:
+                        book.close()
+                        ledger.close()
+                    book = OfflineReservations(root / "book.sqlite", session_id=SESSION,
+                                               storage_mode="reopen")
+                    ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+                    try:
+                        self.assertEqual(book.snapshot(), replace(before, halted=True))
+                        self.assertEqual(book._guard_state()[0], "FATAL")
+                        self.assertEqual(ledger.fills(KEY), accepted)
+                    finally:
+                        book.close()
+                        ledger.close()
 
 
 if __name__ == "__main__":
