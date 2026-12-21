@@ -1860,5 +1860,65 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(self.book.reconciliation_guarded())
         self.assertIsNone(self.venue.order_by_client(KEY))
 
+    def test_fill_between_ack_order_and_receipt_reads_is_recoverable(self):
+        from unittest.mock import patch
+        cert = self.recon()
+        lookup = self.venue.order_by_client
+        def stale_lookup(key):
+            observed = lookup(key)
+            self.assertIsNotNone(observed)
+            self.assertEqual(observed.filled, 0)
+            self.assertEqual(len(self.venue.advance({"SPY": D("49")}, at=at(1))), 1)
+            return observed
+        with patch.object(self.venue, "order_by_client", side_effect=stale_lookup):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_ACK_IDENTITY_DIVERGENCE"):
+                self.mgr.execute_entry(self.entry(), self.account(), recon=cert,
+                                       now=at(), reconciled=True)
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(2))
+            self.mgr.sync(now=at(3))
+        self.reopen()
+        self.assertEqual((self.ledger.get(KEY).status, self.ledger.get(KEY).filled), ("FILLED", 100))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, (("SPY", 100, D("4900")),))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_cancel_after_positive_preflight_then_interrupted_terminal_release(self):
+        from unittest.mock import patch
+        cert = self.recon()
+        def cancel_before_ack(*args, **kwargs):
+            actual = self.venue.order_by_client(KEY)
+            self.assertEqual(self.venue.cancel(actual.broker_order_id).status, "CANCELLED")
+            raise OSError("injected pre-ACK write interruption")
+        with patch.object(self.ledger, "mark_acked", side_effect=cancel_before_ack):
+            with self.assertRaisesRegex(OSError, "pre-ACK write interruption"):
+                self.mgr.execute_entry(self.entry(), self.account(), recon=cert,
+                                       now=at(), reconciled=True)
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with patch.object(self.book, "cancel_remaining", side_effect=OSError("terminal release interrupted")):
+            with self.assertRaisesRegex(OSError, "terminal release interrupted"):
+                self.mgr.sync(now=at(2))
+        self.reopen()
+        # Legacy separate transactions cut point; atomic owner may roll back.
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(3))
+            self.mgr.sync(now=at(4))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().positions, ())
+
 if __name__ == "__main__":
     unittest.main()
