@@ -180,7 +180,14 @@ class PaperSessionRunner:
         """
         if startup_action is not None and not require_owner:
             raise ValueError("STARTUP_ACTION_REQUIRES_OWNER")
-        token = self._book.begin_reconciliation()
+        try:
+            token = self._book.begin_reconciliation()
+        except BaseException:
+            # A failed or unknown publication must not permit a warm runner
+            # to treat later CLEAN evidence as permission for new exposure.
+            # This in-memory latch is not a cold-restart authority.
+            self._fatal_recon_seen = True
+            raise
         if token is None:
             # A prior crash or another active runner owns the check: do not
             # infer that a fresh CLEAN certificate can lift its safety stop.
@@ -207,8 +214,14 @@ class PaperSessionRunner:
             # Leave the persisted CHECKING token unresolved on any exception.
             self._fatal_recon_seen = True
             raise
-        guarded = self._book.finish_reconciliation(
-            token, fatal=(certificate.status == "FATAL"))
+        try:
+            guarded = self._book.finish_reconciliation(
+                token, fatal=(certificate.status == "FATAL"))
+        except BaseException:
+            # A failed final publication is also an uncertain reconciliation,
+            # even if the underlying SQL transaction has rolled back.
+            self._fatal_recon_seen = True
+            raise
         if guarded:
             self._fatal_recon_seen = True
         return certificate

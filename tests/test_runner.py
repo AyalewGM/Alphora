@@ -49,6 +49,49 @@ class RunnerTests(unittest.TestCase):
         self.ledger.close()
         self.tmp.cleanup()
 
+    def test_failed_begin_publication_latches_warm_runner(self):
+        from unittest.mock import patch
+
+        # Model a failed publication before a durable CHECKING token exists.
+        # Removal of the transient failure must not restore this runner's
+        # permission to create a new simulated position.
+        with patch.object(self.book, "begin_reconciliation",
+                          side_effect=OSError("begin publication failed")):
+            with self.assertRaisesRegex(OSError, "begin publication failed"):
+                self.runner._reconcile_observed(at=mt(2), require_owner=True)
+        self.assertTrue(self.runner._fatal_recon_seen)
+        self.assertFalse(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch",
+                          side_effect=AssertionError("unexpected dispatch")) as dispatch:
+            report = self.runner.run((day(2, "50", {"SPY": WATCH}),)).days[0]
+            dispatch.assert_not_called()
+        self.assertIn("ENTRY_VETO:SPY:FATAL_RECONCILIATION", report.actions)
+        self.assertTrue(self.runner._fatal_recon_seen)
+        self.assertEqual(self.ledger.orders(), ())
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
+    def test_failed_finish_publication_latches_warm_runner(self):
+        from unittest.mock import patch
+
+        # BEGIN and inspection execute normally; the final publication fails
+        # before clearing the persisted CHECKING state.
+        with patch.object(self.book, "finish_reconciliation",
+                          side_effect=OSError("finish publication failed")):
+            with self.assertRaisesRegex(OSError, "finish publication failed"):
+                self.runner._reconcile_observed(at=mt(2), require_owner=True)
+        self.assertTrue(self.runner._fatal_recon_seen)
+        self.assertTrue(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch",
+                          side_effect=AssertionError("unexpected dispatch")) as dispatch:
+            report = self.runner.run((day(2, "50", {"SPY": WATCH}),)).days[0]
+            dispatch.assert_not_called()
+        self.assertIn("ENTRY_VETO:SPY:FATAL_RECONCILIATION", report.actions)
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.ledger.orders(), ())
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
     def test_one_session_entry_then_cross_session_rejected_without_mutation(self):
         report = self.runner.run((day(2, "50", {"SPY": WATCH}),))
         d1, = report.days
