@@ -865,9 +865,18 @@ class OrderLedger:
                 detail={"confirmed_absent": confirmed_absent})
 
     def mark_rejected(self, client_order_id, reason, *, now,
-                      require_created=False):
-        """Terminal rejection; local vetoes must require an unsent order."""
-        if type(require_created) is not bool:
+                      require_created=False, expected_sent=None):
+        """Terminal rejection; local vetoes require an unsent order.
+
+        An immediate dispatch refusal may bind its exact SENT observation.
+        This does not authenticate a refusal or establish cross-store atomicity.
+        """
+        if (type(require_created) is not bool
+                or (expected_sent is not None
+                    and (require_created or not isinstance(expected_sent, OrderView)
+                         or expected_sent.status != "SENT"
+                         or expected_sent.broker_order_id is not None
+                         or expected_sent.filled != 0))):
             raise ValueError("INVALID_CONFIRMATION")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 256:
             raise ValueError("INVALID_REASON")
@@ -877,6 +886,8 @@ class OrderLedger:
             self._verify()
             view = self._order_row(client_order_id)
             if require_created and view.status != "CREATED":
+                raise ValueError("REJECT_STATE_CHANGED")
+            if expected_sent is not None and view != expected_sent:
                 raise ValueError("REJECT_STATE_CHANGED")
             if view.status == "REJECTED":
                 if view.terminal_reason != reason:

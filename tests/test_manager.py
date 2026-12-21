@@ -365,6 +365,74 @@ class ManagerTests(unittest.TestCase):
             mgr.execute_entry(plan, self.account(), recon=self.recon(at(1)),
                               now=at(1), reconciled=True)
 
+    def test_negative_ack_mismatched_hold_preserves_cash(self):
+        from unittest.mock import patch
+
+        plan = self.entry()
+        self.book.reserve_buy(KEY, self.account(), plan.proposal,
+                              reconciled=True)
+        created = self.ledger.create(
+            KEY, symbol="SPY", side="BUY", qty=100,
+            limit_price=D("50"), stop_price=D("47"), now=at())
+        bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(
+                    ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+                self.mgr._send(created, now=at(1))
+        self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertIsNone(self.ledger.local_rejection_receipt(KEY))
+
+    def test_negative_ack_concurrent_ledger_ack_is_not_rejected(self):
+        from unittest.mock import patch
+
+        created = self._created_for_local_rejection()
+        bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        real_dispatch = self.venue.dispatch
+
+        def concurrent_ack(client_order_id):
+            ack = real_dispatch(
+                DispatchRequest("SPY", "BUY", 100, D("50")),
+                client_order_id=client_order_id)
+            self.ledger.mark_acked(client_order_id, ack.broker_order_id,
+                                   now=at(1))
+            return None  # stale observation at the refusal read boundary
+
+        with patch.object(self.venue, "dispatch", return_value=bad), \
+                patch.object(self.venue, "order_by_client", side_effect=concurrent_ack):
+            with self.assertRaisesRegex(ValueError, "REJECT_STATE_CHANGED"):
+                self.mgr._send(created, now=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.mgr.advance({"SPY": D("49")}, at=at(2))
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+
+    def test_negative_ack_interrupted_release_preserves_unproven_hold(self):
+        from unittest.mock import patch
+
+        created = self._created_for_local_rejection()
+        bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=bad), \
+                patch.object(self.book, "cancel_remaining",
+                             side_effect=RuntimeError("release interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "release interrupted"):
+                self.mgr._send(created, now=at(1))
+        self.reopen()
+        with patch.object(self.venue, "dispatch") as dispatch:
+            self.mgr.sync(now=at(2))
+            dispatch.assert_not_called()
+        self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
+        self.assertIsNone(self.ledger.local_rejection_receipt(KEY))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
     def test_foreign_dispatch_ack_preserves_sent_hold(self):
         from unittest.mock import patch
         bad = DispatchAck("b" * 64, "paper-00000001", True, "ACCEPTED")
