@@ -378,9 +378,13 @@ def _epoch_checkpoint_financial_write(
     """Compose the existing one-shot epoch and checkpoint-aware writer.
 
     Restricted local composition, not runtime authority. The caller must
-    establish the protected registry and financial-store identity outside
-    the restoration domain and supply an independently trusted checkpoint
-    pin. No legacy fallback, dispatch, adapter I/O, replay, session rollover
+    establish the protected registry and initial financial-store identity
+    outside the restoration domain and supply an independently trusted
+    checkpoint pin. This prototype retains first-use filesystem identity
+    and the last committed exact state in the in-process epoch only. It
+    rejects cold substitution and rollback, not live path replacement,
+    initial-store spoofing, registry rollback or restart. No legacy
+    fallback, dispatch, adapter I/O, replay, session rollover
     or clean-restart recovery. All results remain provisional until both
     scopes have exited normally.
 
@@ -404,13 +408,37 @@ def _epoch_checkpoint_financial_write(
         path = Path(rows[0][2]).resolve(strict=True)
         if path.samefile(epoch._registry) or path.samefile(epoch._path):
             raise ValueError("FINANCIAL_EPOCH_STORE_ALIAS")
+        def store_identity():
+            info = path.stat()
+            return path, info.st_dev, info.st_ino
+
+        identity = store_identity()
+        prior = epoch._financial_continuity
+        if prior is not None and prior[0] != identity:
+            raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
         with _verified_settled_financial_write(
                 db, snapshots, write_tables, session_id=session_id,
                 venue_config=venue_config,
                 settled_policy_revision=settled_policy_revision,
                 checkpoint_pin=checkpoint_pin) as tx:
             tx.check(epoch._check)
+            # The writer already compared this catalog to a trusted
+            # reference under the same transaction.
+            catalog = tx.check(_catalog, db)
+            before = tx.check(_financial_state_commitment_locked, db, catalog)
+            if prior is not None and prior[1] != before:
+                raise ValueError("FINANCIAL_EPOCH_STATE_CONTINUITY_MISMATCH")
+            if store_identity() != identity:
+                raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
             yield tx
             tx.check(epoch._check)
+            after = tx.check(_financial_state_commitment_locked, db, catalog)
+            if store_identity() != identity:
+                raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
+        # Advance only after a normally acknowledged COMMIT, still inside
+        # the serialized epoch. Later failure poisons it, not the commit.
+        if store_identity() != identity:
+            raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
+        epoch._financial_continuity = (identity, after)
         # clear_scope also checks poison and registry identity on exit.
         # If that check fails after COMMIT, retain the committed obligations.
