@@ -2463,6 +2463,10 @@ class ManagerTests(unittest.TestCase):
         before = self.book.snapshot()
         self.assertEqual(before.cash, D("98038"))
         self.assertEqual(before.reserved_cash, D("3008"))
+        # FATAL is intentionally reflected in the public halted snapshot;
+        # every other financial field must remain byte-for-value unchanged.
+        self.assertFalse(before.halted)
+        quarantined = replace(before, halted=True)
         original = self.book._record_buy_fill_locked
 
         def interrupted(intent_id, fill_id, *args, **kwargs):
@@ -2485,7 +2489,7 @@ class ManagerTests(unittest.TestCase):
             accepted = self.ledger.fills(KEY)
             self.assertEqual({f.fill_id for f in accepted},
                              {prior.fill_id, fresh.fill_id})
-            self.assertEqual(self.book.snapshot(), before)
+            self.assertEqual(self.book.snapshot(), quarantined)
             self.assertEqual(self.book._guard_state()[0], "FATAL")
             for moment in (at(4), at(5)):
                 with self.assertRaisesRegex(ValueError,
@@ -2495,7 +2499,7 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual(self.ledger.get(KEY).status, status)
                 self.assertEqual(self.ledger.get(KEY).filled, 60)
                 self.assertEqual(self.ledger.fills(KEY), accepted)
-                self.assertEqual(self.book.snapshot(), before)
+                self.assertEqual(self.book.snapshot(), quarantined)
                 self.assertEqual(self.book._guard_state()[0], "FATAL")
 
     def test_mixed_cancel_ledger_ahead_retains_obligation_after_restart(self):
