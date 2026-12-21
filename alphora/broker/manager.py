@@ -483,6 +483,7 @@ class PaperOrderManager:
         actions = []
         self._recover_terminal_buy_fills()
         self._recover_local_rejection_holds()
+        self._recover_unfilled_venue_terminal_holds()
         for view in self._ledger.open_orders():
             venue = (self._inspect_venue(self._adapter.order_status,
                                          view.broker_order_id)
@@ -627,6 +628,52 @@ class PaperOrderManager:
                     and self._ledger.local_rejection_receipt(view.client_order_id)
                         is not None):
                 self._release_proven_local_rejection(view)
+
+    def _recover_unfilled_venue_terminal_holds(self):
+        """Replay acknowledged zero-fill cancellation/expiry holds only.
+
+        Adapt #109 to the current typed receipt preflight and guarded reads.
+        Positive terminal evidence must agree by both venue identifiers;
+        missing history is not a release receipt. The book checks immutable
+        order terms and zero fills/fees atomically with release. This does
+        not replace the common financial owner or authenticate venue history
+        across process loss, and does not recover partial fills or rejections.
+        """
+        snapshot = self._book.snapshot()
+        pending = {ident for ident, _sym, _qty, _value in snapshot.pending}
+        if not pending:
+            return
+        for view in self._ledger.orders():
+            if (view.client_order_id not in pending or view.side != "BUY"
+                    or view.status not in ("CANCELLED", "EXPIRED")
+                    or view.broker_order_id is None or view.filled != 0):
+                continue
+            error = "VENUE_TERMINAL_HOLD_DIVERGENCE"
+            venue = self._inspect_venue(self._adapter.order_status,
+                                        view.broker_order_id)
+            by_client = self._inspect_venue(self._adapter.order_by_client,
+                                            view.client_order_id)
+            if (view.session_id != snapshot.session_id
+                    or view.mode != "paper"
+                    or not isinstance(venue, BrokerOrderView)
+                    or not isinstance(by_client, BrokerOrderView)
+                    or venue != by_client or venue.status != view.status
+                    or venue.filled != 0 or venue.avg_fill_price is not None):
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError(error)
+            receipts = self._validated_sync_receipts(
+                view, venue, order_error=error, fill_error=error)
+            if receipts or self._ledger.get(view.client_order_id) != view:
+                self._book.finish_reconciliation(None, fatal=True)
+                raise RuntimeError(error)
+            try:
+                self._book.cancel_remaining(
+                    view.client_order_id,
+                    expected_unfilled_order=(view.symbol, view.qty,
+                                             view.limit_price, view.stop_price))
+            except ValueError:
+                self._book.finish_reconciliation(None, fatal=True)
+                raise
 
     def _recover_terminal_buy_fills(self):
         """Replay only ledger-terminal BUYs with outstanding book holds.

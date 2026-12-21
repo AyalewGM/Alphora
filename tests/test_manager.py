@@ -1920,5 +1920,45 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
         self.assertEqual(self.book.snapshot().positions, ())
 
+    def test_expiry_release_interrupted_recovers_without_redispatch(self):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(), recon=self.recon(),
+                               now=at(), reconciled=True)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("expiry release interrupted")):
+            with self.assertRaisesRegex(OSError, "expiry release interrupted"):
+                self.mgr.expire_session(at=at(100))
+        self.reopen()
+        self.assertEqual(self.venue.order_by_client(KEY).status, "EXPIRED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            self.mgr.sync(now=at(101))
+            self.mgr.sync(now=at(102))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().positions, ())
+
+    def test_terminal_hold_replay_retains_cash_on_missing_client_evidence(self):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(), recon=self.recon(),
+                               now=at(), reconciled=True)
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("expiry release interrupted")):
+            with self.assertRaisesRegex(OSError, "expiry release interrupted"):
+                self.mgr.expire_session(at=at(100))
+        self.reopen()
+        with patch.object(self.venue, "order_by_client", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "VENUE_TERMINAL_HOLD_DIVERGENCE"):
+                self.mgr.sync(now=at(101))
+        self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
 if __name__ == "__main__":
     unittest.main()
