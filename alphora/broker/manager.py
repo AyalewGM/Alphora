@@ -356,27 +356,15 @@ class PaperOrderManager:
             if ack.reason != expected_reason or existing is not None:
                 self._book.finish_reconciliation(None, fatal=True)
                 raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE")
-            # Bind the refusal transition to the exact SENT observation
-            # under the ledger writer. A concurrent ACK must remain recoverable.
-            # The immediate receipt is still not a durable refusal proof.
+            # A matching reason plus an absent lookup is not proof that
+            # this attempt was refused: acceptance may arrive after the read.
+            # Until the common owner supplies durable attempt-bound evidence,
+            # keep SENT (or a concurrent ACK) discoverable for settlement.
+            # Never commit terminal rejection or release a hold on absence.
             try:
-                terminal = self._ledger.mark_rejected(
-                    view.client_order_id, ack.reason, now=now,
-                    expected_sent=view)
-                if terminal.side == "BUY":
-                    if (terminal != self._ledger.get(view.client_order_id)
-                            or self._ledger.fills(view.client_order_id)
-                            or self._inspect_venue(
-                                self._adapter.order_by_client,
-                                view.client_order_id) is not None):
-                        raise RuntimeError("VENUE_ACK_REJECTION_DIVERGENCE")
-                    self._book.cancel_remaining(
-                        terminal.client_order_id,
-                        expected_unfilled_order=(terminal.symbol, terminal.qty,
-                                                 terminal.limit_price,
-                                                 terminal.stop_price))
-            except VenueInspectionGuardPersistenceError:
-                raise
+                if self._ledger.get(view.client_order_id) != view:
+                    raise ValueError("REJECT_STATE_CHANGED")
+                raise RuntimeError("UNPROVEN_DISPATCH_REFUSAL")
             except Exception as exc:
                 try:
                     self._book.finish_reconciliation(None, fatal=True)
@@ -384,7 +372,6 @@ class PaperOrderManager:
                     raise VenueInspectionGuardPersistenceError(
                         exc, persistence_error) from persistence_error
                 raise
-            return terminal
         # A positive acknowledgement is not sufficient to bind the ledger
         # recovery selector. Verify the asserted local order and its terms
         # before recording the venue ID; leave SENT recoverable on ambiguity.

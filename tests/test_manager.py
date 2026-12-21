@@ -344,7 +344,7 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual(self.ledger.orders(), before_ledger)
                 self.assertEqual(self.venue.open_orders(), before_venue)
 
-    def test_entry_venue_reject_releases_reservation(self):
+    def test_entry_unproven_venue_refusal_retains_reservation(self):
         class RejectingVenue(PaperBrokerAdapter):
             def dispatch(self, req, *, client_order_id):
                 return DispatchAck(client_order_id, None, False,
@@ -353,17 +353,20 @@ class ManagerTests(unittest.TestCase):
         mgr = PaperOrderManager(book=self.book, ledger=self.ledger,
                                 adapter=venue)
         plan = self.entry(qty="200")
-        view = mgr.execute_entry(plan, self.account(), recon=self.recon(),
-                                 now=at(), reconciled=True)
-        self.assertEqual((view.status, view.terminal_reason),
-                         ("REJECTED", "INSUFFICIENT_CASH"))
+        with self.assertRaisesRegex(RuntimeError, "UNPROVEN_DISPATCH_REFUSAL"):
+            mgr.execute_entry(plan, self.account(), recon=self.recon(),
+                              now=at(), reconciled=True)
+        view = self.ledger.get(KEY)
+        self.assertEqual((view.status, view.broker_order_id, view.filled),
+                         ("SENT", None, 0))
         book = self.book.snapshot()
-        self.assertEqual(book.reserved_cash, D(0))
-        self.assertEqual(book.pending, ())
-        # A terminal rejected intent cannot be silently resubmitted.
-        with self.assertRaisesRegex(ValueError, "CANCELLED_INTENT_ID"):
-            mgr.execute_entry(plan, self.account(), recon=self.recon(at(1)),
-                              now=at(1), reconciled=True)
+        self.assertEqual(book.reserved_cash, D("10000"))
+        self.assertEqual(book.cash, D("100000"))
+        self.assertEqual(len(book.pending), 1)
+        self.assertTrue(self.book.reconciliation_guarded())
+        # An unresolved SENT intent cannot be silently resubmitted.
+        with self.assertRaisesRegex(ValueError, "UNRESOLVED_DISPATCH"):
+            mgr._send(view, now=at(1))
 
     def test_negative_ack_mismatched_hold_preserves_cash(self):
         from unittest.mock import patch
@@ -377,9 +380,10 @@ class ManagerTests(unittest.TestCase):
         bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
         with patch.object(self.venue, "dispatch", return_value=bad):
             with self.assertRaisesRegex(
-                    ValueError, "LOCAL_REJECTION_RESERVATION_DIVERGENCE"):
+                    RuntimeError, "UNPROVEN_DISPATCH_REFUSAL"):
                 self.mgr._send(created, now=at(1))
         self.reopen()
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.book.snapshot().cash, D("100000"))
         self.assertTrue(self.book.reconciliation_guarded())
@@ -413,24 +417,82 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().cash, D("95100"))
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
 
-    def test_negative_ack_interrupted_release_preserves_unproven_hold(self):
+    def test_negative_ack_never_attempts_unproven_release(self):
         from unittest.mock import patch
 
         created = self._created_for_local_rejection()
         bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
         with patch.object(self.venue, "dispatch", return_value=bad), \
                 patch.object(self.book, "cancel_remaining",
-                             side_effect=RuntimeError("release interrupted")):
-            with self.assertRaisesRegex(RuntimeError, "release interrupted"):
+                             side_effect=RuntimeError("release interrupted")) as release:
+            with self.assertRaisesRegex(RuntimeError, "UNPROVEN_DISPATCH_REFUSAL"):
                 self.mgr._send(created, now=at(1))
+            release.assert_not_called()
         self.reopen()
         with patch.object(self.venue, "dispatch") as dispatch:
             self.mgr.sync(now=at(2))
             dispatch.assert_not_called()
-        self.assertEqual(self.ledger.get(KEY).status, "REJECTED")
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
         self.assertIsNone(self.ledger.local_rejection_receipt(KEY))
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_negative_ack_stale_absence_keeps_late_acceptance_discoverable(self):
+        from unittest.mock import patch
+
+        created = self._created_for_local_rejection()
+        bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        real_dispatch = self.venue.dispatch
+
+        def accept_without_ledger_ack(client_order_id):
+            real_dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                          client_order_id=client_order_id)
+            return None  # stale absence, with ledger still SENT
+
+        with patch.object(self.venue, "dispatch", return_value=bad), \
+                patch.object(self.venue, "order_by_client",
+                             side_effect=accept_without_ledger_ack):
+            with self.assertRaisesRegex(RuntimeError, "UNPROVEN_DISPATCH_REFUSAL"):
+                self.mgr._send(created, now=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch") as dispatch:
+            self.mgr.advance({"SPY": D("49")}, at=at(2))
+            self.mgr.sync(now=at(3))
+            dispatch.assert_not_called()
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_negative_ack_acceptance_after_absence_remains_recoverable(self):
+        from unittest.mock import patch
+
+        created = self._created_for_local_rejection()
+        bad = DispatchAck(KEY, None, False, "INSUFFICIENT_CASH")
+        with patch.object(self.venue, "dispatch", return_value=bad):
+            with self.assertRaisesRegex(RuntimeError, "UNPROVEN_DISPATCH_REFUSAL"):
+                self.mgr._send(created, now=at(1))
+        self.assertEqual(self.ledger.get(KEY).status, "SENT")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        # Model a late local venue acceptance after the final absence read;
+        # no manager redispatch occurs.
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch") as dispatch:
+            self.mgr.advance({"SPY": D("49")}, at=at(2))
+            self.mgr.sync(now=at(3))
+            dispatch.assert_not_called()
+        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+        self.assertEqual(self.book.snapshot().cash, D("95100"))
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(len(self.ledger.fills(KEY)), 1)
         self.assertTrue(self.book.reconciliation_guarded())
 
     def test_foreign_dispatch_ack_preserves_sent_hold(self):
