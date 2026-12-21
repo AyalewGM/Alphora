@@ -531,13 +531,15 @@ class PaperOrderManager:
             # The checked terminal release compares the entire settled
             # receipt set; incomplete evidence retains the hold and vetoes
             # admission, rather than attempting unsafe financial repair.
+            partial_terminal_buy = (
+                view.side == "BUY" and venue.status in ("CANCELLED", "EXPIRED")
+                and 0 < venue.filled < view.qty)
             recorded_ids = (
                 {receipt.fill_id for receipt in self._ledger.fills(view.client_order_id)}
-                if (view.side == "BUY" and venue.status in ("CANCELLED", "EXPIRED")
-                    and 0 < venue.filled < view.qty) else set())
+                if partial_terminal_buy else set())
             new_receipts = tuple(fill for fill in receipts
                                  if fill.fill_id not in recorded_ids)
-            if recorded_ids and new_receipts:
+            if partial_terminal_buy and new_receipts:
                 # Retain accepted ledger evidence, but never post new book
                 # fills against a conflicting prior receipt set. The book
                 # checks the complete prefix and posts the batch under one

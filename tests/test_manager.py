@@ -2149,6 +2149,91 @@ class ManagerTests(unittest.TestCase):
     def test_mixed_partial_terminal_missing_receipt_no_book_mutation(self):
         self._exercise_mixed_partial_terminal("missing")
 
+
+    def _exercise_all_new_partial_terminal(self, conflict):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        from alphora.broker.base import FillEvent
+
+        self.mgr.execute_entry(self.entry(), self.account(), fee_budget=D("10"),
+                               recon=self.recon(), now=at(), reconciled=True)
+        venue = self.venue.order_by_client(KEY)
+        prior = FillEvent("all-new-first", venue.broker_order_id, KEY,
+                          "SPY", "BUY", 40, D("49"), D("2"), at(1))
+        fresh = FillEvent("all-new-second", venue.broker_order_id, KEY,
+                          "SPY", "BUY", 20, D("49"), D("1"), at(2))
+        venue = replace(venue, status="EXPIRED", filled=60,
+                        avg_fill_price=D("49"))
+        if conflict == "terms":
+            with closing(sqlite3.connect(Path(self.tmp.name) / "book.sqlite")) as db:
+                with db:
+                    db.execute("UPDATE buy_intents SET stop_price='47' WHERE id=?",
+                               (KEY,))
+        elif conflict == "prefix":
+            self.book.record_hypothetical_fill(KEY, "unexpected-prefix", 40,
+                                               D("49"), fee=D("2"))
+        self.reopen()
+        before = self.book.snapshot()
+        self.assertEqual(self.ledger.fills(KEY), ())
+        original = self.book._record_buy_fill_locked
+
+        def second_write_fault(intent_id, fill_id, *args, **kwargs):
+            if fill_id == fresh.fill_id:
+                raise OSError("second book write interrupted")
+            return original(intent_id, fill_id, *args, **kwargs)
+
+        with patch.object(self.venue, "order_status", return_value=venue), \
+                patch.object(self.venue, "order_by_client", return_value=venue), \
+                patch.object(self.venue, "fills", return_value=(prior, fresh)), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+            if conflict:
+                if conflict == "second-write":
+                    with patch.object(self.book, "_record_buy_fill_locked",
+                                      side_effect=second_write_fault):
+                        with self.assertRaisesRegex(OSError, "second book write interrupted"):
+                            self.mgr.sync(now=at(3))
+                else:
+                    with self.assertRaisesRegex(ValueError,
+                                                "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                        self.mgr.sync(now=at(3))
+                self.reopen()
+                after = self.book.snapshot()
+                self.assertEqual((after.cash, after.reserved_cash, after.positions),
+                                 (before.cash, before.reserved_cash, before.positions))
+                self.assertTrue(self.book.reconciliation_guarded())
+                self.assertEqual(len(self.ledger.fills(KEY)), 2)
+                with self.assertRaisesRegex(ValueError,
+                                            "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                    self.mgr.sync(now=at(4))
+                self.reopen()
+                after = self.book.snapshot()
+                self.assertEqual((after.cash, after.reserved_cash, after.positions),
+                                 (before.cash, before.reserved_cash, before.positions))
+                self.assertTrue(self.book.reconciliation_guarded())
+            else:
+                self.mgr.sync(now=at(3))
+                self.reopen()
+                self.mgr.sync(now=at(4))
+                self.assertEqual(self.book.snapshot().cash, D("97057"))
+                self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+                self.assertEqual(self.book.snapshot().positions,
+                                 (("SPY", 60, D("2943")),))
+            self.assertEqual(len(self.ledger.fills(KEY)), 2)
+            self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+
+    def test_all_new_partial_terminal_matching_batch(self):
+        self._exercise_all_new_partial_terminal(None)
+
+    def test_all_new_partial_terminal_mismatched_terms_no_book_mutation(self):
+        self._exercise_all_new_partial_terminal("terms")
+
+    def test_all_new_partial_terminal_unexpected_book_prefix_no_mutation(self):
+        self._exercise_all_new_partial_terminal("prefix")
+
+    def test_all_new_partial_terminal_second_book_write_rolls_back_batch(self):
+        self._exercise_all_new_partial_terminal("second-write")
+
     def test_sync_is_idempotent_and_reports_once(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),

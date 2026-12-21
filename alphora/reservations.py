@@ -893,7 +893,9 @@ class OfflineReservations:
         ledger or venue. Failure retains the original book state.
         """
         error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
-        if not prior_receipts or not new_receipts:
+        # An empty ledger prefix is valid only when the book also has
+        # no previous fills for this intent; prove that under the write lock.
+        if not new_receipts:
             raise ValueError(error)
         with self._write():
             self._snapshot()
