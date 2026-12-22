@@ -121,6 +121,48 @@ class DurableCapacityReservationTests(unittest.TestCase):
                     self.assertEqual(snapshot(db, catalog), second)
                     self.assertEqual((len(second[1]), len(second[2])), (2, 2))
 
+    def test_encoded_capacity_boundary_counts_receipt_framing_and_digit_growth(self):
+        # Eight potential effects plus one safety receipt: the successor
+        # count crosses from 1 to 10. Measure the actual committed fixture
+        # separately, then derive the future encoded budget from the wire
+        # domain rather than calling the envelope projection under test.
+        from alphora._financial_preflight import _commitment_row
+
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as ref:
+            ref.execute(_RECEIPT_DDL)
+            ref.execute(_CAPACITY_DDL)
+            reference_catalog = _catalog(ref)
+            reference_genesis = snapshot(ref, reference_catalog)
+            admit(ref, reference_catalog, 0, reference_genesis[0][0],
+                  "first", shares=8)
+            reference_committed = snapshot(ref, reference_catalog)
+        worst_row = (10, "p"*128, "a"*128, "e"*128, "o"*128,
+                     "0"*64, "f"*64)
+        budget = (reference_committed[0][2]
+                  + 9 * (8 + len(_commitment_row(worst_row))) + 1)
+        limit = "alphora._financial_preflight._COMMITMENT_MAX_ENCODED_BYTES"
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode="+journal)
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_DDL)
+                    db.execute(_CAPACITY_DDL)
+                    catalog = _catalog(db)
+                    self.assertEqual(catalog, reference_catalog)
+                    genesis = snapshot(db, catalog)
+                    self.assertEqual(genesis, reference_genesis)
+                    with patch(limit, budget-1), self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        admit(db, catalog, 0, genesis[0][0], "first", shares=8)
+                    self.assertEqual(snapshot(db, catalog), genesis)
+                    with patch(limit, budget):
+                        admit(db, catalog, 0, genesis[0][0], "first", shares=8)
+                    self.assertEqual(snapshot(db, catalog), reference_committed)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    self.assertEqual(snapshot(db, catalog), reference_committed)
+
     def test_conflicting_pins_duplicates_and_mutations_reject(self):
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
             db.execute(_RECEIPT_DDL)
