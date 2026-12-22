@@ -160,7 +160,7 @@ def _require_recovery_receipt_capacity_locked(
         raise ValueError("FINANCIAL_CAPACITY_ENVELOPE_INVALID")
     history = _receipt_history_locked(db, expected_catalog)
     if (type(revision) is not int or revision != len(history)
-            or (history and history[0][1:3] != scope[:2])
+            or (history and history[0][1:4] != scope[:3])
             or _financial_state_commitment_locked(db, expected_catalog)
             != _digest(prior)):
         raise ValueError(_RECEIPT_ERROR)

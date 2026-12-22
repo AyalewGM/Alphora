@@ -141,6 +141,17 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         posted=effects[:1],
                         trusted_prefix_digest=_effect_prefix_digest(effects[:1])),
                         before)
+                # Even a self-consistent witness for another epoch cannot
+                # describe receipts enrolled under the current epoch.
+                other_scope = scope[:2] + ("other-epoch",) + scope[3:]
+                other_source_pin, _ = _project_source(
+                    scope=other_scope, source=source)
+                other_evidence = dict(evidence, scope=other_scope,
+                                      trusted_source_digest=other_source_pin)
+                other_pin, _ = _quantity_capacity_evidence(**other_evidence)
+                with self.assertRaisesRegex(
+                        ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                    check(**other_evidence, trusted_capacity_digest=other_pin)
                 # A suffix starting at sequence 2 is intentionally invalid.
                 # Do not invoke its rejecting digest builder outside the assertion.
                 wrong_prefix = ((1, *effects[1][1:]),)
