@@ -126,7 +126,7 @@ def _commitment_row(row):
                       separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
-def _financial_state_commitment_locked(db, expected_catalog):
+def _financial_state_evidence_locked(db, expected_catalog):
     """Hash all catalog entries and table row multisets on one transaction.
 
     The catalog must come from trusted reference code. The caller owns the
@@ -187,7 +187,37 @@ def _financial_state_commitment_locked(db, expected_catalog):
             frame(row, charged=True)
     if not db.in_transaction:
         raise ValueError("FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED")
-    return digest.hexdigest()
+    return digest.hexdigest(), total_rows, encoded_bytes
+
+
+def _financial_state_commitment_locked(db, expected_catalog):
+    # Preserve the exact V1 commitment and existing caller contract.
+    return _financial_state_evidence_locked(db, expected_catalog)[0]
+
+
+def _require_financial_capacity_locked(db, expected_catalog, *,
+                                       additional_rows, additional_encoded_bytes):
+    """Check a conservative successor envelope against the exact V1 framing.
+
+    The protected owner must supply independently derived nonnegative upper
+    bounds for ALL outstanding obligations, successor receipts, halt writes,
+    row-count frame growth, and any enlarged or inserted values. No credit
+    for deletions. Call under the owner's serialized write transaction.
+    This only measures headroom; it is not durable reservation, authentication,
+    admission permission, or a replacement for the final exact commitment.
+    Unbounded obligations must not be admitted by a future caller.
+    """
+    if (type(additional_rows) is not int or additional_rows < 0
+            or type(additional_encoded_bytes) is not int
+            or additional_encoded_bytes < 0):
+        raise ValueError("FINANCIAL_CAPACITY_ENVELOPE_INVALID")
+    commitment, rows, encoded_bytes = _financial_state_evidence_locked(
+        db, expected_catalog)
+    if (rows + additional_rows > _COMMITMENT_MAX_ROWS
+            or encoded_bytes + additional_encoded_bytes
+            > _COMMITMENT_MAX_ENCODED_BYTES):
+        raise ValueError("FINANCIAL_COMMITMENT_BUDGET_EXCEEDED")
+    return commitment, rows, encoded_bytes
 
 
 def _require_pristine_genesis_rows(db, expected_rows):
