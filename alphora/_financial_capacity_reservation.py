@@ -261,3 +261,34 @@ def _require_settlement_reservation_coverage_locked(
             or sorted(witnessed) != sorted(reserved)):
         raise ValueError(_ERROR)
     return envelope
+
+
+def _require_created_buy_capacity_locked(db, expected_catalog, *, session, policy):
+    """Bind the experimental V3 admission catalog to actual order and hold rows.
+
+    All durable reservations must cover exactly the existing unsent BUY
+    obligations, with original quantities and session/policy scope. Check at
+    entry and before COMMIT, independent of the caller's receipt classification.
+    No accepted attempts, SELLs, partial fills, settlement or capacity release
+    are supported by this restricted admission-only mode. This is concordance,
+    not authentication of attempt identity, admission economics or dispatch.
+    """
+    rows = _capacity_history_locked(db, expected_catalog)
+    if any(row[1:3] != (session, policy) for row in rows):
+        raise ValueError(_ERROR)
+    reserved = sorted((row[3], row[5]) for row in rows)
+    orders = tuple(db.execute(
+        "SELECT client_order_id,qty,session_id,side,status,filled,"
+        "broker_order_id,terminal_reason FROM main.orders "
+        "ORDER BY client_order_id LIMIT ?", (_MAX_EFFECTS + 1,)))
+    holds = tuple(db.execute(
+        "SELECT id,qty,status,filled FROM main.buy_intents ORDER BY id LIMIT ?",
+        (_MAX_EFFECTS + 1,)))
+    if (len(orders) != len(reserved) or len(holds) != len(reserved)
+            or any(type(row[1]) is not int or row[2:] !=
+                   (session, "BUY", "CREATED", 0, None, None) for row in orders)
+            or any(type(row[1]) is not int or row[2:] !=
+                   ("OPEN", 0) for row in holds)
+            or [row[:2] for row in orders] != reserved
+            or [row[:2] for row in holds] != reserved):
+        raise ValueError(_ERROR)

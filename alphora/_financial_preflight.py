@@ -236,25 +236,26 @@ def _require_pristine_genesis_rows(db, expected_rows):
 
 def _reference_financial_catalog(*, session_id, venue_config,
                                  checkpoint_opening_receipt=None,
-                                 receipt_bearing=False):
+                                 receipt_bearing=False, capacity_bearing=False):
     """Build the trusted catalog outside the target financial write lock."""
     catalog, _ = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
         checkpoint_opening_receipt=checkpoint_opening_receipt,
-        receipt_bearing=receipt_bearing)
+        receipt_bearing=receipt_bearing, capacity_bearing=capacity_bearing)
     return catalog
 
 
 def _reference_financial_evidence(*, session_id, venue_config,
                                   checkpoint_opening_receipt=None,
-                                  receipt_bearing=False):
+                                  receipt_bearing=False, capacity_bearing=False):
     """Capture pristine rows only for the explicit provisional genesis path."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
         _create_financial_store(reference, session_id=session_id,
                                 venue_config=venue_config,
                                 checkpoint_opening_receipt=checkpoint_opening_receipt,
-                                receipt_bearing=receipt_bearing)
+                                receipt_bearing=receipt_bearing,
+                                capacity_bearing=capacity_bearing)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
             catalog = _catalog(db)
@@ -351,7 +352,7 @@ def _require_checkpoint_continuation(checkpoint, pin):
 def _verified_settled_financial_write(db, snapshots, write_tables, *,
                                       session_id, venue_config,
                                       settled_policy_revision, checkpoint_pin=None,
-                                      commit_fence=None):
+                                      commit_fence=None, capacity_admission_pins=None):
     """Compose connection policy and full settled preflight before yielding.
 
     For an exclusively owned, trusted local connection only. The reference
@@ -371,9 +372,16 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
     writer; do not nest this mode in the V2 epoch. The caller must still
     independently authenticate enrollment and stage the expected successor,
     reserve capacity, finalize and enforce durable PENDING/LOSS at admission.
+    Optional independently classified capacity pins select a distinct fresh
+    catalog and bind actual CREATED BUY orders/holds to reservations. This
+    admission-only mode cannot settle, release capacity or dispatch. It is not
+    authentication and cannot replace the eventual typed recovery protocol.
     This restricted composition is not an operational manager or recovery path.
     """
     receipt_bearing = commit_fence is not None
+    capacity_bearing = capacity_admission_pins is not None
+    if capacity_bearing and not receipt_bearing:
+        raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
     if receipt_bearing:
         from ._financial_operation_registry import _StagedCommitFence
         if (type(commit_fence) is not _StagedCommitFence
@@ -407,7 +415,7 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
     expected = _reference_financial_catalog(
         session_id=session_id, venue_config=venue_config,
         checkpoint_opening_receipt=opening_receipt,
-        receipt_bearing=receipt_bearing)
+        receipt_bearing=receipt_bearing, capacity_bearing=capacity_bearing)
     if receipt_bearing:
         from ._financial_operation_receipt import (
             _append_receipt_locked, _receipt_history_locked,
@@ -421,9 +429,20 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
                      lambda: _receipt_history_locked(db, expected)}
         write_tables = {**write_tables, receipt_component:
                         ("financial_operation_receipts_v1",)}
+    if capacity_bearing:
+        from ._financial_capacity_reservation import (
+            _capacity_history_locked, _require_created_buy_capacity_locked,
+        )
+        component = "capacity_reservation"
+        if component in snapshots or component in write_tables:
+            raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
+        snapshots = {**snapshots, component: lambda: _capacity_history_locked(db, expected)}
+        write_tables = {**write_tables, component: ("financial_capacity_reservations_v1",)}
     verify_financial_connection(db)
     with _scoped_financial_write(
-            db, snapshots, write_tables, commit_fence=commit_fence) as tx:
+            db, snapshots, write_tables, commit_fence=commit_fence,
+            capacity_catalog=expected if capacity_bearing else None,
+            capacity_admission_pins=capacity_admission_pins) as tx:
         tx.check(_require_financial_snapshot_locked, db, expected,
                  session_id=session_id, venue_config=venue_config,
                  settled_policy_revision=settled_policy_revision)
@@ -431,6 +450,9 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
             tx.check(_require_checkpoint_pin, checkpoint, checkpoint_pin)
             tx.require_at_commit(_require_checkpoint_continuation,
                                  checkpoint, checkpoint_pin)
+        if capacity_bearing:
+            tx.require_at_commit(_require_created_buy_capacity_locked, db, expected,
+                                 session=session_id, policy=settled_policy_revision)
         if receipt_bearing:
             revision, prior, operation, _ = commit_fence._state
             portfolio, authority, epoch = commit_fence._identity

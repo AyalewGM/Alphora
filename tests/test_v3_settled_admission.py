@@ -223,3 +223,124 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     with closing(constructor(store, session_id=fixture.SESSION)):
                         with closing(sqlite3.connect(store)) as db:
                             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+
+
+    def test_v3_capacity_admission_matches_actual_created_buy_and_hold(self):
+        from alphora._financial_capacity_reservation import (
+            _capacity_history_locked, _capacity_request_digest,
+            _append_capacity_reservation_locked,
+        )
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("exact", "misclassified", "wrong_quantity", "late_loss"):
+                with self.subTest(journal=journal, scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    store, reference, registry, authority = (root / name for name in
+                        ("financial.db", "reference.db", "registry.db", "authority.db"))
+                    genesis = dict(GENESIS, capacity_bearing=True)
+                    _create_financial_store(store, **genesis)
+                    _create_financial_store(reference, **genesis)
+                    catalog = _reference_financial_catalog(**genesis)
+                    with closing(fixture.connect(store, journal)) as db:
+                        prior = commitment(db, catalog)
+                    reservation = dict(revision=0, session=fixture.SESSION, policy="r1",
+                                       order=fixture.OID, attempt="attempt", shares=(
+                                           99 if scenario == "wrong_quantity" else 100),
+                                       other_receipts=1, other_rows=0, other_bytes=0,
+                                       max_cell=128, admission_digest="a"*64)
+                    request = _capacity_request_digest(
+                        **IDENTITY, prior=prior, operation="op", **reservation)
+                    args = dict(**IDENTITY, revision=0, prior=prior, operation="op",
+                                request_digest=request)
+                    pins = ((), () if scenario == "misclassified" else ((1, request),))
+
+                    def apply_admission(tx, db, parts):
+                        if scenario != "misclassified":
+                            tx.apply("capacity_reservation", _append_capacity_reservation_locked,
+                                     db, catalog, trusted_request_digest=request, **reservation)
+                        created, reserved = fixture.admit(tx, parts)
+                        self.assertEqual(created.qty, 100)
+                        self.assertEqual(reserved.reserved_cash, D(5001))
+
+                    # Stage even the invalid candidate on a separate disposable
+                    # store. The verified owner must reject the internally
+                    # consistent but wrong quantity or omitted classification.
+                    with closing(fixture.connect(reference, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), prior)
+                        parts = fixture.components(db)
+                        reads, tables = _local_settlement_scope(*parts)
+                        checkpoint = SessionEquityCheckpoint(db)
+                        reads["session_checkpoint"] = lambda: _checkpoint_evidence_locked(checkpoint)
+                        tables["session_checkpoint"] = (
+                            "session_equity_checkpoint", "session_equity_marks",
+                            "session_equity_halt_events")
+                        reads["operation_receipt"] = lambda: _receipt_history_locked(db, catalog)
+                        tables["operation_receipt"] = ("financial_operation_receipts_v1",)
+                        reads["capacity_reservation"] = lambda: _capacity_history_locked(db, catalog)
+                        tables["capacity_reservation"] = ("financial_capacity_reservations_v1",)
+                        with _scoped_financial_write(
+                                db, reads, tables, capacity_catalog=catalog,
+                                capacity_admission_pins=pins) as tx:
+                            tx.apply("operation_receipt", partial(
+                                _append_receipt_locked, db, catalog, **args))
+                            apply_admission(tx, db, parts)
+                            expected = tx.check(_financial_state_commitment_locked, db, catalog)
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute("CREATE TABLE evidence (value TEXT)")
+                        db.commit()
+                    stat = store.stat()
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   (1, "portfolio", "authority", str(authority), "epoch", None,
+                                    str(store), stat.st_dev, stat.st_ino, 0, prior, None, None, 0))
+                        db.commit()
+                    op = dict(**IDENTITY, store=store, revision=0, prior=prior, operation="op")
+                    _prearm_operation(registry, **op)
+                    _stage_expected(registry, **op, expected=expected)
+                    with closing(fixture.connect(store, journal)) as db:
+                        pin = fixture.pin(db)
+                        parts = fixture.components(db)
+                        reads, tables = _local_settlement_scope(*parts)
+                        fence = _StagedCommitFence(
+                            registry, **op, expected=expected, expected_catalog=catalog,
+                            trusted_request_digest=request)
+
+                        def attempt():
+                            with _verified_settled_financial_write(
+                                    db, reads, tables, session_id=fixture.SESSION,
+                                    venue_config=fixture.CONFIG, settled_policy_revision="r1",
+                                    checkpoint_pin=pin, commit_fence=fence,
+                                    capacity_admission_pins=pins) as tx:
+                                apply_admission(tx, db, parts)
+                                if scenario == "late_loss":
+                                    _publish_loss(registry, **IDENTITY, token="loss")
+
+                        if scenario == "exact":
+                            attempt()
+                        elif scenario == "late_loss":
+                            with self.assertRaises(ValueError):
+                                attempt()
+                        else:
+                            with self.assertRaisesRegex(ValueError,
+                                                        "FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED"):
+                                attempt()
+                        self.assertFalse(db.in_transaction)
+                    with closing(fixture.connect(store, journal)) as db:
+                        accepted = scenario == "exact"
+                        self.assertEqual(commitment(db, catalog), expected if accepted else prior)
+                        for table in ("orders", "buy_intents", "financial_operation_receipts_v1",
+                                      "financial_capacity_reservations_v1"):
+                            self.assertEqual(db.execute("SELECT COUNT(*) FROM main." + table).fetchone(),
+                                             (int(accepted),))
+                        if accepted:
+                            self.assertEqual(db.execute("SELECT shares FROM main.financial_capacity_reservations_v1").fetchall(),
+                                             [(100,)])
+                    if scenario == "exact":
+                        final = _finalize_committed_operation(
+                            registry, store=store, expected_catalog=catalog,
+                            expected=expected, **args)
+                        self.assertEqual(final[9:], (1, expected, None, None, 0))
+                    elif scenario == "late_loss":
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute("SELECT veto FROM veto_registry_v3").fetchone(), ("loss",))
