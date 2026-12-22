@@ -274,7 +274,7 @@ class _StagedCommitFence:
                     raise ValueError(_ERROR)
                 history = _receipt_history_locked(financial_db, self._expected_catalog)
                 if (len(history) != self._state[0]
-                        or any(row[1:3] != self._identity[:2] for row in history)):
+                        or any(row[1:4] != self._identity for row in history)):
                     raise ValueError(_ERROR)
                 self._prior_receipts = history
             self._bound_db = financial_db

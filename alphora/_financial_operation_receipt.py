@@ -32,7 +32,11 @@ def _receipt_row(*, portfolio, authority, epoch, revision, prior, operation,
 
 
 def _receipt_history_locked(db, expected_catalog):
-    """Read exact history on the caller's transaction, not an authorization."""
+    """Read exact single-epoch history on the caller's transaction.
+
+    No epoch rollover is supported by this receipt format; do not truncate
+    history or re-enroll to clear outstanding obligations. Not authorization.
+    """
     from ._financial_preflight import _catalog, _COMMITMENT_MAX_ROWS
 
     if (expected_catalog is None or not db.in_transaction
@@ -57,7 +61,7 @@ def _receipt_history_locked(db, expected_catalog):
                                        epoch=epoch, revision=i-1, prior=prior,
                                        operation=operation, request_digest=request)
                 or operation in seen
-                or row[1:3] != rows[0][1:3]):
+                or row[1:4] != rows[0][1:4]):
             raise ValueError(_RECEIPT_ERROR)
         seen.add(operation)
     return rows
@@ -72,7 +76,7 @@ def _append_receipt_locked(db, expected_catalog, **identity):
     row = _receipt_row(**identity)
     old = _receipt_history_locked(db, expected_catalog)
     if (row[0] != len(old) + 1 or any(r[4] == row[4] for r in old)
-            or (old and old[0][1:3] != row[1:3])):
+            or (old and old[0][1:4] != row[1:4])):
         raise ValueError(_RECEIPT_ERROR)
     before = db.total_changes
     cursor = db.execute(
