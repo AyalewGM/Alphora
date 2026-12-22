@@ -134,7 +134,7 @@ class _ScopedFinancialWrite:
 
 @contextmanager
 def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None,
-                            capacity_catalog=None):
+                            capacity_catalog=None, capacity_admission_pins=None):
     """Allow only explicitly registered main-table DML per component.
 
     Snapshots, comparisons and the caller between apply operations are
@@ -148,6 +148,9 @@ def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None,
     owner; this does not authenticate or activate operational admission.
     A capacity-bearing catalog additionally requires the independently pinned
     catalog and mandatory entry/commit checks; omission cannot opt out.
+    Capacity admission pins are (prior, successor) complete independently
+    classified admission receipt tuples. The owner authenticates these pins;
+    this experimental seam does not derive operation kind from local labels.
     This covers only the scoped writer, not legacy/raw SQL or enrollment.
     """
     if db.in_transaction:
@@ -177,15 +180,30 @@ def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None,
                 scoped = _ScopedFinancialWrite(tx, guard, tables, registered)
                 from ._financial_capacity_reservation import (
                     _require_capacity_participation_locked,
+                    _require_admission_participation_locked,
                     _require_reserved_capacity_locked,
                 )
                 capacity_present = scoped.check(
                     _require_capacity_participation_locked, db, capacity_catalog)
                 if capacity_present:
+                    if (type(capacity_admission_pins) is not tuple
+                            or len(capacity_admission_pins) != 2):
+                        raise ValueError("FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED")
+                    before, after = capacity_admission_pins
+                    if (type(before) is not tuple or type(after) is not tuple
+                            or after[:len(before)] != before):
+                        raise ValueError("FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED")
+                    scoped.check(_require_admission_participation_locked,
+                                 db, capacity_catalog, before)
                     scoped.require_at_commit(
                         _require_reserved_capacity_locked, db, capacity_catalog)
+                elif capacity_admission_pins is not None:
+                    raise ValueError("FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED")
                 yield scoped
                 scoped._verify_final_checks()
+                if capacity_present:
+                    scoped.check(_require_admission_participation_locked,
+                                 db, capacity_catalog, after)
     except BaseException as original:
         # The common owner may have closed the connection. Attempt both
         # removals without replacing the initiating error.

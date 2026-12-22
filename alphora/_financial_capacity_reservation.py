@@ -160,6 +160,30 @@ def _require_capacity_participation_locked(db, expected_catalog):
     return True
 
 
+def _require_admission_participation_locked(db, expected_catalog, admissions):
+    """Compare reservation enrollment with an independently classified receipt set.
+
+    The protected owner must authenticate the complete immutable classification,
+    including legitimate non-admission receipts. An opaque request digest or
+    caller-selected operation name cannot establish operation kind. This helper
+    verifies equality, not authenticity of the supplied pin.
+    """
+    if type(admissions) is not tuple or len(admissions) > _MAX_EFFECTS:
+        raise ValueError(_ERROR)
+    previous = 0
+    for pin in admissions:
+        if (type(pin) is not tuple or len(pin) != 2
+                or type(pin[0]) is not int or pin[0] <= previous):
+            raise ValueError(_ERROR)
+        _digest(pin[1])
+        previous = pin[0]
+    receipts = _receipt_history_locked(db, expected_catalog)
+    rows = _capacity_history_locked(db, expected_catalog)
+    actual = tuple((row[0], receipts[row[0]-1][6]) for row in rows)
+    if actual != admissions:
+        raise ValueError(_ERROR)
+
+
 def _require_reserved_capacity_locked(db, expected_catalog):
     """Final read-only invariant for every write in this experimental mode."""
     return _require_envelope_locked(

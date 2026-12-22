@@ -47,8 +47,17 @@ def admit(db, catalog, revision, prior, order, *, shares=2,
                  capacity=lambda: _capacity_history_locked(db, catalog))
     tables = dict(receipts=("financial_operation_receipts_v1",),
                   capacity=("financial_capacity_reservations_v1",))
+    # Synthetic owner fixture: derive pins from a previously observed snapshot.
+    # Operational pins must instead originate in independently authenticated
+    # operation classification; the transaction never derives its own pins.
+    observed = snapshot(db, catalog)
+    if observed[0][0] != prior:
+        raise ValueError("stale predecessor")
+    before = tuple((row[0], observed[1][row[0]-1][6]) for row in observed[2])
+    after = before + ((revision+1, request),)
     with _scoped_financial_write(db, reads, tables,
-                                 capacity_catalog=catalog) as tx:
+                                 capacity_catalog=catalog,
+                                 capacity_admission_pins=(before, after)) as tx:
         # Check the authenticated predecessor before provisional DML.
         tx.check(lambda: _verify_prior(db, catalog, prior))
         tx.apply("receipts", partial(_append_receipt_locked, db, catalog,
@@ -167,7 +176,10 @@ class DurableCapacityReservationTests(unittest.TestCase):
                         # No capacity component or explicit final hook. Existing
                         # reserved headroom must still be protected.
                         with _scoped_financial_write(
-                                db, reads, tables, capacity_catalog=catalog) as tx:
+                                db, reads, tables, capacity_catalog=catalog,
+                                capacity_admission_pins=(
+                                    ((1, first[1][0][6]),),
+                                    ((1, first[1][0][6]),))) as tx:
                             tx.apply("receipts", partial(
                                 _append_receipt_locked, db, catalog, **IDENTITY,
                                 revision=1, prior=first[0][0], operation="extra",
@@ -184,6 +196,52 @@ class DurableCapacityReservationTests(unittest.TestCase):
                     self.assertEqual(second[2], first[2])
                 with closing(sqlite3.connect(path, isolation_level=None)) as db:
                     self.assertEqual(snapshot(db, catalog), second)
+
+    def test_classified_admission_requires_exact_reservation_at_commit(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode="+journal)
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_DDL)
+                    db.execute(_CAPACITY_DDL)
+                    catalog = _catalog(db)
+                    genesis = snapshot(db, catalog)
+                    prior = genesis[0][0]
+                    reservation = dict(revision=0, session="session", policy="policy",
+                                       order="first", attempt="first-attempt", shares=2,
+                                       other_receipts=1, other_rows=0, other_bytes=0,
+                                       max_cell=128, admission_digest="a"*64)
+                    request = _capacity_request_digest(
+                        **IDENTITY, prior=prior, operation="operation-0", **reservation)
+                    reads = dict(receipts=lambda: _receipt_history_locked(db, catalog))
+                    tables = dict(receipts=("financial_operation_receipts_v1",))
+                    # The synthetic independent classification says this receipt
+                    # is an admission. Ample free capacity cannot replace enrollment.
+                    with self.assertRaisesRegex(ValueError, "CAPACITY_RESERVATION_UNVERIFIED"):
+                        with _scoped_financial_write(
+                                db, reads, tables, capacity_catalog=catalog,
+                                capacity_admission_pins=((), ((1, request),))) as tx:
+                            tx.apply("receipts", partial(
+                                _append_receipt_locked, db, catalog, **IDENTITY,
+                                revision=0, prior=prior, operation="operation-0",
+                                request_digest=request))
+                    self.assertEqual(snapshot(db, catalog), genesis)
+                    with self.assertRaisesRegex(ValueError, "CAPACITY_RESERVATION_UNVERIFIED"):
+                        with _scoped_financial_write(db, reads, tables,
+                                                     capacity_catalog=catalog):
+                            self.fail("missing classification admitted")
+                    admit(db, catalog, 0, prior, "first")
+                    first = snapshot(db, catalog)
+                    with self.assertRaisesRegex(ValueError, "CAPACITY_RESERVATION_UNVERIFIED"):
+                        with _scoped_financial_write(
+                                db, reads, tables, capacity_catalog=catalog,
+                                capacity_admission_pins=((), ())):
+                            self.fail("existing admission classification omitted")
+                    self.assertEqual(snapshot(db, catalog), first)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    self.assertEqual(snapshot(db, catalog), first)
 
     def test_concurrent_admissions_share_one_predecessor_and_budget(self):
         for journal in ("DELETE", "WAL"):
@@ -206,7 +264,9 @@ class DurableCapacityReservationTests(unittest.TestCase):
                         try:
                             admit(db, catalog, 0, genesis[0][0], order)
                         except ValueError as exc:
-                            if str(exc) != "stale predecessor":
+                            if str(exc) not in (
+                                    "stale predecessor",
+                                    "FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED"):
                                 raise
                             return None
                         return order
