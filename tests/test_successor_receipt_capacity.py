@@ -84,3 +84,74 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                 _require_successor_receipt_capacity_locked(
                     db, catalog, outstanding_receipts=1, other_additional_rows=0,
                     other_additional_encoded_bytes=0, other_max_cell_units=128)
+
+
+    def test_recovery_capacity_counts_unposted_terminal_and_future_effects(self):
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "event-1", "order-a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "event-2", "order-a", "attempt-a", "FILLED", "fill-a", "b"*64),
+            (3, "event-3", "order-b", "attempt-b", "ACCEPTED", None, "c"*64),
+            (4, "event-4", "order-b", "attempt-b", "PARTIAL_FILL", "fill-b", "d"*64),
+        )
+        source_pin, effects = _project_source(scope=scope, source=source)
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute(_RECEIPT_DDL)
+            catalog = _catalog(db)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                _append_receipt_locked(
+                    db, catalog, portfolio=scope[0], authority=scope[1],
+                    epoch=scope[2], operation="existing", revision=0,
+                    prior="0"*64, request_digest="f"*64)
+                before = _financial_state_evidence_locked(db, catalog)
+                evidence = dict(scope=scope, revision=1, prior=before[0],
+                                source=source, trusted_source_digest=source_pin,
+                                quantities=(2, 2, 4, 1),
+                                prospective=(("order-c", "attempt-c", 2),))
+                pin, envelope = _quantity_capacity_evidence(**evidence)
+                self.assertEqual(envelope, (6, 5))
+                args = dict(evidence, trusted_capacity_digest=pin,
+                            posted=(), trusted_prefix_digest=_effect_prefix_digest(()),
+                            other_operation_receipts=1, other_additional_rows=0,
+                            other_additional_encoded_bytes=0, other_max_cell_units=128)
+
+                def check(**changes):
+                    return _require_recovery_receipt_capacity_locked(
+                        db, catalog, **dict(args, **changes))
+
+                # 2 unposted + 5 future + 1 admission + 1 safety = 9
+                # successor receipts, plus the existing receipt.
+                limit = "alphora._financial_preflight._COMMITMENT_MAX_ROWS"
+                with patch(limit, 10):
+                    self.assertEqual(check(), before)
+                with patch(limit, 9):
+                    with self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        check()
+                    # Only the authenticated posted prefix earns credit.
+                    self.assertEqual(check(
+                        posted=effects[:1],
+                        trusted_prefix_digest=_effect_prefix_digest(effects[:1])),
+                        before)
+                for changes in (
+                    dict(posted=effects[:1]),
+                    dict(posted=effects[1:], trusted_prefix_digest=
+                         _effect_prefix_digest(effects[1:])),
+                    dict(revision=0), dict(prior="e"*64),
+                    dict(other_operation_receipts=0),
+                    dict(other_operation_receipts=True),
+                    dict(trusted_capacity_digest="0"*64),
+                ):
+                    with self.subTest(changes=changes), self.assertRaises(ValueError):
+                        check(**changes)
+                self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
+            finally:
+                db.execute("ROLLBACK")

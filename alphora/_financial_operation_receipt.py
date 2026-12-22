@@ -130,3 +130,54 @@ def _require_successor_receipt_capacity_locked(
         db, expected_catalog,
         additional_rows=outstanding_receipts + other_additional_rows,
         additional_encoded_bytes=framed_bytes + other_additional_encoded_bytes)
+
+
+def _require_recovery_receipt_capacity_locked(
+        db, expected_catalog, *, scope, revision, prior, source,
+        trusted_source_digest, quantities, prospective, trusted_capacity_digest,
+        posted, trusted_prefix_digest, other_operation_receipts,
+        other_additional_rows, other_additional_encoded_bytes,
+        other_max_cell_units):
+    """Compose recovery count evidence with the actual financial predecessor.
+
+    Charge ALL accepted but unposted effects, even terminal effects with zero
+    remaining shares, as well as future effects. Budget one successor receipt
+    per effect (a conservative bound only for a reviewed protocol that posts
+    each effect at most once), one per prospective admission and at least one
+    additional safety receipt. Other operation receipts must include all
+    additional protocol operations (including dispatch/reconciliation/marks),
+    not just the safety receipt. Other row/byte/cell budgets are still required.
+    Pins and budgets must be independently authenticated by the enrolled owner.
+    No reservation, authorization, or financial mutation is performed here.
+    """
+    from ._settlement_effect_projection import (
+        _verify_effect_projection, _verify_quantity_capacity,
+    )
+    from ._settlement_request_evidence import _history, _effect_prefix_digest
+    from ._financial_preflight import _financial_state_commitment_locked
+
+    if type(other_operation_receipts) is not int or other_operation_receipts < 1:
+        raise ValueError("FINANCIAL_CAPACITY_ENVELOPE_INVALID")
+    history = _receipt_history_locked(db, expected_catalog)
+    if (type(revision) is not int or revision != len(history)
+            or (history and history[0][1:3] != scope[:2])
+            or _financial_state_commitment_locked(db, expected_catalog)
+            != _digest(prior)):
+        raise ValueError(_RECEIPT_ERROR)
+    _, future_effects = _verify_quantity_capacity(
+        scope=scope, revision=revision, prior=prior, source=source,
+        trusted_source_digest=trusted_source_digest, quantities=quantities,
+        prospective=prospective, trusted_capacity_digest=trusted_capacity_digest)
+    effects = _verify_effect_projection(
+        scope=scope, source=source, trusted_source_digest=trusted_source_digest)
+    posted = _history(posted)
+    if (len(posted) > len(effects) or effects[:len(posted)] != posted
+            or _effect_prefix_digest(posted) != _digest(trusted_prefix_digest)):
+        raise ValueError(_RECEIPT_ERROR)
+    outstanding = len(effects) - len(posted) + future_effects
+    receipt_count = outstanding + len(prospective) + other_operation_receipts
+    return _require_successor_receipt_capacity_locked(
+        db, expected_catalog, outstanding_receipts=receipt_count,
+        other_additional_rows=other_additional_rows,
+        other_additional_encoded_bytes=other_additional_encoded_bytes,
+        other_max_cell_units=other_max_cell_units)
