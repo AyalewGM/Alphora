@@ -232,7 +232,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
             _append_capacity_reservation_locked,
         )
         for journal in ("DELETE", "WAL"):
-            for scenario in ("exact", "misclassified", "wrong_quantity", "late_loss",
+            for scenario in ("exact", "post_commit_loss", "misclassified", "wrong_quantity", "late_loss",
                              "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop",
                              "checkpoint_loss_before", "checkpoint_loss_late"):
                 with self.subTest(journal=journal, scenario=scenario), tempfile.TemporaryDirectory() as tmp:
@@ -355,7 +355,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 if scenario == "late_loss":
                                     _publish_loss(registry, **IDENTITY, token="loss")
 
-                        if scenario == "exact":
+                        if scenario in ("exact", "post_commit_loss"):
                             attempt()
                         elif scenario == "late_loss":
                             with self.assertRaises(ValueError):
@@ -370,7 +370,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 attempt()
                         self.assertFalse(db.in_transaction)
                     with closing(fixture.connect(store, journal)) as db:
-                        accepted = scenario == "exact"
+                        accepted = scenario in ("exact", "post_commit_loss")
                         self.assertEqual(commitment(db, catalog), expected if accepted else prior)
                         for table in ("orders", "buy_intents", "financial_operation_receipts_v1",
                                       "financial_capacity_reservations_v1"):
@@ -390,6 +390,41 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             registry, store=store, expected_catalog=catalog,
                             expected=expected, **args)
                         self.assertEqual(final[9:], (1, expected, None, None, 0))
+                    elif scenario == "post_commit_loss":
+                        # The actual simulated CREATED order, hold, receipt and
+                        # capacity reservation have committed; registry is still
+                        # consumed/PENDING. An independently published LOSS must
+                        # not erase those obligations or authorize another BUY.
+                        with closing(sqlite3.connect(registry)) as db:
+                            pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                        self.assertIsNone(pending[5])
+                        self.assertEqual(pending[9:], (0, prior, "op", expected, 1))
+                        _publish_loss(registry, **IDENTITY, token="loss")
+                        # Cold connections inside the restricted accounting-only
+                        # helper. Witness is synthetic, not runtime authentication.
+                        final_args = dict(store=store, expected_catalog=catalog,
+                                          expected=expected, required_loss="loss", **args)
+                        final = _finalize_committed_operation(registry, **final_args)
+                        self.assertEqual(final[5], "loss")
+                        self.assertEqual(final[9:], (1, expected, None, None, 0))
+                        self.assertEqual(_finalize_committed_operation(registry, **final_args), final)
+                        with self.assertRaises(ValueError):
+                            _prearm_operation(registry, **IDENTITY, store=store,
+                                              revision=1, prior=expected, operation="next")
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                             final)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(commitment(db, catalog), expected)
+                            book, ledger, _venue = fixture.components(db)
+                            self.assertEqual(book.snapshot().reserved_cash, D(5001))
+                            self.assertEqual(ledger.get(fixture.OID).status, "CREATED")
+                            for table in ("orders", "buy_intents", "financial_operation_receipts_v1",
+                                          "financial_capacity_reservations_v1"):
+                                self.assertEqual(db.execute("SELECT COUNT(*) FROM main." + table).fetchone(),
+                                                 (1,))
+                            self.assertEqual(db.execute("SELECT shares FROM main.financial_capacity_reservations_v1").fetchall(),
+                                             [(100,)])
                     elif scenario == "late_loss":
                         with closing(sqlite3.connect(registry)) as db:
                             self.assertEqual(db.execute("SELECT veto FROM veto_registry_v3").fetchone(), ("loss",))
