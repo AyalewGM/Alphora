@@ -218,3 +218,46 @@ def _append_capacity_reservation_locked(db, expected_catalog, *,
         raise ValueError(_ERROR)
     _require_reserved_capacity_locked(db, expected_catalog)
     return row
+
+
+def _require_settlement_reservation_coverage_locked(
+        db, expected_catalog, *, scope, revision, prior, source,
+        trusted_source_digest, quantities, prospective, trusted_capacity_digest):
+    """Require complete reservation coverage before considering settlement.
+
+    Every accepted order (including terminal orders) and every still
+    prospective or ambiguous attempt must correspond to exactly one durable
+    reservation with its original quantity and scope. No proposed new
+    admissions are permitted in this settlement-only check. A terminal event
+    is not evidence of posting. Never reduce headroom or grant dispatch here.
+
+    The protected owner must independently authenticate the complete source,
+    quantity witness, operation type and predecessor; this read-only check
+    binds those supplied pins to the current experimental financial store.
+    Cross-session source/reservation history is deliberately unsupported.
+    """
+    from ._financial_preflight import _financial_state_evidence_locked
+    from ._settlement_effect_projection import _verify_quantity_capacity
+
+    if not db.in_transaction:
+        raise ValueError(_ERROR)
+    envelope = _verify_quantity_capacity(
+        trusted_capacity_digest=trusted_capacity_digest, scope=scope,
+        revision=revision, prior=prior, source=source,
+        trusted_source_digest=trusted_source_digest, quantities=quantities,
+        prospective=prospective)
+    receipts = _receipt_history_locked(db, expected_catalog)
+    rows = _capacity_history_locked(db, expected_catalog)
+    if (len(receipts) != revision
+            or _financial_state_evidence_locked(db, expected_catalog)[0] != prior
+            or (receipts and receipts[0][1:4] != scope[:3])
+            or any(row[1:3] != scope[3:] for row in rows)):
+        raise ValueError(_ERROR)
+    witnessed = tuple((event[2], event[3], qty)
+                      for event, qty in zip(source, quantities)
+                      if event[4] == "ACCEPTED") + prospective
+    reserved = tuple((row[3], row[4], row[5]) for row in rows)
+    if (len(witnessed) != len(reserved)
+            or sorted(witnessed) != sorted(reserved)):
+        raise ValueError(_ERROR)
+    return envelope

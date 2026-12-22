@@ -243,6 +243,71 @@ class DurableCapacityReservationTests(unittest.TestCase):
                 with closing(sqlite3.connect(path, isolation_level=None)) as db:
                     self.assertEqual(snapshot(db, catalog), first)
 
+    def test_settlement_coverage_binds_original_reservation_quantities(self):
+        from alphora._financial_capacity_reservation import (
+            _require_settlement_reservation_coverage_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = ((1, "accepted", "first", "first-attempt", "ACCEPTED",
+                   None, "a"*64),
+                  (2, "filled", "first", "first-attempt", "FILLED",
+                   "fill-1", "b"*64))
+        prospective = (("second", "second-attempt", 3),)
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode="+journal)
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_DDL)
+                    db.execute(_CAPACITY_DDL)
+                    catalog = _catalog(db)
+                    initial = snapshot(db, catalog)
+                    admit(db, catalog, 0, initial[0][0], "first")
+                    first = snapshot(db, catalog)
+                    admit(db, catalog, 1, first[0][0], "second", shares=3)
+                    committed = snapshot(db, catalog)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    def coverage(history=source, quantities=(2, 2),
+                                 pending=prospective, owner=scope,
+                                 prior=committed[0][0], revision=2,
+                                 wrong_pin=False):
+                        pin, _ = _project_source(scope=owner, source=history)
+                        args = dict(scope=owner, revision=revision, prior=prior,
+                                    source=history, trusted_source_digest=pin,
+                                    quantities=quantities, prospective=pending)
+                        witness, _ = _quantity_capacity_evidence(**args)
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            return _require_settlement_reservation_coverage_locked(
+                                db, catalog, **args,
+                                trusted_capacity_digest="0"*64 if wrong_pin else witness)
+                        finally:
+                            db.execute("ROLLBACK")
+
+                    # The first order is terminal, but it remains enrolled;
+                    # no headroom is released even after this check succeeds.
+                    self.assertEqual(coverage(), (4, 3))
+                    for changes in (
+                            dict(pending=()),
+                            dict(pending=(("second", "second-attempt", 2),)),
+                            dict(pending=(("second", "first-attempt", 3),)),
+                            dict(pending=(("second", "second-attempt", 3),
+                                          ("third", "third-attempt", 1))),
+                            dict(history=(), quantities=()),
+                            dict(quantities=(3, 3)),
+                            dict(owner=scope[:-1]+("other-policy",)),
+                            dict(owner=("other-portfolio",)+scope[1:]),
+                            dict(prior=first[0][0]),
+                            dict(revision=1),
+                            dict(wrong_pin=True)):
+                        with self.subTest(changes=changes), self.assertRaises(ValueError):
+                            coverage(**changes)
+                    self.assertEqual(snapshot(db, catalog), committed)
+
     def test_concurrent_admissions_share_one_predecessor_and_budget(self):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
