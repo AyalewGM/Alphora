@@ -351,5 +351,58 @@ class MountedPaperMonitor(unittest.TestCase):
         ), [0, 0])
 
 
+    def test_every_draft_edit_invalidates_previous_preview(self):
+        # A validated comparison belongs only to the exact local draft.
+        # Editing any field, including cadence, must remove that comparison
+        # immediately, without applying or silently restoring prior values.
+        page, reads = self.open_app(width=390)
+        initial_reads = len(reads)
+        settings = page.get_by_role("region", name="Draft paper-risk settings")
+        validate = settings.get_by_role("button", name="Validate preview")
+        status = settings.get_by_role("status")
+        comparison = settings.get_by_role(
+            "region", name="Draft risk comparison table, horizontally scrollable"
+        )
+        for name, changed in (
+            ("startingEquityUsd", "120000"),
+            ("perTradePct", "0.25"),
+            ("allocationPct", "8"),
+            ("dailyLossPct", "1"),
+            ("rebalanceFrequency", "weekly"),
+        ):
+            with self.subTest(field=name):
+                validate.focus()
+                validate.press("Enter")
+                expect(status).to_have_text("Validated local preview — NOT APPLIED")
+                expect(comparison).to_be_visible()
+                control = settings.locator(f'[name="{name}"]')
+                if name == "rebalanceFrequency":
+                    control.select_option(changed)
+                else:
+                    control.fill(changed)
+                expect(control).to_have_value(changed)
+                expect(status).to_have_text("Draft not validated or applied.")
+                expect(comparison).to_have_count(0)
+                expect(settings.get_by_text(
+                    "Local comparison only — NOT EFFECTIVE POLICY", exact=True
+                )).to_have_count(0)
+                self.assert_disconnected_monitor(page)
+                self.assertEqual(len(reads), initial_reads)
+                self.assertEqual(page.evaluate(
+                    "() => [localStorage.length, sessionStorage.length]"
+                ), [0, 0])
+
+        # Only explicit validation creates a new inert comparison.
+        validate.focus()
+        validate.press("Enter")
+        expect(status).to_have_text("Validated local preview — NOT APPLIED")
+        expect(comparison).to_be_visible()
+        self.assert_disconnected_monitor(page)
+        self.assertEqual(len(reads), initial_reads)
+        self.assertEqual(page.evaluate(
+            "() => [localStorage.length, sessionStorage.length]"
+        ), [0, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
