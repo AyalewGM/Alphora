@@ -6,6 +6,7 @@ tests integration of existing invariants, not independent financial economics.
 """
 from contextlib import closing
 from decimal import Decimal as D
+from functools import partial
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -80,8 +81,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         reads["operation_receipt"] = lambda: _receipt_history_locked(db, catalog)
                         tables["operation_receipt"] = ("financial_operation_receipts_v1",)
                         with _scoped_financial_write(db, reads, tables) as tx:
-                            receipt = tx.apply("operation_receipt", _append_receipt_locked,
-                                               db, catalog, **args)
+                            receipt = tx.apply("operation_receipt", partial(
+                                _append_receipt_locked, db, catalog, **args))
                             created, reserved = fixture.admit(tx, parts)
                             self.assertEqual(created.status, "CREATED")
                             self.assertEqual(reserved.reserved_cash, D(5001))

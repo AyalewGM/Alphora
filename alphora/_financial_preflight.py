@@ -4,6 +4,7 @@ No registration, repair, migration, continuity proof, manager capability or
 execution permission. Callers must not treat success as operational admission.
 """
 from collections import Counter
+from functools import partial
 from contextlib import closing, contextmanager
 from pathlib import Path
 import hashlib
@@ -433,10 +434,11 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
         if receipt_bearing:
             revision, prior, operation, _ = commit_fence._state
             portfolio, authority, epoch = commit_fence._identity
-            tx.apply(receipt_component, _append_receipt_locked, db, expected,
-                     portfolio=portfolio, authority=authority, epoch=epoch,
-                     revision=revision, prior=prior, operation=operation,
-                     request_digest=commit_fence._trusted_request_digest)
+            tx.apply(receipt_component, partial(
+                _append_receipt_locked, db, expected,
+                portfolio=portfolio, authority=authority, epoch=epoch,
+                revision=revision, prior=prior, operation=operation,
+                request_digest=commit_fence._trusted_request_digest))
         yield tx
 
 
