@@ -141,10 +141,15 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         posted=effects[:1],
                         trusted_prefix_digest=_effect_prefix_digest(effects[:1])),
                         before)
+                # A suffix starting at sequence 2 is intentionally invalid.
+                # Do not invoke its rejecting digest builder outside the assertion.
+                wrong_prefix = ((1, *effects[1][1:]),)
                 for changes in (
                     dict(posted=effects[:1]),
                     dict(posted=effects[1:], trusted_prefix_digest=
-                         _effect_prefix_digest(effects[1:])),
+                         _effect_prefix_digest(effects[:1])),
+                    dict(posted=wrong_prefix, trusted_prefix_digest=
+                         _effect_prefix_digest(wrong_prefix)),
                     dict(revision=0), dict(prior="e"*64),
                     dict(other_operation_receipts=0),
                     dict(other_operation_receipts=True),
