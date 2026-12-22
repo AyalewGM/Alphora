@@ -349,7 +349,8 @@ def _require_checkpoint_continuation(checkpoint, pin):
 @contextmanager
 def _verified_settled_financial_write(db, snapshots, write_tables, *,
                                       session_id, venue_config,
-                                      settled_policy_revision, checkpoint_pin=None):
+                                      settled_policy_revision, checkpoint_pin=None,
+                                      commit_fence=None):
     """Compose connection policy and full settled preflight before yielding.
 
     For an exclusively owned, trusted local connection only. The reference
@@ -362,7 +363,23 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
     checkpoint-bearing catalog and registers the existing checkpoint as a
     component of this same transaction. It is not authenticated continuity,
     mark provenance, a BUY veto, a rollover, or runtime dispatch authority.
+
+    An explicit, catalog-bound V3 fence requires the checkpoint and trusted
+    request digest. Register and append its provisional receipt BEFORE any
+    caller mutation/final checkpoint. Forward the fence to the same scoped
+    writer; do not nest this mode in the V2 epoch. The caller must still
+    independently authenticate enrollment and stage the expected successor,
+    reserve capacity, finalize and enforce durable PENDING/LOSS at admission.
+    This restricted composition is not an operational manager or recovery path.
     """
+    receipt_bearing = commit_fence is not None
+    if receipt_bearing:
+        from ._financial_operation_registry import _StagedCommitFence
+        if (type(commit_fence) is not _StagedCommitFence
+                or checkpoint_pin is None
+                or commit_fence._expected_catalog is None
+                or commit_fence._trusted_request_digest is None):
+            raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
     if (type(settled_policy_revision) is not str
             or not settled_policy_revision.strip()):
         raise ValueError("FINANCIAL_SETTLED_POLICY_REQUIRED")
@@ -388,9 +405,24 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
         write_tables = {**write_tables, _CHECKPOINT_COMPONENT: _CHECKPOINT_WRITE_TABLES}
     expected = _reference_financial_catalog(
         session_id=session_id, venue_config=venue_config,
-        checkpoint_opening_receipt=opening_receipt)
+        checkpoint_opening_receipt=opening_receipt,
+        receipt_bearing=receipt_bearing)
+    if receipt_bearing:
+        from ._financial_operation_receipt import (
+            _append_receipt_locked, _receipt_history_locked,
+        )
+        receipt_component = "operation_receipt"
+        if (commit_fence._expected_catalog != expected
+                or receipt_component in snapshots
+                or receipt_component in write_tables):
+            raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
+        snapshots = {**snapshots, receipt_component:
+                     lambda: _receipt_history_locked(db, expected)}
+        write_tables = {**write_tables, receipt_component:
+                        ("financial_operation_receipts_v1",)}
     verify_financial_connection(db)
-    with _scoped_financial_write(db, snapshots, write_tables) as tx:
+    with _scoped_financial_write(
+            db, snapshots, write_tables, commit_fence=commit_fence) as tx:
         tx.check(_require_financial_snapshot_locked, db, expected,
                  session_id=session_id, venue_config=venue_config,
                  settled_policy_revision=settled_policy_revision)
@@ -398,6 +430,13 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
             tx.check(_require_checkpoint_pin, checkpoint, checkpoint_pin)
             tx.require_at_commit(_require_checkpoint_continuation,
                                  checkpoint, checkpoint_pin)
+        if receipt_bearing:
+            revision, prior, operation, _ = commit_fence._state
+            portfolio, authority, epoch = commit_fence._identity
+            tx.apply(receipt_component, _append_receipt_locked, db, expected,
+                     portfolio=portfolio, authority=authority, epoch=epoch,
+                     revision=revision, prior=prior, operation=operation,
+                     request_digest=commit_fence._trusted_request_digest)
         yield tx
 
 

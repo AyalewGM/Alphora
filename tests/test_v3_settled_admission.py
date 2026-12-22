@@ -1,0 +1,145 @@
+"""V3 + settled checkpoint + local reservation composition, synthetic only.
+
+No manager/dispatch, runtime enrollment, authenticated marks or recovery.
+The reference successor is produced on a separate synthetic store; this
+tests integration of existing invariants, not independent financial economics.
+"""
+from contextlib import closing
+from decimal import Decimal as D
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from alphora._financial_genesis import _create_financial_store
+from alphora._financial_operation_registry import (
+    _OPERATION_DDL, _StagedCommitFence, _prearm_operation, _stage_expected,
+    _publish_loss,
+)
+from alphora._financial_operation_finalization import _finalize_committed_operation
+from alphora._financial_operation_receipt import (
+    _append_receipt_locked, _receipt_history_locked,
+)
+from alphora._financial_preflight import (
+    _checkpoint_evidence_locked, _financial_state_commitment_locked,
+    _reference_financial_catalog, _verified_settled_financial_write,
+)
+from alphora._local_full_buy import _local_settlement_scope
+from alphora._scoped_financial_transaction import _scoped_financial_write
+from alphora.session_equity import SessionEquityCheckpoint
+
+import test_checkpoint_admission_pin_regressions as fixture
+
+GENESIS = dict(session_id=fixture.SESSION, venue_config=fixture.CONFIG,
+               checkpoint_opening_receipt=fixture.OPENING, receipt_bearing=True)
+IDENTITY = dict(portfolio="portfolio", authority="authority", epoch="epoch")
+REQUEST = "d" * 64
+
+
+def commitment(db, catalog):
+    db.execute("BEGIN")
+    try:
+        return _financial_state_commitment_locked(db, catalog)
+    finally:
+        db.execute("ROLLBACK")
+
+
+def owner(db, parts, pin, fence=None):
+    reads, tables = _local_settlement_scope(*parts)
+    return _verified_settled_financial_write(
+        db, reads, tables, session_id=fixture.SESSION, venue_config=fixture.CONFIG,
+        settled_policy_revision="r1", checkpoint_pin=pin, commit_fence=fence)
+
+
+class V3SettledAdmissionTests(unittest.TestCase):
+    def test_receipt_precedes_admission_and_late_loss_rolls_back_both(self):
+        for journal in ("DELETE", "WAL"):
+            for loss in (False, True):
+                with self.subTest(journal=journal, loss=loss), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    store, reference, registry, authority = (root / name for name in
+                        ("financial.db", "reference.db", "registry.db", "authority.db"))
+                    _create_financial_store(store, **GENESIS)
+                    _create_financial_store(reference, **GENESIS)
+                    catalog = _reference_financial_catalog(**GENESIS)
+                    with closing(fixture.connect(store, journal)) as db:
+                        prior = commitment(db, catalog)
+                    args = dict(**IDENTITY, revision=0, prior=prior, operation="op",
+                                request_digest=REQUEST)
+                    # Synthetic independently staged successor. The canonical
+                    # existing primitives run on a separate disposable store.
+                    with closing(fixture.connect(reference, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), prior)
+                        parts = fixture.components(db)
+                        reads, tables = _local_settlement_scope(*parts)
+                        checkpoint = SessionEquityCheckpoint(db)
+                        reads["session_checkpoint"] = lambda: _checkpoint_evidence_locked(checkpoint)
+                        tables["session_checkpoint"] = (
+                            "session_equity_checkpoint", "session_equity_marks",
+                            "session_equity_halt_events")
+                        reads["operation_receipt"] = lambda: _receipt_history_locked(db, catalog)
+                        tables["operation_receipt"] = ("financial_operation_receipts_v1",)
+                        with _scoped_financial_write(db, reads, tables) as tx:
+                            receipt = tx.apply("operation_receipt", _append_receipt_locked,
+                                               db, catalog, **args)
+                            created, reserved = fixture.admit(tx, parts)
+                            self.assertEqual(created.status, "CREATED")
+                            self.assertEqual(reserved.reserved_cash, D(5001))
+                            expected = tx.check(_financial_state_commitment_locked, db, catalog)
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute("CREATE TABLE evidence (value TEXT)")
+                        db.commit()
+                    stat = store.stat()
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   (1, "portfolio", "authority", str(authority), "epoch", None,
+                                    str(store), stat.st_dev, stat.st_ino, 0, prior, None, None, 0))
+                        db.commit()
+                    op = dict(**IDENTITY, store=store, revision=0, prior=prior, operation="op")
+                    _prearm_operation(registry, **op)
+                    _stage_expected(registry, **op, expected=expected)
+                    with closing(fixture.connect(store, journal)) as db:
+                        pin = fixture.pin(db)
+                        parts = fixture.components(db)
+                        # A receipt-bearing store must not fall back to legacy.
+                        with self.assertRaisesRegex(ValueError, "FINANCIAL_STORE_SCHEMA_MISMATCH"):
+                            with owner(db, parts, pin):
+                                self.fail("receipt store yielded without V3 fence")
+                        self.assertEqual(commitment(db, catalog), prior)
+                        fence = _StagedCommitFence(
+                            registry, **op, expected=expected, expected_catalog=catalog,
+                            trusted_request_digest=REQUEST)
+
+                        def attempt():
+                            with owner(db, parts, pin, fence) as tx:
+                                self.assertEqual(tx.check(_receipt_history_locked, db, catalog),
+                                                 (receipt,))
+                                created, reserved = fixture.admit(tx, parts)
+                                self.assertEqual(created.status, "CREATED")
+                                self.assertEqual(reserved.reserved_cash, D(5001))
+                                if loss:
+                                    _publish_loss(registry, **IDENTITY, token="loss")
+
+                        if loss:
+                            with self.assertRaises(ValueError):
+                                attempt()
+                        else:
+                            attempt()
+                        self.assertFalse(db.in_transaction)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), prior if loss else expected)
+                        for table in ("orders", "buy_intents", "financial_operation_receipts_v1"):
+                            self.assertEqual(db.execute("SELECT COUNT(*) FROM main." + table).fetchone(),
+                                             (0 if loss else 1,))
+                    if loss:
+                        with closing(sqlite3.connect(registry)) as db:
+                            state = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                        self.assertEqual(state[5], "loss")
+                        self.assertEqual(state[9:], (0, prior, "op", expected, 0))
+                    else:
+                        final = _finalize_committed_operation(
+                            registry, store=store, expected_catalog=catalog,
+                            expected=expected, **args)
+                        self.assertEqual(final[9:], (1, expected, None, None, 0))
