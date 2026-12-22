@@ -156,6 +156,31 @@ class TerminalProcessDeathTests(unittest.TestCase):
                     self.assertEqual(ledger.get(KEY).status, status)
                     self.assertEqual(ledger.get(KEY).filled, 60)
                     self.assertEqual(len(ledger.fills(KEY)), 2)
+                    settled_order = ledger.get(KEY)
+                    settled_receipts = ledger.fills(KEY)
+                    # There is no unresolved obligation. Reopening and repeating
+                    # sync must not charge or release the terminal order again.
+                    venue = PaperBrokerAdapter()
+                    manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
+                    with patch.object(venue, "dispatch",
+                                      side_effect=AssertionError("redispatch")) as dispatch:
+                        for moment in (at(4), at(5)):
+                            manager.sync(now=moment)
+                            self.assertEqual(book.snapshot(), state)
+                            self.assertEqual(ledger.get(KEY), settled_order)
+                            self.assertEqual(ledger.fills(KEY), settled_receipts)
+                        dispatch.assert_not_called()
+                finally:
+                    book.close()
+                    ledger.close()
+                book = OfflineReservations(root / "book.sqlite", session_id=SESSION,
+                                           storage_mode="reopen")
+                ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+                try:
+                    self.assertEqual(book.snapshot(), state)
+                    self.assertEqual(ledger.get(KEY), settled_order)
+                    self.assertEqual(ledger.fills(KEY), settled_receipts)
+                    self.assertIsNone(ledger.get(FRESH_KEY))
                 finally:
                     book.close()
                     ledger.close()
@@ -218,6 +243,14 @@ class TerminalProcessDeathTests(unittest.TestCase):
                                 self.assertEqual(book.snapshot(), replace(before, halted=True))
                                 self.assertEqual(ledger.fills(KEY), accepted)
                                 self.assertEqual(book._guard_state()[0], "FATAL")
+                            # A real reconciliation against a fresh empty venue
+                            # remains FATAL. This is an admission attempt, not
+                            # merely an assertion that sync did not dispatch.
+                            cert = reconcile(book, ledger, PaperBrokerAdapter(), at=at(6))
+                            self.assertEqual(cert.status, "FATAL")
+                            with self.assertRaisesRegex(ValueError, "STALE_OR_UNCLEAN_RECONCILIATION"):
+                                manager.execute_entry(plan(FRESH_KEY), account(before.cash),
+                                                      recon=cert, now=at(6), reconciled=True)
                             dispatch.assert_not_called()
                         self.assertIsNone(ledger.get(FRESH_KEY))
                     finally:
@@ -229,6 +262,23 @@ class TerminalProcessDeathTests(unittest.TestCase):
                     try:
                         self.assertEqual(book.snapshot(), replace(before, halted=True))
                         self.assertEqual(book._guard_state()[0], "FATAL")
+                        self.assertEqual(ledger.fills(KEY), accepted)
+                        # Isolate the persisted halt from the certificate gate:
+                        # intentionally fabricate a CLEAN certificate in this
+                        # negative test, never as recovery authorization.
+                        venue = PaperBrokerAdapter()
+                        manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
+                        fatal = reconcile(book, ledger, venue, at=at(7))
+                        self.assertEqual(fatal.status, "FATAL")
+                        asserted_clean = replace(fatal, status="CLEAN", diffs=())
+                        with patch.object(venue, "dispatch",
+                                          side_effect=AssertionError("unexpected dispatch")) as dispatch:
+                            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                                manager.execute_entry(plan(FRESH_KEY), account(before.cash),
+                                                      recon=asserted_clean, now=at(7), reconciled=True)
+                            dispatch.assert_not_called()
+                        self.assertIsNone(ledger.get(FRESH_KEY))
+                        self.assertEqual(book.snapshot(), replace(before, halted=True))
                         self.assertEqual(ledger.fills(KEY), accepted)
                     finally:
                         book.close()
