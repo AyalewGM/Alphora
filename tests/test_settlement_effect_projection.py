@@ -95,6 +95,18 @@ class SettlementEffectProjectionTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 self.project(source)
 
+    def test_attempt_cannot_be_reassigned_even_after_terminal_event(self):
+        first = row(1, "ACCEPTED")
+        terminal = row(2, "FILLED", fill="fill-1")
+        for source in (
+                (first, row(2, "ACCEPTED", "order-2", "attempt-1")),
+                (first, terminal, row(3, "ACCEPTED", "order-2", "attempt-1"))):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.project(source)
+        self.assertEqual(len(self.project((
+            first, terminal, row(3, "ACCEPTED", "order-2", "attempt-2"),
+            row(4, "FILLED", "order-2", "attempt-2", "fill-2")))[1]), 2)
+
     def test_effect_capacity_boundary_and_overflow(self):
         source = (row(1, "ACCEPTED"),) + tuple(
             row(i, "PARTIAL_FILL", fill=f"fill-{i}")
@@ -265,6 +277,21 @@ class QuantityCapacityTests(unittest.TestCase):
                          (("z", "a", True),)):
             with self.subTest(proposed=proposed), self.assertRaises(ValueError):
                 _quantity_capacity_evidence(**self.evidence((a,), (1,), proposed))
+
+    def test_prospective_attempts_cannot_alias_any_other_obligation(self):
+        first = row(1, "ACCEPTED")
+        done = (first, row(2, "FILLED", fill="fill-1"))
+        for source, quantities, prospective in (
+                ((first,), (1,), (("order-2", "attempt-1", 1),)),
+                (done, (1, 1), (("order-2", "attempt-1", 1),)),
+                ((), (), (("order-2", "attempt-2", 1),
+                          ("order-3", "attempt-2", 1)))):
+            with self.subTest(source=source, prospective=prospective):
+                with self.assertRaises(ValueError):
+                    _quantity_capacity_evidence(
+                        **self.evidence(source, quantities, prospective))
+        self.assertEqual(_quantity_capacity_evidence(**self.evidence(
+            done, (1, 1), (("order-2", "attempt-2", 1),)))[1], (2, 1))
 
     def test_exact_effect_and_source_limits_include_existing_history(self):
         args = self.evidence((row(1, "ACCEPTED"),), (_MAX_EFFECTS,))

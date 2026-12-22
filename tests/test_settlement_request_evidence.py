@@ -74,6 +74,17 @@ class SettlementRequestEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _verify_settlement_request(trusted_request_digest="0"*64, **self.args)
 
+    def test_effect_prefix_rejects_cross_order_attempt_alias(self):
+        for first in (
+                effect(1, "event-1"),
+                effect(1, "event-1", "CANCELLED_RELEASE", None)):
+            aliased = effect(2, "event-2", fill="fill-2", order="order-2")
+            with self.subTest(first=first), self.assertRaises(ValueError):
+                _effect_prefix_digest((first, aliased))
+        distinct = effect(2, "event-2", fill="fill-2", order="order-2",
+                          attempt="attempt-2")
+        self.assertEqual(len(_effect_prefix_digest((self.posted[0], distinct))), 64)
+
     def test_invalid_revision_loss_and_shape(self):
         for key, value in (("revision", True), ("revision", 2**63-1),
                            ("loss", None), ("accepted", list(self.accepted)),

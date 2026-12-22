@@ -33,6 +33,7 @@ def _project_source(*, scope, source):
         raise ValueError(_ERROR)
     chain = _hash(b"alphora-settlement-source-genesis-v1\0", scope)
     events, fills, open_orders, seen_orders = set(), set(), {}, set()
+    seen_attempts = set()
     effects = []
     for index, row in enumerate(source, 1):
         if type(row) is not tuple or len(row) != 7:
@@ -48,9 +49,11 @@ def _project_source(*, scope, source):
         events.add(event)
         chain = _hash(b"alphora-settlement-source-link-v1\0", (chain, row))
         if kind == "ACCEPTED":
-            if fill is not None or order in seen_orders:
+            if (fill is not None or order in seen_orders
+                    or attempt in seen_attempts):
                 raise ValueError(_ERROR)
             seen_orders.add(order)
+            seen_attempts.add(attempt)
             open_orders[order] = attempt
             continue
         if open_orders.get(order) != attempt:
@@ -164,13 +167,14 @@ def _quantity_capacity_evidence(*, scope, revision, prior, source,
             raise ValueError(_ERROR)
         return n
 
-    remaining, seen = {}, set()
+    remaining, seen, attempts = {}, set(), set()
     for row, n in zip(source, quantities):
-        _, _, order, _, kind, _, _ = row
+        _, _, order, attempt, kind, _, _ = row
         n = shares(n)
         if kind == "ACCEPTED":
             remaining[order] = n
             seen.add(order)
+            attempts.add(attempt)
             continue
         left = remaining[order] - n
         if (left < 0 or (kind == "PARTIAL_FILL" and left == 0)
@@ -189,9 +193,11 @@ def _quantity_capacity_evidence(*, scope, revision, prior, source,
         order, attempt, qty = row
         _identity(order)
         _identity(attempt)
-        if order in seen or (previous_order is not None and order <= previous_order):
+        if (order in seen or attempt in attempts
+                or (previous_order is not None and order <= previous_order)):
             raise ValueError(_ERROR)
         seen.add(order)
+        attempts.add(attempt)
         previous_order = order
         proposed_shares += shares(qty)
     future_effects = sum(remaining.values()) + proposed_shares

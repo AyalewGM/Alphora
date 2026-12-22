@@ -34,6 +34,7 @@ def _history(rows):
     if type(rows) is not tuple or len(rows) > _MAX_EFFECTS:
         raise ValueError(_ERROR)
     events, fills, terminal, attempts = set(), set(), set(), {}
+    attempt_owners = {}
     for i, row in enumerate(rows, 1):
         if type(row) is not tuple or len(row) != 7:
             raise ValueError(_ERROR)
@@ -44,7 +45,8 @@ def _history(rows):
             _identity(token)
         _digest(digest)
         if (event in events or order in terminal
-                or attempts.setdefault(order, attempt) != attempt):
+                or attempts.setdefault(order, attempt) != attempt
+                or attempt_owners.setdefault(attempt, order) != order):
             raise ValueError(_ERROR)
         events.add(event)
         if kind == "FILL":
