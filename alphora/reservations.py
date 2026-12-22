@@ -234,7 +234,7 @@ class OfflineReservations:
 
     @contextmanager
     def _write(self):
-        with _legacy_financial_write(self._db):
+        with _legacy_financial_write(self._db, reject_receipt_store=True):
             yield
 
     def close(self):

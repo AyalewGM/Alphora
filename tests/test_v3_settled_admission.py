@@ -28,6 +28,7 @@ from alphora._financial_preflight import (
 from alphora._local_full_buy import _local_settlement_scope
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.session_equity import SessionEquityCheckpoint
+from alphora.risk import BuyProposal, PaperAccount
 
 import test_checkpoint_admission_pin_regressions as fixture
 
@@ -144,3 +145,44 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             registry, store=store, expected_catalog=catalog,
                             expected=expected, **args)
                         self.assertEqual(final[9:], (1, expected, None, None, 0))
+
+    def test_receipt_store_rejects_legacy_public_writers(self):
+        # The protected schema must never accept an unreceipted legacy
+        # book or ledger write, even at empty genesis. Read-only access
+        # remains possible for the internal components. No adapter calls.
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                store = Path(tmp) / "financial.db"
+                _create_financial_store(store, **GENESIS)
+                catalog = _reference_financial_catalog(**GENESIS)
+                with closing(fixture.connect(store, journal)) as db:
+                    prior = commitment(db, catalog)
+                    book, ledger, _venue = fixture.components(db)
+                    acct = PaperAccount(D(100000), D(100000), D(100000),
+                                        D(0), fixture.SESSION)
+                    proposal = BuyProposal("SPY", D(100), D(50), D(48))
+                    for call in (
+                            book.begin_reconciliation,
+                            lambda: book.finish_reconciliation(None, fatal=True),
+                            lambda: book.reserve_buy(fixture.OID, acct, proposal,
+                                                     reconciled=True),
+                            lambda: ledger.create(fixture.OID, symbol="SPY",
+                                                  side="BUY", qty=100,
+                                                  limit_price=D(50), stop_price=D(48),
+                                                  now=fixture.NOW)):
+                        with self.assertRaisesRegex(ValueError,
+                                                    "PROTECTED_FINANCIAL_OWNER_REQUIRED"):
+                            call()
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(commitment(db, catalog), prior)
+                    for reduce_only in (False, True):
+                        with self.assertRaisesRegex(ValueError,
+                                                    "PROTECTED_FINANCIAL_OWNER_REQUIRED"):
+                            with book.local_dispatch_fence(reduce_only=reduce_only):
+                                self.fail("legacy dispatch fence yielded")
+                        self.assertFalse(db.in_transaction)
+                    self.assertEqual(book.snapshot().reserved_cash, D(0))
+                    self.assertIsNone(ledger.get(fixture.OID))
+                    self.assertEqual(commitment(db, catalog), prior)
+                with closing(fixture.connect(store, journal)) as db:
+                    self.assertEqual(commitment(db, catalog), prior)

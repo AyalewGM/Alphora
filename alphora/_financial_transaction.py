@@ -108,7 +108,7 @@ def _recover_failed_write(db, original):
 
 
 @contextmanager
-def _legacy_financial_write(db):
+def _legacy_financial_write(db, *, reject_receipt_store=False):
     """Contain acknowledgements for standalone writers; not admission authority.
 
     Legacy callers remain outside protected financial continuity. Never retry
@@ -118,6 +118,14 @@ def _legacy_financial_write(db):
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
     try:
         db.execute("BEGIN IMMEDIATE")
+        if reject_receipt_store and db.execute(
+                "SELECT 1 FROM main.sqlite_master "
+                "WHERE lower(name)='financial_operation_receipts_v1' LIMIT 1"
+        ).fetchone() is not None:
+            # A receipt-bearing store is reserved for the protected owner.
+            # Reject even an empty or malformed receipt namespace. Absence
+            # is NOT enrollment evidence: legacy stores remain untrusted.
+            raise ValueError("PROTECTED_FINANCIAL_OWNER_REQUIRED")
         yield
         db.execute("COMMIT")
     except BaseException as original:
