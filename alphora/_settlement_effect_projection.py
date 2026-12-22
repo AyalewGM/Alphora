@@ -128,3 +128,87 @@ def _verify_contiguous_recovery(*, trusted_request_digest, **evidence):
     """Compare an independently supplied v2 request pin; never grant access."""
     if _contiguous_recovery_digest(**evidence) != _digest(trusted_request_digest):
         raise ValueError(_ERROR)
+
+def _quantity_capacity_evidence(*, scope, revision, prior, source,
+                                trusted_source_digest, quantities, prospective):
+    """Derive worst-case future source/effect slots from integer obligations.
+
+    quantities is one independently witnessed positive share quantity per
+    source row: accepted total, actual fill quantity, or terminal unfilled
+    quantity. prospective is the complete sorted tuple of not-yet-accepted
+    (order, attempt, shares) obligations, INCLUDING the proposed admission
+    and any ambiguous in-flight attempts. The protected owner must obtain
+    these facts from independent evidence, not caller estimates.
+
+    Each remaining share can generate at most one positive integer fill.
+    Cancellation/expiry consumes ALL residual shares in one terminal event,
+    so it cannot require more slots than the remaining share count. A new
+    prospective order also requires its ACCEPTED source event. No capacity
+    is credited for a planned cancellation or unverified venue absence.
+
+    The witness binds the exact source pin and financial predecessor. This
+    is a count prerequisite only, not a durable reservation, authentication,
+    row/byte envelope, permission to dispatch, or settlement execution.
+    """
+    from ._exact_valuation import MAX_SHARES
+
+    _advanceable_revision(revision)
+    _digest(prior)
+    effects = _verify_effect_projection(
+        scope=scope, source=source, trusted_source_digest=trusted_source_digest)
+    if (type(quantities) is not tuple or len(quantities) != len(source)
+            or type(prospective) is not tuple or len(prospective) > _MAX_SOURCE):
+        raise ValueError(_ERROR)
+    def shares(n):
+        if type(n) is not int or not 0 < n <= MAX_SHARES:
+            raise ValueError(_ERROR)
+        return n
+
+    remaining, seen = {}, set()
+    for row, n in zip(source, quantities):
+        _, _, order, _, kind, _, _ = row
+        n = shares(n)
+        if kind == "ACCEPTED":
+            remaining[order] = n
+            seen.add(order)
+            continue
+        left = remaining[order] - n
+        if (left < 0 or (kind == "PARTIAL_FILL" and left == 0)
+                or (kind != "PARTIAL_FILL" and left != 0)):
+            raise ValueError(_ERROR)
+        if left:
+            remaining[order] = left
+        else:
+            del remaining[order]
+
+    proposed_shares = 0
+    previous_order = None
+    for row in prospective:
+        if type(row) is not tuple or len(row) != 3:
+            raise ValueError(_ERROR)
+        order, attempt, qty = row
+        _identity(order)
+        _identity(attempt)
+        if order in seen or (previous_order is not None and order <= previous_order):
+            raise ValueError(_ERROR)
+        seen.add(order)
+        previous_order = order
+        proposed_shares += shares(qty)
+    future_effects = sum(remaining.values()) + proposed_shares
+    future_source = future_effects + len(prospective)
+    if (len(source) + future_source > _MAX_SOURCE
+            or len(effects) + future_effects > _MAX_EFFECTS):
+        raise ValueError("SETTLEMENT_RECOVERY_CAPACITY_EXCEEDED")
+    witness = _hash(b"alphora-settlement-quantity-capacity-v1\0", (
+        scope, revision, prior, trusted_source_digest, quantities, prospective,
+        future_source, future_effects,
+    ))
+    return witness, (future_source, future_effects)
+
+
+def _verify_quantity_capacity(*, trusted_capacity_digest, **evidence):
+    """Check independently supplied quantity witness; return count envelope."""
+    witness, envelope = _quantity_capacity_evidence(**evidence)
+    if witness != _digest(trusted_capacity_digest):
+        raise ValueError(_ERROR)
+    return envelope

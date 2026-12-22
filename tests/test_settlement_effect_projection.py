@@ -3,7 +3,8 @@ import unittest
 
 from alphora._settlement_effect_projection import (
     _contiguous_recovery_digest, _project_source, _verify_contiguous_recovery,
-    _verify_effect_projection,
+    _verify_effect_projection, _quantity_capacity_evidence,
+    _verify_quantity_capacity,
 )
 from alphora._settlement_request_evidence import (
     _MAX_EFFECTS, _effect_prefix_digest, _settlement_request_digest,
@@ -213,6 +214,74 @@ class ContiguousRecoveryTests(unittest.TestCase):
         digest = _contiguous_recovery_digest(**args)
         self.assertIsNone(_verify_contiguous_recovery(
             trusted_request_digest=digest, **args))
+
+
+class QuantityCapacityTests(unittest.TestCase):
+    scope = SettlementEffectProjectionTests.scope
+
+    def evidence(self, source, quantities, prospective=()):
+        pin, _ = _project_source(scope=self.scope, source=source)
+        return dict(scope=self.scope, revision=2, prior="d"*64,
+                    source=source, trusted_source_digest=pin,
+                    quantities=quantities, prospective=prospective)
+
+    def test_remaining_shares_bound_interleaved_and_prospective(self):
+        args = self.evidence((
+            row(1, "ACCEPTED"), row(2, "ACCEPTED", "order-2", "attempt-2"),
+            row(3, "PARTIAL_FILL", fill="f1"),
+            row(4, "EXPIRED_RELEASE", "order-2", "attempt-2"),
+        ), (10, 5, 4, 5), (("order-3", "attempt-3", 3),))
+        pin, envelope = _quantity_capacity_evidence(**args)
+        self.assertEqual(envelope, (10, 9))
+        self.assertEqual(_verify_quantity_capacity(
+            trusted_capacity_digest=pin, **args), envelope)
+        # A cancellation is not assumed until source evidence includes it.
+        source = args["source"] + (row(5, "CANCELLED_RELEASE"),)
+        settled = self.evidence(source, (10, 5, 4, 5, 6),
+                                args["prospective"])
+        self.assertEqual(_quantity_capacity_evidence(**settled)[1], (4, 3))
+        for key, value in (("revision", 3), ("prior", "e"*64),
+                           ("quantities", (11, 5, 4, 5)),
+                           ("prospective", (("order-3", "attempt-3", 2),))):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                _verify_quantity_capacity(trusted_capacity_digest=pin,
+                                          **dict(args, **{key: value}))
+
+    def test_quantity_lifecycle_and_malformed_prospective_fail_closed(self):
+        a = row(1, "ACCEPTED")
+        for kind, n in (("PARTIAL_FILL", 3), ("PARTIAL_FILL", 4),
+                        ("FILLED", 2), ("CANCELLED_RELEASE", 2),
+                        ("EXPIRED_RELEASE", 4)):
+            fill = "f" if kind in ("PARTIAL_FILL", "FILLED") else None
+            args = self.evidence((a, row(2, kind, fill=fill)), (3, n))
+            with self.subTest(kind=kind, n=n), self.assertRaises(ValueError):
+                _quantity_capacity_evidence(**args)
+        for qty in (True, 0, -1, 1.0, 10**9+1):
+            with self.subTest(qty=qty), self.assertRaises(ValueError):
+                _quantity_capacity_evidence(**self.evidence((a,), (qty,)))
+        for proposed in ((("order-1", "other", 1),),
+                         (("z", "a", 1), ("a", "b", 1)),
+                         (("z", "a", 1), ("z", "b", 1)),
+                         (("z", "a", True),)):
+            with self.subTest(proposed=proposed), self.assertRaises(ValueError):
+                _quantity_capacity_evidence(**self.evidence((a,), (1,), proposed))
+
+    def test_exact_effect_and_source_limits_include_existing_history(self):
+        args = self.evidence((row(1, "ACCEPTED"),), (_MAX_EFFECTS,))
+        self.assertEqual(_quantity_capacity_evidence(**args)[1],
+                         (_MAX_EFFECTS, _MAX_EFFECTS))
+        with self.assertRaisesRegex(ValueError, "RECOVERY_CAPACITY_EXCEEDED"):
+            _quantity_capacity_evidence(**dict(args, quantities=(_MAX_EFFECTS+1,)))
+        # Every unit filled individually remains representable, but no
+        # prospective obligation can fit once the effect history is full.
+        source = tuple(r for i in range(_MAX_EFFECTS) for r in (
+            row(2*i+1, "ACCEPTED", f"o{i}", f"a{i}"),
+            row(2*i+2, "FILLED", f"o{i}", f"a{i}", f"f{i}")))
+        done = self.evidence(source, (1,) * len(source))
+        self.assertEqual(_quantity_capacity_evidence(**done)[1], (0, 0))
+        with self.assertRaisesRegex(ValueError, "RECOVERY_CAPACITY_EXCEEDED"):
+            _quantity_capacity_evidence(**dict(
+                done, prospective=(("new", "attempt", 1),)))
 
 
 if __name__ == "__main__":
