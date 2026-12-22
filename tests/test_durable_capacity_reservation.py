@@ -3,6 +3,11 @@ from contextlib import closing
 from functools import partial
 from pathlib import Path
 import sqlite3
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -30,7 +35,7 @@ def snapshot(db, catalog):
 
 
 def admit(db, catalog, revision, prior, order, *, shares=2,
-          attempt=None, fail=False, wrong_pin=False):
+          attempt=None, fail=False, wrong_pin=False, crash=False):
     reservation = dict(revision=revision, session="session", policy="policy",
                        order=order, attempt=attempt or order+"-attempt", shares=shares,
                        other_receipts=1, other_rows=0, other_bytes=0,
@@ -52,6 +57,8 @@ def admit(db, catalog, revision, prior, order, *, shares=2,
                  trusted_request_digest="0"*64 if wrong_pin else request,
                  **reservation)
         tx.require_at_commit(_require_reserved_capacity_locked, db, catalog)
+        if crash:
+            os._exit(73)  # no context-manager or connection cleanup
         if fail:
             raise RuntimeError("interrupted admission")
 
@@ -130,3 +137,92 @@ class DurableCapacityReservationTests(unittest.TestCase):
             finally:
                 db.execute("ROLLBACK")
             self.assertEqual(snapshot(db, catalog), first)
+
+    def test_concurrent_admissions_share_one_predecessor_and_budget(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode="+journal)
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_DDL)
+                    db.execute(_CAPACITY_DDL)
+                    catalog = _catalog(db)
+                    genesis = snapshot(db, catalog)
+                barrier = Barrier(2, timeout=10)
+
+                def contender(order):
+                    with closing(sqlite3.connect(
+                            path, isolation_level=None, timeout=15)) as db:
+                        db.execute("PRAGMA synchronous=FULL")
+                        barrier.wait()
+                        try:
+                            admit(db, catalog, 0, genesis[0][0], order)
+                        except ValueError as exc:
+                            if str(exc) != "stale predecessor":
+                                raise
+                            return None
+                        return order
+
+                with patch(LIMIT, 5), ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(contender, order)
+                               for order in ("first", "second")]
+                    outcomes = [f.result(timeout=30) for f in futures]
+                winners = [order for order in outcomes if order is not None]
+                self.assertEqual(len(winners), 1)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    committed = snapshot(db, catalog)
+                    self.assertEqual((len(committed[1]), len(committed[2])), (1, 1))
+                    self.assertEqual(committed[2][0][3], winners[0])
+                    # A fresh predecessor does not make the losing admission safe.
+                    loser = "second" if winners[0] == "first" else "first"
+                    with patch(LIMIT, 5), self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        admit(db, catalog, 1, committed[0][0], loser)
+                    self.assertEqual(snapshot(db, catalog), committed)
+
+    def test_abrupt_exit_before_and_after_capacity_commit(self):
+        # Fresh subprocesses deliberately bypass Python cleanup. No dispatch,
+        # financial mutation beyond synthetic receipts, or market connectivity.
+        child = """
+import os
+import runpy
+import sqlite3
+import sys
+from unittest.mock import patch
+ns = runpy.run_path(sys.argv[1])
+db = sqlite3.connect(sys.argv[2], isolation_level=None)
+db.execute("PRAGMA synchronous=FULL")
+catalog = ns["_catalog"](db)
+initial = ns["snapshot"](db, catalog)
+with patch(ns["LIMIT"], 5):
+    ns["admit"](db, catalog, 0, initial[0][0], "first",
+                crash=sys.argv[3] == "before")
+os._exit(74)
+"""
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode="+journal)
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_DDL)
+                    db.execute(_CAPACITY_DDL)
+                    catalog = _catalog(db)
+                    genesis = snapshot(db, catalog)
+                for phase, status in (("before", 73), ("after", 74)):
+                    result = subprocess.run(
+                        [sys.executable, "-c", child, str(Path(__file__).resolve()),
+                         str(path), phase], capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        recovered = snapshot(db, catalog)
+                        if phase == "before":
+                            self.assertEqual(recovered, genesis)
+                        else:
+                            self.assertEqual((len(recovered[1]), len(recovered[2])), (1, 1))
+                            self.assertEqual(recovered[2][0][3], "first")
+                            with patch(LIMIT, 5), self.assertRaisesRegex(
+                                    ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                                admit(db, catalog, 1, recovered[0][0], "second")
+                            self.assertEqual(snapshot(db, catalog), recovered)
