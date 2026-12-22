@@ -19,7 +19,7 @@ import re
 import sqlite3
 from time import monotonic, sleep
 
-from ._financial_transaction import _legacy_financial_write
+from ._financial_transaction import _legacy_financial_write, _reject_receipt_store
 
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _ORDER_ID = re.compile(r"[0-9a-f]{64}\Z")
@@ -206,6 +206,9 @@ class OrderLedger:
         try:
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
+            # Do not persistently reconfigure an observed protected store.
+            # The transaction writer repeats this check under its lock.
+            _reject_receipt_store(self._db)
             _configure_wal(self._db)
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():

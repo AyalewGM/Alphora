@@ -29,6 +29,8 @@ from alphora._local_full_buy import _local_settlement_scope
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora.session_equity import SessionEquityCheckpoint
 from alphora.risk import BuyProposal, PaperAccount
+from alphora.reservations import OfflineReservations
+from alphora.orders import OrderLedger
 
 import test_checkpoint_admission_pin_regressions as fixture
 
@@ -186,3 +188,38 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     self.assertEqual(commitment(db, catalog), prior)
                 with closing(fixture.connect(store, journal)) as db:
                     self.assertEqual(commitment(db, catalog), prior)
+
+
+    def test_protected_constructor_rejection_preserves_journal_mode(self):
+        for journal in ("DELETE", "WAL"):
+            for populated in (False, True):
+                with self.subTest(journal=journal, populated=populated), tempfile.TemporaryDirectory() as tmp:
+                    store = Path(tmp) / "financial.db"
+                    # Deliberately malformed namespace: even its mere presence
+                    # reserves the database for the protected owner.
+                    with closing(sqlite3.connect(store)) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                         (journal.lower(),))
+                        db.execute("CREATE TABLE FINANCIAL_OPERATION_RECEIPTS_V1 (marker TEXT)")
+                        if populated:
+                            db.execute("INSERT INTO FINANCIAL_OPERATION_RECEIPTS_V1 VALUES ('evidence')")
+                        db.commit()
+                    for constructor in (OfflineReservations, OrderLedger):
+                        with self.assertRaisesRegex(ValueError, "PROTECTED_FINANCIAL_OWNER_REQUIRED"):
+                            constructor(store, session_id=fixture.SESSION)
+                        with closing(sqlite3.connect(store)) as db:
+                            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(),
+                                             (journal.lower(),))
+                            self.assertEqual(db.execute("SELECT marker FROM FINANCIAL_OPERATION_RECEIPTS_V1").fetchall(),
+                                             [("evidence",)] if populated else [])
+                            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
+                                             [("FINANCIAL_OPERATION_RECEIPTS_V1",)])
+
+    def test_legacy_constructors_still_initialize_and_reopen_wal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for constructor in (OfflineReservations, OrderLedger):
+                store = Path(tmp) / (constructor.__name__ + ".db")
+                for _ in range(2):
+                    with closing(constructor(store, session_id=fixture.SESSION)):
+                        with closing(sqlite3.connect(store)) as db:
+                            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))

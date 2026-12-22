@@ -16,7 +16,7 @@ from ._exact_valuation import UNIT, cash_scaled, quote_scaled
 from .risk import (BuyProposal, PaperAccount, RiskPolicy, DEFAULT_RISK_POLICY,
                    INITIAL_EQUITY, validate_buy)
 
-from ._financial_transaction import _legacy_financial_write
+from ._financial_transaction import _legacy_financial_write, _reject_receipt_store
 
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z")
@@ -149,6 +149,9 @@ class OfflineReservations:
         try:
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
+            # Do not persistently reconfigure an observed protected store.
+            # The transaction writer repeats this check under its lock.
+            _reject_receipt_store(self._db)
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
