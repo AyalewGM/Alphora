@@ -270,8 +270,10 @@ def _require_created_buy_capacity_locked(db, expected_catalog, *, session, polic
     obligations, with original quantities and session/policy scope. Check at
     entry and before COMMIT, independent of the caller's receipt classification.
     No accepted attempts, SELLs, partial fills, settlement or capacity release
-    are supported by this restricted admission-only mode. This is concordance,
-    not authentication of attempt identity, admission economics or dispatch.
+    are supported by this restricted admission-only mode. Reuse the existing
+    unsent BUY pair check for symbol, price, stop, fees paid and venue identity.
+    This is concordance, not authentication of attempt identity, admission
+    economics or dispatch.
     """
     rows = _capacity_history_locked(db, expected_catalog)
     if any(row[1:3] != (session, policy) for row in rows):
@@ -292,3 +294,20 @@ def _require_created_buy_capacity_locked(db, expected_catalog, *, session, polic
             or [row[:2] for row in orders] != reserved
             or [row[:2] for row in holds] != reserved):
         raise ValueError(_ERROR)
+
+    # A matching quantity is insufficient if independently valid book and
+    # ledger writes describe different instruments or protective prices.
+    # Reuse the canonical pair check even if the caller did not invoke the
+    # dedicated typed admission helper that normally installs this invariant.
+    from ._local_buy_admission import _require_existing_open_buy_pairs
+    from ._financial_transaction import FinancialTransactionError
+    from .orders import OrderLedger
+    from .broker._local_venue_lifecycle import _LocalVenueLifecycle
+    ledger = OrderLedger.__new__(OrderLedger)
+    ledger._db = db
+    ledger._session = session
+    try:
+        _require_existing_open_buy_pairs(
+            db, ledger, _LocalVenueLifecycle(db), session)
+    except FinancialTransactionError as exc:
+        raise ValueError(_ERROR) from exc

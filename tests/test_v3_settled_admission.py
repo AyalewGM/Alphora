@@ -231,7 +231,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
             _append_capacity_reservation_locked,
         )
         for journal in ("DELETE", "WAL"):
-            for scenario in ("exact", "misclassified", "wrong_quantity", "late_loss"):
+            for scenario in ("exact", "misclassified", "wrong_quantity", "late_loss",
+                             "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop"):
                 with self.subTest(journal=journal, scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     store, reference, registry, authority = (root / name for name in
@@ -257,13 +258,33 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         if scenario != "misclassified":
                             tx.apply("capacity_reservation", _append_capacity_reservation_locked,
                                      db, catalog, trusted_request_digest=request, **reservation)
-                        created, reserved = fixture.admit(tx, parts)
+                        if scenario in ("wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop"):
+                            # Individually checked mutations, intentionally not
+                            # the typed pair helper: the owner's final check
+                            # must reject an inconsistent but balanced pair.
+                            book, ledger, _venue = parts
+                            reserved = tx.apply(
+                                "book", book._reserve_checked_buy_locked, fixture.OID,
+                                PaperAccount(D(100000), D(100000), D(100000),
+                                             D(0), fixture.SESSION),
+                                BuyProposal("SPY", D(100), D(50), D(48)),
+                                fee_budget=D(1), expected_snapshot=tx.check(book._snapshot))
+                            created = tx.apply(
+                                "ledger", ledger._create_locked, fixture.OID,
+                                symbol="QQQ" if scenario == "wrong_symbol" else "SPY",
+                                side="BUY", qty=100,
+                                limit_price=D(51) if scenario == "wrong_limit" else D(50),
+                                stop_price=(None if scenario == "missing_stop" else
+                                            D(47) if scenario == "wrong_stop" else D(48)),
+                                now=fixture.NOW)
+                        else:
+                            created, reserved = fixture.admit(tx, parts)
                         self.assertEqual(created.qty, 100)
                         self.assertEqual(reserved.reserved_cash, D(5001))
 
                     # Stage even the invalid candidate on a separate disposable
                     # store. The verified owner must reject the internally
-                    # consistent but wrong quantity or omitted classification.
+                    # consistent but wrong quantity, terms or classification.
                     with closing(fixture.connect(reference, journal)) as db:
                         self.assertEqual(commitment(db, catalog), prior)
                         parts = fixture.components(db)
