@@ -83,3 +83,50 @@ def _append_receipt_locked(db, expected_catalog, **identity):
             or _receipt_history_locked(db, expected_catalog) != old + (row,)):
         raise ValueError(_RECEIPT_ERROR)
     return row
+
+def _require_successor_receipt_capacity_locked(
+        db, expected_catalog, *, outstanding_receipts,
+        other_additional_rows, other_additional_encoded_bytes,
+        other_max_cell_units):
+    """Bound mandatory append-only receipt growth on the common writer.
+
+    Derive the receipt portion from the validated current history and the
+    actual receipt wire domain, not a caller-supplied byte estimate. Charge
+    the eight-byte framing for every row and table-count digit growth.
+    Other budgets must cover ALL remaining effects, halt writes, other
+    tables' framing and maximum absolute future TEXT/BLOB cell lengths,
+    including replacement values. No deletion credit. The protected owner
+    must derive these bounds and reserve them durably before admission.
+    This read-only prerequisite does not authenticate or authorize recovery.
+    """
+    from ._financial_preflight import (
+        _COMMITMENT_MAX_ROWS, _COMMITMENT_MAX_CELL_UNITS,
+        _commitment_row, _require_financial_capacity_locked,
+    )
+
+    if (type(outstanding_receipts) is not int or outstanding_receipts < 1
+            or any(type(n) is not int or n < 0 for n in (
+                other_additional_rows, other_additional_encoded_bytes,
+                other_max_cell_units))):
+        raise ValueError("FINANCIAL_CAPACITY_ENVELOPE_INVALID")
+    if (outstanding_receipts > _COMMITMENT_MAX_ROWS
+            or other_max_cell_units > _COMMITMENT_MAX_CELL_UNITS):
+        raise ValueError("FINANCIAL_COMMITMENT_BUDGET_EXCEEDED")
+    history = _receipt_history_locked(db, expected_catalog)
+    current = len(history)
+    last = current + outstanding_receipts
+    if last > _COMMITMENT_MAX_ROWS:
+        raise ValueError("FINANCIAL_COMMITMENT_BUDGET_EXCEEDED")
+    # _identity allows only 128 ASCII alphanumeric/hyphen/underscore
+    # characters (no JSON escapes); _digest is exactly 64 lowercase hex.
+    # The largest successor integer bounds every earlier row's encoding.
+    worst_row = _receipt_row(
+        portfolio="p" * 128, authority="a" * 128, epoch="e" * 128,
+        operation="o" * 128, revision=last - 1, prior="0" * 64,
+        request_digest="f" * 64)
+    framed_bytes = (outstanding_receipts * (8 + len(_commitment_row(worst_row)))
+                    + len(str(last)) - len(str(current)))
+    return _require_financial_capacity_locked(
+        db, expected_catalog,
+        additional_rows=outstanding_receipts + other_additional_rows,
+        additional_encoded_bytes=framed_bytes + other_additional_encoded_bytes)
