@@ -2,7 +2,8 @@
 import unittest
 
 from alphora._settlement_effect_projection import (
-    _project_source, _verify_effect_projection,
+    _contiguous_recovery_digest, _project_source, _verify_contiguous_recovery,
+    _verify_effect_projection,
 )
 from alphora._settlement_request_evidence import (
     _MAX_EFFECTS, _effect_prefix_digest, _settlement_request_digest,
@@ -109,6 +110,109 @@ class SettlementEffectProjectionTests(unittest.TestCase):
         # A full prefix is representable, but its outstanding release is not.
         # This is a runtime integration blocker, not permission to drop it.
         self.assertEqual(len(self.project(overflow[:-1])[1]), _MAX_EFFECTS)
+
+
+class ContiguousRecoveryTests(unittest.TestCase):
+    scope = SettlementEffectProjectionTests.scope
+
+    def setUp(self):
+        self.source = (
+            row(1, "ACCEPTED"),
+            row(2, "ACCEPTED", "order-2", "attempt-2"),
+            row(3, "PARTIAL_FILL", fill="fill-a"),
+            row(4, "PARTIAL_FILL", "order-2", "attempt-2", "fill-b"),
+            row(5, "CANCELLED_RELEASE"),
+            row(6, "EXPIRED_RELEASE", "order-2", "attempt-2"),
+            row(7, "ACCEPTED", "order-3", "attempt-3"),
+        )
+        pin, self.effects = _project_source(scope=self.scope, source=self.source)
+        self.args = dict(scope=self.scope, revision=1, prior="d"*64,
+                         loss="loss", operation="op", source=self.source,
+                         trusted_source_digest=pin, posted=(),
+                         trusted_prefix_digest=_effect_prefix_digest(()), end=4)
+        self.pin = _contiguous_recovery_digest(**self.args)
+
+    def test_interleaved_orders_and_every_nonempty_prefix(self):
+        self.assertIsNone(_verify_contiguous_recovery(
+            trusted_request_digest=self.pin, **self.args))
+        self.assertEqual([e[2] for e in self.effects],
+                         ["order-1", "order-2", "order-1", "order-2"])
+        pins = set()
+        for end in range(1, len(self.effects)+1):
+            args = dict(self.args, end=end)
+            digest = _contiguous_recovery_digest(**args)
+            self.assertIsNone(_verify_contiguous_recovery(
+                trusted_request_digest=digest, **args))
+            pins.add(digest)
+        self.assertEqual(len(pins), 4)
+
+    def test_continue_at_exact_posted_prefix_including_release(self):
+        for start in (1, 2, 3):
+            posted = self.effects[:start]
+            args = dict(self.args, posted=posted, revision=2,
+                        operation="next", prior="e"*64,
+                        trusted_prefix_digest=_effect_prefix_digest(posted))
+            pin = _contiguous_recovery_digest(**args)
+            self.assertNotEqual(pin, self.pin)
+            self.assertIsNone(_verify_contiguous_recovery(
+                trusted_request_digest=pin, **args))
+            with self.assertRaises(ValueError):
+                _verify_contiguous_recovery(trusted_request_digest=self.pin,
+                                            **args)
+
+    def test_complete_source_pin_binds_nonfinancial_tail(self):
+        shortened = self.source[:-1]
+        other_pin, other_effects = _project_source(
+            scope=self.scope, source=shortened)
+        self.assertEqual(other_effects, self.effects)
+        with self.assertRaises(ValueError):
+            _contiguous_recovery_digest(**dict(self.args, source=shortened))
+        with self.assertRaises(ValueError):
+            _verify_contiguous_recovery(
+                trusted_request_digest=self.pin,
+                **dict(self.args, source=shortened,
+                       trusted_source_digest=other_pin))
+
+    def test_reject_skip_reorder_stale_prefix_and_empty_interval(self):
+        for posted in (self.effects[1:2], self.effects[:2][::-1],
+                       (self.effects[0][:-1]+("f"*64,),)):
+            with self.subTest(posted=posted), self.assertRaises(ValueError):
+                _contiguous_recovery_digest(**dict(self.args, posted=posted))
+        for end in (False, 0, -1, 5, 1.0):
+            with self.subTest(end=end), self.assertRaises(ValueError):
+                _contiguous_recovery_digest(**dict(self.args, end=end))
+        posted = self.effects[:1]
+        for args in (dict(self.args, posted=posted),
+                     dict(self.args, posted=posted, end=1,
+                          trusted_prefix_digest=_effect_prefix_digest(posted))):
+            with self.assertRaises(ValueError):
+                _contiguous_recovery_digest(**args)
+
+    def test_scope_revision_loss_and_endpoint_are_bound(self):
+        for key, value in (("revision", 2), ("prior", "e"*64),
+                           ("loss", "other"), ("operation", "other"),
+                           ("end", 2)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                _verify_contiguous_recovery(trusted_request_digest=self.pin,
+                    **dict(self.args, **{key: value}))
+        scope = self.scope[:-1]+("other-policy",)
+        pin, _ = _project_source(scope=scope, source=self.source)
+        with self.assertRaises(ValueError):
+            _verify_contiguous_recovery(
+                trusted_request_digest=self.pin,
+                **dict(self.args, scope=scope, trusted_source_digest=pin))
+        for revision in (True, 2**63-1):
+            with self.assertRaises(ValueError):
+                _contiguous_recovery_digest(**dict(self.args, revision=revision))
+
+    def test_full_fill_does_not_require_fabricated_release(self):
+        source = (row(1, "ACCEPTED"), row(2, "FILLED", fill="full"))
+        pin, effects = _project_source(scope=self.scope, source=source)
+        self.assertEqual(len(effects), 1)
+        args = dict(self.args, source=source, trusted_source_digest=pin, end=1)
+        digest = _contiguous_recovery_digest(**args)
+        self.assertIsNone(_verify_contiguous_recovery(
+            trusted_request_digest=digest, **args))
 
 
 if __name__ == "__main__":

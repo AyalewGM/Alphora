@@ -4,9 +4,11 @@ The common financial owner must independently authenticate the complete source
 history and its immutable economic payloads. This pure projection does not read
 or migrate the legacy lifecycle/cursor, grant authority, or post any effects.
 """
-from ._financial_operation_registry import _digest
+from ._financial_operation_registry import _advanceable_revision, _digest
 from ._independent_veto_prepare import _identity
-from ._settlement_request_evidence import _hash, _history, _MAX_EFFECTS
+from ._settlement_request_evidence import (
+    _effect_prefix_digest, _hash, _history, _MAX_EFFECTS,
+)
 
 _ERROR = "SETTLEMENT_SOURCE_UNVERIFIED"
 _MAX_SOURCE = 2 * _MAX_EFFECTS
@@ -87,3 +89,42 @@ def _verify_effect_projection(*, scope, source, trusted_source_digest):
     if actual != _digest(trusted_source_digest):
         raise ValueError(_ERROR)
     return effects
+
+
+def _contiguous_recovery_digest(*, scope, revision, prior, loss, operation,
+                                source, trusted_source_digest, posted,
+                                trusted_prefix_digest, end):
+    """Bind a bounded, possibly multi-order contiguous recovery interval.
+
+    Unlike v1 terminal-only evidence, an interval may end in a fill and may
+    include effects from several orders. The complete source pin includes
+    trailing nonfinancial events. Only the owner may authenticate the pins,
+    map source economics, stage the exact successor and atomically consume
+    this distinct operation type under sticky LOSS. No authorization or DML
+    is provided here. The successor is staged separately (the operation
+    receipt itself may be part of its commitment).
+    """
+    for token in (loss, operation):
+        _identity(token)
+    _advanceable_revision(revision)
+    _digest(prior)
+    _digest(trusted_prefix_digest)
+    effects = _verify_effect_projection(
+        scope=scope, source=source, trusted_source_digest=trusted_source_digest)
+    posted = _history(posted)
+    start = len(posted)
+    if (type(end) is not int or not start < end <= len(effects)
+            or effects[:start] != posted
+            or _effect_prefix_digest(posted) != trusted_prefix_digest):
+        raise ValueError(_ERROR)
+    return _hash(b"alphora-contiguous-settlement-recovery-v2\0", (
+        scope, revision, prior, loss, operation, trusted_source_digest,
+        len(source), len(effects), start, trusted_prefix_digest, end,
+        effects[start:end],
+    ))
+
+
+def _verify_contiguous_recovery(*, trusted_request_digest, **evidence):
+    """Compare an independently supplied v2 request pin; never grant access."""
+    if _contiguous_recovery_digest(**evidence) != _digest(trusted_request_digest):
+        raise ValueError(_ERROR)
