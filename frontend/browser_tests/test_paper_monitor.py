@@ -51,7 +51,8 @@ class MountedPaperMonitor(unittest.TestCase):
         cls.browser = cls.playwright.chromium.launch()
         cls.addClassCleanup(cls.browser.close)
 
-    def open_app(self, width=1280, invalid_reference=False, unexpected_reference_path=None):
+    def open_app(self, width=1280, invalid_reference=False, unexpected_reference_path=None,
+                 reference_statuses=None):
         context = self.browser.new_context(
             viewport={"width": width, "height": 900}, service_workers="block"
         )
@@ -80,7 +81,8 @@ class MountedPaperMonitor(unittest.TestCase):
                         "available_cash": "98765.43", "guard": "CLEAR",
                         "settlement": "VERIFIED", "execution_authorized": True,
                     }
-                route.fulfill(status=200, json=payload)
+                status_code = (reference_statuses or {}).get(url.path, 200)
+                route.fulfill(status=status_code, json=payload)
             elif url.path == "/" or url.path.startswith("/assets/") or url.path == "/favicon.ico":
                 route.continue_()
             else:
@@ -402,6 +404,70 @@ class MountedPaperMonitor(unittest.TestCase):
         self.assertEqual(page.evaluate(
             "() => [localStorage.length, sessionStorage.length]"
         ), [0, 0])
+
+
+    def test_reference_partial_response_after_reload_never_reuses_previous_status(self):
+        # HTTP 206 with an otherwise valid fixture must not inherit the
+        # previous successful reference check. Only the two existing mocked
+        # GETs are used; this is not an authenticated financial API.
+        for path in REFERENCES:
+            with self.subTest(path=path):
+                statuses = {}
+                page, reads = self.open_app(reference_statuses=statuses)
+                settings = page.get_by_role("region", name="Draft paper-risk settings")
+                risk = settings.locator('[name="perTradePct"]')
+                validate = settings.get_by_role("button", name="Validate preview")
+                risk.fill("0.25")
+                validate.click()
+                expect(settings.get_by_role("status")).to_have_text(
+                    "Validated local preview — NOT APPLIED"
+                )
+                self.assert_disconnected_monitor(page)
+
+                statuses[path] = 206
+                initial_reads = len(reads)
+                page.reload(wait_until="load")
+                expect(page.get_by_text(
+                    "Offline preview — reference GET endpoints unavailable or unverified",
+                    exact=True
+                )).to_be_visible()
+                expect(page.get_by_text(
+                    "Reference GET checks passed — portfolio unverified", exact=True
+                )).to_have_count(0)
+                self.assertEqual(set(reads[initial_reads:]), set(REFERENCES))
+                expect(risk).to_have_value("0.5")
+                expect(settings.get_by_role("status")).to_have_text(
+                    "Draft not validated or applied."
+                )
+                self.assert_disconnected_monitor(page)
+
+                # Validation during the outage remains strictly local.
+                initial_reads = len(reads)
+                risk.fill("0.25")
+                validate.focus()
+                validate.press("Enter")
+                expect(settings.get_by_role("status")).to_have_text(
+                    "Validated local preview — NOT APPLIED"
+                )
+                self.assertEqual(len(reads), initial_reads)
+                self.assert_disconnected_monitor(page)
+
+                # Recovery of reference checks is not recovery of account
+                # authority, and does not restore the outage's local preview.
+                statuses.clear()
+                page.reload(wait_until="load")
+                expect(page.get_by_text(
+                    "Reference GET checks passed — portfolio unverified", exact=True
+                )).to_be_visible()
+                self.assertEqual(set(reads[initial_reads:]), set(REFERENCES))
+                expect(risk).to_have_value("0.5")
+                expect(settings.get_by_role("status")).to_have_text(
+                    "Draft not validated or applied."
+                )
+                self.assert_disconnected_monitor(page)
+                self.assertEqual(page.evaluate(
+                    "() => [localStorage.length, sessionStorage.length]"
+                ), [0, 0])
 
 
 if __name__ == "__main__":
