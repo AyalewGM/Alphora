@@ -6,7 +6,8 @@ reservation. No runtime enrollment, release/compaction, admission, settlement
 or permission to dispatch. Retain all reserved headroom even after an effect
 is posted; conservative double counting is intentional until a reviewed
 consumption protocol is available. All callers must use the scoped owner and
-register the final capacity check, including on writes without new admissions.
+provide the independently pinned capacity catalog. The scoped writer enforces
+entry and final capacity checks even on writes without new admissions.
 """
 from ._financial_operation_receipt import (
     _receipt_history_locked, _require_successor_receipt_capacity_locked,
@@ -134,6 +135,29 @@ def _require_envelope_locked(db, expected_catalog, rows, *, new_row=None):
         other_additional_rows=extra_rows,
         other_additional_encoded_bytes=extra_bytes,
         other_max_cell_units=max(row[9] for row in reserved))
+
+
+def _require_capacity_participation_locked(db, expected_catalog):
+    """Detect the experimental namespace inside the owner's transaction.
+
+    A detected namespace cannot be used without the exact independently
+    supplied catalog; do not derive the expected catalog from the target.
+    This check is not external authentication or proof of complete enrollment.
+    """
+    from ._financial_preflight import _catalog
+    if not db.in_transaction:
+        raise ValueError(_ERROR)
+    present = db.execute(
+        "SELECT 1 FROM main.sqlite_master "
+        "WHERE lower(name)='financial_capacity_reservations_v1' LIMIT 1"
+    ).fetchone() is not None
+    if not present:
+        if expected_catalog is not None:
+            raise ValueError(_ERROR)
+        return False
+    if expected_catalog is None or _catalog(db) != expected_catalog:
+        raise ValueError(_ERROR)
+    return True
 
 
 def _require_reserved_capacity_locked(db, expected_catalog):

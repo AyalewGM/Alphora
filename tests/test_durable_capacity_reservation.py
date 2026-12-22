@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from alphora._financial_capacity_reservation import (
     _CAPACITY_DDL, _capacity_history_locked, _capacity_request_digest,
-    _append_capacity_reservation_locked, _require_reserved_capacity_locked,
+    _append_capacity_reservation_locked,
 )
 from alphora._financial_operation_receipt import _RECEIPT_DDL, _append_receipt_locked, _receipt_history_locked
 from alphora._financial_preflight import _catalog, _financial_state_evidence_locked
@@ -47,7 +47,8 @@ def admit(db, catalog, revision, prior, order, *, shares=2,
                  capacity=lambda: _capacity_history_locked(db, catalog))
     tables = dict(receipts=("financial_operation_receipts_v1",),
                   capacity=("financial_capacity_reservations_v1",))
-    with _scoped_financial_write(db, reads, tables) as tx:
+    with _scoped_financial_write(db, reads, tables,
+                                 capacity_catalog=catalog) as tx:
         # Check the authenticated predecessor before provisional DML.
         tx.check(lambda: _verify_prior(db, catalog, prior))
         tx.apply("receipts", partial(_append_receipt_locked, db, catalog,
@@ -56,7 +57,7 @@ def admit(db, catalog, revision, prior, order, *, shares=2,
         tx.apply("capacity", _append_capacity_reservation_locked, db, catalog,
                  trusted_request_digest="0"*64 if wrong_pin else request,
                  **reservation)
-        tx.require_at_commit(_require_reserved_capacity_locked, db, catalog)
+        # Capacity finalization is mandatory at the scoped owner; no caller hook.
         if crash:
             os._exit(73)  # no context-manager or connection cleanup
         if fail:
@@ -137,6 +138,52 @@ class DurableCapacityReservationTests(unittest.TestCase):
             finally:
                 db.execute("ROLLBACK")
             self.assertEqual(snapshot(db, catalog), first)
+
+    def test_capacity_catalog_cannot_opt_out_and_receipt_growth_is_checked(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode="+journal)
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_DDL)
+                    db.execute(_CAPACITY_DDL)
+                    catalog = _catalog(db)
+                    genesis = snapshot(db, catalog)
+                    with patch(LIMIT, 5):
+                        admit(db, catalog, 0, genesis[0][0], "first")
+                    first = snapshot(db, catalog)
+                    reads = dict(receipts=lambda: _receipt_history_locked(db, catalog))
+                    tables = dict(receipts=("financial_operation_receipts_v1",))
+                    for pin in (None, ()):
+                        with self.assertRaisesRegex(
+                                ValueError, "CAPACITY_RESERVATION_UNVERIFIED"):
+                            with _scoped_financial_write(
+                                    db, reads, tables, capacity_catalog=pin):
+                                self.fail("unverified capacity owner entered")
+                        self.assertEqual(snapshot(db, catalog), first)
+
+                    def additional_receipt():
+                        # No capacity component or explicit final hook. Existing
+                        # reserved headroom must still be protected.
+                        with _scoped_financial_write(
+                                db, reads, tables, capacity_catalog=catalog) as tx:
+                            tx.apply("receipts", partial(
+                                _append_receipt_locked, db, catalog, **IDENTITY,
+                                revision=1, prior=first[0][0], operation="extra",
+                                request_digest="b"*64))
+
+                    with patch(LIMIT, 5), self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        additional_receipt()
+                    self.assertEqual(snapshot(db, catalog), first)
+                    with patch(LIMIT, 6):
+                        additional_receipt()
+                    second = snapshot(db, catalog)
+                    self.assertEqual(len(second[1]), 2)
+                    self.assertEqual(second[2], first[2])
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    self.assertEqual(snapshot(db, catalog), second)
 
     def test_concurrent_admissions_share_one_predecessor_and_budget(self):
         for journal in ("DELETE", "WAL"):

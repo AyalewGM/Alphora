@@ -133,7 +133,8 @@ class _ScopedFinancialWrite:
 
 
 @contextmanager
-def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None):
+def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None,
+                            capacity_catalog=None):
     """Allow only explicitly registered main-table DML per component.
 
     Snapshots, comparisons and the caller between apply operations are
@@ -145,6 +146,9 @@ def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None):
     may be expensive; schema and callback trust remain mandatory.
     An explicit restricted V3 fence is forwarded to the same transaction
     owner; this does not authenticate or activate operational admission.
+    A capacity-bearing catalog additionally requires the independently pinned
+    catalog and mandatory entry/commit checks; omission cannot opt out.
+    This covers only the scoped writer, not legacy/raw SQL or enrollment.
     """
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
@@ -171,6 +175,15 @@ def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None):
         with _financial_write(db, wrapped, commit_fence=commit_fence) as tx:
             with guard.scope():
                 scoped = _ScopedFinancialWrite(tx, guard, tables, registered)
+                from ._financial_capacity_reservation import (
+                    _require_capacity_participation_locked,
+                    _require_reserved_capacity_locked,
+                )
+                capacity_present = scoped.check(
+                    _require_capacity_participation_locked, db, capacity_catalog)
+                if capacity_present:
+                    scoped.require_at_commit(
+                        _require_reserved_capacity_locked, db, capacity_catalog)
                 yield scoped
                 scoped._verify_final_checks()
     except BaseException as original:
