@@ -148,6 +148,7 @@ def _require_recovery_receipt_capacity_locked(
     additional protocol operations (including dispatch/reconciliation/marks),
     not just the safety receipt. Other row/byte/cell budgets are still required.
     Pins and budgets must be independently authenticated by the enrolled owner.
+    Mixed-epoch history is not supported by this single-scope recovery check.
     No reservation, authorization, or financial mutation is performed here.
     """
     from ._settlement_effect_projection import (
@@ -160,7 +161,7 @@ def _require_recovery_receipt_capacity_locked(
         raise ValueError("FINANCIAL_CAPACITY_ENVELOPE_INVALID")
     history = _receipt_history_locked(db, expected_catalog)
     if (type(revision) is not int or revision != len(history)
-            or (history and history[0][1:4] != scope[:3])
+            or any(receipt[1:4] != scope[:3] for receipt in history)
             or _financial_state_commitment_locked(db, expected_catalog)
             != _digest(prior)):
         raise ValueError(_RECEIPT_ERROR)

@@ -308,6 +308,83 @@ class DurableCapacityReservationTests(unittest.TestCase):
                             coverage(**changes)
                     self.assertEqual(snapshot(db, catalog), committed)
 
+    def test_mixed_epoch_history_rejected_by_both_recovery_checks(self):
+        from alphora._financial_capacity_reservation import (
+            _require_settlement_reservation_coverage_locked,
+        )
+        from alphora._financial_operation_receipt import (
+            _receipt_row, _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        source = ((1, "accepted", "first", "first-attempt", "ACCEPTED",
+                   None, "a"*64),)
+        for journal in ("DELETE", "WAL"):
+            for first_epoch, next_epoch in (("epoch-a", "epoch-b"),
+                                            ("epoch-b", "epoch-a")):
+                with self.subTest(journal=journal, first_epoch=first_epoch), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "financial.db"
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode="+journal)
+                        db.execute("PRAGMA synchronous=FULL")
+                        db.execute(_RECEIPT_DDL)
+                        db.execute(_CAPACITY_DDL)
+                        catalog = _catalog(db)
+                        initial = snapshot(db, catalog)
+                        with patch.dict(IDENTITY, epoch=first_epoch):
+                            admit(db, catalog, 0, initial[0][0], "first")
+                        committed = snapshot(db, catalog)
+
+                        def check(reader, epoch, revision):
+                            scope = ("portfolio", "authority", epoch,
+                                     "session", "policy")
+                            prior = _financial_state_evidence_locked(db, catalog)[0]
+                            source_pin, _ = _project_source(scope=scope, source=source)
+                            evidence = dict(scope=scope, revision=revision, prior=prior,
+                                            source=source, trusted_source_digest=source_pin,
+                                            quantities=(2,), prospective=())
+                            pin, _ = _quantity_capacity_evidence(**evidence)
+                            if reader is _require_recovery_receipt_capacity_locked:
+                                evidence.update(
+                                    posted=(), trusted_prefix_digest=_effect_prefix_digest(()),
+                                    other_operation_receipts=1, other_additional_rows=0,
+                                    other_additional_encoded_bytes=0, other_max_cell_units=128)
+                            return reader(db, catalog, **evidence,
+                                          trusted_capacity_digest=pin)
+
+                        readers = (_require_settlement_reservation_coverage_locked,
+                                   _require_recovery_receipt_capacity_locked)
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            # Positive control: same-epoch synthetic fixture.
+                            for reader in readers:
+                                check(reader, first_epoch, 1)
+                            # Test-only raw insertion models pre-existing mixed history.
+                            # Do not use the append helper: it may later reject such history.
+                            row = _receipt_row(
+                                portfolio="portfolio", authority="authority",
+                                epoch=next_epoch, revision=1, prior=committed[0][0],
+                                operation="other-epoch-operation", request_digest="b"*64)
+                            db.execute("INSERT INTO financial_operation_receipts_v1 "
+                                       "VALUES (?,?,?,?,?,?,?)", row)
+                            mixed = _financial_state_evidence_locked(db, catalog)
+                            for reader in readers:
+                                for epoch in (first_epoch, next_epoch):
+                                    with self.subTest(reader=reader.__name__, epoch=epoch), \
+                                            self.assertRaises(ValueError):
+                                        check(reader, epoch, 2)
+                            self.assertEqual(_financial_state_evidence_locked(db, catalog),
+                                             mixed)
+                        finally:
+                            db.execute("ROLLBACK")
+                        self.assertEqual(snapshot(db, catalog), committed)
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        self.assertEqual(snapshot(db, catalog), committed)
+
     def test_concurrent_admissions_share_one_predecessor_and_budget(self):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:

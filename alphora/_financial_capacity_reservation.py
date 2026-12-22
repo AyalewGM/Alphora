@@ -250,7 +250,7 @@ def _require_settlement_reservation_coverage_locked(
     rows = _capacity_history_locked(db, expected_catalog)
     if (len(receipts) != revision
             or _financial_state_evidence_locked(db, expected_catalog)[0] != prior
-            or (receipts and receipts[0][1:4] != scope[:3])
+            or any(receipt[1:4] != scope[:3] for receipt in receipts)
             or any(row[1:3] != scope[3:] for row in rows)):
         raise ValueError(_ERROR)
     witnessed = tuple((event[2], event[3], qty)
