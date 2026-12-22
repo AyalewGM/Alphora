@@ -453,6 +453,14 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
         if capacity_bearing:
             tx.require_at_commit(_require_created_buy_capacity_locked, db, expected,
                                  session=session_id, policy=settled_policy_revision)
+            # The scoped owner has already validated the append-only pin
+            # pair. New admissions must not bypass checkpoint LOSS merely
+            # by using individually checked book/ledger writes instead of
+            # the typed pair helper. Preserve existing holds on a LOSS:
+            # do not require CLEAR for a transaction with no new admission.
+            if capacity_admission_pins[0] != capacity_admission_pins[1]:
+                from ._local_buy_admission import _require_checkpoint_buy_veto
+                tx.require_at_commit(_require_checkpoint_buy_veto, tx, db, session_id)
         if receipt_bearing:
             revision, prior, operation, _ = commit_fence._state
             portfolio, authority, epoch = commit_fence._identity

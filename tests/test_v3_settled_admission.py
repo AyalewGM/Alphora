@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 from alphora._financial_genesis import _create_financial_store
+from alphora._financial_transaction import FinancialTransactionError
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _StagedCommitFence, _prearm_operation, _stage_expected,
     _publish_loss,
@@ -232,7 +233,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
         )
         for journal in ("DELETE", "WAL"):
             for scenario in ("exact", "misclassified", "wrong_quantity", "late_loss",
-                             "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop"):
+                             "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop",
+                             "checkpoint_loss_before", "checkpoint_loss_late"):
                 with self.subTest(journal=journal, scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     store, reference, registry, authority = (root / name for name in
@@ -241,6 +243,19 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     _create_financial_store(store, **genesis)
                     _create_financial_store(reference, **genesis)
                     catalog = _reference_financial_catalog(**genesis)
+                    def observe_checkpoint_loss(db):
+                        state = SessionEquityCheckpoint(db)._observe_in_transaction(
+                            session_id=fixture.SESSION, equity=D("98000"),
+                            receipt=fixture.MARK, expected_revision=0,
+                            reconciled=True, marks_verified=True)
+                        self.assertTrue(state.halted)
+
+                    if scenario == "checkpoint_loss_before":
+                        for path in (store, reference):
+                            with closing(fixture.connect(path, journal)) as db:
+                                db.execute("BEGIN IMMEDIATE")
+                                observe_checkpoint_loss(db)
+                                db.commit()
                     with closing(fixture.connect(store, journal)) as db:
                         prior = commitment(db, catalog)
                     reservation = dict(revision=0, session=fixture.SESSION, policy="r1",
@@ -258,7 +273,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         if scenario != "misclassified":
                             tx.apply("capacity_reservation", _append_capacity_reservation_locked,
                                      db, catalog, trusted_request_digest=request, **reservation)
-                        if scenario in ("wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop"):
+                        if scenario in ("wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop",
+                                        "checkpoint_loss_before", "checkpoint_loss_late"):
                             # Individually checked mutations, intentionally not
                             # the typed pair helper: the owner's final check
                             # must reject an inconsistent but balanced pair.
@@ -281,6 +297,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             created, reserved = fixture.admit(tx, parts)
                         self.assertEqual(created.qty, 100)
                         self.assertEqual(reserved.reserved_cash, D(5001))
+                        if scenario == "checkpoint_loss_late":
+                            tx.apply("session_checkpoint", observe_checkpoint_loss, db)
 
                     # Stage even the invalid candidate on a separate disposable
                     # store. The verified owner must reject the internally
@@ -342,6 +360,10 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         elif scenario == "late_loss":
                             with self.assertRaises(ValueError):
                                 attempt()
+                        elif scenario in ("checkpoint_loss_before", "checkpoint_loss_late"):
+                            with self.assertRaisesRegex(
+                                    FinancialTransactionError, "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+                                attempt()
                         else:
                             with self.assertRaisesRegex(ValueError,
                                                         "FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED"):
@@ -354,6 +376,12 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                       "financial_capacity_reservations_v1"):
                             self.assertEqual(db.execute("SELECT COUNT(*) FROM main." + table).fetchone(),
                                              (int(accepted),))
+                        if scenario.startswith("checkpoint_loss_"):
+                            # A pre-existing LOSS survives rejection; the
+                            # provisional late mark rolls back with the BUY.
+                            # Independent LOSS publication is still required.
+                            self.assertEqual(fixture.pin(db)[0].halted,
+                                             scenario == "checkpoint_loss_before")
                         if accepted:
                             self.assertEqual(db.execute("SELECT shares FROM main.financial_capacity_reservations_v1").fetchall(),
                                              [(100,)])
