@@ -1,5 +1,6 @@
 """Synthetic transaction-owned capacity persistence; not operational admission."""
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -44,9 +45,9 @@ def admit(db, catalog, revision, prior, order, *, shares=2,
     with _scoped_financial_write(db, reads, tables) as tx:
         # Check the authenticated predecessor before provisional DML.
         tx.check(lambda: _verify_prior(db, catalog, prior))
-        tx.apply("receipts", _append_receipt_locked, db, catalog,
+        tx.apply("receipts", partial(_append_receipt_locked, db, catalog,
                  **IDENTITY, revision=revision, prior=prior, operation=operation,
-                 request_digest=request)
+                 request_digest=request))
         tx.apply("capacity", _append_capacity_reservation_locked, db, catalog,
                  trusted_request_digest="0"*64 if wrong_pin else request,
                  **reservation)
