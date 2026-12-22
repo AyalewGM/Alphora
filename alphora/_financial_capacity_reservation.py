@@ -1,0 +1,172 @@
+"""Experimental append-only recovery capacity on the common financial writer.
+
+Fresh synthetic receipt-bearing stores only; never install on an existing
+store. An independently authenticated admission request must bind the
+reservation. No runtime enrollment, release/compaction, admission, settlement
+or permission to dispatch. Retain all reserved headroom even after an effect
+is posted; conservative double counting is intentional until a reviewed
+consumption protocol is available. All callers must use the scoped owner and
+register the final capacity check, including on writes without new admissions.
+"""
+from ._financial_operation_receipt import (
+    _receipt_history_locked, _require_successor_receipt_capacity_locked,
+)
+from ._financial_operation_registry import _digest, _advanceable_revision
+from ._independent_veto_prepare import _identity
+from ._settlement_request_evidence import _hash, _MAX_EFFECTS
+from ._settlement_effect_projection import _MAX_SOURCE
+
+_ERROR = "FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED"
+_CAPACITY_DDL = """CREATE TABLE financial_capacity_reservations_v1 (
+    successor INTEGER PRIMARY KEY CHECK (successor>0),
+    session TEXT NOT NULL,
+    policy TEXT NOT NULL,
+    order_id TEXT NOT NULL UNIQUE,
+    attempt TEXT NOT NULL UNIQUE,
+    shares INTEGER NOT NULL CHECK (shares>0),
+    other_receipts INTEGER NOT NULL CHECK (other_receipts>0),
+    other_rows INTEGER NOT NULL CHECK (other_rows>=0),
+    other_bytes INTEGER NOT NULL CHECK (other_bytes>=0),
+    max_cell INTEGER NOT NULL CHECK (max_cell>=0),
+    admission_digest TEXT NOT NULL
+)"""
+
+
+def _capacity_row(*, revision, session, policy, order, attempt, shares,
+                  other_receipts, other_rows, other_bytes, max_cell,
+                  admission_digest):
+    from ._financial_preflight import (
+        _COMMITMENT_MAX_ROWS, _COMMITMENT_MAX_ENCODED_BYTES,
+        _COMMITMENT_MAX_CELL_UNITS,
+    )
+    if (type(shares) is not int or not 0 < shares <= _MAX_EFFECTS
+            or type(other_receipts) is not int
+            or not 0 < other_receipts <= _COMMITMENT_MAX_ROWS
+            or type(other_rows) is not int
+            or not 0 <= other_rows <= _COMMITMENT_MAX_ROWS
+            or type(other_bytes) is not int
+            or not 0 <= other_bytes <= _COMMITMENT_MAX_ENCODED_BYTES
+            or type(max_cell) is not int
+            or not 0 <= max_cell <= _COMMITMENT_MAX_CELL_UNITS):
+        raise ValueError(_ERROR)
+    return (_advanceable_revision(revision) + 1, *map(
+        _identity, (session, policy, order, attempt)), shares,
+        other_receipts, other_rows, other_bytes, max_cell,
+        _digest(admission_digest))
+
+
+def _capacity_request_digest(*, portfolio, authority, epoch, prior,
+                             operation, **reservation):
+    """Bind independently derived budgets to the admission request and receipt."""
+    scope = tuple(map(_identity, (portfolio, authority, epoch)))
+    if scope[0] == scope[1]:
+        raise ValueError(_ERROR)
+    row = _capacity_row(**reservation)
+    return _hash(b"alphora-capacity-reservation-request-v1\0",
+                 (scope, _digest(prior), _identity(operation), row))
+
+
+def _bound_digest(receipt, row):
+    return _capacity_request_digest(
+        portfolio=receipt[1], authority=receipt[2], epoch=receipt[3],
+        prior=receipt[5], operation=receipt[4], revision=row[0] - 1,
+        session=row[1], policy=row[2], order=row[3], attempt=row[4],
+        shares=row[5], other_receipts=row[6], other_rows=row[7],
+        other_bytes=row[8], max_cell=row[9], admission_digest=row[10])
+
+
+def _capacity_history_locked(db, expected_catalog):
+    """Verify the exact schema and every reservation against its receipt."""
+    if (expected_catalog is None or ("table", "financial_capacity_reservations_v1",
+            "financial_capacity_reservations_v1", _CAPACITY_DDL)
+            not in expected_catalog[2]):
+        raise ValueError(_ERROR)
+    receipts = _receipt_history_locked(db, expected_catalog)
+    rows = tuple(db.execute(
+        "SELECT successor,session,policy,order_id,attempt,shares,other_receipts,"
+        "other_rows,other_bytes,max_cell,admission_digest FROM "
+        "main.financial_capacity_reservations_v1 ORDER BY successor LIMIT ?",
+        (_MAX_EFFECTS + 1,)))
+    if len(rows) > _MAX_EFFECTS:
+        raise ValueError(_ERROR)
+    previous = 0
+    orders, attempts = set(), set()
+    for row in rows:
+        successor = row[0]
+        if (type(successor) is not int or not previous < successor <= len(receipts)
+                or row[1:3] != rows[0][1:3]
+                or row[3] in orders or row[4] in attempts
+                or _bound_digest(receipts[successor - 1], row)
+                != receipts[successor - 1][6]):
+            raise ValueError(_ERROR)
+        previous = successor
+        orders.add(row[3])
+        attempts.add(row[4])
+    return rows
+
+
+def _require_envelope_locked(db, expected_catalog, rows, *, new_row=None):
+    """Charge reserved future effects, acceptance events and all receipt growth.
+
+    No deletion or posted-effect credit. Other row/byte budgets are conservative
+    independently derived bounds for every additional write, including safety
+    and reconciliation, table count framing and future replacements. The
+    owner must authenticate those bounds and prove complete enrollment.
+    """
+    from ._financial_preflight import (
+        _commitment_row, _financial_state_evidence_locked,
+    )
+    reserved = rows if new_row is None else rows + (new_row,)
+    if not reserved:
+        return _financial_state_evidence_locked(db, expected_catalog)
+    shares = sum(row[5] for row in reserved)
+    if shares > _MAX_EFFECTS or shares + len(reserved) > _MAX_SOURCE:
+        raise ValueError("SETTLEMENT_RECOVERY_CAPACITY_EXCEEDED")
+    extra_rows = sum(row[7] for row in reserved)
+    extra_bytes = sum(row[8] for row in reserved)
+    if new_row is not None:
+        extra_rows += 1
+        extra_bytes += (8 + len(_commitment_row(new_row))
+                        + len(str(len(reserved))) - len(str(len(rows))))
+    return _require_successor_receipt_capacity_locked(
+        db, expected_catalog,
+        outstanding_receipts=shares + sum(row[6] for row in reserved),
+        other_additional_rows=extra_rows,
+        other_additional_encoded_bytes=extra_bytes,
+        other_max_cell_units=max(row[9] for row in reserved))
+
+
+def _require_reserved_capacity_locked(db, expected_catalog):
+    """Final read-only invariant for every write in this experimental mode."""
+    return _require_envelope_locked(
+        db, expected_catalog, _capacity_history_locked(db, expected_catalog))
+
+
+def _append_capacity_reservation_locked(db, expected_catalog, *,
+                                        trusted_request_digest, **reservation):
+    """Reserve one admitted order under the same transaction as its receipt.
+
+    Append the provisional admission receipt first, then this reservation via
+    a separate registered write-set component. A caught failure poisons the
+    scoped owner. No commit or authorization here. Duplicate order, attempt
+    or receipt rejects; replay requires reconciliation, not another append.
+    """
+    row = _capacity_row(**reservation)
+    old = _capacity_history_locked(db, expected_catalog)
+    receipts = _receipt_history_locked(db, expected_catalog)
+    if (not receipts or row[0] != len(receipts)
+            or (old and (row[0] <= old[-1][0] or row[1:3] != old[0][1:3]))
+            or any(row[3] == item[3] or row[4] == item[4] for item in old)
+            or _bound_digest(receipts[-1], row) != _digest(trusted_request_digest)
+            or receipts[-1][6] != trusted_request_digest):
+        raise ValueError(_ERROR)
+    _require_envelope_locked(db, expected_catalog, old, new_row=row)
+    before = db.total_changes
+    cursor = db.execute(
+        "INSERT INTO main.financial_capacity_reservations_v1 VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?)", row)
+    if (cursor.rowcount != 1 or db.total_changes - before != 1
+            or _capacity_history_locked(db, expected_catalog) != old + (row,)):
+        raise ValueError(_ERROR)
+    _require_reserved_capacity_locked(db, expected_catalog)
+    return row
