@@ -124,7 +124,9 @@ manifest digest, and **whether that manifest was separately pinned**.
 Decimal scales (such as `5.0` vs `5.00`) and equivalent time-zone
 representations produce the same fingerprint. Changing strategy, cost,
 lookback, snapshot source revision, benchmark source, or calendar pin status
-produces a different fingerprint.
+produces a different fingerprint. Schema v3 identifies the revised relative-return
+arithmetic contract (subtract before dividing). Existing v1/v2 input pins
+and output artifacts require fresh review; do not silently reinterpret old results.
 
 This is a **reproducibility and comparison key only**, not a signature,
 independent vendor attestation, trading permission, proof that the computed

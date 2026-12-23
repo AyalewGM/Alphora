@@ -77,11 +77,11 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(r.aligned_capped_spy.sessions, 40)
         self.assertEqual(r.aligned_fully_invested_spy.sessions, 40)
         window = r.strategy.equity_curve[20:]
-        self.assertEqual(r.aligned_strategy.total_return, window[-1] / window[0] - 1)
+        self.assertEqual(r.aligned_strategy.total_return, (window[-1] - window[0]) / window[0])
         self.assertEqual(r.aligned_strategy.total_return,
                          r.aligned_capped_spy.total_return)
         self.assertEqual(r.excess_vs_capped_buy_hold, D(0))
-        daily = [float(b / a - 1) for a, b in zip(window, window[1:])]
+        daily = [float((b - a) / a) for a, b in zip(window, window[1:])]
         avg = sum(daily) / len(daily)
         variance = sum((v - avg) ** 2 for v in daily) / (len(daily) - 1)
         self.assertAlmostEqual(r.aligned_strategy.sharpe,
