@@ -171,11 +171,13 @@ def backtest(bars,strategy,*,initial=D("100000"),cost_bps=D("5"),max_allocation=
         for a,b in zip(equity,equity[1:]):
             peak=max(peak,b)
             drawdown=max(drawdown,(peak-b)/peak)
-            period_return = float(b/a-1)
+            # Subtract first: dividing near-equal values before subtracting 1
+            # can round a representable ledger gain to zero.
+            period_return = float((b - a) / a)
             if not isfinite(period_return):
                 raise ValueError("NONFINITE_RESEARCH_REPORT")
             returns.append(period_return)
-        total_return=equity[-1]/initial-1
+        total_return=(equity[-1] - initial) / initial
     sharpe=None
     if len(returns)>1:
         mean=sum(returns)/len(returns)

@@ -39,11 +39,11 @@ def _aligned_metrics(equity_curve) -> AlignedWindowMetrics:
         for before, after in zip(equity_curve, equity_curve[1:]):
             peak = max(peak, after)
             drawdown = max(drawdown, (peak - after) / peak)
-            period_return = float(after / before - 1)
+            period_return = float((after - before) / before)
             if not isfinite(period_return):
                 raise ValueError("NONFINITE_RESEARCH_REPORT")
             returns.append(period_return)
-        total_return = equity_curve[-1] / equity_curve[0] - 1
+        total_return = (equity_curve[-1] - equity_curve[0]) / equity_curve[0]
     sharpe = None
     if len(returns) > 1:
         mean = sum(returns) / len(returns)
