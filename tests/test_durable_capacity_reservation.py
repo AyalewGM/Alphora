@@ -350,6 +350,81 @@ class DurableCapacityReservationTests(unittest.TestCase):
                             coverage(**changes)
                     self.assertEqual(snapshot(db, catalog), committed)
 
+    def test_wal_current_predecessor_rejects_stale_settlement_view(self):
+        # Synthetic stores only. Independent pins must come from the current
+        # protected owner, never from the connection being checked. An
+        # immutable URI can ignore committed WAL frames despite a valid schema.
+        from alphora._financial_capacity_reservation import (
+            _require_settlement_reservation_coverage_locked,
+        )
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = ((1, "accepted", "first", "first-attempt", "ACCEPTED",
+                   None, "a"*64),)
+        source_pin, _ = _project_source(scope=scope, source=source)
+
+        def pins(snap, revision, prospective):
+            args = dict(scope=scope, revision=revision, prior=snap[0][0],
+                        source=source, trusted_source_digest=source_pin,
+                        quantities=(2,), prospective=prospective)
+            witness, _ = _quantity_capacity_evidence(**args)
+            return dict(args, trusted_capacity_digest=witness)
+
+        def check(reader, db, catalog, evidence):
+            if reader is _require_recovery_receipt_capacity_locked:
+                evidence = dict(evidence, posted=(),
+                                trusted_prefix_digest=_effect_prefix_digest(()),
+                                other_operation_receipts=1, other_additional_rows=0,
+                                other_additional_encoded_bytes=0, other_max_cell_units=128)
+            db.execute("BEGIN")
+            try:
+                return reader(db, catalog, **evidence)
+            finally:
+                db.execute("ROLLBACK")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "financial.db"
+            with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+                self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                writer.execute("PRAGMA synchronous=FULL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute(_RECEIPT_DDL)
+                writer.execute(_CAPACITY_DDL)
+                catalog = _catalog(writer)
+                genesis = snapshot(writer, catalog)
+                admit(writer, catalog, 0, genesis[0][0], "first")
+                old = snapshot(writer, catalog)
+                self.assertEqual(writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(),
+                                 (0, 0, 0))
+                admit(writer, catalog, 1, old[0][0], "second", shares=3)
+                current = snapshot(writer, catalog)
+                self.assertNotEqual(current[0][0], old[0][0])
+                old_pins = pins(old, 1, ())
+                current_pins = pins(current, 2, (("second", "second-attempt", 3),))
+                readers = (_require_settlement_reservation_coverage_locked,
+                           _require_recovery_receipt_capacity_locked)
+                with closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                                             isolation_level=None)) as fresh, \
+                     closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1",
+                                             uri=True, isolation_level=None)) as stale:
+                    self.assertEqual(snapshot(fresh, catalog), current)
+                    self.assertEqual(snapshot(stale, catalog), old)
+                    for reader in readers:
+                        with self.subTest(reader=reader.__name__):
+                            check(reader, fresh, catalog, current_pins)
+                            with self.assertRaises(ValueError):
+                                check(reader, fresh, catalog, old_pins)
+                            with self.assertRaises(ValueError):
+                                check(reader, stale, catalog, current_pins)
+                    self.assertEqual(snapshot(writer, catalog), current)
+
     def test_mixed_epoch_history_rejected_by_both_recovery_checks(self):
         from alphora._financial_capacity_reservation import (
             _require_settlement_reservation_coverage_locked,
