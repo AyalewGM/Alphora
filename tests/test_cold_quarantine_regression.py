@@ -111,3 +111,48 @@ class ColdQuarantineRegressionTests(unittest.TestCase):
                     [sys.executable, "-c", ADMIT, str(bp), str(lp), SESSION],
                     capture_output=True, text=True, timeout=60, check=False)
                 self.assertEqual(admission.returncode, 0, admission.stdout + admission.stderr)
+
+    def test_failed_publication_leaves_no_durable_buy_obligations(self):
+        """Read both stores independently even when the child dispatch assertion fails."""
+        for initial_mode in ("DELETE", "WAL"):
+            with self.subTest(initial_mode=initial_mode), tempfile.TemporaryDirectory() as tmp:
+                bp, lp = Path(tmp) / "book.sqlite", Path(tmp) / "ledger.sqlite"
+                OfflineReservations(bp, session_id=SESSION).close()
+                OrderLedger(lp, session_id=SESSION).close()
+                with closing(sqlite3.connect(bp)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode=" + initial_mode).fetchone(),
+                                     (initial_mode.lower(),))
+                publication = subprocess.run(
+                    [sys.executable, "-c", PUBLISH, str(bp), SESSION],
+                    capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(publication.returncode, 73,
+                                 publication.stdout + publication.stderr)
+                with closing(sqlite3.connect(bp)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+                    db.execute("DROP TRIGGER guard_side_effect")
+                    db.commit()
+
+                def readback():
+                    # No application constructors or repair writes on readback.
+                    with closing(sqlite3.connect(bp.as_uri() + "?mode=ro", uri=True)) as book:
+                        cash = book.execute(
+                            "SELECT value FROM book_meta WHERE key='cash'").fetchone()
+                        holds = tuple(book.execute("SELECT * FROM buy_intents ORDER BY id"))
+                    with closing(sqlite3.connect(lp.as_uri() + "?mode=ro", uri=True)) as ledger:
+                        orders = tuple(ledger.execute(
+                            "SELECT * FROM orders ORDER BY client_order_id"))
+                    return cash, holds, orders
+
+                before = readback()
+                self.assertEqual(before, (("100000",), (), ()))
+                admission = subprocess.run(
+                    [sys.executable, "-c", ADMIT, str(bp), str(lp), SESSION],
+                    capture_output=True, text=True, timeout=60, check=False)
+                # Inspect persisted financial effects before checking child exit.
+                # The original dispatch regression remains independently unchanged.
+                after = readback()
+                self.assertEqual(after, before,
+                                 "DURABLE_BUY_OBLIGATION_AFTER_FAILED_PUBLICATION; "
+                                 + admission.stdout + admission.stderr)
+                self.assertEqual(admission.returncode, 0,
+                                 admission.stdout + admission.stderr)
