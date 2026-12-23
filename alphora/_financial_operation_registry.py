@@ -137,7 +137,7 @@ def _transition(registry, identity, transform, store=None):
 
 
 def _prearm_operation(registry, *, portfolio, authority, epoch, store,
-                      revision, prior, operation):
+                      revision, prior, operation, _expected_row=None):
     """Durable PENDING before financial mutation; does not authorize a write."""
     _advanceable_revision(revision)
     _digest(prior)
@@ -146,6 +146,8 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
         raise ValueError(_ERROR)
 
     def transform(row):
+        if _expected_row is not None and row != _expected_row:
+            raise ValueError(_ERROR)
         if row[5] is not None or row[9:] != (revision, prior, None, None, 0):
             raise ValueError(_ERROR)
         return ("UPDATE main.veto_registry_v3 SET operation=? WHERE id=1 "
@@ -154,6 +156,48 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
                 (operation, revision, prior), row[:11] + (operation, None, 0))
 
     return _transition(registry, (portfolio, authority, epoch), transform, store)
+
+
+def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
+                             operation):
+    """Verify independently pinned prior state before publishing PENDING.
+
+    Restricted owner prerequisite: the caller must authenticate the registry
+    location and continuity, complete expected registry row, and catalog
+    independently of BOTH candidate stores. Trusted directories and
+    cooperating writers only. No authentication, enrollment, recovery,
+    settlement, financial DML, or permission to dispatch is supplied here.
+    Never derive expected_row or catalog from a request or stale target.
+    Financial lock precedes registry lock, consistent with the V3 fence.
+    A failure after publication is uncertain; never clear or blindly retry.
+    """
+    from ._financial_connection_policy import _open_enrolled_financial_connection
+    from ._financial_preflight import _financial_state_commitment_locked
+
+    if (type(expected_row) is not tuple or len(expected_row) != 14
+            or type(expected_row[0]) is not int or expected_row[0] != 1
+            or expected_catalog is None or expected_row[5] is not None
+            or expected_row[11:] != (None, None, 0)):
+        raise ValueError(_ERROR)
+    portfolio, authority, epoch = tuple(map(
+        _identity, (expected_row[1], expected_row[2], expected_row[4])))
+    if portfolio == authority:
+        raise ValueError(_ERROR)
+    revision, prior = _advanceable_revision(expected_row[9]), _digest(expected_row[10])
+    _identity(operation)
+    store = _path(expected_row[6])
+    # The independent pin, not candidate file metadata, selects the store.
+    with _open_enrolled_financial_connection(
+            str(store), device=expected_row[7], inode=expected_row[8]) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _financial_state_commitment_locked(db, expected_catalog) != prior:
+            raise ValueError(_ERROR)
+        # Compare ALL pinned fields again inside the registry transaction;
+        # no read-then-write registry race and no raw connection escapes.
+        return _prearm_operation(
+            registry, portfolio=portfolio, authority=authority, epoch=epoch,
+            store=store, revision=revision, prior=prior, operation=operation,
+            _expected_row=expected_row)
 
 
 def _stage_expected(registry, *, portfolio, authority, epoch, store,

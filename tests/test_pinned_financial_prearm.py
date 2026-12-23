@@ -1,0 +1,67 @@
+"""Pinned prearm composition, synthetic prerequisite only; no order path."""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from alphora._financial_operation_registry import (
+    _OPERATION_DDL, _prearm_pinned_operation,
+)
+from alphora._financial_preflight import _catalog, _financial_state_commitment_locked
+
+
+class PinnedFinancialPrearmTests(unittest.TestCase):
+    def test_current_commitment_and_exact_registry_row_required(self):
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("current", "stale_store", "stale_registry", "loss"):
+                with (self.subTest(journal=journal, scenario=scenario),
+                      tempfile.TemporaryDirectory() as tmp):
+                    root = Path(tmp).resolve()
+                    registry, authority, store = (root / n for n in
+                                                   ("registry.db", "authority.db", "financial.db"))
+                    # Construct separately pinned synthetic evidence.
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute("CREATE TABLE authority_fixture(value)")
+                        db.commit()
+                    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute("CREATE TABLE evidence(value TEXT)")
+                        db.execute("INSERT INTO evidence VALUES ('prior')")
+                        db.execute("BEGIN IMMEDIATE")
+                        catalog = _catalog(db)
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        db.execute("ROLLBACK")
+                        if scenario == "stale_store":
+                            db.execute("UPDATE evidence SET value='restored'")
+                    info = store.stat()
+                    expected = (1, "portfolio", "authority", str(authority), "epoch",
+                                None, str(store), info.st_dev, info.st_ino, 0,
+                                prior, None, None, 0)
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   expected)
+                        if scenario == "stale_registry":
+                            db.execute("UPDATE veto_registry_v3 SET revision=1")
+                        if scenario == "loss":
+                            db.execute("UPDATE veto_registry_v3 SET veto='loss'")
+                        db.commit()
+                        before = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                    args = dict(expected_row=expected, expected_catalog=catalog, operation="op")
+                    if scenario == "current":
+                        observed = _prearm_pinned_operation(registry, **args)
+                        self.assertEqual(observed, expected[:11] + ("op", None, 0))
+                        with self.assertRaises(ValueError):
+                            _prearm_pinned_operation(registry, **args)
+                    else:
+                        with self.assertRaises(ValueError):
+                            _prearm_pinned_operation(registry, **args)
+                        observed = before
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         observed)
+                    with closing(sqlite3.connect(store)) as db:
+                        self.assertEqual(db.execute("SELECT value FROM evidence").fetchall(),
+                                         [("restored" if scenario == "stale_store" else "prior",)])
