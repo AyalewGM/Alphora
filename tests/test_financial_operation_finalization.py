@@ -290,3 +290,55 @@ class FinalizationTests(unittest.TestCase):
                 with closing(sqlite3.connect(store)) as db:
                     self.assertEqual(db.execute("SELECT amount FROM obligations").fetchall(),
                                      [("5001.00",)])
+
+    def test_replacement_after_registry_pin_refuses_identical_financial_copy(self):
+        # Exercise the actual factory at the boundary after preliminary
+        # enrollment read, not just an intentionally incorrect registry pin.
+        from alphora._financial_connection_policy import (
+            FinancialConnectionPolicyError, _open_enrolled_financial_connection,
+        )
+        target = "alphora._financial_operation_finalization"
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+                registry, store, catalog, identity, prior = self.fixture(directory, journal)
+                op, receipt, expected = self.prepare(
+                    registry, store, catalog, identity, prior, 0, "5001.00")
+                self.commit(registry, store, catalog, op, receipt, expected, "5001.00")
+                pending = self.read(registry)
+                replacement = Path(directory) / "replacement.db"
+                original = Path(directory) / "original.db"
+                with closing(sqlite3.connect(store)) as source, closing(sqlite3.connect(replacement)) as copy:
+                    source.backup(copy)
+                # Confirm the replacement has matching logical evidence but
+                # a distinct filesystem identity before injecting the swap.
+                with closing(sqlite3.connect(replacement, isolation_level=None)) as db:
+                    db.execute("BEGIN")
+                    self.assertEqual(_financial_state_commitment_locked(db, catalog), expected)
+                    self.assertEqual(len(_receipt_history_locked(db, catalog)), 1)
+                self.assertNotEqual(replacement.stat().st_ino, pending[8])
+
+                def swap_before_open(path, *, device, inode):
+                    self.assertEqual((path, device, inode),
+                                     (str(store), pending[7], pending[8]))
+                    store.replace(original)
+                    replacement.replace(store)
+                    return _open_enrolled_financial_connection(
+                        path, device=device, inode=inode)
+
+                args = dict(store=store, expected_catalog=catalog, expected=expected, **receipt)
+                with patch(target + "._open_enrolled_financial_connection",
+                           side_effect=swap_before_open) as opening:
+                    with self.assertRaisesRegex(FinancialConnectionPolicyError,
+                                                "^FINANCIAL_OWNER_STORE_UNVERIFIED$"):
+                        _finalize_committed_operation(registry, **args)
+                    opening.assert_called_once()
+                self.assertEqual(self.read(registry), pending)
+                self.assertEqual(original.stat().st_ino, pending[8])
+                self.assertNotEqual(store.stat().st_ino, pending[8])
+                for candidate in (original, store):
+                    with closing(sqlite3.connect(candidate, isolation_level=None)) as db:
+                        db.execute("BEGIN")
+                        self.assertEqual(_financial_state_commitment_locked(db, catalog), expected)
+                        self.assertEqual(db.execute("SELECT amount FROM obligations").fetchall(),
+                                         [("5001.00",)])
+                        self.assertEqual(len(_receipt_history_locked(db, catalog)), 1)
