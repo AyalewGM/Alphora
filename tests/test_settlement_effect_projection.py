@@ -218,6 +218,29 @@ class ContiguousRecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _contiguous_recovery_digest(**dict(self.args, revision=revision))
 
+    def test_rebased_source_cannot_continue_original_posted_prefix(self):
+        # A future ownership transition must preserve the original effect
+        # lineage. Rehashing the same source in a new scope changes the
+        # projected effect digest, even with unchanged event/fill IDs.
+        posted = self.effects[:1]
+        for index in (1, 2, 3, 4):
+            scope = self.scope[:index] + ("new-scope-token",) + self.scope[index+1:]
+            pin, effects = _project_source(scope=scope, source=self.source)
+            with self.subTest(scope_index=index):
+                self.assertEqual(effects[0][:-1], posted[0][:-1])
+                self.assertNotEqual(effects[0][-1], posted[0][-1])
+                args = dict(self.args, scope=scope, trusted_source_digest=pin,
+                            operation="new-operation", revision=2,
+                            posted=posted, end=2,
+                            trusted_prefix_digest=_effect_prefix_digest(posted))
+                with self.assertRaises(ValueError):
+                    _contiguous_recovery_digest(**args)
+                # A locally reconstructed prefix is not the old trusted
+                # prefix either; new source pins cannot replace that pin.
+                with self.assertRaises(ValueError):
+                    _contiguous_recovery_digest(
+                        **dict(args, posted=effects[:1]))
+
     def test_full_fill_does_not_require_fabricated_release(self):
         source = (row(1, "ACCEPTED"), row(2, "FILLED", fill="full"))
         pin, effects = _project_source(scope=self.scope, source=source)
