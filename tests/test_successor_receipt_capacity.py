@@ -473,3 +473,90 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                 self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
             finally:
                 db.execute("ROLLBACK")
+
+
+    def test_historical_source_growth_and_rolled_back_receipt_credit(self):
+        """Synthetic receipt linkage survives growth, not rollback or replay."""
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "e1", "a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "e2", "a", "attempt-a", "FILLED", "fill-a", "b"*64),
+            (3, "e3", "b", "attempt-b", "ACCEPTED", None, "c"*64),
+            (4, "e4", "b", "attempt-b", "FILLED", "fill-b", "d"*64),
+        )
+        pin, effects = _project_source(scope=scope, source=source)
+        _, first_effects = _project_source(scope=scope, source=source[:2])
+        self.assertEqual(first_effects, effects[:1])
+        first_witness = (1, "loss", 2, 1)
+        second_witness = (2, "loss", 4, 2)
+        error = "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"
+        limit = "alphora._financial_preflight._COMMITMENT_MAX_ROWS"
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute(_RECEIPT_DDL)
+            catalog = _catalog(db)
+            db.execute("BEGIN IMMEDIATE")
+            _append_posting(
+                db, catalog, scope, source[:2], first_effects, 0,
+                _financial_state_evidence_locked(db, catalog)[0], "op-1", 0, 1)
+            db.execute("COMMIT")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                before = _financial_state_evidence_locked(db, catalog)
+
+                def check(revision, prior, posted, witnesses):
+                    evidence = dict(
+                        scope=scope, revision=revision, prior=prior,
+                        source=source, trusted_source_digest=pin,
+                        quantities=(1, 1, 1, 1), prospective=())
+                    capacity_pin, _ = _quantity_capacity_evidence(**evidence)
+                    return _require_recovery_receipt_capacity_locked(
+                        db, catalog, **evidence,
+                        trusted_capacity_digest=capacity_pin, posted=posted,
+                        trusted_prefix_digest=_effect_prefix_digest(posted),
+                        posted_receipts=witnesses, other_operation_receipts=1,
+                        other_additional_rows=0,
+                        other_additional_encoded_bytes=0, other_max_cell_units=128)
+
+                with patch(limit, 3):
+                    # One committed receipt + one outstanding + one safety.
+                    self.assertEqual(
+                        check(1, before[0], effects[:1], (first_witness,)), before)
+                    with self.assertRaisesRegex(ValueError, error):
+                        check(1, before[0], effects[:1], ((1, "loss", 4, 1),))
+
+                    db.execute("SAVEPOINT provisional_posting")
+                    _append_posting(
+                        db, catalog, scope, source, effects, 1, before[0],
+                        "op-2", 1, 2)
+                    staged = _financial_state_evidence_locked(db, catalog)
+                    witnesses = (first_witness, second_witness)
+                    self.assertEqual(check(2, staged[0], effects, witnesses), staged)
+                    for invalid in ((first_witness, first_witness),
+                                    (second_witness, first_witness),
+                                    (first_witness, (2, "loss", 2, 2))):
+                        with self.assertRaises(ValueError):
+                            check(2, staged[0], effects, invalid)
+                    db.execute("ROLLBACK TO provisional_posting")
+                    db.execute("RELEASE provisional_posting")
+                    self.assertEqual(_financial_state_evidence_locked(db, catalog),
+                                     before)
+                    with self.assertRaisesRegex(ValueError, error):
+                        check(2, staged[0], effects, witnesses)
+                    with self.assertRaisesRegex(ValueError, error):
+                        check(1, before[0], effects, witnesses)
+                    self.assertEqual(
+                        check(1, before[0], effects[:1], (first_witness,)), before)
+                with patch(limit, 2), self.assertRaisesRegex(
+                        ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                    check(1, before[0], effects[:1], (first_witness,))
+                self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
+            finally:
+                db.execute("ROLLBACK")
