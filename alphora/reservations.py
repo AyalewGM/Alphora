@@ -488,6 +488,22 @@ class OfflineReservations:
         and in-memory venue; SENT still requires positive recovery evidence.
         No book writes or external I/O may be initiated inside this boundary.
         """
+        with self._local_admission_fence(reduce_only=reduce_only):
+            yield
+
+    @contextmanager
+    def local_new_sell_intent_fence(self):
+        """Fence legacy SELL ledger creation against existing book guards.
+
+        The separate ledger remains a separate transaction. This is only
+        legacy containment under the book writer, not independently durable
+        quarantine or authenticated financial authority.
+        """
+        with self._local_admission_fence(reduce_only=True):
+            yield
+
+    @contextmanager
+    def _local_admission_fence(self, *, reduce_only):
         if type(reduce_only) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
         with self._write():

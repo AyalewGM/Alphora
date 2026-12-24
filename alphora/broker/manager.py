@@ -304,9 +304,18 @@ class PaperOrderManager:
         existing = self._ledger.get(plan.intent_key)
         if existing is None or existing.status == "CREATED":
             self._require_legacy_sell_accountable(qty, limit_price)
-        view = self._ledger.create(
-            plan.intent_key, symbol=symbol, side="SELL", qty=qty,
-            limit_price=limit_price, stop_price=None, now=now)
+        # The dispatch fence alone is too late for an already guarded book:
+        # creation of a fresh SELL intent is itself a durable ledger mutation.
+        # Serialize that mutation with legacy guard writers, and reject a
+        # changed book snapshot without opening a nested book transaction.
+        with self._book.local_new_sell_intent_fence():
+            self._assert_dispatchable(reduce_only=True)
+            if self._book.snapshot() != snap:
+                raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+            self._require_clean_recon(recon, now, max_recon_age_seconds)
+            view = self._ledger.create(
+                plan.intent_key, symbol=symbol, side="SELL", qty=qty,
+                limit_price=limit_price, stop_price=None, now=now)
         self._assert_dispatchable(reduce_only=True)
         return self._send(view, now=now)
 

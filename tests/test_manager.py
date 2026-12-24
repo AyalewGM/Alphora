@@ -1631,6 +1631,45 @@ class ManagerTests(unittest.TestCase):
         venue_pos = self.venue.positions()
         self.assertEqual(venue_pos[0].qty, 40)
 
+    def _exercise_existing_guard_before_new_sell(self, *, fatal):
+        from unittest.mock import patch
+
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        self.mgr.advance({"SPY": D("49")}, at=at(1))
+        clean = self.recon(at(2))
+        self.assertEqual(clean.status, "CLEAN")
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        try:
+            if fatal:
+                self.assertTrue(other.finish_reconciliation(None, fatal=True))
+            else:
+                self.assertIsNotNone(other.begin_reconciliation())
+        finally:
+            other.close()
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.positions())
+        key = "e" * 64
+        plan = ExitPlan("PROPOSE_PAPER_SELL", "PROTECTIVE_EXIT",
+                        D("40"), key, "SPY")
+        with patch.object(self.venue, "dispatch") as send:
+            with self.assertRaisesRegex(ValueError, "^RECONCILIATION_GUARDED$"):
+                self.mgr.execute_exit(plan, symbol="SPY", limit_price=D("48"),
+                                      recon=clean, now=at(2))
+            send.assert_not_called()
+        self.assertIsNone(self.ledger.get(key))
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.positions()), before)
+
+    def test_existing_checking_guard_blocks_new_sell_before_ledger_creation(self):
+        self._exercise_existing_guard_before_new_sell(fatal=False)
+
+    def test_existing_fatal_guard_blocks_new_sell_before_ledger_creation(self):
+        self._exercise_existing_guard_before_new_sell(fatal=True)
+
     def test_direct_exit_rejects_subcent_limit_before_ledger_write(self):
         self.mgr.execute_entry(self.entry(), self.account(),
                                recon=self.recon(), now=at(),
