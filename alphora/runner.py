@@ -369,7 +369,8 @@ class PaperSessionRunner:
                     "FATAL", True))
                 continue
             snap = self._book.snapshot()
-            account = self._account(snap, marks)
+            # Startup WARN can retain unresolved obligations. The first
+            # account mark is needed only after post-exit reconciliation.
             recon = self._reconcile_observed(at=now)
             # Exits first: they free shares and cash for same-day re-entry.
             for sym, qty, cost in snap.positions:

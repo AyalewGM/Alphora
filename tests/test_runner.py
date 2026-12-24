@@ -418,6 +418,45 @@ class RunnerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def test_startup_lost_ack_warn_never_values_uncertified_account(self):
+        # A real SENT intent with no venue acknowledgement remains WARN
+        # throughout recovery. Do not value it before terminal containment.
+        from unittest.mock import patch
+        from alphora.reconcile import reconcile
+        from alphora.risk import BuyProposal, PaperAccount
+
+        key = "a" * 64
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), "2026-11-02")
+        self.book.reserve_buy(key, account,
+                              BuyProposal("SPY", D("10"), D("50"), D("48")),
+                              reconciled=True)
+        self.ledger.create(key, symbol="SPY", side="BUY", qty=10,
+                           limit_price=D("50"), stop_price=D("48"), now=mt(2))
+        self.ledger.mark_sent(key, now=mt(2))
+        initial = reconcile(self.book, self.ledger, self.venue, at=mt(2))
+        self.assertEqual(initial.status, "WARN")
+        self.assertIn("LOST_ACK", {d.kind for d in initial.diffs})
+        with patch.object(self.runner, "_account",
+                          side_effect=ValueError("UNVERIFIED_OR_STALE_MARK")) as value, \
+             patch.object(self.venue, "dispatch",
+                          side_effect=AssertionError("unexpected dispatch")) as dispatch:
+            result = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        value.assert_not_called()
+        dispatch.assert_not_called()
+        report = result.days[0]
+        self.assertEqual(report.recon_status, "WARN")
+        self.assertTrue(report.halted)
+        self.assertIsNone(report.equity)
+        self.assertIsNone(report.cash)
+        self.assertIsNone(report.positions)
+        self.assertIsNone(report.open_orders)
+        self.assertIn("ENTRY_VETO:SPY:UNRECONCILED_ACCOUNT_MARK", report.actions)
+        self.assertEqual(self.ledger.get(key).status, "SENT")
+        self.assertEqual(len(self.ledger.orders()), 1)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("500"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
     def test_post_exit_unclean_mark_is_not_observed_or_used_for_entries(self):
         # Inject only the post-exit observation verdict; the actual runner,
         # book, manager and local venue still execute their ordinary paths.
