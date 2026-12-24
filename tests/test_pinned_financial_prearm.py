@@ -2,6 +2,8 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,7 +18,7 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
     def test_current_commitment_and_exact_registry_row_required(self):
         for journal in ("DELETE", "WAL"):
             for scenario in ("current", "stale_store", "stale_registry", "loss",
-                             "interrupted_before_open"):
+                             "interrupted_before_open", "process_death_before_open"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -27,7 +29,8 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
                         db.execute("CREATE TABLE authority_fixture(value)")
                         db.commit()
                     with closing(sqlite3.connect(store, isolation_level=None)) as db:
-                        db.execute("PRAGMA journal_mode=" + journal)
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                         (journal.lower(),))
                         db.execute("CREATE TABLE evidence(value TEXT)")
                         db.execute("INSERT INTO evidence VALUES ('prior')")
                         db.execute("BEGIN IMMEDIATE")
@@ -41,7 +44,8 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
                                 None, str(store), info.st_dev, info.st_ino, 0,
                                 prior, None, None, 0)
                     with closing(sqlite3.connect(registry)) as db:
-                        db.execute("PRAGMA journal_mode=" + journal)
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                         (journal.lower(),))
                         db.execute(_OPERATION_DDL)
                         db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                    expected)
@@ -76,6 +80,39 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
                                 _prearm_pinned_operation(registry, **args)
                         with self.assertRaises(ValueError):
                             _prearm_pinned_operation(registry, **args)
+                    elif scenario == "process_death_before_open":
+                        # A real child process exits without running cleanup
+                        # immediately after publication and before financial open.
+                        # The parent supplies the synthetic pins; the child
+                        # never reconstructs them from the candidate store.
+                        child = """
+import ast, os, sqlite3, sys
+from contextlib import closing
+from unittest.mock import patch
+from alphora._financial_operation_registry import _prearm_pinned_operation
+registry, row, catalog, journal = sys.argv[1:]
+row, catalog = ast.literal_eval(row), ast.literal_eval(catalog)
+def interrupted(*args, **kwargs):
+    with closing(sqlite3.connect(registry)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == (journal,)
+        assert db.execute("SELECT * FROM veto_registry_v3").fetchone() == (
+            row[:11] + ("op", None, 0))
+    os._exit(73)
+with patch("alphora._financial_connection_policy._open_enrolled_financial_connection",
+           side_effect=interrupted):
+    _prearm_pinned_operation(registry, expected_row=row,
+                             expected_catalog=catalog, operation="op")
+raise AssertionError("prearm did not reach crash boundary")
+"""
+                        result = subprocess.run(
+                            [sys.executable, "-c", child, str(registry),
+                             repr(expected), repr(catalog), journal.lower()],
+                            capture_output=True, text=True, timeout=30, check=False)
+                        self.assertEqual(result.returncode, 73,
+                                         result.stdout + result.stderr)
+                        observed = expected[:11] + ("op", None, 0)
+                        with self.assertRaises(ValueError):
+                            _prearm_pinned_operation(registry, **args)
                     else:
                         with self.assertRaises(ValueError):
                             _prearm_pinned_operation(registry, **args)
@@ -85,8 +122,12 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
                         observed = (expected[:11] + ("op", None, 0)
                                     if scenario == "stale_store" else before)
                     with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(),
+                                         (journal.lower(),))
                         self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                          observed)
                     with closing(sqlite3.connect(store)) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(),
+                                         (journal.lower(),))
                         self.assertEqual(db.execute("SELECT value FROM evidence").fetchall(),
                                          [("restored" if scenario == "stale_store" else "prior",)])
