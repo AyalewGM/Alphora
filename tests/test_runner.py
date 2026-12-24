@@ -603,6 +603,52 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(report.days[0].open_orders)
         self.assertTrue(self.book.snapshot().halted)
 
+    def test_terminal_warn_withholds_figures_before_valuation(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        mgr = self.runner._mgr
+        original_expire = mgr.expire_session
+        original_reconcile = self.runner._reconcile_observed
+        original_account = self.runner._account
+        terminal = []
+        reconciled = []
+
+        def expire(*args, **kwargs):
+            result = original_expire(*args, **kwargs)
+            terminal.append(True)
+            return result
+
+        def reconcile(*args, **kwargs):
+            result = original_reconcile(*args, **kwargs)
+            if terminal:
+                self.assertEqual(result.status, "CLEAN")
+                reconciled.append(True)
+                return replace(result, status="WARN")
+            return result
+
+        def account(*args, **kwargs):
+            if terminal:
+                raise ValueError("UNVERIFIED_OR_STALE_MARK")
+            return original_account(*args, **kwargs)
+
+        with (patch.object(mgr, "expire_session", side_effect=expire),
+              patch.object(self.runner, "_reconcile_observed", side_effect=reconcile),
+              patch.object(self.runner, "_account", side_effect=account)):
+            report = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        self.assertEqual(reconciled, [True])
+        d = report.days[0]
+        self.assertEqual(d.recon_status, "WARN")
+        self.assertTrue(d.halted)
+        self.assertTrue(report.halted)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertIn("ENTRY:SPY:ACKED", d.actions)
+        self.assertIsNone(d.equity)
+        self.assertIsNone(d.cash)
+        self.assertIsNone(d.positions)
+        self.assertIsNone(d.open_orders)
+        self.assertIsNone(report.final_equity)
+
     def test_terminal_loss_observation_rejects_changed_book_after_reconciliation(self):
         from unittest.mock import patch
         from alphora.risk import BuyProposal

@@ -477,12 +477,11 @@ class PaperSessionRunner:
             # Entries may fill after the first observation (with simulated
             # fees). Value terminal cash/holdings at verified session marks.
             final = self._book.snapshot()
-            settled_account = self._account(final, marks)
-            # The certificate used before order dispatch does not attest
-            # terminal fills, cancellations or expiration. Never report it
-            # as the final portfolio reconciliation.
+            # Reconcile before valuation so an unavailable mark cannot
+            # prevent terminal containment of an uncertified account.
             final_recon = self._reconcile_observed(at=now)
             if final_recon.status == "CLEAN" and not self._fatal_recon_seen:
+                settled_account = self._account(final, marks)
                 final = self._book.observe_daily_loss(
                     settled_account, reconciled=True, expected_snapshot=final)
             else:
@@ -490,12 +489,12 @@ class PaperSessionRunner:
                 # the venue auto-expired its unknown order. Settle already
                 # accepted fills first; then durably latch the one-way pause.
                 self._book.halt()
-                if self._fatal_recon_seen or final_recon.status == "FATAL":
-                    reports.append(DayReport(
-                        day.day, None, None, None, None, tuple(actions),
-                        "FATAL", True))
-                    continue
-                final = self._book.snapshot()
+                # Neither WARN nor FATAL certifies current financial figures.
+                reports.append(DayReport(
+                    day.day, None, None, None, None, tuple(actions),
+                    "FATAL" if self._fatal_recon_seen else final_recon.status,
+                    True))
+                continue
             # Report equity, cash and positions from one immutable book
             # snapshot, not a fresh read mixed with a prior valuation.
             settled_account = self._account(final, marks)
