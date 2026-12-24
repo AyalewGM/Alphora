@@ -257,3 +257,81 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
             finally:
                 db.execute("ROLLBACK")
 
+
+    def test_recovery_byte_budget_survives_receipt_count_digit_transition(self):
+        """Reserve worst-case encoded bytes for other obligations and safety.
+
+        Synthetic pins/receipts, not authenticated settlement. Crossing
+        successor 9 -> 10 must include the table-count frame growth once,
+        and posting a short-index receipt cannot increase the reserved
+        upper bound for the same remaining obligations.
+        """
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("p"*128, "a"*128, "e"*128, "session", "policy")
+        source = (
+            (1, "e1", "a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "e2", "b", "attempt-b", "ACCEPTED", None, "b"*64),
+            (3, "e3", "a", "attempt-a", "PARTIAL_FILL", "fill-a", "c"*64),
+            (4, "e4", "a", "attempt-a", "EXPIRED_RELEASE", None, "d"*64),
+        )
+        source_pin, effects = _project_source(scope=scope, source=source)
+        limit = "alphora._financial_preflight._COMMITMENT_MAX_ENCODED_BYTES"
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute(_RECEIPT_DDL)
+            catalog = _catalog(db)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                def append(revision, prior):
+                    return _append_receipt_locked(
+                        db, catalog, portfolio=scope[0], authority=scope[1],
+                        epoch=scope[2], operation=str(revision).zfill(128),
+                        revision=revision, prior=prior, request_digest="f"*64)
+
+                for revision in range(8):
+                    append(revision, "0"*64)
+                initial = _financial_state_evidence_locked(db, catalog)
+                worst_row = (12, *scope[:3], "o"*128, "0"*64, "f"*64)
+                framed = 8 + len(_commitment_row(worst_row))
+                # 8 existing + 2 unposted + 1 future + 1 safety = 12.
+                # Reserve other-table growth separately, with no credit.
+                other_bytes = 37
+                budget = initial[2] + 4 * framed + 1 + other_bytes
+                for count in range(3):
+                    revision = 8 + count
+                    before = _financial_state_evidence_locked(db, catalog)
+                    posted = effects[:count]
+                    evidence = dict(
+                        scope=scope, revision=revision, prior=before[0],
+                        source=source, trusted_source_digest=source_pin,
+                        quantities=(5, 1, 2, 3), prospective=())
+                    pin, _ = _quantity_capacity_evidence(**evidence)
+                    args = dict(
+                        evidence, trusted_capacity_digest=pin, posted=posted,
+                        trusted_prefix_digest=_effect_prefix_digest(posted),
+                        other_operation_receipts=1, other_additional_rows=0,
+                        other_additional_encoded_bytes=other_bytes,
+                        other_max_cell_units=128)
+                    # Index 9 is one byte shorter than the worst row;
+                    # the table count grows by one byte only at 10.
+                    required = budget - (1 if count else 0)
+                    with patch(limit, required):
+                        self.assertEqual(
+                            _require_recovery_receipt_capacity_locked(
+                                db, catalog, **args), before)
+                    with patch(limit, required - 1), self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        _require_recovery_receipt_capacity_locked(
+                            db, catalog, **args)
+                    self.assertEqual(
+                        _financial_state_evidence_locked(db, catalog), before)
+                    if count < 2:
+                        append(revision, before[0])
+            finally:
+                db.execute("ROLLBACK")
