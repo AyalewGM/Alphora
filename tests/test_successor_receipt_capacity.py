@@ -13,6 +13,25 @@ from alphora._financial_preflight import (
 )
 
 
+def _append_posting(db, catalog, scope, source, effects, revision, prior,
+                    operation, start, end):
+    """Synthetic request-linked receipt, not authenticated settlement."""
+    from alphora._settlement_effect_projection import (
+        _project_source, _contiguous_recovery_digest,
+    )
+    from alphora._settlement_request_evidence import _effect_prefix_digest
+    pin, _ = _project_source(scope=scope, source=source)
+    digest = _contiguous_recovery_digest(
+        scope=scope, revision=revision, prior=prior, loss="loss",
+        operation=operation, source=source, trusted_source_digest=pin,
+        posted=effects[:start],
+        trusted_prefix_digest=_effect_prefix_digest(effects[:start]), end=end)
+    return _append_receipt_locked(
+        db, catalog, portfolio=scope[0], authority=scope[1], epoch=scope[2],
+        operation=operation, revision=revision, prior=prior,
+        request_digest=digest)
+
+
 class SuccessorReceiptCapacityTests(unittest.TestCase):
     def test_exact_receipt_growth_includes_count_frame_and_cell_bound(self):
         module = "alphora._financial_preflight."
@@ -107,10 +126,10 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
             catalog = _catalog(db)
             db.execute("BEGIN IMMEDIATE")
             try:
-                _append_receipt_locked(
-                    db, catalog, portfolio=scope[0], authority=scope[1],
-                    epoch=scope[2], operation="existing", revision=0,
-                    prior="0"*64, request_digest="f"*64)
+                _append_posting(
+                    db, catalog, scope, source, effects, 0,
+                    _financial_state_evidence_locked(db, catalog)[0],
+                    "existing", 0, 1)
                 before = _financial_state_evidence_locked(db, catalog)
                 evidence = dict(scope=scope, revision=1, prior=before[0],
                                 source=source, trusted_source_digest=source_pin,
@@ -136,11 +155,23 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                     with self.assertRaisesRegex(
                             ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
                         check()
-                    # Only the authenticated posted prefix earns credit.
+                    # A digest alone cannot earn credit; bind the receipt.
+                    with self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                        check(posted=effects[:1],
+                              trusted_prefix_digest=_effect_prefix_digest(effects[:1]))
                     self.assertEqual(check(
                         posted=effects[:1],
-                        trusted_prefix_digest=_effect_prefix_digest(effects[:1])),
+                        trusted_prefix_digest=_effect_prefix_digest(effects[:1]),
+                        posted_receipts=((1, "loss", len(source), 1),)),
                         before)
+                    for witness in (((1, "other-loss", len(source), 1),),
+                                    ((1, "loss", 2, 1),),
+                                    ((2, "loss", len(source), 1),)):
+                        with self.assertRaises(ValueError):
+                            check(posted=effects[:1],
+                                  trusted_prefix_digest=_effect_prefix_digest(effects[:1]),
+                                  posted_receipts=witness)
                 # Even a self-consistent witness for another epoch cannot
                 # describe receipts enrolled under the current epoch.
                 other_scope = scope[:2] + ("other-epoch",) + scope[3:]
@@ -218,6 +249,8 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         db, catalog, **evidence, trusted_capacity_digest=pin,
                         posted=posted,
                         trusted_prefix_digest=_effect_prefix_digest(posted),
+                        posted_receipts=tuple((2+i, "loss", len(source), i+1)
+                                              for i in range(len(posted))),
                         other_operation_receipts=1, other_additional_rows=0,
                         other_additional_encoded_bytes=0,
                         other_max_cell_units=128)
@@ -249,7 +282,10 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                             ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
                         check(revision, before[0], posted)
                     if posted_count < 2:
-                        append(revision, before[0])
+                        _append_posting(
+                            db, catalog, scope, source, effects, revision,
+                            before[0], f"op-{revision}", posted_count,
+                            posted_count + 1)
                         with self.assertRaisesRegex(
                                 ValueError,
                                 "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
@@ -315,6 +351,8 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                     args = dict(
                         evidence, trusted_capacity_digest=pin, posted=posted,
                         trusted_prefix_digest=_effect_prefix_digest(posted),
+                        posted_receipts=tuple((9+i, "loss", len(source), i+1)
+                                              for i in range(count)),
                         other_operation_receipts=1, other_additional_rows=0,
                         other_additional_encoded_bytes=other_bytes,
                         other_max_cell_units=128)
@@ -332,7 +370,9 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                     self.assertEqual(
                         _financial_state_evidence_locked(db, catalog), before)
                     if count < 2:
-                        append(revision, before[0])
+                        _append_posting(
+                            db, catalog, scope, source, effects, revision,
+                            before[0], str(revision).zfill(128), count, count+1)
             finally:
                 db.execute("ROLLBACK")
 
@@ -386,5 +426,50 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         check(effects)
                 self.assertEqual(
                     _financial_state_evidence_locked(db, catalog), before)
+            finally:
+                db.execute("ROLLBACK")
+
+
+    def test_unrelated_receipt_cannot_credit_forged_matching_prefix(self):
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "e1", "a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "e2", "a", "attempt-a", "FILLED", "fill-a", "b"*64),
+        )
+        source_pin, effects = _project_source(scope=scope, source=source)
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute(_RECEIPT_DDL)
+            catalog = _catalog(db)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                prior = _financial_state_evidence_locked(db, catalog)[0]
+                _append_receipt_locked(
+                    db, catalog, portfolio=scope[0], authority=scope[1],
+                    epoch=scope[2], operation="unrelated", revision=0,
+                    prior=prior, request_digest="f"*64)
+                before = _financial_state_evidence_locked(db, catalog)
+                evidence = dict(scope=scope, revision=1, prior=before[0],
+                                source=source, trusted_source_digest=source_pin,
+                                quantities=(1, 1), prospective=())
+                pin, _ = _quantity_capacity_evidence(**evidence)
+                args = dict(evidence, trusted_capacity_digest=pin,
+                            other_operation_receipts=1, other_additional_rows=0,
+                            other_additional_encoded_bytes=0, other_max_cell_units=128)
+                for witnesses in ((), ((1, "loss", 2, 1),)):
+                    with self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                        _require_recovery_receipt_capacity_locked(
+                            db, catalog, **args, posted=effects,
+                            trusted_prefix_digest=_effect_prefix_digest(effects),
+                            posted_receipts=witnesses)
+                self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
             finally:
                 db.execute("ROLLBACK")

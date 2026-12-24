@@ -136,12 +136,55 @@ def _require_successor_receipt_capacity_locked(
         additional_encoded_bytes=framed_bytes + other_additional_encoded_bytes)
 
 
+def _verify_posted_receipt_evidence(history, scope, source, posted, witnesses):
+    """Structural v2 request linkage, not authenticated settlement.
+
+    Witness: (successor, loss, source_count, end). Reconstruct each request
+    using its historical source prefix, receipt operation and predecessor.
+    The protected owner must still authenticate history, LOSS and postings.
+    """
+    from ._settlement_effect_projection import (
+        _project_source, _contiguous_recovery_digest,
+    )
+    from ._settlement_request_evidence import _effect_prefix_digest
+
+    if type(witnesses) is not tuple or len(witnesses) > len(posted):
+        raise ValueError(_RECEIPT_ERROR)
+    start = last_receipt = last_source = 0
+    for witness in witnesses:
+        if type(witness) is not tuple or len(witness) != 4:
+            raise ValueError(_RECEIPT_ERROR)
+        successor, loss, source_count, end = witness
+        if (any(type(n) is not int for n in (successor, source_count, end))
+                or not last_receipt < successor <= len(history)
+                or not last_source <= source_count <= len(source)
+                or not start < end <= len(posted)):
+            raise ValueError(_RECEIPT_ERROR)
+        row = history[successor - 1]
+        historical_source = source[:source_count]
+        pin, historical_effects = _project_source(
+            scope=scope, source=historical_source)
+        if historical_effects[:end] != posted[:end]:
+            raise ValueError(_RECEIPT_ERROR)
+        expected = _contiguous_recovery_digest(
+            scope=scope, revision=successor - 1, prior=row[5],
+            loss=loss, operation=row[4], source=historical_source,
+            trusted_source_digest=pin, posted=posted[:start],
+            trusted_prefix_digest=_effect_prefix_digest(posted[:start]),
+            end=end)
+        if expected != row[6]:
+            raise ValueError(_RECEIPT_ERROR)
+        start, last_receipt, last_source = end, successor, source_count
+    if start != len(posted):
+        raise ValueError(_RECEIPT_ERROR)
+
+
 def _require_recovery_receipt_capacity_locked(
         db, expected_catalog, *, scope, revision, prior, source,
         trusted_source_digest, quantities, prospective, trusted_capacity_digest,
         posted, trusted_prefix_digest, other_operation_receipts,
         other_additional_rows, other_additional_encoded_bytes,
-        other_max_cell_units):
+        other_max_cell_units, posted_receipts=()):
     """Compose recovery count evidence with the actual financial predecessor.
 
     Charge ALL accepted but unposted effects, even terminal effects with zero
@@ -152,6 +195,8 @@ def _require_recovery_receipt_capacity_locked(
     additional protocol operations (including dispatch/reconciliation/marks),
     not just the safety receipt. Other row/byte/cell budgets are still required.
     Pins and budgets must be independently authenticated by the enrolled owner.
+    Posted intervals need ordered receipt-bound v2 witnesses, not just a
+    matching prefix hash or unrelated receipt.
     Mixed-epoch history is not supported by this single-scope recovery check.
     No reservation, authorization, or financial mutation is performed here.
     """
@@ -176,14 +221,12 @@ def _require_recovery_receipt_capacity_locked(
     effects = _verify_effect_projection(
         scope=scope, source=source, trusted_source_digest=trusted_source_digest)
     posted = _history(posted)
-    # A pristine receipt epoch has no committed financial operation. Even a
-    # self-consistent posted-prefix witness cannot earn capacity credit there.
-    # Nonempty receipt history is necessary, not sufficient: the owner still
-    # must authenticate each posting and its exact predecessor.
-    if ((posted and not history) or len(posted) > len(effects)
+    if (len(posted) > len(effects)
             or effects[:len(posted)] != posted
             or _effect_prefix_digest(posted) != _digest(trusted_prefix_digest)):
         raise ValueError(_RECEIPT_ERROR)
+    _verify_posted_receipt_evidence(
+        history, scope, source, posted, posted_receipts)
     outstanding = len(effects) - len(posted) + future_effects
     receipt_count = outstanding + len(prospective) + other_operation_receipts
     return _require_successor_receipt_capacity_locked(
