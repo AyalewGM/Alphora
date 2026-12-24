@@ -560,3 +560,99 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                 self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
             finally:
                 db.execute("ROLLBACK")
+
+    def test_committed_multi_effect_receipt_cold_reopen(self):
+        """One committed batch may credit two effects, not future orders.
+
+        Synthetic receipt-only fixture; no actual posting or authority.
+        A cold connection must reconstruct the same reservation in both
+        journal modes, and an incomplete witness cannot claim the batch.
+        """
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "e1", "a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "e2", "b", "attempt-b", "ACCEPTED", None, "b"*64),
+            (3, "e3", "a", "attempt-a", "FILLED", "fill-a", "c"*64),
+            (4, "e4", "b", "attempt-b", "FILLED", "fill-b", "d"*64),
+            (5, "e5", "c", "attempt-c", "ACCEPTED", None, "e"*64),
+        )
+        pin, effects = _project_source(scope=scope, source=source)
+        limit = "alphora._financial_preflight._COMMITMENT_MAX_ROWS"
+
+        def check(db, catalog, revision, posted, witnesses, prospective=()):
+            before = _financial_state_evidence_locked(db, catalog)
+            evidence = dict(
+                scope=scope, revision=revision, prior=before[0],
+                source=source, trusted_source_digest=pin,
+                quantities=(1, 1, 1, 1, 1), prospective=prospective)
+            capacity_pin, _ = _quantity_capacity_evidence(**evidence)
+            return _require_recovery_receipt_capacity_locked(
+                db, catalog, **evidence, trusted_capacity_digest=capacity_pin,
+                posted=posted, trusted_prefix_digest=_effect_prefix_digest(posted),
+                posted_receipts=witnesses, other_operation_receipts=1,
+                other_additional_rows=0, other_additional_encoded_bytes=0,
+                other_max_cell_units=128)
+
+        for mode in ("DELETE", "WAL"):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                path = Path(directory) / "receipts.sqlite"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    self.assertEqual(db.execute(
+                        "PRAGMA journal_mode=" + mode).fetchone()[0].upper(), mode)
+                    db.execute(_RECEIPT_DDL)
+                    catalog = _catalog(db)
+                    db.execute("BEGIN IMMEDIATE")
+                    before = _financial_state_evidence_locked(db, catalog)
+                    # Two unposted, one future and one safety receipt.
+                    with patch(limit, 4):
+                        self.assertEqual(check(db, catalog, 0, (), ()), before)
+                    with patch(limit, 3), self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        check(db, catalog, 0, (), ())
+                    _append_posting(db, catalog, scope, source, effects, 0,
+                                    before[0], "batch-1", 0, 2)
+                    committed = _financial_state_evidence_locked(db, catalog)
+                    db.execute("COMMIT")
+
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    self.assertEqual(db.execute(
+                        "PRAGMA journal_mode").fetchone()[0].upper(), mode)
+                    self.assertEqual(_catalog(db), catalog)
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        self.assertEqual(
+                            _financial_state_evidence_locked(db, catalog), committed)
+                        witness = ((1, "loss", len(source), 2),)
+                        # One historical batch + one future + one safety.
+                        with patch(limit, 3):
+                            self.assertEqual(
+                                check(db, catalog, 1, effects, witness), committed)
+                            for posted, witnesses in (
+                                (effects[:1], ((1, "loss", len(source), 1),)),
+                                (effects, ()),
+                                (effects, ((1, "loss", 4, 2),)),
+                            ):
+                                with self.assertRaises(ValueError):
+                                    check(db, catalog, 1, posted, witnesses)
+                            with self.assertRaisesRegex(
+                                    ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                                check(db, catalog, 1, effects, witness,
+                                      (("d", "attempt-d", 1),))
+                        with patch(limit, 2), self.assertRaisesRegex(
+                                ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                            check(db, catalog, 1, effects, witness)
+                        self.assertEqual(
+                            _financial_state_evidence_locked(db, catalog), committed)
+                    finally:
+                        db.execute("ROLLBACK")
+
