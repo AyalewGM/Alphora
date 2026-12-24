@@ -171,3 +171,89 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                 self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
             finally:
                 db.execute("ROLLBACK")
+
+    def test_release_posting_preserves_capacity_for_another_accepted_order(self):
+        """Synthetic pins only: receipt growth and credit must balance.
+
+        A terminal release of three shares is one unposted effect, not zero
+        and not three receipts. A second accepted order retains its future
+        receipt and the safety reserve survives both postings.
+        """
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "e1", "a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "e2", "b", "attempt-b", "ACCEPTED", None, "b"*64),
+            (3, "e3", "a", "attempt-a", "PARTIAL_FILL", "fill-a", "c"*64),
+            (4, "e4", "a", "attempt-a", "CANCELLED_RELEASE", None, "d"*64),
+        )
+        source_pin, effects = _project_source(scope=scope, source=source)
+        limit = "alphora._financial_preflight._COMMITMENT_MAX_ROWS"
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute(_RECEIPT_DDL)
+            catalog = _catalog(db)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                def append(revision, prior):
+                    # Synthetic receipt, not proof of financial posting.
+                    return _append_receipt_locked(
+                        db, catalog, portfolio=scope[0], authority=scope[1],
+                        epoch=scope[2], operation=f"op-{revision}",
+                        revision=revision, prior=prior, request_digest="f"*64)
+
+                def check(revision, prior, posted, prospective=()):
+                    evidence = dict(
+                        scope=scope, revision=revision, prior=prior,
+                        source=source, trusted_source_digest=source_pin,
+                        quantities=(5, 1, 2, 3), prospective=prospective)
+                    pin, _ = _quantity_capacity_evidence(**evidence)
+                    return _require_recovery_receipt_capacity_locked(
+                        db, catalog, **evidence, trusted_capacity_digest=pin,
+                        posted=posted,
+                        trusted_prefix_digest=_effect_prefix_digest(posted),
+                        other_operation_receipts=1, other_additional_rows=0,
+                        other_additional_encoded_bytes=0,
+                        other_max_cell_units=128)
+
+                append(0, "0"*64)
+                for posted_count in range(3):
+                    revision = 1 + posted_count
+                    before = _financial_state_evidence_locked(db, catalog)
+                    posted = effects[:posted_count]
+                    # Existing receipts + unposted effects + one future
+                    # effect for B + one safety receipt = exactly five.
+                    with patch(limit, 5):
+                        self.assertEqual(check(revision, before[0], posted),
+                                         before)
+                        if posted_count:
+                            with self.assertRaisesRegex(
+                                    ValueError,
+                                    "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                                check(revision, before[0], posted[:-1])
+                        with self.assertRaisesRegex(
+                                ValueError,
+                                "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                            check(revision, before[0], posted,
+                                  (("c", "attempt-c", 1),))
+                        self.assertEqual(
+                            _financial_state_evidence_locked(db, catalog),
+                            before)
+                    with patch(limit, 4), self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        check(revision, before[0], posted)
+                    if posted_count < 2:
+                        append(revision, before[0])
+                        with self.assertRaisesRegex(
+                                ValueError,
+                                "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                            check(revision, before[0], posted)
+            finally:
+                db.execute("ROLLBACK")
+
