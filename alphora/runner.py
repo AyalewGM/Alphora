@@ -412,13 +412,15 @@ class PaperSessionRunner:
             # Exits settle first, THEN the daily mark is observed as a real
             # equity mark: risk-reducing liquidation is never blocked by the
             # one-way loss halt it may arm. New intents face the armed halt.
-            account = self._account(snap, marks)
             # WARN may include unsettled fills and FATAL may indicate cash
             # or position divergence. Neither certifies this account mark.
             # Do not assert reconciled=True or admit new BUYs on that basis.
             entry_mark_verified = (
                 recon.status == "CLEAN" and not self._fatal_recon_seen)
             if entry_mark_verified:
+                # Do not value an uncertified post-exit snapshot: missing
+                # marks must not bypass terminal reconciliation/containment.
+                account = self._account(snap, marks)
                 self._book.observe_daily_loss(
                     account, reconciled=True, expected_snapshot=snap)
             # Entries: only signals the caller marked eligible.

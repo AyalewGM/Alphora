@@ -452,6 +452,14 @@ class RunnerTests(unittest.TestCase):
                             return replace(result, status=status)
                         return result
 
+                    real_account = runner._account
+
+                    def account(*args, **kwargs):
+                        if len(advances) == 2:
+                            raise AssertionError(
+                                "UNCERTIFIED_POST_EXIT_VALUATION")
+                        return real_account(*args, **kwargs)
+
                     real_observe = book.observe_daily_loss
 
                     def observe(*args, **kwargs):
@@ -461,6 +469,7 @@ class RunnerTests(unittest.TestCase):
                     with patch.object(runner._mgr, "advance", side_effect=advance), \
                             patch.object(runner_mod, "reconcile", side_effect=reconcile), \
                             patch.object(book, "observe_daily_loss", side_effect=observe), \
+                            patch.object(runner, "_account", side_effect=account), \
                             patch.object(runner._mgr, "execute_entry",
                                          wraps=runner._mgr.execute_entry) as entry:
                         report = runner.run((day(2, "50", {"SPY": WATCH}),))
