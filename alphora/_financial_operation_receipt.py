@@ -176,7 +176,12 @@ def _require_recovery_receipt_capacity_locked(
     effects = _verify_effect_projection(
         scope=scope, source=source, trusted_source_digest=trusted_source_digest)
     posted = _history(posted)
-    if (len(posted) > len(effects) or effects[:len(posted)] != posted
+    # A pristine receipt epoch has no committed financial operation. Even a
+    # self-consistent posted-prefix witness cannot earn capacity credit there.
+    # Nonempty receipt history is necessary, not sufficient: the owner still
+    # must authenticate each posting and its exact predecessor.
+    if ((posted and not history) or len(posted) > len(effects)
+            or effects[:len(posted)] != posted
             or _effect_prefix_digest(posted) != _digest(trusted_prefix_digest)):
         raise ValueError(_RECEIPT_ERROR)
     outstanding = len(effects) - len(posted) + future_effects

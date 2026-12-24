@@ -335,3 +335,56 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         append(revision, before[0])
             finally:
                 db.execute("ROLLBACK")
+
+    def test_pristine_receipt_epoch_cannot_credit_posted_effect(self):
+        """No posted-effect credit without any committed successor receipt."""
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "e1", "a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "e2", "a", "attempt-a", "FILLED", "fill-a", "b"*64),
+        )
+        source_pin, effects = _project_source(scope=scope, source=source)
+        limit = "alphora._financial_preflight._COMMITMENT_MAX_ROWS"
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute(_RECEIPT_DDL)
+            catalog = _catalog(db)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                before = _financial_state_evidence_locked(db, catalog)
+                evidence = dict(scope=scope, revision=0, prior=before[0],
+                                source=source, trusted_source_digest=source_pin,
+                                quantities=(1, 1), prospective=())
+                pin, _ = _quantity_capacity_evidence(**evidence)
+
+                def check(posted):
+                    return _require_recovery_receipt_capacity_locked(
+                        db, catalog, **evidence, trusted_capacity_digest=pin,
+                        posted=posted,
+                        trusted_prefix_digest=_effect_prefix_digest(posted),
+                        other_operation_receipts=1, other_additional_rows=0,
+                        other_additional_encoded_bytes=0, other_max_cell_units=128)
+
+                with patch(limit, 2):
+                    self.assertEqual(check(()), before)
+                    with self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                        check(effects)
+                with patch(limit, 1):
+                    with self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                        check(())
+                    with self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                        check(effects)
+                self.assertEqual(
+                    _financial_state_evidence_locked(db, catalog), before)
+            finally:
+                db.execute("ROLLBACK")
