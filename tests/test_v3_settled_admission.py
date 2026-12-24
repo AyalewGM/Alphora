@@ -17,7 +17,7 @@ from alphora._financial_connection_policy import _open_enrolled_financial_connec
 from alphora._financial_transaction import FinancialTransactionError
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _StagedCommitFence, _prearm_operation, _stage_expected,
-    _publish_loss,
+    _prearm_pinned_operation, _publish_loss,
 )
 from alphora._financial_operation_finalization import _finalize_committed_operation
 from alphora._financial_operation_receipt import (
@@ -104,15 +104,32 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         db.execute("CREATE TABLE evidence (value TEXT)")
                         db.commit()
                     stat = store.stat()
+                    # Fixture-owned enrollment pin, captured before any registry operation.
+                    enrollment = (1, "portfolio", "authority", str(authority), "epoch", None,
+                                  str(store), stat.st_dev, stat.st_ino, 0, prior, None, None, 0)
                     with closing(sqlite3.connect(registry)) as db:
                         db.execute("PRAGMA journal_mode=" + journal)
                         db.execute(_OPERATION_DDL)
                         db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                   (1, "portfolio", "authority", str(authority), "epoch", None,
-                                    str(store), stat.st_dev, stat.st_ino, 0, prior, None, None, 0))
+                                   enrollment)
                         db.commit()
                     op = dict(**IDENTITY, store=store, revision=0, prior=prior, operation="op")
-                    _prearm_operation(registry, **op)
+                    if enrolled:
+                        # Wrong independently supplied revision must not prearm or
+                        # mutate the financial store. These are synthetic pins.
+                        wrong = enrollment[:9] + (1,) + enrollment[10:]
+                        with self.assertRaisesRegex(ValueError, "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"):
+                            _prearm_pinned_operation(registry, expected_row=wrong,
+                                                     expected_catalog=catalog, operation="op")
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), enrollment)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(commitment(db, catalog), prior)
+                        armed = _prearm_pinned_operation(registry, expected_row=enrollment,
+                                                         expected_catalog=catalog, operation="op")
+                        self.assertEqual(armed, enrollment[:11] + ("op", None, 0))
+                    else:
+                        _prearm_operation(registry, **op)
                     _stage_expected(registry, **op, expected=expected)
                     # Use the previously enrolled file identity, not a fresh
                     # stat of the candidate at the point of admission.
