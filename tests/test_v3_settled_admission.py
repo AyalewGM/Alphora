@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 from alphora._financial_genesis import _create_financial_store
+from alphora._financial_connection_policy import _open_enrolled_financial_connection
 from alphora._financial_transaction import FinancialTransactionError
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _StagedCommitFence, _prearm_operation, _stage_expected,
@@ -58,6 +59,14 @@ def owner(db, parts, pin, fence=None):
 
 class V3SettledAdmissionTests(unittest.TestCase):
     def test_receipt_precedes_admission_and_late_loss_rolls_back_both(self):
+        self._exercise_receipt_admission(enrolled=False)
+
+    def test_enrolled_connection_composes_with_v3_admission_and_late_loss(self):
+        # Exercise the production connection factory, not only the fixture's
+        # SQLite connection. Enrollment is still synthetic; no manager wiring.
+        self._exercise_receipt_admission(enrolled=True)
+
+    def _exercise_receipt_admission(self, *, enrolled):
         for journal in ("DELETE", "WAL"):
             for loss in (False, True):
                 with self.subTest(journal=journal, loss=loss), tempfile.TemporaryDirectory() as tmp:
@@ -105,7 +114,16 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     op = dict(**IDENTITY, store=store, revision=0, prior=prior, operation="op")
                     _prearm_operation(registry, **op)
                     _stage_expected(registry, **op, expected=expected)
-                    with closing(fixture.connect(store, journal)) as db:
+                    # Use the previously enrolled file identity, not a fresh
+                    # stat of the candidate at the point of admission.
+                    target = (_open_enrolled_financial_connection(
+                        str(store), device=stat.st_dev, inode=stat.st_ino)
+                        if enrolled else closing(fixture.connect(store, journal)))
+                    with target as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(),
+                                         (journal.lower(),))
+                        if enrolled:
+                            self.assertEqual(db.execute("PRAGMA trusted_schema").fetchone(), (0,))
                         pin = fixture.pin(db)
                         parts = fixture.components(db)
                         # A receipt-bearing store must not fall back to legacy.
