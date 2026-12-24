@@ -4,6 +4,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _prearm_pinned_operation,
@@ -14,7 +15,8 @@ from alphora._financial_preflight import _catalog, _financial_state_commitment_l
 class PinnedFinancialPrearmTests(unittest.TestCase):
     def test_current_commitment_and_exact_registry_row_required(self):
         for journal in ("DELETE", "WAL"):
-            for scenario in ("current", "stale_store", "stale_registry", "loss"):
+            for scenario in ("current", "stale_store", "stale_registry", "loss",
+                             "interrupted_before_open"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -55,10 +57,33 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
                         self.assertEqual(observed, expected[:11] + ("op", None, 0))
                         with self.assertRaises(ValueError):
                             _prearm_pinned_operation(registry, **args)
+                    elif scenario == "interrupted_before_open":
+                        # A separate cold connection must see the durable
+                        # PENDING row before any financial connection opens.
+                        observed = expected[:11] + ("op", None, 0)
+
+                        def interrupted(*args, **kwargs):
+                            with closing(sqlite3.connect(registry)) as reopened:
+                                self.assertEqual(reopened.execute(
+                                    "SELECT * FROM veto_registry_v3").fetchone(),
+                                    observed)
+                            raise KeyboardInterrupt
+
+                        with patch("alphora._financial_connection_policy."
+                                   "_open_enrolled_financial_connection",
+                                   side_effect=interrupted):
+                            with self.assertRaises(KeyboardInterrupt):
+                                _prearm_pinned_operation(registry, **args)
+                        with self.assertRaises(ValueError):
+                            _prearm_pinned_operation(registry, **args)
                     else:
                         with self.assertRaises(ValueError):
                             _prearm_pinned_operation(registry, **args)
-                        observed = before
+                        # Valid independent pin + invalid financial state
+                        # preserves quarantine. A stale registry pin cannot
+                        # alter another generation or existing LOSS.
+                        observed = (expected[:11] + ("op", None, 0)
+                                    if scenario == "stale_store" else before)
                     with closing(sqlite3.connect(registry)) as db:
                         self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                          observed)

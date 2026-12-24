@@ -160,7 +160,7 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
 
 def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
                              operation):
-    """Verify independently pinned prior state before publishing PENDING.
+    """Publish PENDING before opening or inspecting the financial store.
 
     Restricted owner prerequisite: the caller must authenticate the registry
     location and continuity, complete expected registry row, and catalog
@@ -168,8 +168,10 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
     cooperating writers only. No authentication, enrollment, recovery,
     settlement, financial DML, or permission to dispatch is supplied here.
     Never derive expected_row or catalog from a request or stale target.
-    Financial lock precedes registry lock, consistent with the V3 fence.
-    A failure after publication is uncertain; never clear or blindly retry.
+    Release the registry lock after durable publication, before acquiring the
+    financial lock; subsequent joint verification uses financial-then-registry
+    order, consistent with the V3 fence. A missing, stale or invalid store
+    intentionally leaves PENDING; never clear or blindly retry after failure.
     """
     from ._financial_connection_policy import _open_enrolled_financial_connection
     from ._financial_preflight import _financial_state_commitment_locked
@@ -186,18 +188,34 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
     revision, prior = _advanceable_revision(expected_row[9]), _digest(expected_row[10])
     _identity(operation)
     store = _path(expected_row[6])
+    identity = (portfolio, authority, epoch)
+    pending = expected_row[:11] + (operation, None, 0)
+
+    def prepare(row):
+        if row != expected_row:
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET operation=? WHERE id=1 "
+                "AND revision=? AND commitment=? AND veto IS NULL "
+                "AND operation IS NULL AND expected IS NULL AND commit_started=0",
+                (operation, revision, prior), pending)
+
+    # Do not inspect the financial or authority path in this transition.
+    # The exact authenticated registry pin is the only publication predicate.
+    # _transition commits and cold-reads the new row before returning.
+    _transition(registry, identity, prepare)
     # The independent pin, not candidate file metadata, selects the store.
     with _open_enrolled_financial_connection(
             str(store), device=expected_row[7], inode=expected_row[8]) as db:
         db.execute("BEGIN IMMEDIATE")
         if _financial_state_commitment_locked(db, expected_catalog) != prior:
             raise ValueError(_ERROR)
-        # Compare ALL pinned fields again inside the registry transaction;
-        # no read-then-write registry race and no raw connection escapes.
-        return _prearm_operation(
-            registry, portfolio=portfolio, authority=authority, epoch=epoch,
-            store=store, revision=revision, prior=prior, operation=operation,
-            _expected_row=expected_row)
+        registry = Path(registry).absolute()
+        with closing(_open(registry)) as registry_db:
+            registry_db.execute("BEGIN IMMEDIATE")
+            if _read(registry_db, identity) != pending:
+                raise ValueError(_ERROR)
+            _store(registry, pending, store)
+    return pending
 
 
 def _stage_expected(registry, *, portfolio, authority, epoch, store,
