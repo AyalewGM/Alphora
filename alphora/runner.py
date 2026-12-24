@@ -92,10 +92,12 @@ class SessionDay:
 @dataclass(frozen=True)
 class DayReport:
     day: str
-    equity: D
-    cash: D
-    positions: tuple
-    open_orders: int
+    # A FATAL reconciliation does not establish a current financial mark.
+    # None means unavailable, not zero or an empty portfolio.
+    equity: D | None
+    cash: D | None
+    positions: tuple | None
+    open_orders: int | None
     actions: tuple[str, ...]
     recon_status: str
     halted: bool
@@ -104,7 +106,7 @@ class DayReport:
 @dataclass(frozen=True)
 class RunReport:
     days: tuple[DayReport, ...]
-    final_equity: D
+    final_equity: D | None
     halted: bool
 
 
@@ -357,11 +359,10 @@ class PaperSessionRunner:
                 # Quarantine, but do NOT set book_meta.halted here: previously
                 # ACKed fills still require an operator-supervised settlement
                 # path. The durable FATAL/CHECKING guard already blocks BUYs.
-                state = self._book.snapshot()
-                account = self._account(state, marks)
+                # Do not fall back to mutable book/ledger observations
+                # after an unresolved or FATAL startup reconciliation.
                 reports.append(DayReport(
-                    day.day, account.equity, state.cash, state.positions,
-                    len(self._ledger.open_orders()),
+                    day.day, None, None, None, None,
                     tuple(actions) + tuple(
                         f"ENTRY_VETO:{sym}:FATAL_RECONCILIATION"
                         for sym in sorted(day.signals) if sym in marks),
@@ -489,6 +490,11 @@ class PaperSessionRunner:
                 # the venue auto-expired its unknown order. Settle already
                 # accepted fills first; then durably latch the one-way pause.
                 self._book.halt()
+                if self._fatal_recon_seen or final_recon.status == "FATAL":
+                    reports.append(DayReport(
+                        day.day, None, None, None, None, tuple(actions),
+                        "FATAL", True))
+                    continue
                 final = self._book.snapshot()
             # Report equity, cash and positions from one immutable book
             # snapshot, not a fresh read mixed with a prior valuation.
@@ -499,5 +505,5 @@ class PaperSessionRunner:
                 "FATAL" if self._fatal_recon_seen else final_recon.status,
                 final.halted))
         return RunReport(tuple(reports),
-                         reports[-1].equity if reports else INITIAL_EQUITY,
+                         reports[-1].equity if reports else None,
                          bool(reports and reports[-1].halted))

@@ -310,14 +310,25 @@ class RunnerTests(unittest.TestCase):
                          patch.object(runner._mgr, "sync",
                                       side_effect=AssertionError("non-owner sync")) as sync, \
                          patch.object(runner._mgr, "expire_session",
-                                      side_effect=AssertionError("non-owner expire")) as expire:
+                                      side_effect=AssertionError("non-owner expire")) as expire, \
+                         patch.object(runner, "_account",
+                                      side_effect=AssertionError("non-owner valuation")) as account, \
+                         patch.object(other_ledger, "open_orders",
+                                      side_effect=AssertionError("non-owner report orders")) as report_orders:
                         result = runner.run((day(2, "50", {"SPY": WATCH}),))
+                        account.assert_not_called()
+                        report_orders.assert_not_called()
                         inspect.assert_not_called()
                         advance.assert_not_called()
                         sync.assert_not_called()
                         expire.assert_not_called()
                     self.assertTrue(result.halted)
                     self.assertEqual(result.days[0].recon_status, "FATAL")
+                    self.assertIsNone(result.final_equity)
+                    self.assertIsNone(result.days[0].equity)
+                    self.assertIsNone(result.days[0].cash)
+                    self.assertIsNone(result.days[0].positions)
+                    self.assertIsNone(result.days[0].open_orders)
                     self.assertEqual(result.days[0].actions,
                                      ("ENTRY_VETO:SPY:FATAL_RECONCILIATION",))
                     self.assertEqual(other_book.snapshot(), before)
@@ -585,6 +596,11 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("ENTRY:SPY:ACKED", report.days[0].actions)
         self.assertEqual(report.days[0].recon_status, "FATAL")
         self.assertTrue(report.days[0].halted)
+        self.assertIsNone(report.final_equity)
+        self.assertIsNone(report.days[0].equity)
+        self.assertIsNone(report.days[0].cash)
+        self.assertIsNone(report.days[0].positions)
+        self.assertIsNone(report.days[0].open_orders)
         self.assertTrue(self.book.snapshot().halted)
 
     def test_terminal_loss_observation_rejects_changed_book_after_reconciliation(self):
