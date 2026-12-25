@@ -2267,14 +2267,32 @@ class ManagerTests(unittest.TestCase):
             with db:
                 db.execute("UPDATE buy_intents SET stop_price='47' WHERE id=?", (KEY,))
         self.reopen()
+        before = self.book.snapshot()
+        accepted = self.ledger.fills(KEY)
+        original_order = self.ledger.get(KEY)
+        original_rows = self.ledger._transaction_rows()
+        self.assertEqual(original_order.status, "PARTIALLY_FILLED")
+        self.assertEqual(tuple(f.fill_id for f in accepted), (fill.fill_id,))
         with patch.object(self.venue, "order_status", return_value=venue), \
                 patch.object(self.venue, "order_by_client", return_value=venue), \
-                patch.object(self.venue, "fills", return_value=(fill,)):
+                patch.object(self.venue, "fills", return_value=(fill,)), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")), \
+                patch.object(self.venue, "cancel", side_effect=AssertionError("unexpected cancel")):
             for moment in (at(2), at(3)):
                 with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
                     self.mgr.sync(now=moment)
-        self.reopen()
-        self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+                self.assertEqual(self.ledger.get(KEY), original_order)
+                self.assertEqual(self.ledger.fills(KEY), accepted)
+                self.assertEqual(self.ledger._transaction_rows(), original_rows)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
+                self.reopen()
+                self.assertEqual(self.ledger.get(KEY), original_order)
+                self.assertEqual(self.ledger.fills(KEY), accepted)
+                self.assertEqual(self.ledger._transaction_rows(), original_rows)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
+        self.assertEqual(self.ledger.get(KEY).status, "PARTIALLY_FILLED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
         self.assertEqual(self.book.snapshot().cash, D("98038"))
         self.assertEqual(self.book.snapshot().positions, (("SPY", 40, D("1962")),))
@@ -2313,13 +2331,32 @@ class ManagerTests(unittest.TestCase):
                 db.execute("UPDATE hypothetical_fills SET id='other-partial' WHERE id=?",
                            (fill.fill_id,))
         self.reopen()
+        before = self.book.snapshot()
+        accepted = self.ledger.fills(KEY)
+        original_order = self.ledger.get(KEY)
+        original_rows = self.ledger._transaction_rows()
+        self.assertEqual(original_order.status, "PARTIALLY_FILLED")
+        self.assertEqual(tuple(f.fill_id for f in accepted), (fill.fill_id,))
         with patch.object(self.venue, "order_status", return_value=venue), \
                 patch.object(self.venue, "order_by_client", return_value=venue), \
-                patch.object(self.venue, "fills", return_value=(fill,)):
-            with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
-                self.mgr.sync(now=at(2))
-        self.reopen()
-        self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+                patch.object(self.venue, "fills", return_value=(fill,)), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")), \
+                patch.object(self.venue, "cancel", side_effect=AssertionError("unexpected cancel")):
+            for moment in (at(2), at(3)):
+                with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                    self.mgr.sync(now=moment)
+                self.assertEqual(self.ledger.get(KEY), original_order)
+                self.assertEqual(self.ledger.fills(KEY), accepted)
+                self.assertEqual(self.ledger._transaction_rows(), original_rows)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
+                self.reopen()
+                self.assertEqual(self.ledger.get(KEY), original_order)
+                self.assertEqual(self.ledger.fills(KEY), accepted)
+                self.assertEqual(self.ledger._transaction_rows(), original_rows)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
+        self.assertEqual(self.ledger.get(KEY).status, "PARTIALLY_FILLED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("3008"))
         self.assertEqual(self.book.snapshot().cash, D("98038"))
         self.assertTrue(self.book.reconciliation_guarded())
@@ -2328,13 +2365,32 @@ class ManagerTests(unittest.TestCase):
         from unittest.mock import patch
 
         venue, fill = self._partial_terminal_fixture("EXPIRED", settle_book=False)
+        before = self.book.snapshot()
+        accepted = self.ledger.fills(KEY)
+        original_order = self.ledger.get(KEY)
+        original_rows = self.ledger._transaction_rows()
+        self.assertEqual(original_order.status, "PARTIALLY_FILLED")
+        self.assertEqual(tuple(f.fill_id for f in accepted), (fill.fill_id,))
         with patch.object(self.venue, "order_status", return_value=venue), \
                 patch.object(self.venue, "order_by_client", return_value=venue), \
-                patch.object(self.venue, "fills", return_value=(fill,)):
-            with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
-                self.mgr.sync(now=at(2))
-        self.reopen()
-        self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+                patch.object(self.venue, "fills", return_value=(fill,)), \
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")), \
+                patch.object(self.venue, "cancel", side_effect=AssertionError("unexpected cancel")):
+            for moment in (at(2), at(3)):
+                with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                    self.mgr.sync(now=moment)
+                self.assertEqual(self.ledger.get(KEY), original_order)
+                self.assertEqual(self.ledger.fills(KEY), accepted)
+                self.assertEqual(self.ledger._transaction_rows(), original_rows)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
+                self.reopen()
+                self.assertEqual(self.ledger.get(KEY), original_order)
+                self.assertEqual(self.ledger.fills(KEY), accepted)
+                self.assertEqual(self.ledger._transaction_rows(), original_rows)
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
+        self.assertEqual(self.ledger.get(KEY).status, "PARTIALLY_FILLED")
         self.assertEqual(len(self.ledger.fills(KEY)), 1)
         self.assertEqual(self.book.snapshot().reserved_cash, D("5010"))
         self.assertEqual(self.book.snapshot().cash, D("100000"))
@@ -2365,13 +2421,27 @@ class ManagerTests(unittest.TestCase):
         with patch.object(self.venue, "order_status", return_value=venue), \
                 patch.object(self.venue, "order_by_client", return_value=venue), \
                 patch.object(self.venue, "fills", return_value=(prior, fresh)), \
-                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")), \
+                patch.object(self.venue, "cancel", side_effect=AssertionError("unexpected cancel")):
             if conflict:
+                accepted_rows = None
+                accepted_order = None
+                accepted_fills = None
                 for moment in (at(3), at(4)):
                     with self.assertRaisesRegex(ValueError,
                                                 "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
                         self.mgr.sync(now=moment)
+                    self.assertEqual(self.ledger.get(KEY).status, "PARTIALLY_FILLED")
+                    if accepted_rows is None:
+                        accepted_rows = self.ledger._transaction_rows()
+                        accepted_order = self.ledger.get(KEY)
+                        accepted_fills = self.ledger.fills(KEY)
+                    self.assertEqual(self.ledger._transaction_rows(), accepted_rows)
                     self.reopen()
+                    self.assertEqual(self.ledger._transaction_rows(), accepted_rows)
+                    self.assertEqual(self.ledger.get(KEY), accepted_order)
+                    self.assertEqual(self.ledger.fills(KEY), accepted_fills)
+                    self.assertEqual(self.book._guard_state()[0], "FATAL")
                     after = self.book.snapshot()
                     self.assertEqual(after.cash, before.cash)
                     self.assertEqual(after.reserved_cash, before.reserved_cash)
@@ -2385,8 +2455,16 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual(self.book.snapshot().reserved_cash, D(0))
                 self.assertEqual(self.book.snapshot().positions,
                                  (("SPY", 60, D("2943")),))
-            self.assertEqual(len(self.ledger.fills(KEY)), 2)
-            self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+            accepted = self.ledger.fills(KEY)
+            self.assertEqual(len(accepted), 2)
+            self.assertEqual({(f.fill_id, f.qty, f.price, f.fee) for f in accepted},
+                             {(f.fill_id, f.qty, f.price, f.fee) for f in (prior, fresh)})
+            self.assertEqual(self.ledger.get(KEY).filled, 60)
+            self.assertEqual(self.ledger.get(KEY).status,
+                             "PARTIALLY_FILLED" if conflict else "EXPIRED")
+            if conflict:
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
 
     def test_mixed_partial_terminal_matching_batch(self):
         self._exercise_mixed_partial_terminal(None)
@@ -2437,7 +2515,8 @@ class ManagerTests(unittest.TestCase):
         with patch.object(self.venue, "order_status", return_value=venue), \
                 patch.object(self.venue, "order_by_client", return_value=venue), \
                 patch.object(self.venue, "fills", return_value=(prior, fresh)), \
-                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")), \
+                patch.object(self.venue, "cancel", side_effect=AssertionError("unexpected cancel")):
             if conflict:
                 if conflict == "second-write":
                     with patch.object(self.book, "_record_buy_fill_locked",
@@ -2454,10 +2533,18 @@ class ManagerTests(unittest.TestCase):
                                  (before.cash, before.reserved_cash, before.positions))
                 self.assertTrue(self.book.reconciliation_guarded())
                 self.assertEqual(len(self.ledger.fills(KEY)), 2)
+                self.assertEqual(self.ledger.get(KEY).status, "PARTIALLY_FILLED")
+                accepted_rows = self.ledger._transaction_rows()
+                accepted_order = self.ledger.get(KEY)
+                accepted_fills = self.ledger.fills(KEY)
                 with self.assertRaisesRegex(ValueError,
                                             "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
                     self.mgr.sync(now=at(4))
+                self.assertEqual(self.ledger._transaction_rows(), accepted_rows)
                 self.reopen()
+                self.assertEqual(self.ledger._transaction_rows(), accepted_rows)
+                self.assertEqual(self.ledger.get(KEY), accepted_order)
+                self.assertEqual(self.ledger.fills(KEY), accepted_fills)
                 after = self.book.snapshot()
                 self.assertEqual((after.cash, after.reserved_cash, after.positions),
                                  (before.cash, before.reserved_cash, before.positions))
@@ -2470,8 +2557,16 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual(self.book.snapshot().reserved_cash, D(0))
                 self.assertEqual(self.book.snapshot().positions,
                                  (("SPY", 60, D("2943")),))
-            self.assertEqual(len(self.ledger.fills(KEY)), 2)
-            self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+            accepted = self.ledger.fills(KEY)
+            self.assertEqual(len(accepted), 2)
+            self.assertEqual({(f.fill_id, f.qty, f.price, f.fee) for f in accepted},
+                             {(f.fill_id, f.qty, f.price, f.fee) for f in (prior, fresh)})
+            self.assertEqual(self.ledger.get(KEY).filled, 60)
+            self.assertEqual(self.ledger.get(KEY).status,
+                             "PARTIALLY_FILLED" if conflict else "EXPIRED")
+            if conflict:
+                self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+                self.assertEqual(self.book._guard_state()[0], "FATAL")
 
     def test_all_new_partial_terminal_matching_batch(self):
         self._exercise_all_new_partial_terminal(None)
@@ -2518,7 +2613,8 @@ class ManagerTests(unittest.TestCase):
         with patch.object(self.venue, "order_status", return_value=venue), \
                 patch.object(self.venue, "order_by_client", return_value=venue), \
                 patch.object(self.venue, "fills", return_value=(prior, fresh)), \
-                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
+                patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")), \
+                patch.object(self.venue, "cancel", side_effect=AssertionError("unexpected cancel")):
             with patch.object(self.book, "_record_buy_fill_locked",
                               side_effect=interrupted):
                 with self.assertRaisesRegex(OSError, "mixed terminal book write interrupted"):
@@ -2530,12 +2626,39 @@ class ManagerTests(unittest.TestCase):
                              {prior.fill_id, fresh.fill_id})
             self.assertEqual(self.book.snapshot(), quarantined)
             self.assertEqual(self.book._guard_state()[0], "FATAL")
-            for moment in (at(4), at(5)):
+            # First exercise the new rejected transition, without inventing
+            # terminal authority from accepted fill evidence.
+            accepted_rows = self.ledger._transaction_rows()
+            accepted_order = self.ledger.get(KEY)
+            self.assertEqual(accepted_order.status, "PARTIALLY_FILLED")
+            with self.assertRaisesRegex(ValueError, "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
+                self.mgr.sync(now=at(4))
+            self.reopen()
+            self.assertEqual(self.ledger.get(KEY), accepted_order)
+            self.assertEqual(self.ledger._transaction_rows(), accepted_rows)
+            self.assertEqual(self.ledger.fills(KEY), accepted)
+            self.assertEqual(self.book.snapshot(), quarantined)
+            self.assertEqual(self.book._guard_state()[0], "FATAL")
+
+            # Explicit historical crash fixture: legacy ledger publication
+            # was ahead of book settlement. This is not a manager action or
+            # authority for release. Retain the original recovery negative.
+            if status == "CANCELLED":
+                self.ledger.request_cancel(KEY, now=at(5))
+                self.ledger.mark_cancelled(KEY, now=at(5))
+            else:
+                self.ledger.mark_expired(KEY, now=at(5))
+            self.reopen()
+            historical_rows = self.ledger._transaction_rows()
+            historical_order = self.ledger.get(KEY)
+            for moment in (at(6), at(7)):
                 with self.assertRaisesRegex(ValueError,
                                             "TERMINAL_BUY_RESERVATION_DIVERGENCE"):
                     self.mgr.sync(now=moment)
                 self.reopen()
                 self.assertEqual(self.ledger.get(KEY).status, status)
+                self.assertEqual(self.ledger.get(KEY), historical_order)
+                self.assertEqual(self.ledger._transaction_rows(), historical_rows)
                 self.assertEqual(self.ledger.get(KEY).filled, 60)
                 self.assertEqual(self.ledger.fills(KEY), accepted)
                 self.assertEqual(self.book.snapshot(), quarantined)
