@@ -370,40 +370,70 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     str(store), stat.st_dev, stat.st_ino, 0, prior, None, None, 0))
                         db.commit()
                     op = dict(**IDENTITY, store=store, revision=0, prior=prior, operation="op")
-                    _prearm_operation(registry, **op)
-                    _stage_expected(registry, **op, expected=expected)
-                    with closing(fixture.connect(store, journal)) as db:
-                        pin = fixture.pin(db)
-                        parts = fixture.components(db)
-                        reads, tables = _local_settlement_scope(*parts)
-                        fence = _StagedCommitFence(
-                            registry, **op, expected=expected, expected_catalog=catalog,
-                            trusted_request_digest=request)
+                    if scenario == "exact":
+                        # Use the production composition for the healthy first
+                        # admission. The separate reference and registry pins
+                        # remain synthetic, not authenticated runtime evidence.
+                        from alphora._pinned_local_admission import _admit_pinned_first_buy
+                        with closing(fixture.connect(store, journal)) as db:
+                            checkpoint_pin = fixture.pin(db)
+                        enrollment = (1, "portfolio", "authority", str(authority), "epoch",
+                                      None, str(store), stat.st_dev, stat.st_ino,
+                                      0, prior, None, None, 0)
+                        created, reserved, final = _admit_pinned_first_buy(
+                            registry, expected_row=enrollment, expected_catalog=catalog,
+                            operation="op", expected=expected, trusted_request_digest=request,
+                            checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
+                            reservation=reservation,
+                            proposal=BuyProposal("SPY", D(100), D(50), D(48)),
+                            fee_budget=D(1), now=fixture.NOW)
+                        self.assertEqual(created.status, "CREATED")
+                        self.assertEqual(reserved.reserved_cash, D(5001))
+                        self.assertEqual(final[9:], (1, expected, None, None, 0))
+                        # Exact replay must not create another obligation.
+                        with self.assertRaises(ValueError):
+                            _admit_pinned_first_buy(
+                                registry, expected_row=enrollment, expected_catalog=catalog,
+                                operation="op", expected=expected, trusted_request_digest=request,
+                                checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
+                                reservation=reservation,
+                                proposal=BuyProposal("SPY", D(100), D(50), D(48)),
+                                fee_budget=D(1), now=fixture.NOW)
+                    else:
+                        _prearm_operation(registry, **op)
+                        _stage_expected(registry, **op, expected=expected)
+                        with closing(fixture.connect(store, journal)) as db:
+                            pin = fixture.pin(db)
+                            parts = fixture.components(db)
+                            reads, tables = _local_settlement_scope(*parts)
+                            fence = _StagedCommitFence(
+                                registry, **op, expected=expected, expected_catalog=catalog,
+                                trusted_request_digest=request)
 
-                        def attempt():
-                            with _verified_settled_financial_write(
-                                    db, reads, tables, session_id=fixture.SESSION,
-                                    venue_config=fixture.CONFIG, settled_policy_revision="r1",
-                                    checkpoint_pin=pin, commit_fence=fence,
-                                    capacity_admission_pins=pins) as tx:
-                                apply_admission(tx, db, parts)
-                                if scenario == "late_loss":
-                                    _publish_loss(registry, **IDENTITY, token="loss")
+                            def attempt():
+                                with _verified_settled_financial_write(
+                                        db, reads, tables, session_id=fixture.SESSION,
+                                        venue_config=fixture.CONFIG, settled_policy_revision="r1",
+                                        checkpoint_pin=pin, commit_fence=fence,
+                                        capacity_admission_pins=pins) as tx:
+                                    apply_admission(tx, db, parts)
+                                    if scenario == "late_loss":
+                                        _publish_loss(registry, **IDENTITY, token="loss")
 
-                        if scenario in ("exact", "post_commit_loss"):
-                            attempt()
-                        elif scenario == "late_loss":
-                            with self.assertRaises(ValueError):
+                            if scenario in ("exact", "post_commit_loss"):
                                 attempt()
-                        elif scenario in ("checkpoint_loss_before", "checkpoint_loss_late"):
-                            with self.assertRaisesRegex(
-                                    FinancialTransactionError, "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
-                                attempt()
-                        else:
-                            with self.assertRaisesRegex(ValueError,
-                                                        "FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED"):
-                                attempt()
-                        self.assertFalse(db.in_transaction)
+                            elif scenario == "late_loss":
+                                with self.assertRaises(ValueError):
+                                    attempt()
+                            elif scenario in ("checkpoint_loss_before", "checkpoint_loss_late"):
+                                with self.assertRaisesRegex(
+                                        FinancialTransactionError, "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+                                    attempt()
+                            else:
+                                with self.assertRaisesRegex(ValueError,
+                                                            "FINANCIAL_CAPACITY_RESERVATION_UNVERIFIED"):
+                                    attempt()
+                            self.assertFalse(db.in_transaction)
                     with closing(fixture.connect(store, journal)) as db:
                         accepted = scenario in ("exact", "post_commit_loss")
                         self.assertEqual(commitment(db, catalog), expected if accepted else prior)
