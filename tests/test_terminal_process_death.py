@@ -78,6 +78,24 @@ def crash_during_book_write(root, status, *, should_crash=True,
 
     preflight = book._preflight_partial_terminal_release
     release = manager._release_venue_cancel_or_expiry
+    record_fill = ledger.record_fill
+    mixed_fill = book.record_mixed_terminal_buy_fills
+
+    def ledger_commit_cut(*args, **kwargs):
+        result = record_fill(*args, **kwargs)
+        if cut == "after_fresh_ledger":
+            assert ledger.get(KEY).filled == 60
+            assert book.snapshot().cash == D("98038")
+            os._exit(75)
+        return result
+
+    def book_commit_cut(*args, **kwargs):
+        result = mixed_fill(*args, **kwargs)
+        if cut == "after_fresh_book":
+            assert ledger.get(KEY).filled == 60
+            assert book.snapshot().cash == D("97057")
+            os._exit(75)
+        return result
 
     def preflight_cut(*args, **kwargs):
         result = preflight(*args, **kwargs)
@@ -97,6 +115,8 @@ def crash_during_book_write(root, status, *, should_crash=True,
             patch.object(venue, "fills", return_value=(prior, fresh)), \
             patch.object(venue, "dispatch", side_effect=AssertionError("redispatch")), \
             patch.object(book, "_record_buy_fill_locked", side_effect=die_after_write), \
+            patch.object(ledger, "record_fill", side_effect=ledger_commit_cut), \
+            patch.object(book, "record_mixed_terminal_buy_fills", side_effect=book_commit_cut), \
             patch.object(book, "_preflight_partial_terminal_release", side_effect=preflight_cut), \
             patch.object(manager, "_release_venue_cancel_or_expiry", side_effect=release_cut):
         manager.sync(now=at(3))
@@ -159,6 +179,67 @@ class TerminalProcessDeathTests(unittest.TestCase):
                     book.close()
                     ledger.close()
 
+
+    def test_fresh_receipt_commit_cuts_veto_cold_admission_before_inspection(self):
+        """Diagnostic #42: early fresh-receipt cuts must deny new obligations.
+
+        No recovery or venue read is allowed to manufacture the veto after
+        reopening. The existing accepted ledger receipts must survive even
+        when the book has not committed the fresh receipt. This test exercises
+        legacy admission entry points, not independent authority enrollment.
+        """
+        for journal in ("DELETE", "WAL"):
+            for status in ("CANCELLED", "EXPIRED"):
+                for cut in ("after_fresh_ledger", "after_fresh_book"):
+                    with (self.subTest(journal=journal, status=status, cut=cut),
+                          tempfile.TemporaryDirectory() as tmp):
+                        root = Path(tmp)
+                        child = subprocess.run(
+                            [sys.executable, str(Path(__file__).resolve()),
+                             "--terminal-cut", tmp, status, cut, journal],
+                            capture_output=True, text=True, timeout=60, check=False)
+                        self.assertEqual(child.returncode, 75, child.stdout + child.stderr)
+                        book = OfflineReservations(root / "book.sqlite", session_id=SESSION,
+                                                   storage_mode="reopen")
+                        ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+                        try:
+                            before = book.snapshot()
+                            self.assertEqual(ledger.get(KEY).status, "PARTIALLY_FILLED")
+                            self.assertEqual(ledger.get(KEY).filled, 60)
+                            accepted = ledger.fills(KEY)
+                            self.assertEqual({f.fill_id: (f.qty, f.price, f.fee)
+                                              for f in accepted}, {
+                                "test-partial": (40, D("49"), D("2")),
+                                "mixed-terminal-interrupted": (20, D("49"), D("1")),
+                            })
+                            if cut == "after_fresh_ledger":
+                                self.assertEqual(before.cash, D("98038"))
+                                self.assertEqual(before.reserved_cash, D("3008"))
+                                self.assertEqual(before.positions, (("SPY", 40, D("1962")),))
+                            else:
+                                self.assertEqual(before.cash, D("97057"))
+                                self.assertEqual(before.reserved_cash, D("2007"))
+                                self.assertEqual(before.positions, (("SPY", 60, D("2943")),))
+                            rows = ledger._transaction_rows()
+                            # Probe SELL first: the fence itself must reject,
+                            # without creating an order or calling a venue.
+                            with self.subTest(admission="SELL"):
+                                with self.assertRaises(ValueError):
+                                    with book.local_new_sell_intent_fence():
+                                        pass
+                            with self.subTest(admission="BUY"):
+                                with self.assertRaises(ValueError):
+                                    book.reserve_buy(
+                                        FRESH_KEY, account(before.cash),
+                                        BuyProposal("QQQ", D("10"), D("50"), D("48")),
+                                        reconciled=True)
+                            self.assertIsNone(ledger.get(FRESH_KEY))
+                            self.assertEqual(ledger.fills(KEY), accepted)
+                            self.assertEqual(ledger._transaction_rows(), rows)
+                            self.assertEqual(book.snapshot(), before)
+                        finally:
+                            book.close()
+                            ledger.close()
 
     def test_terminal_preflight_and_publication_death_retain_local_veto(self):
         """Both cuts preserve settled receipts and reject new obligations.
