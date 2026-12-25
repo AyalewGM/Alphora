@@ -304,13 +304,43 @@ class OfflineReservations:
         An overlapping/replayed check cannot silently clear a prior guard.
         """
         token = uuid4().hex
+        publication_error = None
         with self._write():
             self._snapshot()
             if self._guard_state()[0] != "CLEAR":
                 return None
-            self._persist_guard_in_transaction(
-                previous_state="CLEAR", previous_token=None,
-                state="CHECKING", token=token)
+            # Preserve the writer lock across rollback of a rejected CHECKING
+            # transition and a separately verified FATAL latch. Never commit
+            # the rejected statement or its trigger side effects. This is
+            # local containment only: death before this COMMIT, a failing
+            # FATAL write, or restoration of the book still requires an
+            # independently protected registry-first prearm.
+            self._db.execute("SAVEPOINT guard_publication")
+            try:
+                self._persist_guard_in_transaction(
+                    previous_state="CLEAR", previous_token=None,
+                    state="CHECKING", token=token)
+            except ValueError as exc:
+                if str(exc) != "GUARD_POSTCONDITION_FAILED":
+                    raise
+                self._db.execute("ROLLBACK TO guard_publication")
+                self._db.execute("RELEASE guard_publication")
+                try:
+                    self._persist_guard_in_transaction(
+                        previous_state="CLEAR", previous_token=None,
+                        state="FATAL", token=None)
+                except BaseException as containment_error:
+                    # The outer transaction rolls back; never claim a veto
+                    # was persisted when its own verification failed.
+                    exc.add_note("Local FATAL containment not verified")
+                    raise exc from containment_error
+                publication_error = exc
+            else:
+                self._db.execute("RELEASE guard_publication")
+        if publication_error is not None:
+            # Only report the original refusal after the FATAL transaction
+            # commits. No token or CLEAN verdict escapes this path.
+            raise publication_error
         return token
 
     def finish_reconciliation(self, token, *, fatal):

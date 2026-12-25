@@ -1,8 +1,9 @@
 """Cold legacy manager containment after failed guard publication.
 
 Disposable local stores only, with a mocked dispatch boundary. This checks
-persistent unexpected-trigger refusal, not durable independent quarantine,
-full runtime admission or permission to dispatch.
+persistent unexpected-trigger refusal and local FATAL fallback, not
+durable independent quarantine, full runtime admission or permission to
+dispatch.
 """
 from contextlib import closing
 from pathlib import Path
@@ -72,8 +73,7 @@ try:
         # Direct inspection must now refuse BEFORE reading venue truth.
         # Still independently test manager refusal with a caller-forged
         # CLEAN certificate, so the existing admission test is not bypassed.
-        expected_read = ("GUARD_POSTCONDITION_FAILED" if case == "failed"
-                         else "RECONCILIATION_GUARDED")
+        expected_read = "RECONCILIATION_GUARDED"
         with patch.object(venue, "account_snapshot") as read:
             try:
                 reconcile(book, ledger, venue, at=at)
@@ -118,7 +118,7 @@ finally:
 class ColdGuardAdmissionDiagnosticTests(unittest.TestCase):
     def test_failed_publication_vs_durable_checking_and_fatal(self):
         for journal in ("DELETE", "WAL"):
-            for case, expected in (("failed", "CLEAR"), ("checking", "CHECKING"),
+            for case, expected in (("failed", "FATAL"), ("checking", "CHECKING"),
                                    ("fatal", "FATAL"), ("clear", "CLEAR")):
                 with self.subTest(journal=journal, case=case), tempfile.TemporaryDirectory() as tmp:
                     bp, lp = Path(tmp) / "book.sqlite", Path(tmp) / "ledger.sqlite"
