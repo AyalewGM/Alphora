@@ -14,7 +14,7 @@ from alphora._financial_preflight import (
 
 
 def _append_posting(db, catalog, scope, source, effects, revision, prior,
-                    operation, start, end):
+                    operation, start, end, *, loss="loss"):
     """Synthetic request-linked receipt, not authenticated settlement."""
     from alphora._settlement_effect_projection import (
         _project_source, _contiguous_recovery_digest,
@@ -22,7 +22,7 @@ def _append_posting(db, catalog, scope, source, effects, revision, prior,
     from alphora._settlement_request_evidence import _effect_prefix_digest
     pin, _ = _project_source(scope=scope, source=source)
     digest = _contiguous_recovery_digest(
-        scope=scope, revision=revision, prior=prior, loss="loss",
+        scope=scope, revision=revision, prior=prior, loss=loss,
         operation=operation, source=source, trusted_source_digest=pin,
         posted=effects[:start],
         trusted_prefix_digest=_effect_prefix_digest(effects[:start]), end=end)
@@ -33,6 +33,60 @@ def _append_posting(db, catalog, scope, source, effects, revision, prior,
 
 
 class SuccessorReceiptCapacityTests(unittest.TestCase):
+    def test_recovery_capacity_rejects_conflicting_sticky_loss_receipts(self):
+        """Matching request digests cannot prove two LOSS tokens in one epoch."""
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "e1", "a", "attempt-a", "ACCEPTED", None, "a"*64),
+            (2, "e2", "a", "attempt-a", "PARTIAL_FILL", "fill-a", "b"*64),
+            (3, "e3", "a", "attempt-a", "FILLED", "fill-b", "c"*64),
+        )
+        source_pin, effects = _project_source(scope=scope, source=source)
+        for second_loss in ("loss", "different-loss"):
+            with self.subTest(second_loss=second_loss), closing(
+                    sqlite3.connect(":memory:", isolation_level=None)) as db:
+                db.execute(_RECEIPT_DDL)
+                catalog = _catalog(db)
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    for i, loss in enumerate(("loss", second_loss)):
+                        _append_posting(
+                            db, catalog, scope, source, effects, i,
+                            _financial_state_evidence_locked(db, catalog)[0],
+                            f"op-{i}", i, i+1, loss=loss)
+                    before = _financial_state_evidence_locked(db, catalog)
+                    evidence = dict(scope=scope, revision=2, prior=before[0],
+                                    source=source, trusted_source_digest=source_pin,
+                                    quantities=(2, 1, 1), prospective=())
+                    pin, _ = _quantity_capacity_evidence(**evidence)
+                    args = dict(
+                        evidence, trusted_capacity_digest=pin, posted=effects,
+                        trusted_prefix_digest=_effect_prefix_digest(effects),
+                        posted_receipts=((1, "loss", 3, 1),
+                                         (2, second_loss, 3, 2)),
+                        other_operation_receipts=1, other_additional_rows=0,
+                        other_additional_encoded_bytes=0, other_max_cell_units=128)
+                    limit = "alphora._financial_preflight._COMMITMENT_MAX_ROWS"
+                    with patch(limit, 3):
+                        if second_loss == "loss":
+                            self.assertEqual(_require_recovery_receipt_capacity_locked(
+                                db, catalog, **args), before)
+                        else:
+                            with self.assertRaisesRegex(
+                                    ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                                _require_recovery_receipt_capacity_locked(db, catalog, **args)
+                    self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
+                finally:
+                    db.execute("ROLLBACK")
+
     def test_exact_receipt_growth_includes_count_frame_and_cell_bound(self):
         module = "alphora._financial_preflight."
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:

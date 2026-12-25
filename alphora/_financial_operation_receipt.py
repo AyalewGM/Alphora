@@ -151,6 +151,7 @@ def _verify_posted_receipt_evidence(history, scope, source, posted, witnesses):
     if type(witnesses) is not tuple or len(witnesses) > len(posted):
         raise ValueError(_RECEIPT_ERROR)
     start = last_receipt = last_source = 0
+    epoch_loss = None
     for witness in witnesses:
         if type(witness) is not tuple or len(witness) != 4:
             raise ValueError(_RECEIPT_ERROR)
@@ -160,6 +161,13 @@ def _verify_posted_receipt_evidence(history, scope, source, posted, witnesses):
                 or not last_source <= source_count <= len(source)
                 or not start < end <= len(posted)):
             raise ValueError(_RECEIPT_ERROR)
+        # V3 LOSS is sticky for the lifetime of an enrolled epoch. Even
+        # individually matching receipt digests cannot justify capacity
+        # credit for mutually contradictory LOSS histories.
+        _identity(loss)
+        if epoch_loss is not None and loss != epoch_loss:
+            raise ValueError(_RECEIPT_ERROR)
+        epoch_loss = loss
         row = history[successor - 1]
         historical_source = source[:source_count]
         pin, historical_effects = _project_source(
