@@ -267,7 +267,9 @@ class V3SettledAdmissionTests(unittest.TestCase):
             _append_capacity_reservation_locked,
         )
         for journal in ("DELETE", "WAL"):
-            for scenario in ("exact", "post_commit_loss", "misclassified", "wrong_quantity", "late_loss",
+            for scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
+                             "wrapper_wrong_successor", "wrapper_wrong_request",
+                             "misclassified", "wrong_quantity", "late_loss",
                              "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop",
                              "checkpoint_loss_before", "checkpoint_loss_late"):
                 with self.subTest(journal=journal, scenario=scenario), tempfile.TemporaryDirectory() as tmp:
@@ -370,35 +372,58 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     str(store), stat.st_dev, stat.st_ino, 0, prior, None, None, 0))
                         db.commit()
                     op = dict(**IDENTITY, store=store, revision=0, prior=prior, operation="op")
-                    if scenario == "exact":
-                        # Use the production composition for the healthy first
-                        # admission. The separate reference and registry pins
-                        # remain synthetic, not authenticated runtime evidence.
+                    if scenario == "exact" or scenario.startswith("wrapper_"):
+                        # Invoke the actual composed admission boundary, not
+                        # only its lower-level transaction primitives.
+                        from unittest.mock import patch
                         from alphora._pinned_local_admission import _admit_pinned_first_buy
                         with closing(fixture.connect(store, journal)) as db:
                             checkpoint_pin = fixture.pin(db)
                         enrollment = (1, "portfolio", "authority", str(authority), "epoch",
                                       None, str(store), stat.st_dev, stat.st_ino,
                                       0, prior, None, None, 0)
-                        created, reserved, final = _admit_pinned_first_buy(
-                            registry, expected_row=enrollment, expected_catalog=catalog,
-                            operation="op", expected=expected, trusted_request_digest=request,
-                            checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
-                            reservation=reservation,
-                            proposal=BuyProposal("SPY", D(100), D(50), D(48)),
-                            fee_budget=D(1), now=fixture.NOW)
-                        self.assertEqual(created.status, "CREATED")
-                        self.assertEqual(reserved.reserved_cash, D(5001))
-                        self.assertEqual(final[9:], (1, expected, None, None, 0))
-                        # Exact replay must not create another obligation.
-                        with self.assertRaises(ValueError):
-                            _admit_pinned_first_buy(
-                                registry, expected_row=enrollment, expected_catalog=catalog,
-                                operation="op", expected=expected, trusted_request_digest=request,
-                                checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
-                                reservation=reservation,
-                                proposal=BuyProposal("SPY", D(100), D(50), D(48)),
-                                fee_budget=D(1), now=fixture.NOW)
+                        wrong = next(d * 64 for d in ("a", "b", "c")
+                                     if d * 64 not in (prior, expected, request))
+                        staged = wrong if scenario == "wrapper_wrong_successor" else expected
+                        supplied_request = wrong if scenario == "wrapper_wrong_request" else request
+                        call = dict(expected_row=enrollment, expected_catalog=catalog,
+                                    operation="op", expected=staged,
+                                    trusted_request_digest=supplied_request,
+                                    checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
+                                    reservation=reservation,
+                                    proposal=BuyProposal("SPY", D(100), D(50), D(48)),
+                                    fee_budget=D(1), now=fixture.NOW)
+                        if scenario == "wrapper_post_commit_loss":
+                            # Inject uncertainty precisely after the real
+                            # financial COMMIT but before registry finalization.
+                            with patch("alphora._pinned_local_admission._finalize_committed_operation",
+                                       side_effect=RuntimeError("injected finalization interruption")):
+                                with self.assertRaisesRegex(RuntimeError, "injected finalization interruption"):
+                                    _admit_pinned_first_buy(registry, **call)
+                        elif scenario == "exact":
+                            created, reserved, final = _admit_pinned_first_buy(registry, **call)
+                            self.assertEqual(created.status, "CREATED")
+                            self.assertEqual(reserved.reserved_cash, D(5001))
+                            self.assertEqual(final[9:], (1, expected, None, None, 0))
+                        else:
+                            with self.assertRaises(ValueError):
+                                _admit_pinned_first_buy(registry, **call)
+                        with closing(sqlite3.connect(registry)) as db:
+                            observed = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                        if scenario == "wrapper_wrong_request":
+                            self.assertEqual(observed, enrollment)
+                        elif scenario == "wrapper_wrong_successor":
+                            self.assertEqual(observed, enrollment[:11] + ("op", staged, 0))
+                        elif scenario == "wrapper_post_commit_loss":
+                            self.assertEqual(observed, enrollment[:11] + ("op", expected, 1))
+                        # A rejected request before prearm can be corrected;
+                        # all prearmed or completed attempts must reject replay.
+                        if scenario != "wrapper_wrong_request":
+                            with self.assertRaises(ValueError):
+                                _admit_pinned_first_buy(registry, **call)
+                            with closing(sqlite3.connect(registry)) as db:
+                                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                                 observed)
                     else:
                         _prearm_operation(registry, **op)
                         _stage_expected(registry, **op, expected=expected)
@@ -435,7 +460,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     attempt()
                             self.assertFalse(db.in_transaction)
                     with closing(fixture.connect(store, journal)) as db:
-                        accepted = scenario in ("exact", "post_commit_loss")
+                        accepted = scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss")
                         self.assertEqual(commitment(db, catalog), expected if accepted else prior)
                         for table in ("orders", "buy_intents", "financial_operation_receipts_v1",
                                       "financial_capacity_reservations_v1"):
@@ -455,7 +480,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             registry, store=store, expected_catalog=catalog,
                             expected=expected, **args)
                         self.assertEqual(final[9:], (1, expected, None, None, 0))
-                    elif scenario == "post_commit_loss":
+                    elif scenario in ("post_commit_loss", "wrapper_post_commit_loss"):
                         # The actual simulated CREATED order, hold, receipt and
                         # capacity reservation have committed; registry is still
                         # consumed/PENDING. An independently published LOSS must
