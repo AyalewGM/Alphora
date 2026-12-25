@@ -1217,6 +1217,37 @@ class OfflineReservations:
             raise ValueError("SELL_FILL_WRITE_MISMATCH")
         return result
 
+    def _validate_partial_terminal_release_locked(self, intent_id, row,
+                                                  expected_settled_order):
+        """Check settled identity without publishing any terminal mutation."""
+        error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+        identity, receipts = expected_settled_order
+        self._snapshot()
+        actual = tuple(
+            (fill_id, qty, _decimal(price), _decimal(fee))
+            for fill_id, qty, price, fee in self._db.execute(
+                "SELECT id,qty,price,fee FROM main.hypothetical_fills "
+                "WHERE intent_id=? ORDER BY id", (intent_id,)))
+        if (row is None
+                or (row[1], row[2], _decimal(row[3]), _decimal(row[4])) != identity
+                or row[0] not in ("OPEN", "CANCELLED")
+                or not 0 < row[5] < row[2]
+                or sum(fill[1] for fill in receipts) != row[5]
+                or actual != receipts):
+            raise ValueError(error)
+
+    def _preflight_partial_terminal_release(self, intent_id, *,
+                                            expected_settled_order):
+        """Legacy consistency check only; not a receipt or cross-store fence."""
+        if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
+            raise ValueError("INVALID_INTENT_ID")
+        with self._write():
+            row = self._db.execute(
+                "SELECT status,symbol,qty,limit_price,stop_price,filled,fees_paid "
+                "FROM main.buy_intents WHERE id=?", (intent_id,)).fetchone()
+            self._validate_partial_terminal_release_locked(
+                intent_id, row, expected_settled_order)
+
     def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None,
                          expected_settled_order=None):
         """Release a hold; checked paths bind immutable identity and receipts.
@@ -1242,20 +1273,9 @@ class OfflineReservations:
                 error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
                 if expected_unfilled_order is not None:
                     raise ValueError(error)
-                identity, receipts = expected_settled_order
-                self._snapshot()
+                self._validate_partial_terminal_release_locked(
+                    intent_id, row, expected_settled_order)
                 before = self._raw_transaction_rows()
-                actual = tuple(
-                    (fill_id, qty, _decimal(price), _decimal(fee))
-                    for fill_id, qty, price, fee in self._db.execute(
-                        "SELECT id,qty,price,fee FROM main.hypothetical_fills "
-                        "WHERE intent_id=? ORDER BY id", (intent_id,)))
-                if ((row[1], row[2], _decimal(row[3]), _decimal(row[4])) != identity
-                        or row[0] not in ("OPEN", "CANCELLED")
-                        or not 0 < row[5] < row[2]
-                        or sum(fill[1] for fill in receipts) != row[5]
-                        or actual != receipts):
-                    raise ValueError(error)
                 changes = self._db.total_changes
                 if row[0] == "OPEN":
                     self._db.execute(

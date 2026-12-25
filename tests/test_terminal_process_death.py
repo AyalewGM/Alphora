@@ -248,6 +248,7 @@ class TerminalProcessDeathTests(unittest.TestCase):
                         self.assertEqual(order.filled, 60)
                         self.assertEqual(len(accepted), 2)
                         original_orders = ledger.orders()
+                        original_ledger_rows = ledger._transaction_rows()
                         terminal = BrokerOrderView(order.broker_order_id, KEY, "SPY",
                                                    "BUY", 100, D("50"), status,
                                                    60, D("49"))
@@ -270,14 +271,20 @@ class TerminalProcessDeathTests(unittest.TestCase):
                                 patch.object(venue, "order_by_client", return_value=terminal), \
                                 patch.object(venue, "fills", return_value=receipts), \
                                 patch.object(venue, "dispatch",
-                                             side_effect=AssertionError("redispatch")) as dispatch:
+                                             side_effect=AssertionError("redispatch")) as dispatch, \
+                                patch.object(venue, "cancel",
+                                             side_effect=AssertionError("unexpected cancel")) as cancel:
                             for moment in (at(4), at(5)):
                                 with self.assertRaisesRegex(expected_error, expected_message):
                                     manager.sync(now=moment)
                                 self.assertEqual(book.snapshot(), replace(before, halted=True))
                                 self.assertEqual(ledger.fills(KEY), accepted)
                                 self.assertEqual(book._guard_state()[0], "FATAL")
+                                self.assertEqual(ledger.orders(), original_orders)
+                                self.assertEqual(ledger._transaction_rows(),
+                                                 original_ledger_rows)
                             dispatch.assert_not_called()
+                            cancel.assert_not_called()
                         self._assert_fatal_admission_refused(book, ledger, before, at(6))
                         self.assertEqual(ledger.orders(), original_orders)
                         self.assertEqual(ledger.fills(KEY), accepted)
@@ -294,6 +301,7 @@ class TerminalProcessDeathTests(unittest.TestCase):
                         self._assert_fatal_admission_refused(book, ledger, before, at(7))
                         self.assertEqual(ledger.orders(), original_orders)
                         self.assertEqual(ledger.fills(KEY), accepted)
+                        self.assertEqual(ledger._transaction_rows(), original_ledger_rows)
                     finally:
                         book.close()
                         ledger.close()

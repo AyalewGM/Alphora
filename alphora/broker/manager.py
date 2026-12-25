@@ -615,6 +615,28 @@ class PaperOrderManager:
                 for fill in new_receipts:
                     self._record_fill(view, fill, now)
                     view = self._ledger.get(view.client_order_id)
+            if partial_terminal_buy:
+                # A matching asserted venue receipt is not proof that the
+                # book has settled every accepted fill. Reject known mismatch
+                # before publishing CANCEL_PENDING/CANCELLED/EXPIRED. The
+                # release still rechecks under its own write lock; this is
+                # not an atomic or authenticated cross-store transition.
+                settled = tuple(sorted(
+                    (fill.fill_id, fill.qty, fill.price, fill.fee)
+                    for fill in receipts))
+                try:
+                    self._book._preflight_partial_terminal_release(
+                        view.client_order_id,
+                        expected_settled_order=((view.symbol, view.qty,
+                                                 view.limit_price, view.stop_price),
+                                                settled))
+                except Exception as exc:
+                    try:
+                        self._book.finish_reconciliation(None, fatal=True)
+                    except Exception as persistence_error:
+                        raise VenueInspectionGuardPersistenceError(
+                            exc, persistence_error) from persistence_error
+                    raise
             if (venue.status == "CANCELLED" and view.status
                     in ("ACKED", "PARTIALLY_FILLED", "CANCEL_PENDING")):
                 # The ledger forbids ACKED->CANCELLED directly; land the
