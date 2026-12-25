@@ -615,6 +615,7 @@ class PaperOrderManager:
                 for fill in new_receipts:
                     self._record_fill(view, fill, now)
                     view = self._ledger.get(view.client_order_id)
+            terminal_guard = None
             if partial_terminal_buy:
                 # A matching asserted venue receipt is not proof that the
                 # book has settled every accepted fill. Reject known mismatch
@@ -625,6 +626,13 @@ class PaperOrderManager:
                     (fill.fill_id, fill.qty, fill.price, fill.fee)
                     for fill in receipts))
                 try:
+                    # Direct legacy sync may not have the runner's outer
+                    # reconciliation guard. Keep an owned CHECKING marker
+                    # across preflight, terminal publication and release.
+                    # Never clear an existing guard owned by another path.
+                    # This is local containment, not independent prearm or
+                    # atomic cross-store settlement.
+                    terminal_guard = self._book.begin_reconciliation()
                     self._book._preflight_partial_terminal_release(
                         view.client_order_id,
                         expected_settled_order=((view.symbol, view.qty,
@@ -662,6 +670,10 @@ class PaperOrderManager:
                 terminal = self._ledger.mark_expired(view.client_order_id, now=now)
                 self._release_venue_cancel_or_expiry(terminal)
                 actions.append(f"EXPIRED:{view.client_order_id}")
+            if terminal_guard is not None:
+                # Do not clear in finally. Death, exception or uncertain
+                # release must leave the durable admission veto intact.
+                self._book.finish_reconciliation(terminal_guard, fatal=False)
         # A local cancellation conflict must not prevent previously accepted
         # unrelated open-order fills from settling. No dispatch occurs here.
         self._recover_local_cancellation_holds()

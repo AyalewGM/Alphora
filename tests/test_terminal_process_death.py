@@ -43,9 +43,13 @@ def account(cash):
     return PaperAccount(D("100000"), D("100000"), cash, D("0"), SESSION)
 
 
-def crash_during_book_write(root, status, *, should_crash=True):
+def crash_during_book_write(root, status, *, should_crash=True,
+                            cut=None, journal=None):
     book = OfflineReservations(root / "book.sqlite", session_id=SESSION)
     ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+    if journal is not None:
+        assert book._db.execute("PRAGMA journal_mode=" + journal).fetchone() == (
+            journal.lower(),)
     venue = PaperBrokerAdapter()
     manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
     manager.execute_entry(plan(KEY), account(D("100000")), fee_budget=D("10"),
@@ -72,13 +76,31 @@ def crash_during_book_write(root, status, *, should_crash=True):
             os._exit(73)
         return result
 
+    preflight = book._preflight_partial_terminal_release
+    release = manager._release_venue_cancel_or_expiry
+
+    def preflight_cut(*args, **kwargs):
+        result = preflight(*args, **kwargs)
+        if cut == "after_preflight":
+            assert ledger.get(KEY).status == "PARTIALLY_FILLED"
+            os._exit(74)
+        return result
+
+    def release_cut(view):
+        if cut == "after_terminal":
+            assert ledger.get(KEY).status == status
+            os._exit(74)
+        return release(view)
+
     with patch.object(venue, "order_status", return_value=terminal), \
             patch.object(venue, "order_by_client", return_value=terminal), \
             patch.object(venue, "fills", return_value=(prior, fresh)), \
             patch.object(venue, "dispatch", side_effect=AssertionError("redispatch")), \
-            patch.object(book, "_record_buy_fill_locked", side_effect=die_after_write):
+            patch.object(book, "_record_buy_fill_locked", side_effect=die_after_write), \
+            patch.object(book, "_preflight_partial_terminal_release", side_effect=preflight_cut), \
+            patch.object(manager, "_release_venue_cancel_or_expiry", side_effect=release_cut):
         manager.sync(now=at(3))
-    if should_crash:
+    if should_crash or cut is not None:
         raise AssertionError("crash point not reached")
     book.close()
     ledger.close()
@@ -137,6 +159,72 @@ class TerminalProcessDeathTests(unittest.TestCase):
                     book.close()
                     ledger.close()
 
+
+    def test_terminal_preflight_and_publication_death_retain_local_veto(self):
+        """Both cuts preserve settled receipts and reject new obligations.
+
+        This exercises local single-session containment only. It does not
+        prove independently authenticated recovery or rollback protection.
+        """
+        for journal in ("DELETE", "WAL"):
+            for status in ("CANCELLED", "EXPIRED"):
+                for cut in ("after_preflight", "after_terminal"):
+                    with self.subTest(journal=journal, status=status, cut=cut), \
+                            tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        child = subprocess.run(
+                            [sys.executable, str(Path(__file__).resolve()),
+                             "--terminal-cut", tmp, status, cut, journal],
+                            capture_output=True, text=True, timeout=60, check=False)
+                        self.assertEqual(child.returncode, 74, child.stdout + child.stderr)
+                        book = OfflineReservations(root / "book.sqlite", session_id=SESSION,
+                                                   storage_mode="reopen")
+                        ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+                        try:
+                            before = book.snapshot()
+                            self.assertEqual(before.cash, D("97057"))
+                            self.assertEqual(before.reserved_cash, D("2007"))
+                            self.assertEqual(before.positions, (("SPY", 60, D("2943")),))
+                            self.assertTrue(before.halted)
+                            self.assertEqual(book._guard_state()[0], "CHECKING")
+                            self.assertEqual(ledger.get(KEY).status,
+                                             "PARTIALLY_FILLED" if cut == "after_preflight"
+                                             else status)
+                            self.assertEqual(ledger.get(KEY).filled, 60)
+                            accepted = ledger.fills(KEY)
+                            self.assertEqual({f.fill_id: (f.qty, f.price, f.fee)
+                                              for f in accepted}, {
+                                "test-partial": (40, D("49"), D("2")),
+                                "mixed-terminal-interrupted": (20, D("49"), D("1")),
+                            })
+                            rows = ledger._transaction_rows()
+                            fresh = BuyProposal("QQQ", D("10"), D("50"), D("48"))
+                            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                                book.reserve_buy(FRESH_KEY, account(before.cash), fresh,
+                                                 reconciled=True)
+                            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                                with book.local_new_sell_intent_fence():
+                                    self.fail("new SELL admitted")
+                            venue = PaperBrokerAdapter()
+                            manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
+                            clean = Reconciliation("CLEAN", SESSION, at(4), (),
+                                                   before.cash, before.cash, 0)
+                            with patch.object(venue, "dispatch") as dispatch, \
+                                    patch.object(venue, "cancel") as cancel:
+                                with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                                    manager.execute_entry(
+                                        EntryPlan(True, "PAPER_BUY_ALLOWED", fresh, FRESH_KEY),
+                                        account(before.cash), recon=clean, now=at(4),
+                                        reconciled=True)
+                                dispatch.assert_not_called()
+                                cancel.assert_not_called()
+                            self.assertIsNone(ledger.get(FRESH_KEY))
+                            self.assertEqual(ledger._transaction_rows(), rows)
+                            self.assertEqual(ledger.fills(KEY), accepted)
+                            self.assertEqual(book.snapshot(), before)
+                        finally:
+                            book.close()
+                            ledger.close()
 
     def test_healthy_terminal_control_settles_once(self):
         """Same fixture without death: the legacy path is not universally vetoed."""
@@ -310,5 +398,8 @@ class TerminalProcessDeathTests(unittest.TestCase):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--crash":
         crash_during_book_write(Path(sys.argv[2]), sys.argv[3])
+    elif len(sys.argv) == 6 and sys.argv[1] == "--terminal-cut":
+        crash_during_book_write(Path(sys.argv[2]), sys.argv[3], should_crash=False,
+                                cut=sys.argv[4], journal=sys.argv[5])
     else:
         unittest.main()
