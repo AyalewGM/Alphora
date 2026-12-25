@@ -70,7 +70,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                     args = dict(
                         evidence, trusted_capacity_digest=pin, posted=effects,
                         trusted_prefix_digest=_effect_prefix_digest(effects),
-                        posted_receipts=((1, "loss", 3, 1),
+                        trusted_loss="loss", posted_receipts=((1, "loss", 3, 1),
                                          (2, second_loss, 3, 2)),
                         other_operation_receipts=1, other_additional_rows=0,
                         other_additional_encoded_bytes=0, other_max_cell_units=128)
@@ -79,6 +79,14 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         if second_loss == "loss":
                             self.assertEqual(_require_recovery_receipt_capacity_locked(
                                 db, catalog, **args), before)
+                            # Even a completely consistent receipt history must
+                            # not earn credit without a matching registry LOSS pin.
+                            for registry_loss in (None, "registry-other-loss"):
+                                with self.subTest(registry_loss=registry_loss), \
+                                        self.assertRaisesRegex(
+                                            ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                                    _require_recovery_receipt_capacity_locked(
+                                        db, catalog, **dict(args, trusted_loss=registry_loss))
                         else:
                             with self.assertRaisesRegex(
                                     ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
@@ -217,7 +225,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                     self.assertEqual(check(
                         posted=effects[:1],
                         trusted_prefix_digest=_effect_prefix_digest(effects[:1]),
-                        posted_receipts=((1, "loss", len(source), 1),)),
+                        trusted_loss="loss", posted_receipts=((1, "loss", len(source), 1),)),
                         before)
                     for witness in (((1, "other-loss", len(source), 1),),
                                     ((1, "loss", 2, 1),),
@@ -225,7 +233,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             check(posted=effects[:1],
                                   trusted_prefix_digest=_effect_prefix_digest(effects[:1]),
-                                  posted_receipts=witness)
+                                  trusted_loss="loss", posted_receipts=witness)
                 # Even a self-consistent witness for another epoch cannot
                 # describe receipts enrolled under the current epoch.
                 other_scope = scope[:2] + ("other-epoch",) + scope[3:]
@@ -303,7 +311,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         db, catalog, **evidence, trusted_capacity_digest=pin,
                         posted=posted,
                         trusted_prefix_digest=_effect_prefix_digest(posted),
-                        posted_receipts=tuple((2+i, "loss", len(source), i+1)
+                        trusted_loss="loss", posted_receipts=tuple((2+i, "loss", len(source), i+1)
                                               for i in range(len(posted))),
                         other_operation_receipts=1, other_additional_rows=0,
                         other_additional_encoded_bytes=0,
@@ -405,7 +413,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                     args = dict(
                         evidence, trusted_capacity_digest=pin, posted=posted,
                         trusted_prefix_digest=_effect_prefix_digest(posted),
-                        posted_receipts=tuple((9+i, "loss", len(source), i+1)
+                        trusted_loss="loss", posted_receipts=tuple((9+i, "loss", len(source), i+1)
                                               for i in range(count)),
                         other_operation_receipts=1, other_additional_rows=0,
                         other_additional_encoded_bytes=other_bytes,
@@ -523,7 +531,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         _require_recovery_receipt_capacity_locked(
                             db, catalog, **args, posted=effects,
                             trusted_prefix_digest=_effect_prefix_digest(effects),
-                            posted_receipts=witnesses)
+                            trusted_loss="loss", posted_receipts=witnesses)
                 self.assertEqual(_financial_state_evidence_locked(db, catalog), before)
             finally:
                 db.execute("ROLLBACK")
@@ -575,7 +583,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
                         db, catalog, **evidence,
                         trusted_capacity_digest=capacity_pin, posted=posted,
                         trusted_prefix_digest=_effect_prefix_digest(posted),
-                        posted_receipts=witnesses, other_operation_receipts=1,
+                        trusted_loss="loss", posted_receipts=witnesses, other_operation_receipts=1,
                         other_additional_rows=0,
                         other_additional_encoded_bytes=0, other_max_cell_units=128)
 
@@ -653,7 +661,7 @@ class SuccessorReceiptCapacityTests(unittest.TestCase):
             return _require_recovery_receipt_capacity_locked(
                 db, catalog, **evidence, trusted_capacity_digest=capacity_pin,
                 posted=posted, trusted_prefix_digest=_effect_prefix_digest(posted),
-                posted_receipts=witnesses, other_operation_receipts=1,
+                trusted_loss="loss", posted_receipts=witnesses, other_operation_receipts=1,
                 other_additional_rows=0, other_additional_encoded_bytes=0,
                 other_max_cell_units=128)
 

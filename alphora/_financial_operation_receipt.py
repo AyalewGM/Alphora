@@ -136,12 +136,15 @@ def _require_successor_receipt_capacity_locked(
         additional_encoded_bytes=framed_bytes + other_additional_encoded_bytes)
 
 
-def _verify_posted_receipt_evidence(history, scope, source, posted, witnesses):
+def _verify_posted_receipt_evidence(history, scope, source, posted, witnesses,
+                                    *, trusted_loss):
     """Structural v2 request linkage, not authenticated settlement.
 
     Witness: (successor, loss, source_count, end). Reconstruct each request
     using its historical source prefix, receipt operation and predecessor.
-    The protected owner must still authenticate history, LOSS and postings.
+    The protected owner must supply the independently authenticated registry
+    LOSS pin, not derive it from the witnesses or the financial store. This
+    function checks concordance only; it cannot authenticate the pin.
     """
     from ._settlement_effect_projection import (
         _project_source, _contiguous_recovery_digest,
@@ -151,7 +154,10 @@ def _verify_posted_receipt_evidence(history, scope, source, posted, witnesses):
     if type(witnesses) is not tuple or len(witnesses) > len(posted):
         raise ValueError(_RECEIPT_ERROR)
     start = last_receipt = last_source = 0
-    epoch_loss = None
+    if posted and trusted_loss is None:
+        raise ValueError(_RECEIPT_ERROR)
+    if trusted_loss is not None:
+        _identity(trusted_loss)
     for witness in witnesses:
         if type(witness) is not tuple or len(witness) != 4:
             raise ValueError(_RECEIPT_ERROR)
@@ -165,9 +171,8 @@ def _verify_posted_receipt_evidence(history, scope, source, posted, witnesses):
         # individually matching receipt digests cannot justify capacity
         # credit for mutually contradictory LOSS histories.
         _identity(loss)
-        if epoch_loss is not None and loss != epoch_loss:
+        if loss != trusted_loss:
             raise ValueError(_RECEIPT_ERROR)
-        epoch_loss = loss
         row = history[successor - 1]
         historical_source = source[:source_count]
         pin, historical_effects = _project_source(
@@ -192,7 +197,7 @@ def _require_recovery_receipt_capacity_locked(
         trusted_source_digest, quantities, prospective, trusted_capacity_digest,
         posted, trusted_prefix_digest, other_operation_receipts,
         other_additional_rows, other_additional_encoded_bytes,
-        other_max_cell_units, posted_receipts=()):
+        other_max_cell_units, posted_receipts=(), trusted_loss=None):
     """Compose recovery count evidence with the actual financial predecessor.
 
     Charge ALL accepted but unposted effects, even terminal effects with zero
@@ -204,7 +209,8 @@ def _require_recovery_receipt_capacity_locked(
     not just the safety receipt. Other row/byte/cell budgets are still required.
     Pins and budgets must be independently authenticated by the enrolled owner.
     Posted intervals need ordered receipt-bound v2 witnesses, not just a
-    matching prefix hash or unrelated receipt.
+    matching prefix hash or unrelated receipt. Credit requires a supplied
+    LOSS pin matching every witness; the owner must authenticate that pin.
     Mixed-epoch history is not supported by this single-scope recovery check.
     No reservation, authorization, or financial mutation is performed here.
     """
@@ -234,7 +240,7 @@ def _require_recovery_receipt_capacity_locked(
             or _effect_prefix_digest(posted) != _digest(trusted_prefix_digest)):
         raise ValueError(_RECEIPT_ERROR)
     _verify_posted_receipt_evidence(
-        history, scope, source, posted, posted_receipts)
+        history, scope, source, posted, posted_receipts, trusted_loss=trusted_loss)
     # A receipt-bearing store with durable reservations must not earn credit
     # for a settlement that predates enrollment of any accepted order in its
     # claimed historical source. Receipt-only fixtures cannot establish this
