@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 from pathlib import Path
+from unittest.mock import patch
 
 from alphora.broker.base import DispatchRequest
 from alphora.broker.manager import PaperOrderManager
@@ -63,6 +64,66 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(recon.status, "CLEAN")
         self.assertEqual(recon.diffs, ())
         self.assertEqual(recon.session_id, "2026-11-02")
+
+    def test_direct_clean_inspection_is_guarded_and_releases_own_token(self):
+        original = self.venue.account_snapshot
+
+        def guarded_snapshot():
+            self.assertTrue(self.book.reconciliation_guarded())
+            return original()
+
+        with patch.object(self.venue, "account_snapshot", side_effect=guarded_snapshot) as read:
+            self.assertEqual(self.recon().status, "CLEAN")
+            self.assertEqual(read.call_count, 1)
+        self.assertFalse(self.book.reconciliation_guarded())
+        self.assertFalse(self.book.snapshot().halted)
+        self.enter()  # healthy legacy positive control; not enrolled authority
+
+    def test_direct_interrupted_inspection_retains_guard_on_reopen(self):
+        before = self.book.snapshot()
+        with patch.object(self.venue, "account_snapshot",
+                          side_effect=RuntimeError("INJECTED_DIRECT_READ")):
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_DIRECT_READ"):
+                self.recon()
+        reopened = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                       session_id=before.session_id,
+                                       storage_mode="reopen")
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertEqual(reopened.snapshot().cash, before.cash)
+            self.assertEqual(reopened.snapshot().pending, before.pending)
+            with patch.object(self.venue, "account_snapshot") as read:
+                with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                    reconcile(reopened, self.ledger, self.venue, at=at())
+                read.assert_not_called()
+            self.assertEqual(self.ledger.orders(), ())
+        finally:
+            reopened.close()
+
+    def test_direct_fatal_verdict_requires_publication_and_retains_guard_on_failure(self):
+        self.venue.dispatch(DispatchRequest("QQQ", "BUY", 5, D("10")),
+                            client_order_id="z" * 64)
+        with patch.object(self.book, "finish_reconciliation",
+                          side_effect=RuntimeError("INJECTED_DIRECT_VERDICT")) as finish:
+            with self.assertRaisesRegex(RuntimeError, "INJECTED_DIRECT_VERDICT"):
+                self.recon()
+            self.assertTrue(finish.call_args.kwargs["fatal"])
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.ledger.orders(), ())
+        self.assertEqual(self.book.snapshot().pending, ())
+
+    def test_direct_fatal_is_latched_before_return(self):
+        self.venue.dispatch(DispatchRequest("QQQ", "BUY", 5, D("10")),
+                            client_order_id="z" * 64)
+        self.assertEqual(self.recon().status, "FATAL")
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertTrue(self.book.snapshot().halted)
+        with patch.object(self.venue, "account_snapshot") as read:
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.recon()
+            read.assert_not_called()
 
     def test_clean_after_settled_entry(self):
         self.enter()

@@ -26,7 +26,7 @@ from .decision import (EntryCandidate, ExitQuote, FilledPosition,
                        propose_entry, propose_exit)
 from .killswitch import KillSwitch
 from .orders import OrderLedger
-from .reconcile import reconcile
+from .reconcile import _observe_reconciliation as reconcile
 from .reservations import OfflineReservations
 from .research.backtest import Bar
 from .risk import INITIAL_EQUITY, PaperAccount
