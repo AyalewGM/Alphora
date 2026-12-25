@@ -227,6 +227,30 @@ def _require_recovery_receipt_capacity_locked(
         raise ValueError(_RECEIPT_ERROR)
     _verify_posted_receipt_evidence(
         history, scope, source, posted, posted_receipts)
+    # A receipt-bearing store with durable reservations must not earn credit
+    # for a settlement that predates enrollment of any accepted order in its
+    # claimed historical source. Receipt-only fixtures cannot establish this
+    # relationship; the runtime owner still must authenticate all supplied pins.
+    from ._financial_capacity_reservation import (
+        _CAPACITY_DDL, _capacity_history_locked,
+        _require_settlement_reservation_coverage_locked,
+    )
+    if ("table", "financial_capacity_reservations_v1",
+            "financial_capacity_reservations_v1", _CAPACITY_DDL) in expected_catalog[2]:
+        _require_settlement_reservation_coverage_locked(
+            db, expected_catalog, scope=scope, revision=revision, prior=prior,
+            source=source, trusted_source_digest=trusted_source_digest,
+            quantities=quantities, prospective=prospective,
+            trusted_capacity_digest=trusted_capacity_digest)
+        enrolled = {(row[3], row[4]): row[0]
+                    for row in _capacity_history_locked(db, expected_catalog)}
+        checked_source = 0
+        for successor, _, source_count, _ in posted_receipts:
+            for event in source[checked_source:source_count]:
+                if (event[4] == "ACCEPTED"
+                        and enrolled[event[2:4]] >= successor):
+                    raise ValueError(_RECEIPT_ERROR)
+            checked_source = source_count
     outstanding = len(effects) - len(posted) + future_effects
     receipt_count = outstanding + len(prospective) + other_operation_receipts
     return _require_successor_receipt_capacity_locked(

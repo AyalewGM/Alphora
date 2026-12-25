@@ -592,3 +592,88 @@ os._exit(74)
                                     ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
                                 admit(db, catalog, 1, recovered[0][0], "second")
                             self.assertEqual(snapshot(db, catalog), recovered)
+
+    def test_settlement_receipt_must_follow_durable_enrollment(self):
+        # Synthetic receipt-only posting, not operational settlement. Even
+        # a correctly hashed historical request cannot precede its admission.
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+            _contiguous_recovery_digest,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "accepted", "first", "first-attempt", "ACCEPTED", None, "a"*64),
+            (2, "filled", "first", "first-attempt", "FILLED", "fill", "b"*64),
+        )
+        pin, effects = _project_source(scope=scope, source=source)
+
+        def post(db, catalog, revision):
+            db.execute("BEGIN IMMEDIATE")
+            prior = _financial_state_evidence_locked(db, catalog)[0]
+            operation = "settlement"
+            request = _contiguous_recovery_digest(
+                scope=scope, revision=revision, prior=prior, loss="loss",
+                operation=operation, source=source, trusted_source_digest=pin,
+                posted=(), trusted_prefix_digest=_effect_prefix_digest(()), end=1)
+            _append_receipt_locked(
+                db, catalog, **IDENTITY, revision=revision, prior=prior,
+                operation=operation, request_digest=request)
+            db.execute("COMMIT")
+
+        for journal in ("DELETE", "WAL"):
+            for premature in (False, True):
+                with self.subTest(journal=journal, premature=premature), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "financial.db"
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        self.assertEqual(db.execute(
+                            "PRAGMA journal_mode=" + journal).fetchone()[0].upper(),
+                            journal)
+                        db.execute(_RECEIPT_DDL)
+                        db.execute(_CAPACITY_DDL)
+                        catalog = _catalog(db)
+                        if premature:
+                            post(db, catalog, 0)
+                            admit(db, catalog, 1, snapshot(db, catalog)[0][0],
+                                  "first")
+                        else:
+                            admit(db, catalog, 0, snapshot(db, catalog)[0][0],
+                                  "first")
+                            post(db, catalog, 1)
+                        committed = snapshot(db, catalog)
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        self.assertEqual(snapshot(db, catalog), committed)
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            args = dict(scope=scope, revision=2,
+                                        prior=committed[0][0], source=source,
+                                        trusted_source_digest=pin,
+                                        quantities=(2, 2), prospective=())
+                            witness, _ = _quantity_capacity_evidence(**args)
+                            def check():
+                                return _require_recovery_receipt_capacity_locked(
+                                    db, catalog, **args,
+                                    trusted_capacity_digest=witness, posted=effects,
+                                    trusted_prefix_digest=_effect_prefix_digest(effects),
+                                    posted_receipts=((1 if premature else 2,
+                                                      "loss", 2, 1),),
+                                    other_operation_receipts=1,
+                                    other_additional_rows=0,
+                                    other_additional_encoded_bytes=0,
+                                    other_max_cell_units=128)
+                            if premature:
+                                with self.assertRaisesRegex(
+                                        ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                                    check()
+                            else:
+                                self.assertEqual(check(), committed[0])
+                            self.assertEqual(
+                                _financial_state_evidence_locked(db, catalog),
+                                committed[0])
+                        finally:
+                            db.execute("ROLLBACK")
