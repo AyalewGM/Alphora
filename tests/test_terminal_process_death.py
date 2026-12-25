@@ -233,6 +233,19 @@ class TerminalProcessDeathTests(unittest.TestCase):
                                         FRESH_KEY, account(before.cash),
                                         BuyProposal("QQQ", D("10"), D("50"), D("48")),
                                         reconciled=True)
+                            # Discriminate the guard from the unrelated
+                            # marked-position BUY veto; retain both original
+                            # admission probes above.
+                            self.assertTrue(before.halted)
+                            self.assertEqual(book._guard_state()[0], "CHECKING")
+                            with self.assertRaisesRegex(ValueError, "^RECONCILIATION_GUARDED$"):
+                                with book.local_new_sell_intent_fence():
+                                    pass
+                            with self.assertRaisesRegex(ValueError, "^PAPER_BOOK_HALTED$"):
+                                book.reserve_buy(
+                                    FRESH_KEY, account(before.cash),
+                                    BuyProposal("QQQ", D("10"), D("50"), D("48")),
+                                    reconciled=True)
                             self.assertIsNone(ledger.get(FRESH_KEY))
                             self.assertEqual(ledger.fills(KEY), accepted)
                             self.assertEqual(ledger._transaction_rows(), rows)

@@ -572,6 +572,7 @@ class PaperOrderManager:
                 if partial_terminal_buy else set())
             new_receipts = tuple(fill for fill in receipts
                                  if fill.fill_id not in recorded_ids)
+            terminal_guard = None
             if partial_terminal_buy and new_receipts:
                 # Retain accepted ledger evidence, but never post new book
                 # fills against a conflicting prior receipt set. The book
@@ -583,6 +584,15 @@ class PaperOrderManager:
                 incoming = tuple((f.fill_id, f.qty, f.price, f.fee)
                                  for f in new_receipts)
                 try:
+                    # Interim local containment: publish the durable guard
+                    # before either accepted-receipt store can commit.
+                    # A cold restart must not admit new exposure if this
+                    # process dies between the two financial commits.
+                    if _reconciliation_token is None:
+                        terminal_guard = self._book.begin_reconciliation()
+                    self._require_terminal_reconciliation_owner(
+                        terminal_guard if _reconciliation_token is None
+                        else _reconciliation_token)
                     if self._inspect_venue(self._adapter.order_by_client,
                                            view.client_order_id) != venue:
                         raise ValueError("TERMINAL_BUY_RESERVATION_DIVERGENCE")
@@ -618,7 +628,6 @@ class PaperOrderManager:
                 for fill in new_receipts:
                     self._record_fill(view, fill, now)
                     view = self._ledger.get(view.client_order_id)
-            terminal_guard = None
             if partial_terminal_buy:
                 # A matching asserted venue receipt is not proof that the
                 # book has settled every accepted fill. Reject known mismatch
@@ -635,20 +644,11 @@ class PaperOrderManager:
                     # Never clear an existing guard owned by another path.
                     # This is local containment, not independent prearm or
                     # atomic cross-store settlement.
-                    if _reconciliation_token is None:
+                    if _reconciliation_token is None and not new_receipts:
                         terminal_guard = self._book.begin_reconciliation()
-                    owner = (terminal_guard if _reconciliation_token is None
-                             else _reconciliation_token)
-                    # None is not ownership. A foreign CHECKING owner can
-                    # clear while this sync is unresolved. Only an explicitly
-                    # bound synchronous runner owner, an owned local token,
-                    # or an irreversible FATAL permits this legacy settlement.
-                    if owner is not None and type(owner) is not str:
-                        raise ValueError("TERMINAL_RECONCILIATION_OWNER_REQUIRED")
-                    required = (("CHECKING", owner) if owner is not None
-                                else ("FATAL", None))
-                    if self._book._guard_state() != required:
-                        raise ValueError("TERMINAL_RECONCILIATION_OWNER_REQUIRED")
+                    self._require_terminal_reconciliation_owner(
+                        terminal_guard if _reconciliation_token is None
+                        else _reconciliation_token)
                     self._book._preflight_partial_terminal_release(
                         view.client_order_id,
                         expected_settled_order=((view.symbol, view.qty,
@@ -694,6 +694,17 @@ class PaperOrderManager:
         # unrelated open-order fills from settling. No dispatch occurs here.
         self._recover_local_cancellation_holds()
         return tuple(actions)
+
+    def _require_terminal_reconciliation_owner(self, owner):
+        # None is not ownership. Only a bound synchronous runner owner,
+        # an owned local token, or an irreversible FATAL permits legacy
+        # terminal settlement. This check is NOT an atomic writer fence
+        # or independent authenticated authority.
+        if owner is not None and type(owner) is not str:
+            raise ValueError("TERMINAL_RECONCILIATION_OWNER_REQUIRED")
+        required = (("CHECKING", owner) if owner is not None else ("FATAL", None))
+        if self._book._guard_state() != required:
+            raise ValueError("TERMINAL_RECONCILIATION_OWNER_REQUIRED")
 
     def _validated_sync_receipts(self, view, venue, *,
                                  order_error="SYNC_RECEIPT_DIVERGENCE",
