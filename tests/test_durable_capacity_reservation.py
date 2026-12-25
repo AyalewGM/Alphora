@@ -677,3 +677,98 @@ os._exit(74)
                                 committed[0])
                         finally:
                             db.execute("ROLLBACK")
+
+    def test_multiple_order_historical_prefix_enrollment(self):
+        """Each historical receipt must cover only already enrolled orders.
+
+        Synthetic receipt history only; no authenticated economic posting.
+        A trailing ACCEPTED event is bound by the receipt even when it
+        contributes no effect to the interval being posted.
+        """
+        from alphora._financial_operation_receipt import (
+            _require_recovery_receipt_capacity_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+            _contiguous_recovery_digest,
+        )
+        from alphora._settlement_request_evidence import _effect_prefix_digest
+
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        source = (
+            (1, "accept-first", "first", "first-attempt", "ACCEPTED", None, "a"*64),
+            (2, "fill-first", "first", "first-attempt", "FILLED", "fill-a", "b"*64),
+            (3, "accept-second", "second", "second-attempt", "ACCEPTED", None, "c"*64),
+            (4, "fill-second", "second", "second-attempt", "FILLED", "fill-b", "d"*64),
+        )
+        pin, effects = _project_source(scope=scope, source=source)
+
+        def post(db, catalog, revision, source_count, start, end):
+            historical = source[:source_count]
+            historical_pin, _ = _project_source(scope=scope, source=historical)
+            db.execute("BEGIN IMMEDIATE")
+            prior = _financial_state_evidence_locked(db, catalog)[0]
+            operation = "settle-" + str(revision)
+            request = _contiguous_recovery_digest(
+                scope=scope, revision=revision, prior=prior, loss="loss",
+                operation=operation, source=historical,
+                trusted_source_digest=historical_pin, posted=effects[:start],
+                trusted_prefix_digest=_effect_prefix_digest(effects[:start]),
+                end=end)
+            _append_receipt_locked(
+                db, catalog, **IDENTITY, revision=revision, prior=prior,
+                operation=operation, request_digest=request)
+            db.execute("COMMIT")
+
+        for journal in ("DELETE", "WAL"):
+            for premature in (False, True):
+                with self.subTest(journal=journal, premature=premature), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "financial.db"
+                    first_count = 3 if premature else 2
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        self.assertEqual(db.execute(
+                            "PRAGMA journal_mode=" + journal).fetchone()[0].upper(),
+                            journal)
+                        db.execute(_RECEIPT_DDL)
+                        db.execute(_CAPACITY_DDL)
+                        catalog = _catalog(db)
+                        admit(db, catalog, 0, snapshot(db, catalog)[0][0], "first")
+                        post(db, catalog, 1, first_count, 0, 1)
+                        admit(db, catalog, 2, snapshot(db, catalog)[0][0], "second")
+                        post(db, catalog, 3, 4, 1, 2)
+                        committed = snapshot(db, catalog)
+                        self.assertEqual((len(committed[1]), len(committed[2])),
+                                         (4, 2))
+                    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                        self.assertEqual(snapshot(db, catalog), committed)
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            args = dict(scope=scope, revision=4,
+                                        prior=committed[0][0], source=source,
+                                        trusted_source_digest=pin,
+                                        quantities=(2, 2, 2, 2), prospective=())
+                            witness, _ = _quantity_capacity_evidence(**args)
+                            def check():
+                                return _require_recovery_receipt_capacity_locked(
+                                    db, catalog, **args,
+                                    trusted_capacity_digest=witness, posted=effects,
+                                    trusted_prefix_digest=_effect_prefix_digest(effects),
+                                    posted_receipts=((2, "loss", first_count, 1),
+                                                     (4, "loss", 4, 2)),
+                                    other_operation_receipts=1,
+                                    other_additional_rows=0,
+                                    other_additional_encoded_bytes=0,
+                                    other_max_cell_units=128)
+                            if premature:
+                                with self.assertRaisesRegex(
+                                        ValueError, "FINANCIAL_OPERATION_RECEIPT_UNVERIFIED"):
+                                    check()
+                            else:
+                                self.assertEqual(check(), committed[0])
+                            self.assertEqual(
+                                _financial_state_evidence_locked(db, catalog),
+                                committed[0])
+                        finally:
+                            db.execute("ROLLBACK")
+                        self.assertEqual(snapshot(db, catalog), committed)
