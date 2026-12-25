@@ -505,10 +505,13 @@ class PaperOrderManager:
 
     # ---- venue events / recovery ---------------------------------------------
 
-    def advance(self, marks, *, at):
+    def advance(self, marks, *, at, _reconciliation_token=None):
         """Feed caller-asserted marks to the venue, then settle fills."""
         events = self._adapter.advance(marks, at=at)
-        self.sync(now=at)
+        if _reconciliation_token is None:
+            self.sync(now=at)
+        else:
+            self.sync(now=at, _reconciliation_token=_reconciliation_token)
         return events
 
     def expire_session(self, *, at):
@@ -517,7 +520,7 @@ class PaperOrderManager:
         self.sync(now=at)
         return expired
 
-    def sync(self, *, now):
+    def sync(self, *, now, _reconciliation_token=None):
         """Idempotently reconcile ledger orders against asserted venue truth.
 
         Applies fills to ledger then book, resolves positive SENT lost-ack
@@ -632,7 +635,20 @@ class PaperOrderManager:
                     # Never clear an existing guard owned by another path.
                     # This is local containment, not independent prearm or
                     # atomic cross-store settlement.
-                    terminal_guard = self._book.begin_reconciliation()
+                    if _reconciliation_token is None:
+                        terminal_guard = self._book.begin_reconciliation()
+                    owner = (terminal_guard if _reconciliation_token is None
+                             else _reconciliation_token)
+                    # None is not ownership. A foreign CHECKING owner can
+                    # clear while this sync is unresolved. Only an explicitly
+                    # bound synchronous runner owner, an owned local token,
+                    # or an irreversible FATAL permits this legacy settlement.
+                    if owner is not None and type(owner) is not str:
+                        raise ValueError("TERMINAL_RECONCILIATION_OWNER_REQUIRED")
+                    required = (("CHECKING", owner) if owner is not None
+                                else ("FATAL", None))
+                    if self._book._guard_state() != required:
+                        raise ValueError("TERMINAL_RECONCILIATION_OWNER_REQUIRED")
                     self._book._preflight_partial_terminal_release(
                         view.client_order_id,
                         expected_settled_order=((view.symbol, view.qty,

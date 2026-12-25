@@ -226,6 +226,123 @@ class TerminalProcessDeathTests(unittest.TestCase):
                             book.close()
                             ledger.close()
 
+
+    def test_terminal_guard_requires_owned_or_explicitly_bound_token(self):
+        """Foreign CHECKING is not authority for terminal publication."""
+        for journal in ("DELETE", "WAL"):
+            for status in ("CANCELLED", "EXPIRED"):
+                for mode in ("foreign", "foreign_clears", "bound"):
+                    with (self.subTest(journal=journal, status=status, mode=mode),
+                          tempfile.TemporaryDirectory() as tmp):
+                        root = Path(tmp)
+                        book = OfflineReservations(root / "book.sqlite", session_id=SESSION)
+                        ledger = OrderLedger(root / "orders.sqlite", session_id=SESSION)
+                        owner = None
+                        try:
+                            self.assertEqual(book._db.execute(
+                                "PRAGMA journal_mode=" + journal).fetchone(),
+                                (journal.lower(),))
+                            venue = PaperBrokerAdapter()
+                            manager = PaperOrderManager(book=book, ledger=ledger,
+                                                        adapter=venue)
+                            manager.execute_entry(
+                                plan(KEY), account(D("100000")), fee_budget=D("10"),
+                                recon=reconcile(book, ledger, venue, at=at()),
+                                now=at(), reconciled=True)
+                            order = venue.order_by_client(KEY)
+                            receipts = (
+                                FillEvent("guard-prior", order.broker_order_id, KEY,
+                                          "SPY", "BUY", 40, D("49"), D("2"), at(1)),
+                                FillEvent("guard-fresh", order.broker_order_id, KEY,
+                                          "SPY", "BUY", 20, D("49"), D("1"), at(2)),
+                            )
+                            for fill in receipts:
+                                ledger.record_fill(KEY, fill.fill_id, fill.qty,
+                                                   fill.price, fee=fill.fee,
+                                                   occurred_at=fill.occurred_at, now=at(2))
+                                book.record_hypothetical_fill(
+                                    KEY, fill.fill_id, fill.qty, fill.price, fee=fill.fee)
+                            terminal = replace(order, status=status, filled=60,
+                                               avg_fill_price=D("49"))
+                            owner = OfflineReservations(root / "book.sqlite",
+                                                        session_id=SESSION,
+                                                        storage_mode="reopen")
+                            token = owner.begin_reconciliation()
+                            self.assertIsNotNone(token)
+                            before = book.snapshot()
+                            accepted = ledger.fills(KEY)
+                            rows = ledger._transaction_rows()
+                            real_begin = book.begin_reconciliation
+
+                            def contested_begin():
+                                observed = real_begin()
+                                self.assertIsNone(observed)
+                                if mode == "foreign_clears":
+                                    # A clears after B observes None, but before
+                                    # B's terminal publication or release.
+                                    self.assertFalse(owner.finish_reconciliation(
+                                        token, fatal=False))
+                                return observed
+
+                            with (patch.object(book, "begin_reconciliation",
+                                               side_effect=contested_begin) as begin,
+                                  patch.object(venue, "order_status",
+                                               return_value=terminal),
+                                  patch.object(venue, "order_by_client",
+                                               return_value=terminal),
+                                  patch.object(venue, "fills", return_value=receipts),
+                                  patch.object(venue, "dispatch",
+                                               side_effect=AssertionError("dispatch")) as dispatch,
+                                  patch.object(venue, "cancel",
+                                               side_effect=AssertionError("cancel")) as cancel,
+                                  patch.object(book, "_preflight_partial_terminal_release",
+                                               wraps=book._preflight_partial_terminal_release) as preflight):
+                                if mode == "bound":
+                                    manager.sync(now=at(3), _reconciliation_token=token)
+                                    begin.assert_not_called()
+                                    preflight.assert_called_once()
+                                    self.assertEqual(book._guard_state(),
+                                                     ("CHECKING", token))
+                                    self.assertEqual(ledger.get(KEY).status, status)
+                                    self.assertEqual(book.snapshot().reserved_cash, D("0"))
+                                    self.assertFalse(owner.finish_reconciliation(
+                                        token, fatal=False))
+                                    self.assertFalse(book.snapshot().halted)
+                                else:
+                                    with self.assertRaisesRegex(
+                                            ValueError,
+                                            "^TERMINAL_RECONCILIATION_OWNER_REQUIRED$"):
+                                        manager.sync(now=at(3))
+                                    begin.assert_called_once()
+                                    preflight.assert_not_called()
+                                    self.assertEqual(book._guard_state(), ("FATAL", None))
+                                    self.assertEqual(book.snapshot(), before)
+                                    self.assertEqual(ledger.get(KEY).status,
+                                                     "PARTIALLY_FILLED")
+                                    self.assertEqual(ledger._transaction_rows(), rows)
+                                    self.assertEqual(book.snapshot().reserved_cash, D("2007"))
+                                    with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                                        book.reserve_buy(
+                                            FRESH_KEY, account(before.cash),
+                                            BuyProposal("QQQ", D("10"), D("50"), D("48")),
+                                            reconciled=True)
+                                    with self.assertRaisesRegex(
+                                            ValueError, "RECONCILIATION_GUARDED"):
+                                        with book.local_new_sell_intent_fence():
+                                            self.fail("new SELL admitted")
+                                dispatch.assert_not_called()
+                                cancel.assert_not_called()
+                            self.assertEqual(ledger.fills(KEY), accepted)
+                            self.assertEqual(book.snapshot().cash, D("97057"))
+                            self.assertEqual(book.snapshot().positions,
+                                             (("SPY", 60, D("2943")),))
+                            self.assertIsNone(ledger.get(FRESH_KEY))
+                        finally:
+                            if owner is not None:
+                                owner.close()
+                            book.close()
+                            ledger.close()
+
     def test_healthy_terminal_control_settles_once(self):
         """Same fixture without death: the legacy path is not universally vetoed."""
         for status in ("CANCELLED", "EXPIRED"):

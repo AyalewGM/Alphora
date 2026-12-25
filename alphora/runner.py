@@ -209,7 +209,7 @@ class PaperSessionRunner:
                 # Do not release the guard between startup inspection and
                 # first advance/sync. A cooperating runner cannot acquire it
                 # in that interval. Recheck the resulting state before clear.
-                startup_action()
+                startup_action(token)
                 certificate = reconcile(self._book, self._ledger,
                                         self._adapter, at=at)
         except BaseException:
@@ -347,10 +347,11 @@ class PaperSessionRunner:
             # order might execute before its FATAL divergence is detected.
             actions = []
 
-            def advance_startup():
+            def advance_startup(token):
                 actions.extend(f"FILL:{e.broker_order_id}"
-                               for e in self._mgr.advance(marks, at=now))
-                self._mgr.sync(now=now)
+                               for e in self._mgr.advance(
+                                   marks, at=now, _reconciliation_token=token))
+                self._mgr.sync(now=now, _reconciliation_token=token)
 
             startup_recon = self._reconcile_observed(
                 at=now, require_owner=True, startup_action=advance_startup)
