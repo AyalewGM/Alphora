@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
+from unittest.mock import DEFAULT, patch
 
 from alphora.broker.manager import PaperOrderManager
 from alphora.broker.paper import PaperBrokerAdapter
@@ -108,8 +110,9 @@ class SellDispatchProcessDeathTests(unittest.TestCase):
                 db.close()
 
             baseline = None
+            fatal_certificate = None
             now = NOW + timedelta(seconds=3)
-            for _ in range(2):
+            for reopening in range(2):
                 book = OfflineReservations(bp, session_id=SESSION)
                 ledger = OrderLedger(lp, session_id=SESSION)
                 try:
@@ -127,35 +130,62 @@ class SellDispatchProcessDeathTests(unittest.TestCase):
                     self.assertIsNone(view.broker_order_id)
                     self.assertEqual(ledger.fills(SELL), ())
                     before = (snap, ledger.orders(), ledger.fills(BUY), ledger.fills(SELL))
-                    if baseline is None:
+                    if reopening == 0:
+                        self.assertFalse(snap.halted)
+                        self.assertEqual(book._guard_state()[0], "CLEAR")
                         baseline = before
-                    self.assertEqual(before, baseline)
+                    else:
+                        self.assertEqual(book._guard_state()[0], "FATAL")
+                        self.assertEqual(before, (replace(baseline[0], halted=True),
+                                                  *baseline[1:]))
                     self.assertIn(f"UNRESOLVED_DISPATCH:{SELL}", manager.sync(now=now))
-                    fresh = reconcile(book, ledger, venue, at=now)
-                    self.assertEqual(fresh.status, "FATAL")
-                    self.assertTrue({"LOST_ACK", "POSITION_MISMATCH", "CASH_MISMATCH"}
-                                    <= {d.kind for d in fresh.diffs})
-                    for key in (SELL, "c" * 64):
-                        plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT",
-                                        D("60"), key, "SPY")
+                    if reopening == 0:
+                        fatal_certificate = reconcile(book, ledger, venue, at=now)
+                        self.assertEqual(fatal_certificate.status, "FATAL")
+                        self.assertTrue({"LOST_ACK", "POSITION_MISMATCH", "CASH_MISMATCH"}
+                                        <= {d.kind for d in fatal_certificate.diffs})
+                    else:
+                        # Restart must retain FATAL and refuse before venue reads.
+                        with patch.multiple(
+                                venue, account_snapshot=DEFAULT, positions=DEFAULT,
+                                open_orders=DEFAULT, order_status=DEFAULT,
+                                order_by_client=DEFAULT, fills=DEFAULT) as reads:
+                            with self.assertRaisesRegex(ValueError, "^RECONCILIATION_GUARDED$"):
+                                reconcile(book, ledger, venue, at=now)
+                            for read in reads.values():
+                                read.assert_not_called()
+                    fresh = fatal_certificate
+                    self.assertEqual(book._guard_state()[0], "FATAL")
+                    self.assertEqual(book.snapshot(), replace(baseline[0], halted=True))
+                    with patch.object(venue, "dispatch",
+                                      side_effect=AssertionError("redispatch")) as dispatch, \
+                            patch.object(venue, "cancel",
+                                         side_effect=AssertionError("unexpected cancel")) as cancel:
+                        for key in (SELL, "c" * 64):
+                            plan = ExitPlan("PROPOSE_PAPER_SELL", "TAKE_PROFIT",
+                                            D("60"), key, "SPY")
+                            with self.assertRaisesRegex(ValueError, "^UNRESOLVED_DISPATCH$"):
+                                manager.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                                                     recon=cached, now=now)
+                            with self.assertRaisesRegex(ValueError, "^STALE_OR_UNCLEAN_RECONCILIATION$"):
+                                manager.execute_exit(plan, symbol="SPY", limit_price=D("50"),
+                                                     recon=fresh, now=now)
+                        entry = EntryPlan(True, "PAPER_BUY_ALLOWED",
+                                          BuyProposal("QQQ", D("100"), D("50"), D("48")), "d" * 64)
+                        account = PaperAccount(D("100000"), D("100000"), snap.cash, D(0), SESSION)
                         with self.assertRaisesRegex(ValueError, "^UNRESOLVED_DISPATCH$"):
-                            manager.execute_exit(plan, symbol="SPY", limit_price=D("50"),
-                                                 recon=cached, now=now)
-                        with self.assertRaisesRegex(ValueError, "^STALE_OR_UNCLEAN_RECONCILIATION$"):
-                            manager.execute_exit(plan, symbol="SPY", limit_price=D("50"),
-                                                 recon=fresh, now=now)
-                    entry = EntryPlan(True, "PAPER_BUY_ALLOWED",
-                                      BuyProposal("QQQ", D("100"), D("50"), D("48")), "d" * 64)
-                    account = PaperAccount(D("100000"), D("100000"), snap.cash, D(0), SESSION)
-                    with self.assertRaisesRegex(ValueError, "^UNRESOLVED_DISPATCH$"):
-                        manager.execute_entry(entry, account, recon=cached,
-                                              now=now, reconciled=True)
-                    with self.assertRaisesRegex(ValueError, "^UNRESOLVED_DISPATCH$"):
-                        manager.cancel(SELL, now=now)
+                            manager.execute_entry(entry, account, recon=cached,
+                                                  now=now, reconciled=True)
+                        with self.assertRaisesRegex(ValueError, "^UNRESOLVED_DISPATCH$"):
+                            manager.cancel(SELL, now=now)
+                        dispatch.assert_not_called()
+                        cancel.assert_not_called()
                     self.assertEqual(venue.open_orders(), ())
                     self.assertEqual(venue.positions(), ())
                     self.assertEqual((book.snapshot(), ledger.orders(), ledger.fills(BUY),
-                                      ledger.fills(SELL)), before)
+                                      ledger.fills(SELL)),
+                                     (replace(baseline[0], halted=True), *baseline[1:]))
+                    self.assertEqual(book._guard_state()[0], "FATAL")
                 finally:
                     book.close()
                     ledger.close()
