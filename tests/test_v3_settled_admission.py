@@ -269,6 +269,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
         for journal in ("DELETE", "WAL"):
             for scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
                              "wrapper_wrong_successor", "wrapper_wrong_request",
+                             "wrapper_concurrent",
                              "misclassified", "wrong_quantity", "late_loss",
                              "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop",
                              "checkpoint_loss_before", "checkpoint_loss_late"):
@@ -400,6 +401,33 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                        side_effect=RuntimeError("injected finalization interruption")):
                                 with self.assertRaisesRegex(RuntimeError, "injected finalization interruption"):
                                     _admit_pinned_first_buy(registry, **call)
+                        elif scenario == "wrapper_concurrent":
+                            # Race identical immutable pins through the actual
+                            # registry and financial writer on separate threads.
+                            # No mocked persistence or retry: one winner only.
+                            from concurrent.futures import ThreadPoolExecutor
+                            from threading import Barrier
+                            start = Barrier(2)
+
+                            def concurrent_attempt():
+                                start.wait(timeout=10)
+                                try:
+                                    return _admit_pinned_first_buy(registry, **call)
+                                except ValueError as exc:
+                                    return exc
+
+                            with ThreadPoolExecutor(max_workers=2) as pool:
+                                futures = [pool.submit(concurrent_attempt) for _ in range(2)]
+                                results = [future.result(timeout=30) for future in futures]
+                            rejected = [item for item in results if isinstance(item, ValueError)]
+                            committed = [item for item in results if not isinstance(item, ValueError)]
+                            self.assertEqual(len(rejected), 1, results)
+                            self.assertRegex(str(rejected[0]), "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED")
+                            self.assertEqual(len(committed), 1, results)
+                            created, reserved, final = committed[0]
+                            self.assertEqual(created.status, "CREATED")
+                            self.assertEqual(reserved.reserved_cash, D(5001))
+                            self.assertEqual(final[9:], (1, expected, None, None, 0))
                         elif scenario == "exact":
                             created, reserved, final = _admit_pinned_first_buy(registry, **call)
                             self.assertEqual(created.status, "CREATED")
@@ -410,7 +438,9 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 _admit_pinned_first_buy(registry, **call)
                         with closing(sqlite3.connect(registry)) as db:
                             observed = db.execute("SELECT * FROM veto_registry_v3").fetchone()
-                        if scenario == "wrapper_wrong_request":
+                        if scenario in ("exact", "wrapper_concurrent"):
+                            self.assertEqual(observed, enrollment[:9] + (1, expected, None, None, 0))
+                        elif scenario == "wrapper_wrong_request":
                             self.assertEqual(observed, enrollment)
                         elif scenario == "wrapper_wrong_successor":
                             self.assertEqual(observed, enrollment[:11] + ("op", staged, 0))
@@ -460,7 +490,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     attempt()
                             self.assertFalse(db.in_transaction)
                     with closing(fixture.connect(store, journal)) as db:
-                        accepted = scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss")
+                        accepted = scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
+                                                "wrapper_concurrent")
                         self.assertEqual(commitment(db, catalog), expected if accepted else prior)
                         for table in ("orders", "buy_intents", "financial_operation_receipts_v1",
                                       "financial_capacity_reservations_v1"):
@@ -475,7 +506,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         if accepted:
                             self.assertEqual(db.execute("SELECT shares FROM main.financial_capacity_reservations_v1").fetchall(),
                                              [(100,)])
-                    if scenario == "exact":
+                    if scenario in ("exact", "wrapper_concurrent"):
                         final = _finalize_committed_operation(
                             registry, store=store, expected_catalog=catalog,
                             expected=expected, **args)
