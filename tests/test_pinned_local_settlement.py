@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import timedelta
 from decimal import Decimal as D
+from functools import partial
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -70,9 +71,10 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with _scoped_financial_write(
                             db, reads, tables, capacity_catalog=catalog,
                             capacity_admission_pins=((), ((1, admission),))) as tx:
-                        tx.apply("operation_receipt", _append_receipt_locked,
-                                 db, catalog, **IDENTITY, revision=0, prior=prior,
-                                 operation="admit", request_digest=admission)
+                        tx.apply("operation_receipt", partial(
+                            _append_receipt_locked, db, catalog, **IDENTITY,
+                            revision=0, prior=prior, operation="admit",
+                            request_digest=admission))
                         tx.apply("capacity_reservation", _append_capacity_reservation_locked,
                                  db, catalog, trusted_request_digest=admission, **reservation)
                         _, snapshot = fixture.admit(tx, parts)
