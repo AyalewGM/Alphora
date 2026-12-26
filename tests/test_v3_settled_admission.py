@@ -746,11 +746,13 @@ class V3SettledAdmissionTests(unittest.TestCase):
                              "wrapper_observation_death",
                              "wrapper_observation_expired_after_mutation",
                              "wrapper_observation_expired_after_consume",
+                             "wrapper_observation_expired_in_final_fence",
                              "wrapper_repin_after_prearm", "wrapper_repin_after_stage",
                              "wrapper_repin_before_commit", "wrapper_repin_after_commit",
                              "misclassified", "wrong_quantity", "late_loss",
                              "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop",
-                             "checkpoint_loss_before", "checkpoint_loss_late"):
+                             "checkpoint_loss_before", "checkpoint_loss_late") + (
+                                 ("wrapper_observation_commit_busy",) if journal == "DELETE" else ()):
                 with self.subTest(journal=journal, scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     store, reference, registry, authority = (root / name for name in
@@ -937,6 +939,40 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     with self.assertRaises(ValueError):
                                         _admit_pinned_first_buy(registry, **call)
                                     self.assertTrue(intercepted.called)
+                        elif scenario in ("wrapper_observation_expired_in_final_fence",
+                                          "wrapper_observation_commit_busy"):
+                            from contextlib import contextmanager
+                            real_hold = _StagedCommitFence.hold
+
+                            @contextmanager
+                            def delay_inside_fence(fence, db):
+                                with real_hold(fence, db):
+                                    if scenario == "wrapper_observation_expired_in_final_fence":
+                                        clock.return_value = call["observation_deadline_ns"]
+                                        yield
+                                    else:
+                                        # A real DELETE-journal reader prevents
+                                        # promotion to EXCLUSIVE at COMMIT.
+                                        # WAL readers do not impose this lock.
+                                        with closing(sqlite3.connect(
+                                                store, isolation_level=None, timeout=0)) as reader:
+                                            reader.execute("BEGIN")
+                                            reader.execute("SELECT COUNT(*) FROM orders").fetchone()
+                                            try:
+                                                yield
+                                            finally:
+                                                reader.execute("ROLLBACK")
+
+                            with patch("time.monotonic_ns", wraps=monotonic_ns) as clock:
+                                with patch.object(_StagedCommitFence, "hold", delay_inside_fence):
+                                    if scenario == "wrapper_observation_commit_busy":
+                                        with self.assertRaises(sqlite3.OperationalError) as failure:
+                                            _admit_pinned_first_buy(registry, **call)
+                                        self.assertEqual(failure.exception.sqlite_errorcode,
+                                                         sqlite3.SQLITE_BUSY)
+                                    else:
+                                        with self.assertRaises(ValueError):
+                                            _admit_pinned_first_buy(registry, **call)
                         elif scenario == "wrapper_observation_expired_after_stage":
                             def expire_after_stage(*a, **kw):
                                 result = _stage_expected(*a, **kw)
@@ -1053,9 +1089,13 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                              enrollment[6:11] + ("op", None, 0))
                         elif scenario in ("wrapper_observation_expired_after_stage",
                                           "wrapper_observation_expired_after_mutation",
-                                          "wrapper_observation_expired_after_consume"):
+                                          "wrapper_observation_expired_after_consume",
+                                          "wrapper_observation_expired_in_final_fence",
+                                          "wrapper_observation_commit_busy"):
                             self.assertEqual(observed, enrollment[:11] + ("op", expected,
-                                             int(scenario == "wrapper_observation_expired_after_consume")))
+                                             int(scenario in ("wrapper_observation_expired_after_consume",
+                                                              "wrapper_observation_expired_in_final_fence",
+                                                              "wrapper_observation_commit_busy"))))
                         elif scenario == "wrapper_wrong_successor":
                             self.assertEqual(observed, enrollment[:11] + ("op", staged, 0))
                         elif (scenario in ("wrapper_post_commit_loss", "wrapper_post_commit_recovery")
@@ -1071,7 +1111,9 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         # all prearmed or completed attempts must reject replay.
                         if scenario in ("wrapper_observation_death",
                                         "wrapper_observation_expired_after_mutation",
-                                        "wrapper_observation_expired_after_consume"):
+                                        "wrapper_observation_expired_after_consume",
+                                        "wrapper_observation_expired_in_final_fence",
+                                        "wrapper_observation_commit_busy"):
                             # Cold reopen denies a distinct old-CLEAR intent.
                             with self.assertRaises(ValueError):
                                 _prearm_pinned_operation(

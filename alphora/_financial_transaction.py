@@ -170,6 +170,11 @@ def _financial_write(db, snapshots, *, commit_fence=None):
             db.execute("COMMIT")
         else:
             with commit_fence.hold(db):
+                # The locked final check immediately before submitting COMMIT
+                # is the observation authorization linearization point, not
+                # a claim that fsync/acknowledgement completes by the deadline.
+                # A later error cannot retroactively roll back a durable commit.
+                commit_fence._require_observation_fresh()
                 db.execute("COMMIT")
     except BaseException as original:
         if tx is not None:

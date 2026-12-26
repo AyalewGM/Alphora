@@ -109,6 +109,14 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
                                observation_deadline_ns=observation_deadline_ns)
     with _open_enrolled_financial_connection(
             expected_row[6], device=expected_row[7], inode=expected_row[8]) as db:
+        # A deadline-bearing admission must not wait in SQLite's busy handler
+        # after its final freshness check. Configure this exclusively owned
+        # connection before SQL scope/BEGIN; a busy COMMIT is uncertainty and
+        # the consumed registry attempt remains quarantined. This does not
+        # bound OS scheduling, storage latency, or authenticate the clock.
+        db.execute("PRAGMA busy_timeout=0")
+        if db.execute("PRAGMA busy_timeout").fetchone() != (0,):
+            raise ValueError(_ERROR)
         # No legacy constructor, independent commit, or raw writer escapes.
         book = OfflineReservations.__new__(OfflineReservations)
         book._db = db
