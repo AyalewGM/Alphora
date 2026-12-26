@@ -236,7 +236,7 @@ class PaperSessionRunner:
         This local guard is not the independent registry/monitor authority.
         """
         try:
-            token = self._book.begin_reconciliation()
+            token = self._book._begin_loss_observation()
             if token is None:
                 raise ValueError("LOSS_OBSERVATION_UNAVAILABLE")
             account = self._account(snapshot, marks)

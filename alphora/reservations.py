@@ -257,7 +257,7 @@ class OfflineReservations:
         _ident, state, token = rows[0]
         if (state == "CHECKING"
                 and (type(token) is not str
-                     or not re.fullmatch(r"[0-9a-f]{32}", token))):
+                     or not re.fullmatch(r"(?:loss:)?[0-9a-f]{32}", token))):
             raise ValueError("BOOK_STATE_CORRUPT")
         if state not in ("CLEAR", "CHECKING", "FATAL") or (
                 state != "CHECKING" and token is not None):
@@ -303,7 +303,13 @@ class OfflineReservations:
         recording its verdict, leaves CHECKING and blocks new BUYs on reopen.
         An overlapping/replayed check cannot silently clear a prior guard.
         """
-        token = uuid4().hex
+        return self._begin_guard(uuid4().hex)
+
+    def _begin_loss_observation(self):
+        """Prearm a purpose-bound local loss check, not a CLEAN certificate."""
+        return self._begin_guard("loss:" + uuid4().hex)
+
+    def _begin_guard(self, token):
         publication_error = None
         with self._write():
             self._snapshot()
@@ -347,7 +353,9 @@ class OfflineReservations:
         """Latch FATAL or clear only the matching in-flight CLEAN/WARN check.
 
         None means this caller did not own the guard; it may never clear it.
-        Keeping a guard is intentionally conservative, not session recovery.
+        A purpose-bound loss token is not a reconciliation receipt. Only the
+        loss observer may clear it; generic FATAL escalation with None is
+        still permitted. Keeping a guard is not session recovery.
         """
         if type(fatal) is not bool or (token is not None
                 and (type(token) is not str
@@ -611,6 +619,7 @@ class OfflineReservations:
             # public snapshot masks the actual terminal flag while guarded.
             if _reconciliation_token is not None:
                 if (type(_reconciliation_token) is not str
+                        or not re.fullmatch(r"loss:[0-9a-f]{32}", _reconciliation_token)
                         or state != "CHECKING" or token != _reconciliation_token
                         or expected_snapshot is None
                         or replace(snapshot, halted=self._meta("halted") == "1")
