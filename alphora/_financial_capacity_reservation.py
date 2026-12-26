@@ -364,3 +364,52 @@ def _require_first_full_buy_settlement_predecessor_locked(
         raise ValueError(_ERROR)
     _require_reserved_capacity_locked(db, expected_catalog)
     return reservations
+
+
+def _first_full_buy_settlement_request_digest(
+        *, operation, scope, revision, prior, source, trusted_source_digest,
+        quantities, trusted_capacity_digest, trusted_admission_request):
+    """Domain-separated request for one exact first full-BUY successor.
+
+    Pins are supplied by an independent owner, not authenticated here.
+    Bind the original admission, predecessor commitment and proposed full
+    source (including economic payload digests) to one capacity witness.
+    No new admission, recovery, dispatch or financial write is authorized.
+    """
+    from ._settlement_effect_projection import _verify_quantity_capacity
+
+    if (type(revision) is not int or revision != 1
+            or type(source) is not tuple or len(source) != 2
+            or any(type(row) is not tuple or len(row) != 7 for row in source)
+            or source[0][4] != "ACCEPTED" or source[1][4] != "FILLED"
+            or source[0][2:4] != source[1][2:4]
+            or type(quantities) is not tuple or len(quantities) != 2
+            or any(type(q) is not int or q <= 0 for q in quantities)
+            or quantities[0] != quantities[1]):
+        raise ValueError(_ERROR)
+    if _verify_quantity_capacity(
+            trusted_capacity_digest=trusted_capacity_digest, scope=scope,
+            revision=revision, prior=prior, source=source,
+            trusted_source_digest=trusted_source_digest, quantities=quantities,
+            prospective=()) != (0, 0):
+        raise ValueError(_ERROR)
+    return _hash(b"alphora-first-full-buy-settlement-request-v1\0", (
+        _identity(operation), scope, revision, _digest(prior),
+        _digest(trusted_admission_request), _digest(trusted_source_digest),
+        quantities, _digest(trusted_capacity_digest)))
+
+
+def _require_pinned_first_full_buy_settlement_locked(
+        db, expected_catalog, *, operation, trusted_request_digest, **evidence):
+    """Verify a separately supplied successor request before the receipt.
+
+    A future protected writer must call this under its common transaction,
+    bind the same digest to its staged fence and receipt, and enforce exact
+    successor postconditions. This helper does not permit any mutation or
+    replace the current admission-only final predicate.
+    """
+    if (_first_full_buy_settlement_request_digest(operation=operation, **evidence)
+            != _digest(trusted_request_digest)):
+        raise ValueError(_ERROR)
+    return _require_first_full_buy_settlement_predecessor_locked(
+        db, expected_catalog, **evidence)

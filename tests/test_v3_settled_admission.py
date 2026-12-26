@@ -97,6 +97,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
             _append_capacity_reservation_locked, _capacity_request_digest,
             _capacity_history_locked,
             _require_first_full_buy_settlement_predecessor_locked,
+            _first_full_buy_settlement_request_digest,
+            _require_pinned_first_full_buy_settlement_locked,
         )
         from alphora._settlement_effect_projection import (
             _project_source, _quantity_capacity_evidence,
@@ -178,6 +180,35 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             with self.subTest(bad=bad), self.assertRaises(ValueError):
                                 _require_first_full_buy_settlement_predecessor_locked(
                                     db, catalog, **bad)
+                        successor_request = _first_full_buy_settlement_request_digest(
+                            operation="settle", **good)
+                        self.assertNotEqual(successor_request, request)
+                        self.assertEqual(_require_pinned_first_full_buy_settlement_locked(
+                            db, catalog, operation="settle",
+                            trusted_request_digest=successor_request, **good), before)
+                        # Changing even internally consistent source economics
+                        # must fail against the original independent request pin.
+                        changed_source = evidence(rows=(
+                            source[0], source[1][:-1]+("c"*64,)))
+                        for op, pin, supplied in (
+                                ("other-operation", successor_request, good),
+                                ("settle", request, good),
+                                ("settle", successor_request, changed_source),
+                                ("settle", successor_request,
+                                 dict(good, trusted_admission_request="0"*64)),
+                                ("settle", successor_request, evidence(quantities=(99, 99)))):
+                            with self.assertRaises(ValueError):
+                                _require_pinned_first_full_buy_settlement_locked(
+                                    db, catalog, operation=op,
+                                    trusted_request_digest=pin, **supplied)
+                        # Even a new matching digest cannot replace the
+                        # financial predecessor's original admission evidence.
+                        wrong_admission = dict(good, trusted_admission_request="0"*64)
+                        with self.assertRaises(ValueError):
+                            _require_pinned_first_full_buy_settlement_locked(
+                                db, catalog, operation="settle",
+                                trusted_request_digest=_first_full_buy_settlement_request_digest(
+                                    operation="settle", **wrong_admission), **wrong_admission)
                         self.assertEqual(db.total_changes, count)
                         self.assertEqual(_capacity_history_locked(db, catalog), before)
                         self.assertEqual(_financial_state_commitment_locked(db, catalog), committed)
