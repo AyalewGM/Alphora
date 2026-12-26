@@ -4,6 +4,8 @@ from datetime import timedelta
 from decimal import Decimal as D
 from functools import partial
 from pathlib import Path
+import multiprocessing
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -14,7 +16,7 @@ from alphora._financial_capacity_reservation import (
 )
 from alphora._financial_genesis import _create_financial_store
 from alphora._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked
-from alphora._financial_operation_registry import _OPERATION_DDL
+from alphora._financial_operation_registry import _OPERATION_DDL, _publish_loss
 from alphora._financial_preflight import (
     _financial_state_commitment_locked, _reference_financial_catalog,
 )
@@ -32,8 +34,47 @@ import test_checkpoint_admission_pin_regressions as fixture
 from test_v3_settled_admission import GENESIS, IDENTITY, commitment
 
 
+def _die_at_settlement_cut(registry, call, cut):
+    """Exit a fresh interpreter with no cleanup, at a specific mutation cut."""
+    from unittest.mock import patch
+    with patch("alphora._pinned_local_settlement." + cut,
+               side_effect=lambda *a, **kw: os._exit(79)):
+        _settle_pinned_first_buy(registry, **call)
+    raise AssertionError("settlement did not reach intended process-death cut")
+
+
+def _cold_settlement_recovery(registry, recovery, expected_final):
+    if _recover_pinned_first_buy_settlement(registry, **recovery) != expected_final:
+        raise AssertionError("unexpected cold settlement recovery row")
+
+
 class PinnedFirstSettlementTests(unittest.TestCase):
+    def _spawn(self, target, args, expected_exit):
+        process = multiprocessing.get_context("spawn").Process(target=target, args=args)
+        process.start()
+        try:
+            process.join(30)
+            self.assertFalse(process.is_alive(), "settlement worker did not finish")
+            self.assertEqual(process.exitcode, expected_exit)
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+
     def test_positive_commit_and_readonly_recovery(self):
+        self._exercise_settlement("normal")
+
+    def test_process_death_before_financial_commit(self):
+        self._exercise_settlement("precommit")
+
+    def test_process_death_after_financial_commit(self):
+        self._exercise_settlement("postcommit")
+
+    def test_process_death_after_commit_with_sticky_loss(self):
+        self._exercise_settlement("postcommit_loss")
+
+    def _exercise_settlement(self, mode):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -80,6 +121,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         _, snapshot = fixture.admit(tx, parts)
                         self.assertEqual(snapshot.reserved_cash, D(5001))
                     predecessor = commitment(db, catalog)
+                    prior_dump = tuple(db.iterdump())
                     pin = fixture.pin(db)
                     with closing(sqlite3.connect(reference)) as ref:
                         db.backup(ref)
@@ -146,12 +188,65 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             venue_config=fixture.CONFIG, evidence=evidence, fill=fill, now=now)
                 with self.assertRaises(ValueError):
                     _settle_pinned_first_buy(registry, **dict(call, trusted_request_digest="0"*64))
-                result, state, final = _settle_pinned_first_buy(registry, **call)
-                self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                recovery = dict(expected_row=row, expected_catalog=catalog,
+                                expected=expected, trusted_request_digest=request,
+                                required_loss=None)
+                if mode == "precommit":
+                    # SENT and local ACCEPTED are provisional; the process dies
+                    # before ACK, with an open financial transaction.
+                    self._spawn(_die_at_settlement_cut,
+                                (registry, call, "_ack_locked"), 79)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), predecessor)
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                    with closing(sqlite3.connect(registry)) as db:
+                        pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                    self.assertEqual(pending, row[:11] + ("settle", expected, 0))
+                    with self.assertRaises(ValueError):
+                        _recover_pinned_first_buy_settlement(registry, **recovery)
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_first_buy(registry, **call)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         pending)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                    continue
+                if mode == "normal":
+                    result, state, final = _settle_pinned_first_buy(registry, **call)
+                    self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                else:
+                    # Actual process death after durable financial COMMIT, before
+                    # the registry advances. No new financial mutation on recovery.
+                    self._spawn(_die_at_settlement_cut,
+                                (registry, call, "_finalize_committed_operation"), 79)
+                    with closing(sqlite3.connect(registry)) as db:
+                        pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                    self.assertEqual(pending, row[:11] + ("settle", expected, 1))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), expected)
+                        committed_dump = tuple(db.iterdump())
+                    if mode == "postcommit_loss":
+                        _publish_loss(registry, **IDENTITY, token="loss-after-settlement")
+                        recovery["required_loss"] = "loss-after-settlement"
+                        with self.assertRaises(ValueError):
+                            _recover_pinned_first_buy_settlement(
+                                registry, **dict(recovery, required_loss="wrong-loss"))
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                             pending[:5] + ("loss-after-settlement",) + pending[6:])
+                    final = row[:5] + (recovery["required_loss"],) + row[6:9] + (
+                        2, expected, None, None, 0)
+                    self._spawn(_cold_settlement_recovery, (registry, recovery, final), 0)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), committed_dump)
+                        state = fixture.components(db)[0]._snapshot()
                 self.assertEqual((state.cash, state.reserved_cash, state.available_cash),
                                  (D(94999), D(0), D(94999)))
                 self.assertEqual(state.positions, (("SPY", 100, D(5001)),))
                 self.assertEqual(final[9:], (2, expected, None, None, 0))
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), final)
                 with closing(fixture.connect(store, journal)) as db:
                     self.assertEqual(commitment(db, catalog), expected)
                     self.assertEqual(len(_SettlementCursor(db).snapshot()), 1)
@@ -161,7 +256,6 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _settle_pinned_first_buy(registry, **call)
                 self.assertEqual(_recover_pinned_first_buy_settlement(
-                    registry, expected_row=row, expected_catalog=catalog, expected=expected,
-                    trusted_request_digest=request, required_loss=None), final)
+                    registry, **recovery), final)
                 with closing(fixture.connect(store, journal)) as db:
                     self.assertEqual(tuple(db.iterdump()), before)
