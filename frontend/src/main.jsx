@@ -210,12 +210,15 @@ function App() {
             <div><dt>Emergency halt</dt><dd>UNKNOWN — not attested</dd></div>
             <div><dt>Reconciliation</dt><dd>NOT VERIFIED</dd></div>
             <div><dt>New-buy reconciliation guard</dt><dd>UNKNOWN — not attested</dd></div>
+            <div><dt>New buy admission authority</dt><dd>UNKNOWN — not attested</dd></div>
+            <div><dt>New sell admission authority</dt><dd>UNKNOWN — not attested</dd></div>
             <div><dt>Effective policy revision</dt><dd>NOT AVAILABLE</dd></div>
             <div><dt>Effective policy receipt</dt><dd>NOT AVAILABLE</dd></div>
             <div><dt>Session identity</dt><dd>NOT VERIFIED</dd></div>
             <div><dt>Account snapshot as-of</dt><dd>NOT AVAILABLE</dd></div>
           </dl>
           <p>A reconciliation error does not prove a persistent new-buy block. A clear guard alone does not verify reconciliation or authorize orders.</p>
+          <p>New buy and sell admission authority must be verified separately from the local guard. An accepted fill is not proof of completed settlement; this monitor cannot verify either admission or settlement.</p>
           <section className="monitor-records" aria-labelledby="monitor-positions-title">
             <h3 id="monitor-positions-title">Positions and pending exposure</h3>
             <p>Read-only account holdings and working reservations require a verified ledger and independent marks.</p>

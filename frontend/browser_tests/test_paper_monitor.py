@@ -109,6 +109,8 @@ class MountedPaperMonitor(unittest.TestCase):
         for term, value in (
             ("Emergency halt", "UNKNOWN — not attested"),
             ("New-buy reconciliation guard", "UNKNOWN — not attested"),
+            ("New buy admission authority", "UNKNOWN — not attested"),
+            ("New sell admission authority", "UNKNOWN — not attested"),
             ("Reconciliation", "NOT VERIFIED"),
             ("Effective policy revision", "NOT AVAILABLE"),
             ("Effective policy receipt", "NOT AVAILABLE"),
@@ -119,6 +121,7 @@ class MountedPaperMonitor(unittest.TestCase):
                 has=page.get_by_text(term, exact=True)
             )
             expect(row.locator("dd")).to_have_text(value)
+        expect(monitor.get_by_text("New buy and sell admission authority must be verified separately from the local guard. An accepted fill is not proof of completed settlement; this monitor cannot verify either admission or settlement.", exact=True)).to_be_visible()
         expect(monitor.get_by_text("UNAVAILABLE — NOT ZERO POSITIONS.", exact=True)).to_be_visible()
         expect(monitor.get_by_text("NOT VERIFIED — NOT AN EMPTY JOURNAL.", exact=True)).to_be_visible()
         return monitor
