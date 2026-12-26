@@ -148,22 +148,44 @@ class TerminalProcessDeathTests(unittest.TestCase):
                     self.assertEqual({f.fill_id: (f.qty, f.price, f.fee) for f in accepted},
                                      {"test-partial": (40, D("49"), D("2")),
                                       "mixed-terminal-interrupted": (20, D("49"), D("1"))})
+                    self.assertTrue(before.halted)
+                    self.assertEqual(book._guard_state()[0], "CHECKING")
+                    original_orders = ledger.orders()
+                    original_rows = ledger._transaction_rows()
                     venue = PaperBrokerAdapter()
                     manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
+                    # The interrupted owner is not ours. No observation or
+                    # certificate may escape the guarded reconcile path.
+                    with patch.multiple(
+                            venue, account_snapshot=DEFAULT, positions=DEFAULT,
+                            open_orders=DEFAULT, order_status=DEFAULT,
+                            order_by_client=DEFAULT, fills=DEFAULT) as reads:
+                        for moment in (at(4), at(5)):
+                            with self.assertRaisesRegex(ValueError, "^RECONCILIATION_GUARDED$"):
+                                reconcile(book, ledger, venue, at=moment)
+                            self.assertEqual(book._guard_state()[0], "CHECKING")
+                            self.assertEqual(book.snapshot(), before)
+                        for read in reads.values():
+                            read.assert_not_called()
+                    # Direct legacy sync still inspects the empty venue;
+                    # missing accepted obligations must promote to FATAL.
                     with patch.object(venue, "dispatch",
-                                      side_effect=AssertionError("unexpected dispatch")) as dispatch:
-                        cert = reconcile(book, ledger, venue, at=at(4))
-                        self.assertEqual(cert.status, "FATAL")
-                        with self.assertRaisesRegex(ValueError, "STALE_OR_UNCLEAN_RECONCILIATION"):
-                            manager.execute_entry(plan(FRESH_KEY), account(before.cash),
-                                                  recon=cert, now=at(4), reconciled=True)
-                        with self.assertRaisesRegex(RuntimeError, "VENUE_ORDER_MISSING"):
-                            manager.sync(now=at(5))
+                                      side_effect=AssertionError("unexpected dispatch")) as dispatch, \
+                            patch.object(venue, "cancel",
+                                         side_effect=AssertionError("unexpected cancel")) as cancel:
+                        for moment in (at(6), at(7)):
+                            with self.assertRaisesRegex(RuntimeError, "^VENUE_ORDER_MISSING$"):
+                                manager.sync(now=moment)
+                            self.assertEqual(book._guard_state()[0], "FATAL")
+                            self.assertEqual(book.snapshot(), before)
+                            self.assertEqual(ledger.orders(), original_orders)
+                            self.assertEqual(ledger.fills(KEY), accepted)
+                            self.assertEqual(ledger._transaction_rows(), original_rows)
                         dispatch.assert_not_called()
-                    self.assertIsNone(ledger.get(FRESH_KEY))
-                    self.assertEqual(ledger.fills(KEY), accepted)
-                    self.assertEqual(book.snapshot(), replace(before, halted=True))
-                    self.assertEqual(book._guard_state()[0], "FATAL")
+                        cancel.assert_not_called()
+                    self._assert_fatal_admission_refused(book, ledger, before, at(8))
+                    self.assertEqual(ledger.orders(), original_orders)
+                    self.assertEqual(ledger._transaction_rows(), original_rows)
                 finally:
                     book.close()
                     ledger.close()
@@ -175,6 +197,9 @@ class TerminalProcessDeathTests(unittest.TestCase):
                     self.assertEqual(book._guard_state()[0], "FATAL")
                     self.assertEqual(ledger.fills(KEY), accepted)
                     self.assertIsNone(ledger.get(FRESH_KEY))
+                    self._assert_fatal_admission_refused(book, ledger, before, at(9))
+                    self.assertEqual(ledger.orders(), original_orders)
+                    self.assertEqual(ledger._transaction_rows(), original_rows)
                 finally:
                     book.close()
                     ledger.close()
@@ -563,9 +588,17 @@ class TerminalProcessDeathTests(unittest.TestCase):
                             receipts = (receipts[0], replace(receipts[1], fee=D("2")))
                         venue = PaperBrokerAdapter()
                         manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
+                        self.assertTrue(before.halted)
+                        self.assertEqual(book._guard_state()[0], "CHECKING")
+                        # Matching venue assertions cannot acquire the dead
+                        # owner's CHECKING token. The first refusal latches
+                        # FATAL; subsequent legacy sync reaches the receipt
+                        # preflight but still cannot repair the book.
                         expected_error = (ValueError if variant == "matching" else RuntimeError)
-                        expected_message = ("TERMINAL_BUY_RESERVATION_DIVERGENCE"
-                                            if variant == "matching" else "SYNC_RECEIPT_DIVERGENCE")
+                        first_message = ("TERMINAL_RECONCILIATION_OWNER_REQUIRED"
+                                         if variant == "matching" else "SYNC_RECEIPT_DIVERGENCE")
+                        repeat_message = ("TERMINAL_BUY_RESERVATION_DIVERGENCE"
+                                          if variant == "matching" else "SYNC_RECEIPT_DIVERGENCE")
                         with patch.object(venue, "order_status", return_value=terminal), \
                                 patch.object(venue, "order_by_client", return_value=terminal), \
                                 patch.object(venue, "fills", return_value=receipts), \
@@ -573,8 +606,9 @@ class TerminalProcessDeathTests(unittest.TestCase):
                                              side_effect=AssertionError("redispatch")) as dispatch, \
                                 patch.object(venue, "cancel",
                                              side_effect=AssertionError("unexpected cancel")) as cancel:
-                            for moment in (at(4), at(5)):
-                                with self.assertRaisesRegex(expected_error, expected_message):
+                            for moment, message in ((at(4), first_message),
+                                                    (at(5), repeat_message)):
+                                with self.assertRaisesRegex(expected_error, "^" + message + "$"):
                                     manager.sync(now=moment)
                                 self.assertEqual(book.snapshot(), replace(before, halted=True))
                                 self.assertEqual(ledger.fills(KEY), accepted)
