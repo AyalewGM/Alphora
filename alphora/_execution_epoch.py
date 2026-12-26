@@ -93,6 +93,9 @@ class _ActiveEpoch:
         self._pid = os.getpid()
         self._lock = threading.Lock()
         self._poisoned = threading.Event()
+        # Retained only in this one-shot owner, under clear_scope's lock.
+        # First-use continuity is not independent enrollment or recovery.
+        self._financial_continuity = None
 
     def _check(self):
         if self._pid != os.getpid() or self._poisoned.is_set():

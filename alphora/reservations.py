@@ -16,7 +16,7 @@ from ._exact_valuation import UNIT, cash_scaled, quote_scaled
 from .risk import (BuyProposal, PaperAccount, RiskPolicy, DEFAULT_RISK_POLICY,
                    INITIAL_EQUITY, validate_buy)
 
-from ._financial_transaction import _legacy_financial_write
+from ._financial_transaction import _legacy_financial_write, _reject_receipt_store
 
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}\Z")
@@ -149,6 +149,9 @@ class OfflineReservations:
         try:
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
+            # Do not persistently reconfigure an observed protected store.
+            # The transaction writer repeats this check under its lock.
+            _reject_receipt_store(self._db)
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
@@ -234,7 +237,7 @@ class OfflineReservations:
 
     @contextmanager
     def _write(self):
-        with _legacy_financial_write(self._db):
+        with _legacy_financial_write(self._db, reject_receipt_store=True):
             yield
 
     def close(self):
@@ -254,7 +257,7 @@ class OfflineReservations:
         _ident, state, token = rows[0]
         if (state == "CHECKING"
                 and (type(token) is not str
-                     or not re.fullmatch(r"[0-9a-f]{32}", token))):
+                     or not re.fullmatch(r"(?:loss:)?[0-9a-f]{32}", token))):
             raise ValueError("BOOK_STATE_CORRUPT")
         if state not in ("CLEAR", "CHECKING", "FATAL") or (
                 state != "CHECKING" and token is not None):
@@ -300,21 +303,59 @@ class OfflineReservations:
         recording its verdict, leaves CHECKING and blocks new BUYs on reopen.
         An overlapping/replayed check cannot silently clear a prior guard.
         """
-        token = uuid4().hex
+        return self._begin_guard(uuid4().hex)
+
+    def _begin_loss_observation(self):
+        """Prearm a purpose-bound local loss check, not a CLEAN certificate."""
+        return self._begin_guard("loss:" + uuid4().hex)
+
+    def _begin_guard(self, token):
+        publication_error = None
         with self._write():
             self._snapshot()
             if self._guard_state()[0] != "CLEAR":
                 return None
-            self._persist_guard_in_transaction(
-                previous_state="CLEAR", previous_token=None,
-                state="CHECKING", token=token)
+            # Preserve the writer lock across rollback of a rejected CHECKING
+            # transition and a separately verified FATAL latch. Never commit
+            # the rejected statement or its trigger side effects. This is
+            # local containment only: death before this COMMIT, a failing
+            # FATAL write, or restoration of the book still requires an
+            # independently protected registry-first prearm.
+            self._db.execute("SAVEPOINT guard_publication")
+            try:
+                self._persist_guard_in_transaction(
+                    previous_state="CLEAR", previous_token=None,
+                    state="CHECKING", token=token)
+            except ValueError as exc:
+                if str(exc) != "GUARD_POSTCONDITION_FAILED":
+                    raise
+                self._db.execute("ROLLBACK TO guard_publication")
+                self._db.execute("RELEASE guard_publication")
+                try:
+                    self._persist_guard_in_transaction(
+                        previous_state="CLEAR", previous_token=None,
+                        state="FATAL", token=None)
+                except BaseException as containment_error:
+                    # The outer transaction rolls back; never claim a veto
+                    # was persisted when its own verification failed.
+                    exc.add_note("Local FATAL containment not verified")
+                    raise exc from containment_error
+                publication_error = exc
+            else:
+                self._db.execute("RELEASE guard_publication")
+        if publication_error is not None:
+            # Only report the original refusal after the FATAL transaction
+            # commits. No token or CLEAN verdict escapes this path.
+            raise publication_error
         return token
 
     def finish_reconciliation(self, token, *, fatal):
         """Latch FATAL or clear only the matching in-flight CLEAN/WARN check.
 
         None means this caller did not own the guard; it may never clear it.
-        Keeping a guard is intentionally conservative, not session recovery.
+        A purpose-bound loss token is not a reconciliation receipt. Only the
+        loss observer may clear it; generic FATAL escalation with None is
+        still permitted. Keeping a guard is not session recovery.
         """
         if type(fatal) is not bool or (token is not None
                 and (type(token) is not str
@@ -485,6 +526,22 @@ class OfflineReservations:
         and in-memory venue; SENT still requires positive recovery evidence.
         No book writes or external I/O may be initiated inside this boundary.
         """
+        with self._local_admission_fence(reduce_only=reduce_only):
+            yield
+
+    @contextmanager
+    def local_new_sell_intent_fence(self):
+        """Fence legacy SELL ledger creation against existing book guards.
+
+        The separate ledger remains a separate transaction. This is only
+        legacy containment under the book writer, not independently durable
+        quarantine or authenticated financial authority.
+        """
+        with self._local_admission_fence(reduce_only=True):
+            yield
+
+    @contextmanager
+    def _local_admission_fence(self, *, reduce_only):
         if type(reduce_only) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
         with self._write():
@@ -538,7 +595,8 @@ class OfflineReservations:
             self._persist_halt_in_transaction()
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False,
-                           expected_snapshot: PaperBookSnapshot | None = None):
+                           expected_snapshot: PaperBookSnapshot | None = None,
+                           _reconciliation_token: str | None = None):
         """Persist a one-way offline halt from a caller-asserted account mark.
 
         This is an explicit observation operation, NOT a live monitoring feed.
@@ -554,16 +612,36 @@ class OfflineReservations:
             raise ValueError("INVALID_EXPECTED_BOOK_SNAPSHOT")
         with self._write():
             snapshot = self._snapshot()
-            if expected_snapshot is not None and (
-                    snapshot != expected_snapshot
-                    or self._guard_state()[0] != "CLEAR"):
+            state, token = self._guard_state()
+            # The local runner prearms CHECKING before computing the mark.
+            # Only that exact owner may complete the observation and clear
+            # CHECKING, atomically with any irreversible loss halt. The
+            # public snapshot masks the actual terminal flag while guarded.
+            if _reconciliation_token is not None:
+                if (type(_reconciliation_token) is not str
+                        or not re.fullmatch(r"loss:[0-9a-f]{32}", _reconciliation_token)
+                        or state != "CHECKING" or token != _reconciliation_token
+                        or expected_snapshot is None
+                        or replace(snapshot, halted=self._meta("halted") == "1")
+                        != expected_snapshot):
+                    raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+            elif expected_snapshot is not None and (
+                    snapshot != expected_snapshot or state != "CLEAR"):
                 raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+
+            def complete_observation():
+                if _reconciliation_token is not None:
+                    self._persist_guard_in_transaction(
+                        previous_state="CHECKING", previous_token=token,
+                        state="CLEAR", token=None)
+                return self._snapshot()
+
             # The public snapshot is also halted while reconciliation is
             # CHECKING/FATAL. Only an already-persisted terminal halt may
             # skip the loss observer: the guard must not swallow a real
             # breached mark that needs a permanent book_meta write.
             if self._meta("halted") == "1":
-                return snapshot
+                return complete_observation()
             if (account.session_id != snapshot.session_id
                     or account.session_open_equity != INITIAL_EQUITY
                     or account.cash != snapshot.cash):
@@ -590,7 +668,7 @@ class OfflineReservations:
             if (account.halted or account.day_pnl <= loss_floor
                     or account.equity <= equity_floor):
                 self._persist_halt_in_transaction()
-                return self._snapshot()
+                return complete_observation()
             # A finite Decimal can still overflow the active arithmetic
             # context, or round a near-boundary P&L comparison. Such marks
             # are not a trustworthy reconciled snapshot: veto fail-closed.
@@ -603,7 +681,7 @@ class OfflineReservations:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
             if account.cash > account.equity or pnl_gap > D("0.01"):
                 raise ValueError("INCONSISTENT_ACCOUNT_STATE")
-            return snapshot
+            return complete_observation()
 
     def reserve_buy(self, intent_id: str, account: PaperAccount,
                     proposal: BuyProposal, *, fee_budget: D = D(0),
@@ -871,17 +949,93 @@ class OfflineReservations:
 
     def record_hypothetical_fill(self, intent_id: str, fill_id: str,
                                  qty: int, price: D, *, fee: D = D(0),
-                                 expected_order=None):
+                                 expected_order=None, verified_batch=None):
         """Record an *invented offline simulation fill*, not a broker event.
 
-        Terminal recovery supplies the ledger's immutable order identity.
-        Validate it under the same write lock as the receipt, even on replay.
-        This additional check never bypasses the halt or other book vetoes.
+        With a verified_batch, the caller supplies the complete asserted
+        ledger/venue receipt set (including the anchor receipt). Existing
+        book receipts must be a matching subset, not necessarily equal:
+        ledger-ahead recovery is allowed. Check the subset and settle the
+        entire batch under one book writer. No cross-store authentication
+        or bypass of the existing halt and financial vetoes is implied.
         """
         with self._write():
-            return self._record_buy_fill_locked(
-                intent_id, fill_id, qty, price, fee=fee,
-                expected_order=expected_order)
+            if verified_batch is None:
+                return self._record_buy_fill_locked(
+                    intent_id, fill_id, qty, price, fee=fee,
+                    expected_order=expected_order)
+            error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+            if (expected_order is None or type(verified_batch) is not tuple
+                    or not verified_batch
+                    or (fill_id, qty, price, fee) not in verified_batch):
+                raise ValueError(error)
+            self._snapshot()
+            identity = self._db.execute(
+                "SELECT symbol,qty,limit_price,stop_price FROM main.buy_intents "
+                "WHERE id=?", (intent_id,)).fetchone()
+            if (identity is None or
+                    (identity[0], identity[1], _decimal(identity[2]),
+                     _decimal(identity[3])) != expected_order):
+                raise ValueError(error)
+            accepted = {}
+            for rid, count, amount, cost in verified_batch:
+                if (not isinstance(rid, str) or not _ID.fullmatch(rid)
+                        or rid in accepted or not _integer_shares(count)
+                        or not _money(amount, positive=True) or not _money(cost)):
+                    raise ValueError(error)
+                accepted[rid] = (count, amount, cost)
+            if sum(row[0] for row in accepted.values()) > identity[1]:
+                raise ValueError(error)
+            actual = self._db.execute(
+                "SELECT id,qty,price,fee FROM main.hypothetical_fills "
+                "WHERE intent_id=?", (intent_id,)).fetchall()
+            for rid, count, amount, cost in actual:
+                if accepted.get(rid) != (count, _decimal(amount), _decimal(cost)):
+                    raise ValueError(error)
+            for rid, count, amount, cost in verified_batch:
+                self._record_buy_fill_locked(
+                    intent_id, rid, count, amount, fee=cost,
+                    expected_order=expected_order)
+            return self._snapshot()
+
+    def record_mixed_terminal_buy_fills(self, intent_id, *, expected_order,
+                                        prior_receipts, new_receipts):
+        """Check the prior settled prefix and post a new synthetic batch.
+
+        The book prefix must match the ledger's already recorded receipts
+        exactly. Do not guess which missing/substituted receipt was settled.
+        The lock covers validation and all book writes, not the separate
+        ledger or venue. Failure retains the original book state.
+        """
+        error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+        # An empty ledger prefix is valid only when the book also has
+        # no previous fills for this intent; prove that under the write lock.
+        if not new_receipts:
+            raise ValueError(error)
+        with self._write():
+            self._snapshot()
+            row = self._db.execute(
+                "SELECT symbol,qty,limit_price,stop_price,filled,status "
+                "FROM main.buy_intents WHERE id=?", (intent_id,)).fetchone()
+            actual = tuple(
+                (fill_id, qty, _decimal(price), _decimal(fee))
+                for fill_id, qty, price, fee in self._db.execute(
+                    "SELECT id,qty,price,fee FROM main.hypothetical_fills "
+                    "WHERE intent_id=? ORDER BY id", (intent_id,)))
+            all_ids = [f[0] for f in (*prior_receipts, *new_receipts)]
+            if (row is None or row[5] != "OPEN"
+                    or (row[0], row[1], _decimal(row[2]), _decimal(row[3]))
+                        != expected_order
+                    or actual != prior_receipts
+                    or row[4] != sum(f[1] for f in prior_receipts)
+                    or len(set(all_ids)) != len(all_ids)
+                    or not 0 < row[4] + sum(f[1] for f in new_receipts) < row[1]):
+                raise ValueError(error)
+            for fill_id, qty, price, fee in new_receipts:
+                self._record_buy_fill_locked(
+                    intent_id, fill_id, qty, price, fee=fee,
+                    expected_order=expected_order)
+            return self._snapshot()
 
     def _record_buy_fill_locked(self, intent_id, fill_id, qty, price, *,
                                 fee, expected_order):
@@ -1122,11 +1276,44 @@ class OfflineReservations:
             raise ValueError("SELL_FILL_WRITE_MISMATCH")
         return result
 
-    def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None):
-        """Release a hold; local rejection recovery supplies immutable identity.
+    def _validate_partial_terminal_release_locked(self, intent_id, row,
+                                                  expected_settled_order):
+        """Check settled identity without publishing any terminal mutation."""
+        error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+        identity, receipts = expected_settled_order
+        self._snapshot()
+        actual = tuple(
+            (fill_id, qty, _decimal(price), _decimal(fee))
+            for fill_id, qty, price, fee in self._db.execute(
+                "SELECT id,qty,price,fee FROM main.hypothetical_fills "
+                "WHERE intent_id=? ORDER BY id", (intent_id,)))
+        if (row is None
+                or (row[1], row[2], _decimal(row[3]), _decimal(row[4])) != identity
+                or row[0] not in ("OPEN", "CANCELLED")
+                or not 0 < row[5] < row[2]
+                or sum(fill[1] for fill in receipts) != row[5]
+                or actual != receipts):
+            raise ValueError(error)
 
-        The optional identity check is atomic with release and forbids any
-        recorded fill. Ordinary venue cancellation behavior is unchanged.
+    def _preflight_partial_terminal_release(self, intent_id, *,
+                                            expected_settled_order):
+        """Legacy consistency check only; not a receipt or cross-store fence."""
+        if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
+            raise ValueError("INVALID_INTENT_ID")
+        with self._write():
+            row = self._db.execute(
+                "SELECT status,symbol,qty,limit_price,stop_price,filled,fees_paid "
+                "FROM main.buy_intents WHERE id=?", (intent_id,)).fetchone()
+            self._validate_partial_terminal_release_locked(
+                intent_id, row, expected_settled_order)
+
+    def cancel_remaining(self, intent_id: str, *, expected_unfilled_order=None,
+                         expected_settled_order=None):
+        """Release a hold; checked paths bind immutable identity and receipts.
+
+        Partial terminal release requires every already-settled book receipt
+        to match the caller's validated ledger/venue receipts under this write
+        lock. It does not authenticate the caller or settle a missing fill.
         """
         if not isinstance(intent_id, str) or not _ID.fullmatch(intent_id):
             raise ValueError("INVALID_INTENT_ID")
@@ -1141,6 +1328,25 @@ class OfflineReservations:
                 if (identity != expected_unfilled_order or row[5] != 0
                         or _decimal(row[6]) != 0 or row[0] == "FILLED"):
                     raise ValueError("LOCAL_REJECTION_RESERVATION_DIVERGENCE")
+            if expected_settled_order is not None:
+                error = "TERMINAL_BUY_RESERVATION_DIVERGENCE"
+                if expected_unfilled_order is not None:
+                    raise ValueError(error)
+                self._validate_partial_terminal_release_locked(
+                    intent_id, row, expected_settled_order)
+                before = self._raw_transaction_rows()
+                changes = self._db.total_changes
+                if row[0] == "OPEN":
+                    self._db.execute(
+                        "UPDATE main.buy_intents SET status='CANCELLED' WHERE id=?",
+                        (intent_id,))
+                expected = (before[0], tuple(
+                    (*entry[:-1], "CANCELLED") if entry[0] == intent_id else entry
+                    for entry in before[1])) + before[2:]
+                if (self._db.total_changes - changes != (row[0] == "OPEN")
+                        or self._raw_transaction_rows() != expected):
+                    raise ValueError(error)
+                return self._snapshot()
             if row[0] == "OPEN":
                 self._db.execute("UPDATE buy_intents SET status='CANCELLED' WHERE id=?", (intent_id,))
             return self._snapshot()

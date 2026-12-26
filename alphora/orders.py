@@ -19,7 +19,7 @@ import re
 import sqlite3
 from time import monotonic, sleep
 
-from ._financial_transaction import _legacy_financial_write
+from ._financial_transaction import _legacy_financial_write, _reject_receipt_store
 
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _ORDER_ID = re.compile(r"[0-9a-f]{64}\Z")
@@ -206,6 +206,9 @@ class OrderLedger:
         try:
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
+            # Do not persistently reconfigure an observed protected store.
+            # The transaction writer repeats this check under its lock.
+            _reject_receipt_store(self._db)
             _configure_wal(self._db)
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
@@ -263,7 +266,7 @@ class OrderLedger:
 
     @contextmanager
     def _write(self):
-        with _legacy_financial_write(self._db):
+        with _legacy_financial_write(self._db, reject_receipt_store=True):
             yield
 
     def close(self):
@@ -865,9 +868,18 @@ class OrderLedger:
                 detail={"confirmed_absent": confirmed_absent})
 
     def mark_rejected(self, client_order_id, reason, *, now,
-                      require_created=False):
-        """Terminal rejection; local vetoes must require an unsent order."""
-        if type(require_created) is not bool:
+                      require_created=False, expected_sent=None):
+        """Terminal rejection; local vetoes require an unsent order.
+
+        An immediate dispatch refusal may bind its exact SENT observation.
+        This does not authenticate a refusal or establish cross-store atomicity.
+        """
+        if (type(require_created) is not bool
+                or (expected_sent is not None
+                    and (require_created or not isinstance(expected_sent, OrderView)
+                         or expected_sent.status != "SENT"
+                         or expected_sent.broker_order_id is not None
+                         or expected_sent.filled != 0))):
             raise ValueError("INVALID_CONFIRMATION")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 256:
             raise ValueError("INVALID_REASON")
@@ -877,6 +889,8 @@ class OrderLedger:
             self._verify()
             view = self._order_row(client_order_id)
             if require_created and view.status != "CREATED":
+                raise ValueError("REJECT_STATE_CHANGED")
+            if expected_sent is not None and view != expected_sent:
                 raise ValueError("REJECT_STATE_CHANGED")
             if view.status == "REJECTED":
                 if view.terminal_reason != reason:
@@ -938,6 +952,43 @@ class OrderLedger:
                         or events[0]["occurred_at"] != _iso(view.created_at)
                         or events[1]["occurred_at"] != _iso(view.updated_at)):
                     raise LedgerIntegrityError("LOCAL_REJECTION_DIVERGENCE")
+                receipt = view
+            self._db.execute("COMMIT")
+            return receipt
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def local_cancellation_receipt(self, client_order_id):
+        """Return a proven never-dispatched local BUY cancellation.
+
+        Read the validated event chain and immutable order in one snapshot.
+        Venue absence and any prior SENT are deliberately excluded.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            events = [json.loads(row[0]) for row in self._db.execute(
+                "SELECT canonical FROM order_events WHERE client_order_id=? "
+                "ORDER BY sequence", (client_order_id,))]
+            receipt = None
+            if (view.side == "BUY" and view.status == "CANCELLED"
+                    and view.filled == 0 and view.broker_order_id is None
+                    and len(events) == 2
+                    and [event["kind"] for event in events] == ["CREATED", "CANCELLED"]
+                    and events[1]["detail"] == {"venue": "local"}):
+                created = {
+                    "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                    "limit_price": str(view.limit_price),
+                    "stop_price": str(view.stop_price) if view.stop_price is not None else None,
+                    "time_in_force": view.time_in_force,
+                }
+                if (events[0]["detail"] != created
+                        or view.terminal_reason is not None
+                        or events[0]["occurred_at"] != _iso(view.created_at)
+                        or events[1]["occurred_at"] != _iso(view.updated_at)):
+                    raise LedgerIntegrityError("LOCAL_CANCEL_DIVERGENCE")
                 receipt = view
             self._db.execute("COMMIT")
             return receipt

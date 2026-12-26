@@ -26,13 +26,16 @@ from .broker._local_venue_config import (
 
 
 def _create_financial_store(path, *, session_id, venue_config,
-                            checkpoint_opening_receipt=None, receipt_bearing=False):
+                            checkpoint_opening_receipt=None, receipt_bearing=False,
+                            capacity_bearing=False):
     """Explicit genesis only; return no connection or execution capability.
 
     An explicit synthetic opening receipt selects the provisional checkpoint
     schema. Explicit receipt_bearing=True additionally provisions the empty V3
     financial receipt table in that same fresh-store transaction. Neither
-    option authenticates enrollment or permits execution. Legacy fixtures
+    option authenticates enrollment or permits execution. Explicit capacity-bearing
+    genesis additionally requires receipt mode and provisions empty reservations.
+    It does not authorize consumption or settlement. Legacy fixtures
     retain their original catalogs; existing stores are never migrated.
     """
     if (not isinstance(path, (str, Path)) or not str(path).strip()
@@ -44,6 +47,8 @@ def _create_financial_store(path, *, session_id, venue_config,
     if (type(receipt_bearing) is not bool
             or (receipt_bearing and checkpoint_opening_receipt is None)):
         raise ValueError("INVALID_FINANCIAL_GENESIS_RECEIPT_MODE")
+    if type(capacity_bearing) is not bool or (capacity_bearing and not receipt_bearing):
+        raise ValueError("INVALID_FINANCIAL_GENESIS_CAPACITY_MODE")
     if checkpoint_opening_receipt is not None:
         _receipt(checkpoint_opening_receipt)
     venue_config.row()
@@ -113,6 +118,16 @@ def _create_financial_store(path, *, session_id, venue_config,
                 config.require(venue_config)
             if receipt_bearing:
                 _install_financial_receipts(db)
+            if capacity_bearing:
+                from ._financial_capacity_reservation import _CAPACITY_DDL
+                db.execute(_CAPACITY_DDL)
+                if (db.execute("SELECT type,name,tbl_name,sql FROM main.sqlite_master "
+                               "WHERE name='financial_capacity_reservations_v1'").fetchall()
+                        != [("table", "financial_capacity_reservations_v1",
+                             "financial_capacity_reservations_v1", _CAPACITY_DDL)]
+                        or db.execute("SELECT 1 FROM main.financial_capacity_reservations_v1 "
+                                      "LIMIT 1").fetchone() is not None):
+                    raise ValueError("FINANCIAL_GENESIS_CAPACITY_UNVERIFIED")
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:

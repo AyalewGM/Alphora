@@ -26,7 +26,7 @@ from .decision import (EntryCandidate, ExitQuote, FilledPosition,
                        propose_entry, propose_exit)
 from .killswitch import KillSwitch
 from .orders import OrderLedger
-from .reconcile import reconcile
+from .reconcile import _observe_reconciliation as reconcile
 from .reservations import OfflineReservations
 from .research.backtest import Bar
 from .risk import INITIAL_EQUITY, PaperAccount
@@ -92,10 +92,12 @@ class SessionDay:
 @dataclass(frozen=True)
 class DayReport:
     day: str
-    equity: D
-    cash: D
-    positions: tuple
-    open_orders: int
+    # A FATAL reconciliation does not establish a current financial mark.
+    # None means unavailable, not zero or an empty portfolio.
+    equity: D | None
+    cash: D | None
+    positions: tuple | None
+    open_orders: int | None
     actions: tuple[str, ...]
     recon_status: str
     halted: bool
@@ -104,7 +106,7 @@ class DayReport:
 @dataclass(frozen=True)
 class RunReport:
     days: tuple[DayReport, ...]
-    final_equity: D
+    final_equity: D | None
     halted: bool
 
 
@@ -180,7 +182,14 @@ class PaperSessionRunner:
         """
         if startup_action is not None and not require_owner:
             raise ValueError("STARTUP_ACTION_REQUIRES_OWNER")
-        token = self._book.begin_reconciliation()
+        try:
+            token = self._book.begin_reconciliation()
+        except BaseException:
+            # A failed or unknown publication must not permit a warm runner
+            # to treat later CLEAN evidence as permission for new exposure.
+            # This in-memory latch is not a cold-restart authority.
+            self._fatal_recon_seen = True
+            raise
         if token is None:
             # A prior crash or another active runner owns the check: do not
             # infer that a fresh CLEAN certificate can lift its safety stop.
@@ -200,18 +209,43 @@ class PaperSessionRunner:
                 # Do not release the guard between startup inspection and
                 # first advance/sync. A cooperating runner cannot acquire it
                 # in that interval. Recheck the resulting state before clear.
-                startup_action()
+                startup_action(token)
                 certificate = reconcile(self._book, self._ledger,
                                         self._adapter, at=at)
         except BaseException:
             # Leave the persisted CHECKING token unresolved on any exception.
             self._fatal_recon_seen = True
             raise
-        guarded = self._book.finish_reconciliation(
-            token, fatal=(certificate.status == "FATAL"))
+        try:
+            guarded = self._book.finish_reconciliation(
+                token, fatal=(certificate.status == "FATAL"))
+        except BaseException:
+            # A failed final publication is also an uncertain reconciliation,
+            # even if the underlying SQL transaction has rolled back.
+            self._fatal_recon_seen = True
+            raise
         if guarded:
             self._fatal_recon_seen = True
         return certificate
+
+    def _observe_guarded_daily_loss(self, snapshot, marks):
+        """Prearm local quarantine before evaluating a reconciled equity mark.
+
+        The exact snapshot is checked again under the book writer. A failed
+        observation or process death after prearm retains CHECKING on reopen.
+        This local guard is not the independent registry/monitor authority.
+        """
+        try:
+            token = self._book._begin_loss_observation()
+            if token is None:
+                raise ValueError("LOSS_OBSERVATION_UNAVAILABLE")
+            account = self._account(snapshot, marks)
+            return self._book.observe_daily_loss(
+                account, reconciled=True, expected_snapshot=snapshot,
+                _reconciliation_token=token)
+        except BaseException:
+            self._fatal_recon_seen = True
+            raise
 
     def _stop_of(self, symbol):
         for order in sorted(self._ledger.orders(),
@@ -332,10 +366,11 @@ class PaperSessionRunner:
             # order might execute before its FATAL divergence is detected.
             actions = []
 
-            def advance_startup():
+            def advance_startup(token):
                 actions.extend(f"FILL:{e.broker_order_id}"
-                               for e in self._mgr.advance(marks, at=now))
-                self._mgr.sync(now=now)
+                               for e in self._mgr.advance(
+                                   marks, at=now, _reconciliation_token=token))
+                self._mgr.sync(now=now, _reconciliation_token=token)
 
             startup_recon = self._reconcile_observed(
                 at=now, require_owner=True, startup_action=advance_startup)
@@ -344,18 +379,18 @@ class PaperSessionRunner:
                 # Quarantine, but do NOT set book_meta.halted here: previously
                 # ACKed fills still require an operator-supervised settlement
                 # path. The durable FATAL/CHECKING guard already blocks BUYs.
-                state = self._book.snapshot()
-                account = self._account(state, marks)
+                # Do not fall back to mutable book/ledger observations
+                # after an unresolved or FATAL startup reconciliation.
                 reports.append(DayReport(
-                    day.day, account.equity, state.cash, state.positions,
-                    len(self._ledger.open_orders()),
+                    day.day, None, None, None, None,
                     tuple(actions) + tuple(
                         f"ENTRY_VETO:{sym}:FATAL_RECONCILIATION"
                         for sym in sorted(day.signals) if sym in marks),
                     "FATAL", True))
                 continue
             snap = self._book.snapshot()
-            account = self._account(snap, marks)
+            # Startup WARN can retain unresolved obligations. The first
+            # account mark is needed only after post-exit reconciliation.
             recon = self._reconcile_observed(at=now)
             # Exits first: they free shares and cash for same-day re-entry.
             for sym, qty, cost in snap.positions:
@@ -398,15 +433,15 @@ class PaperSessionRunner:
             # Exits settle first, THEN the daily mark is observed as a real
             # equity mark: risk-reducing liquidation is never blocked by the
             # one-way loss halt it may arm. New intents face the armed halt.
-            account = self._account(snap, marks)
             # WARN may include unsettled fills and FATAL may indicate cash
             # or position divergence. Neither certifies this account mark.
             # Do not assert reconciled=True or admit new BUYs on that basis.
             entry_mark_verified = (
                 recon.status == "CLEAN" and not self._fatal_recon_seen)
             if entry_mark_verified:
-                self._book.observe_daily_loss(
-                    account, reconciled=True, expected_snapshot=snap)
+                # Do not value an uncertified post-exit snapshot: missing
+                # marks must not bypass terminal reconciliation/containment.
+                self._observe_guarded_daily_loss(snap, marks)
             # Entries: only signals the caller marked eligible.
             for sym, signal in sorted(day.signals.items()):
                 if sym not in marks:
@@ -463,20 +498,22 @@ class PaperSessionRunner:
             # Entries may fill after the first observation (with simulated
             # fees). Value terminal cash/holdings at verified session marks.
             final = self._book.snapshot()
-            settled_account = self._account(final, marks)
-            # The certificate used before order dispatch does not attest
-            # terminal fills, cancellations or expiration. Never report it
-            # as the final portfolio reconciliation.
+            # Reconcile before valuation so an unavailable mark cannot
+            # prevent terminal containment of an uncertified account.
             final_recon = self._reconcile_observed(at=now)
             if final_recon.status == "CLEAN" and not self._fatal_recon_seen:
-                final = self._book.observe_daily_loss(
-                    settled_account, reconciled=True, expected_snapshot=final)
+                final = self._observe_guarded_daily_loss(final, marks)
             else:
                 # A FATAL encountered earlier is not cleared merely because
                 # the venue auto-expired its unknown order. Settle already
                 # accepted fills first; then durably latch the one-way pause.
                 self._book.halt()
-                final = self._book.snapshot()
+                # Neither WARN nor FATAL certifies current financial figures.
+                reports.append(DayReport(
+                    day.day, None, None, None, None, tuple(actions),
+                    "FATAL" if self._fatal_recon_seen else final_recon.status,
+                    True))
+                continue
             # Report equity, cash and positions from one immutable book
             # snapshot, not a fresh read mixed with a prior valuation.
             settled_account = self._account(final, marks)
@@ -486,5 +523,5 @@ class PaperSessionRunner:
                 "FATAL" if self._fatal_recon_seen else final_recon.status,
                 final.halted))
         return RunReport(tuple(reports),
-                         reports[-1].equity if reports else INITIAL_EQUITY,
+                         reports[-1].equity if reports else None,
                          bool(reports and reports[-1].halted))

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from alphora._financial_operation_receipt import (
-    _RECEIPT_DDL, _append_receipt_locked, _receipt_history_locked,
+    _RECEIPT_DDL, _append_receipt_locked, _receipt_history_locked, _receipt_row,
 )
 from alphora._financial_preflight import (
     _catalog, _financial_state_commitment_locked,
@@ -89,6 +89,7 @@ class FinancialOperationReceiptTests(unittest.TestCase):
                                 dict(first, revision=1), dict(first, operation="other"),
                                 dict(first, revision=2, operation="other"),
                                 dict(first, revision=1, operation="other", authority="different"),
+                                dict(first, revision=1, operation="other", epoch="different"),
                                 dict(first, revision=True), dict(first, prior="not-a-digest")):
                         changes = db.total_changes
                         with self.assertRaises(ValueError):
@@ -102,6 +103,38 @@ class FinancialOperationReceiptTests(unittest.TestCase):
                         _append_receipt_locked(db, catalog,
                                                **self.arguments(1, "c"*64, "op2"))
                     db.execute("ROLLBACK")
+
+    def test_mixed_epoch_history_rejected_on_cold_read_and_append(self):
+        for journal in ("DELETE", "WAL"):
+            for first, second in (("epoch-a", "epoch-b"), ("epoch-b", "epoch-a")):
+                with (self.subTest(journal=journal, first=first),
+                      tempfile.TemporaryDirectory() as directory):
+                    path = Path(directory) / "financial.db"
+                    with closing(self.fixture(path, journal)) as db:
+                        catalog = _catalog(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        one = _append_receipt_locked(db, catalog,
+                            **dict(self.arguments(0, "b"*64, "op1"), epoch=first))
+                        two = _receipt_row(
+                            **dict(self.arguments(1, "c"*64, "op2"), epoch=second))
+                        # Test-only malformed persisted history.
+                        db.execute("INSERT INTO financial_operation_receipts_v1 "
+                                   "VALUES (?,?,?,?,?,?,?)", two)
+                        db.execute("COMMIT")
+                    with closing(sqlite3.connect(path, isolation_level=None)) as cold:
+                        cold.execute("BEGIN IMMEDIATE")
+                        before = cold.total_changes
+                        for epoch in (first, second):
+                            with self.assertRaises(ValueError):
+                                _receipt_history_locked(cold, catalog)
+                            with self.assertRaises(ValueError):
+                                _append_receipt_locked(cold, catalog,
+                                    **dict(self.arguments(2, "d"*64, "op3"), epoch=epoch))
+                        self.assertEqual(cold.total_changes, before)
+                        self.assertEqual(tuple(cold.execute(
+                            "SELECT * FROM financial_operation_receipts_v1 ORDER BY successor")),
+                            (one, two))
+                        cold.execute("ROLLBACK")
 
 
 if __name__ == "__main__":

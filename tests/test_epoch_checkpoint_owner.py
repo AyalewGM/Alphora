@@ -5,6 +5,7 @@ Synthetic fixtures only; no runtime, external adapter or restart authority.
 from contextlib import closing
 from decimal import Decimal as D
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -131,5 +132,66 @@ class EpochCheckpointOwnerTests(unittest.TestCase):
                     self.assertEqual(tuple(db.iterdump()), before)
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),
                                      [("ok",)])
+                with self.assertRaises(ValueError):
+                    _activate_epoch(registry, **PIN)
+
+    def test_same_store_noop_then_admission_remains_usable(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "financial.db"
+                fixture._create_financial_store(
+                    path, session_id=fixture.SESSION,
+                    venue_config=fixture.CONFIG,
+                    checkpoint_opening_receipt=fixture.OPENING)
+                registry, _ = provision(root, journal)
+                epoch = _activate_epoch(registry, **PIN)
+                with closing(fixture.connect(path, journal)) as db:
+                    pin = fixture.pin(db)
+                    before = tuple(db.iterdump())
+                    with owner(db, fixture.components(db), epoch, pin):
+                        pass
+                    self.assertEqual(tuple(db.iterdump()), before)
+                with closing(fixture.connect(path, journal)) as db:
+                    parts = fixture.components(db)
+                    with owner(db, parts, epoch, pin) as tx:
+                        created, book = fixture.admit(tx, parts)
+                        self.assertEqual(created.status, "CREATED")
+                        self.assertEqual(book.reserved_cash, D(5001))
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(db.execute(
+                        "SELECT COUNT(*) FROM main.orders").fetchone(), (1,))
+
+    def test_identical_cold_replacement_after_noop_is_denied(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "financial.db"
+                replacement = root / "replacement.db"
+                fixture._create_financial_store(
+                    path, session_id=fixture.SESSION,
+                    venue_config=fixture.CONFIG,
+                    checkpoint_opening_receipt=fixture.OPENING)
+                registry, _ = provision(root, journal)
+                epoch = _activate_epoch(registry, **PIN)
+                with closing(fixture.connect(path, journal)) as db:
+                    pin = fixture.pin(db)
+                    before = tuple(db.iterdump())
+                    with owner(db, fixture.components(db), epoch, pin):
+                        pass
+                with closing(sqlite3.connect(path)) as src, \
+                        closing(sqlite3.connect(replacement)) as dst:
+                    src.backup(dst)
+                path.rename(root / "retained.db")
+                replacement.rename(path)
+                with closing(fixture.connect(path, journal)) as db:
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    self.assertEqual(fixture.pin(db), pin)
+                    with self.assertRaisesRegex(
+                            ValueError, "^FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH$"):
+                        with owner(db, fixture.components(db), epoch, pin):
+                            self.fail("replacement yielded")
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    self.assertFalse(db.in_transaction)
                 with self.assertRaises(ValueError):
                     _activate_epoch(registry, **PIN)

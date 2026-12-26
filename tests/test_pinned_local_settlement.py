@@ -1,0 +1,583 @@
+"""Restricted protected synthetic settlement; no operational or market claim."""
+from contextlib import closing, contextmanager
+from datetime import timedelta
+from decimal import Decimal as D
+from functools import partial
+from pathlib import Path
+import multiprocessing
+import os
+import sqlite3
+import tempfile
+import unittest
+
+from alphora._financial_capacity_reservation import (
+    _append_capacity_reservation_locked, _capacity_history_locked,
+    _capacity_request_digest, _first_full_buy_settlement_request_digest,
+)
+from alphora._financial_genesis import _create_financial_store
+from alphora._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked
+from alphora._financial_operation_registry import (
+    _OPERATION_DDL, _StagedCommitFence, _publish_loss,
+)
+from alphora._financial_preflight import (
+    _financial_state_commitment_locked, _reference_financial_catalog,
+)
+from alphora._local_settlement_cursor import _SettlementCursor, _observed_rows
+from alphora._local_full_buy import _local_settlement_scope
+from alphora._pinned_local_settlement import (
+    _settle_pinned_first_buy, _recover_pinned_first_buy_settlement,
+    _classify_pinned_first_buy_settlement,
+)
+from alphora._scoped_financial_transaction import _scoped_financial_write
+from alphora._settlement_effect_projection import _project_source, _quantity_capacity_evidence
+from alphora._settlement_request_evidence import _hash
+from alphora.broker.base import FillEvent
+from alphora.orders import FillView
+import test_checkpoint_admission_pin_regressions as fixture
+from test_v3_settled_admission import GENESIS, IDENTITY, commitment
+
+
+def _die_at_settlement_cut(registry, call, cut):
+    """Exit a fresh interpreter with no cleanup, at a specific mutation cut."""
+    from unittest.mock import patch
+    with patch("alphora._pinned_local_settlement." + cut,
+               side_effect=lambda *a, **kw: os._exit(79)):
+        _settle_pinned_first_buy(registry, **call)
+    raise AssertionError("settlement did not reach intended process-death cut")
+
+
+def _die_after_consumption(registry, call):
+    """Cut after the real fence durably consumes, before financial COMMIT."""
+    from unittest.mock import patch
+    original = _StagedCommitFence.hold
+
+    @contextmanager
+    def cut(fence, db):
+        with original(fence, db):
+            os._exit(79)
+            yield  # pragma: no cover -- abrupt process death
+
+    with patch.object(_StagedCommitFence, "hold", cut):
+        _settle_pinned_first_buy(registry, **call)
+    raise AssertionError("settlement did not reach consumed fence")
+
+
+def _pause_at_fence(registry, call, ready, release, expect_loss):
+    """A separate writer pauses after all provisional writes, before consume."""
+    from unittest.mock import patch
+    original = _StagedCommitFence.hold
+
+    @contextmanager
+    def pause(fence, db):
+        ready.set()
+        if not release.wait(25):
+            raise AssertionError("parent failed to release fence")
+        with original(fence, db):
+            yield
+
+    with patch.object(_StagedCommitFence, "hold", pause):
+        if expect_loss:
+            try:
+                _settle_pinned_first_buy(registry, **call)
+            except ValueError:
+                if not ready.is_set():
+                    raise AssertionError("rejected before the intended fence cut")
+            else:
+                raise AssertionError("settlement succeeded despite durable LOSS")
+        else:
+            result, _, _ = _settle_pinned_first_buy(registry, **call)
+            if (result.status, result.filled) != ("FILLED", 100):
+                raise AssertionError("first contender did not settle")
+
+
+def _pause_after_consumption(registry, call, ready, release, locked):
+    """Pause at the real consumed transition, or inside the reacquired lock."""
+    from unittest.mock import patch
+    from alphora import _financial_operation_registry as registry_module
+
+    def pause():
+        ready.set()
+        if not release.wait(25):
+            raise AssertionError("parent failed to release consumed fence")
+
+    original_transition = registry_module._transition
+    original_hold = _StagedCommitFence.hold
+
+    def transition(*args, **kwargs):
+        result = original_transition(*args, **kwargs)
+        if result[11] == "settle" and result[13] == 1:
+            # _transition has committed and closed its cold-read connection.
+            pause()
+        return result
+
+    @contextmanager
+    def hold(fence, db):
+        with original_hold(fence, db):
+            pause()
+            yield
+
+    if locked:
+        with patch.object(_StagedCommitFence, "hold", hold):
+            result, _, _ = _settle_pinned_first_buy(registry, **call)
+            if not ready.is_set() or (result.status, result.filled) != ("FILLED", 100):
+                raise AssertionError("locked fence did not settle")
+    else:
+        with patch.object(registry_module, "_transition", transition):
+            try:
+                _settle_pinned_first_buy(registry, **call)
+            except ValueError:
+                if not ready.is_set():
+                    raise AssertionError("rejected before durable consume")
+            else:
+                raise AssertionError("settlement succeeded despite durable postconsume LOSS")
+
+
+def _pause_classifier(registry, recovery, expected_pending, ready, release):
+    """Pause the real classifier after reading under its registry lock."""
+    from unittest.mock import patch
+    from alphora import _pinned_local_settlement as settlement
+    original = settlement._read
+
+    def read(db, identity):
+        row = original(db, identity)
+        ready.set()
+        if not release.wait(25):
+            raise AssertionError("parent failed to release classifier")
+        return row
+
+    with patch.object(settlement, "_read", read):
+        result = _classify_pinned_first_buy_settlement(registry, **recovery)
+    if result != ("COMMITTED_SUCCESSOR_PENDING", expected_pending):
+        raise AssertionError("unexpected classification at locked cut")
+
+
+def _cold_settlement_recovery(registry, recovery, expected_final):
+    if _recover_pinned_first_buy_settlement(registry, **recovery) != expected_final:
+        raise AssertionError("unexpected cold settlement recovery row")
+
+
+class PinnedFirstSettlementTests(unittest.TestCase):
+    def _spawn(self, target, args, expected_exit):
+        process = multiprocessing.get_context("spawn").Process(target=target, args=args)
+        process.start()
+        try:
+            process.join(30)
+            self.assertFalse(process.is_alive(), "settlement worker did not finish")
+            self.assertEqual(process.exitcode, expected_exit)
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+
+    def test_positive_commit_and_readonly_recovery(self):
+        self._exercise_settlement("normal")
+
+    def test_process_death_before_financial_commit(self):
+        self._exercise_settlement("precommit")
+
+    def test_process_death_after_financial_commit(self):
+        self._exercise_settlement("postcommit")
+
+    def test_process_death_after_commit_with_sticky_loss(self):
+        self._exercise_settlement("postcommit_loss")
+
+    def test_process_death_after_consumption_before_commit(self):
+        self._exercise_settlement("consumed")
+
+    def test_independent_loss_before_fence_consumption(self):
+        self._exercise_settlement("preconsume_loss")
+
+    def test_competing_settlement_attempt(self):
+        self._exercise_settlement("competing")
+
+    def test_independent_loss_after_consume_before_registry_relock(self):
+        self._exercise_settlement("postconsume_loss")
+
+    def test_busy_loss_during_held_registry_lock_is_not_published(self):
+        self._exercise_settlement("busy_loss")
+
+    def test_classifier_contends_with_loss_and_stale_report_is_not_authority(self):
+        self._exercise_settlement("classifier_busy")
+
+    def _race_classifier(self, registry, recovery, pending):
+        ctx = multiprocessing.get_context("spawn")
+        ready, release = ctx.Event(), ctx.Event()
+        process = ctx.Process(target=_pause_classifier,
+                              args=(registry, recovery, pending, ready, release))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(25), "classifier did not reach locked read")
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                _publish_loss(registry, **IDENTITY, token="classifier-loss")
+            self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            release.set()
+            process.join(30)
+            self.assertFalse(process.is_alive(), "classifier did not finish")
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+        # Explicit test-driver retry only. This does NOT prove that a
+        # runtime loss monitor persists or retries an unpublished LOSS.
+        _publish_loss(registry, **IDENTITY, token="classifier-loss")
+        stale = dict(recovery)
+        recovery["required_loss"] = "classifier-loss"
+        with self.assertRaises(ValueError):
+            _classify_pinned_first_buy_settlement(registry, **stale)
+        with self.assertRaises(ValueError):
+            _recover_pinned_first_buy_settlement(
+                registry, **dict(recovery, required_loss="wrong-loss"))
+
+    def _race_after_consumption(self, registry, call, pending, locked):
+        ctx = multiprocessing.get_context("spawn")
+        ready, release = ctx.Event(), ctx.Event()
+        process = ctx.Process(target=_pause_after_consumption,
+                              args=(registry, call, ready, release, locked))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(25), "worker did not durably consume")
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            if locked:
+                # A real separate writer cannot publish while the fence
+                # holds BEGIN IMMEDIATE. Busy is not durable LOSS evidence.
+                with self.assertRaises(sqlite3.OperationalError) as error:
+                    _publish_loss(registry, **IDENTITY, token="busy-loss")
+                self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            else:
+                _publish_loss(registry, **IDENTITY, token="loss-after-consume")
+                pending = pending[:5] + ("loss-after-consume",) + pending[6:]
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            release.set()
+            process.join(30)
+            self.assertFalse(process.is_alive(), "settlement worker did not finish")
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+        return pending
+
+    def _race_at_fence(self, registry, call, pending, expect_loss):
+        ctx = multiprocessing.get_context("spawn")
+        ready, release = ctx.Event(), ctx.Event()
+        process = ctx.Process(target=_pause_at_fence,
+                              args=(registry, call, ready, release, expect_loss))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(25), "worker did not reach fence")
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            if expect_loss:
+                _publish_loss(registry, **IDENTITY, token="loss-before-consume")
+                pending = pending[:5] + ("loss-before-consume",) + pending[6:]
+            else:
+                # Independent parent process attempts the same exact request
+                # while the first process owns the provisional financial writes.
+                with self.assertRaises(ValueError):
+                    _settle_pinned_first_buy(registry, **call)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            release.set()
+            process.join(30)
+            self.assertFalse(process.is_alive(), "settlement worker did not finish")
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+        return pending
+
+    def _assert_classification(self, registry, recovery, status, expected_registry):
+        store = recovery["expected_row"][6]
+        with closing(sqlite3.connect(store)) as db:
+            before = tuple(db.iterdump())
+        self.assertEqual(_classify_pinned_first_buy_settlement(
+            registry, **recovery), (status, expected_registry))
+        # Independent pins are mandatory; a different LOSS token or
+        # successor digest must not be accepted, even on replay.
+        for change in (dict(required_loss="wrong-loss"),
+                       dict(expected="0"*64),
+                       dict(expected_row=recovery["expected_row"][:8]
+                            + (recovery["expected_row"][8] + 1,)
+                            + recovery["expected_row"][9:])):
+            with self.assertRaises((ValueError, RuntimeError)):
+                _classify_pinned_first_buy_settlement(
+                    registry, **dict(recovery, **change))
+        if status != "QUARANTINED_PREDECESSOR":
+            with self.assertRaises(ValueError):
+                _classify_pinned_first_buy_settlement(
+                    registry, **dict(recovery, trusted_request_digest="0"*64))
+        with closing(sqlite3.connect(registry)) as db:
+            self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                             expected_registry)
+        with closing(sqlite3.connect(store)) as db:
+            self.assertEqual(tuple(db.iterdump()), before)
+
+    def _exercise_settlement(self, mode):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                store, reference = root / "financial.db", root / "reference.db"
+                genesis = dict(GENESIS, capacity_bearing=True)
+                _create_financial_store(store, **genesis)
+                catalog = _reference_financial_catalog(**genesis)
+                now = fixture.NOW + timedelta(seconds=1)
+                fill = FillView("fill-1", fixture.OID, 100, D(50), D(1), now)
+                scope = ("portfolio", "authority", "epoch", fixture.SESSION, "r1")
+                with closing(fixture.connect(store, journal)) as db:
+                    prior = commitment(db, catalog)
+                    reservation = dict(
+                        revision=0, session=fixture.SESSION, policy="r1",
+                        order=fixture.OID, attempt="attempt", shares=100,
+                        other_receipts=1, other_rows=50, other_bytes=100000,
+                        max_cell=1024, admission_digest="a"*64)
+                    admission = _capacity_request_digest(
+                        **IDENTITY, prior=prior, operation="admit", **reservation)
+                    parts = fixture.components(db)
+                    reads, tables = _local_settlement_scope(*parts)
+                    # Fixture only: stage the exact pre-existing financial
+                    # admission on the target, not a runtime authorization.
+                    from alphora.session_equity import SessionEquityCheckpoint
+                    from alphora._financial_preflight import _checkpoint_evidence_locked
+                    checkpoint = SessionEquityCheckpoint(db)
+                    reads["session_checkpoint"] = lambda: _checkpoint_evidence_locked(checkpoint)
+                    tables["session_checkpoint"] = (
+                        "session_equity_checkpoint", "session_equity_marks",
+                        "session_equity_halt_events")
+                    reads["operation_receipt"] = lambda: _receipt_history_locked(db, catalog)
+                    tables["operation_receipt"] = ("financial_operation_receipts_v1",)
+                    reads["capacity_reservation"] = lambda: _capacity_history_locked(db, catalog)
+                    tables["capacity_reservation"] = ("financial_capacity_reservations_v1",)
+                    with _scoped_financial_write(
+                            db, reads, tables, capacity_catalog=catalog,
+                            capacity_admission_pins=((), ((1, admission),))) as tx:
+                        tx.apply("operation_receipt", partial(
+                            _append_receipt_locked, db, catalog, **IDENTITY,
+                            revision=0, prior=prior, operation="admit",
+                            request_digest=admission))
+                        tx.apply("capacity_reservation", _append_capacity_reservation_locked,
+                                 db, catalog, trusted_request_digest=admission, **reservation)
+                        _, snapshot = fixture.admit(tx, parts)
+                        self.assertEqual(snapshot.reserved_cash, D(5001))
+                    predecessor = commitment(db, catalog)
+                    prior_dump = tuple(db.iterdump())
+                    pin = fixture.pin(db)
+                    with closing(sqlite3.connect(reference)) as ref:
+                        db.backup(ref)
+                # Independently staged fixture successor in a distinct file.
+                # Use the existing local primitives, not the new typed owner.
+                with closing(fixture.connect(reference, journal)) as db:
+                    book, ledger, venue = fixture.components(db)
+                    db.execute("BEGIN IMMEDIATE")
+                    ledger._mark_sent_locked(fixture.OID, now=now, require_dispatch_slot=True)
+                    binding = venue.accept(event_id="accept", client_order_id=fixture.OID,
+                                           session_id=fixture.SESSION, policy_revision="r1",
+                                           symbol="SPY", side="BUY", quantity=100,
+                                           limit_price=D(50), at=now)
+                    view = ledger._order_row(fixture.OID)
+                    ledger._transition(view, "ACKED", now, kind="ACKED",
+                                       detail={"broker_order_id": binding.broker_order_id},
+                                       broker_order_id=binding.broker_order_id, set_broker=True)
+                    venue.terminate(binding, event_id="filled", kind="FILLED", at=now,
+                                    fill=FillEvent("fill-1", binding.broker_order_id,
+                                                   fixture.OID, "SPY", "BUY", 100, D(50), D(1), now))
+                    orders, fills, events = venue.snapshot()
+                    source = (
+                        (1, "accept", fixture.OID, "attempt", "ACCEPTED", None,
+                         _hash(b"alphora-first-buy-acceptance-v1", (orders[0], events[0]))),
+                        (2, "filled", fixture.OID, "attempt", "FILLED", "fill-1",
+                         _hash(b"alphora-first-buy-fill-v1",
+                               (orders[0], events[0], fills[0], events[1]))),
+                    )
+                    source_pin, _ = _project_source(scope=scope, source=source)
+                    evidence = dict(scope=scope, revision=1, prior=predecessor,
+                                    source=source, trusted_source_digest=source_pin,
+                                    quantities=(100, 100))
+                    capacity_pin, _ = _quantity_capacity_evidence(**evidence, prospective=())
+                    evidence.update(trusted_capacity_digest=capacity_pin,
+                                    trusted_admission_request=admission)
+                    request = _first_full_buy_settlement_request_digest(
+                        operation="settle", **evidence)
+                    _append_receipt_locked(db, catalog, **IDENTITY, revision=1,
+                                           prior=predecessor, operation="settle",
+                                           request_digest=request)
+                    ledger._record_fill_locked(fixture.OID, "fill-1", 100, D(50),
+                                               fee=D(1), occurred_at=now, now=now)
+                    book._record_checked_buy_fill_locked(fixture.OID, "fill-1", 100, D(50),
+                                                         fee=D(1),
+                                                         expected_order=("SPY", 100, D(50), D(48)))
+                    _SettlementCursor(db)._append_locked(
+                        _observed_rows(venue, fixture.SESSION, "r1")[0])
+                    expected = _financial_state_commitment_locked(db, catalog)
+                    db.execute("COMMIT")
+                registry, authority = root / "registry.db", root / "authority.db"
+                with closing(sqlite3.connect(authority)) as auth:
+                    auth.execute("CREATE TABLE evidence (value TEXT)")
+                    auth.commit()
+                stat = store.stat()
+                row = (1, "portfolio", "authority", str(authority), "epoch",
+                       None, str(store), stat.st_dev, stat.st_ino, 1,
+                       predecessor, None, None, 0)
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute(_OPERATION_DDL)
+                    db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                    db.commit()
+                call = dict(expected_row=row, expected_catalog=catalog, expected=expected,
+                            trusted_request_digest=request, checkpoint_pin=pin,
+                            venue_config=fixture.CONFIG, evidence=evidence, fill=fill, now=now)
+                with self.assertRaises(ValueError):
+                    _settle_pinned_first_buy(registry, **dict(call, trusted_request_digest="0"*64))
+                recovery = dict(expected_row=row, expected_catalog=catalog,
+                                expected=expected, trusted_request_digest=request,
+                                required_loss=None)
+                if mode in ("consumed", "preconsume_loss", "postconsume_loss"):
+                    pending = row[:11] + ("settle", expected, 0)
+                    if mode == "consumed":
+                        self._spawn(_die_after_consumption, (registry, call), 79)
+                        pending = pending[:13] + (1,)
+                    elif mode == "preconsume_loss":
+                        pending = self._race_at_fence(
+                            registry, call, pending, expect_loss=True)
+                        recovery["required_loss"] = "loss-before-consume"
+                    else:
+                        pending = self._race_after_consumption(
+                            registry, call, pending[:13] + (1,), locked=False)
+                        recovery["required_loss"] = "loss-after-consume"
+                    # Neither a consumed attempt nor a sticky veto proves a
+                    # financial commit. Preserve exact predecessor and quarantine.
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), predecessor)
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                        self.assertEqual(len(_SettlementCursor(db).snapshot()), 0)
+                        self.assertEqual(db.execute(
+                            "SELECT COUNT(*) FROM order_fills").fetchone(), (0,))
+                    self._assert_classification(
+                        registry, recovery, "QUARANTINED_PREDECESSOR", pending)
+                    with self.assertRaises(ValueError):
+                        _recover_pinned_first_buy_settlement(registry, **recovery)
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_first_buy(registry, **call)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         pending)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                    continue
+                if mode == "precommit":
+                    # SENT and local ACCEPTED are provisional; the process dies
+                    # before ACK, with an open financial transaction.
+                    self._spawn(_die_at_settlement_cut,
+                                (registry, call, "_ack_locked"), 79)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), predecessor)
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                    with closing(sqlite3.connect(registry)) as db:
+                        pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                    self.assertEqual(pending, row[:11] + ("settle", expected, 0))
+                    self._assert_classification(
+                        registry, recovery, "QUARANTINED_PREDECESSOR", pending)
+                    with self.assertRaises(ValueError):
+                        _recover_pinned_first_buy_settlement(registry, **recovery)
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_first_buy(registry, **call)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         pending)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                    continue
+                if mode == "normal":
+                    result, state, final = _settle_pinned_first_buy(registry, **call)
+                    self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                elif mode in ("competing", "busy_loss"):
+                    if mode == "competing":
+                        self._race_at_fence(
+                            registry, call, row[:11] + ("settle", expected, 0),
+                            expect_loss=False)
+                    else:
+                        self._race_after_consumption(
+                            registry, call, row[:11] + ("settle", expected, 1),
+                            locked=True)
+                    final = row[:9] + (2, expected, None, None, 0)
+                    with closing(fixture.connect(store, journal)) as db:
+                        state = fixture.components(db)[0]._snapshot()
+                else:
+                    # Actual process death after durable financial COMMIT, before
+                    # the registry advances. No new financial mutation on recovery.
+                    self._spawn(_die_at_settlement_cut,
+                                (registry, call, "_finalize_committed_operation"), 79)
+                    with closing(sqlite3.connect(registry)) as db:
+                        pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                    self.assertEqual(pending, row[:11] + ("settle", expected, 1))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), expected)
+                        committed_dump = tuple(db.iterdump())
+                    if mode == "classifier_busy":
+                        # A busy classification must not mutate either store.
+                        with closing(sqlite3.connect(registry)) as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            with self.assertRaises(sqlite3.OperationalError) as error:
+                                _classify_pinned_first_buy_settlement(registry, **recovery)
+                            self.assertEqual(error.exception.sqlite_errorcode,
+                                             sqlite3.SQLITE_BUSY)
+                            self.assertEqual(db.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                            db.rollback()
+                        self._race_classifier(registry, recovery, pending)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), committed_dump)
+                    if mode == "postcommit_loss":
+                        _publish_loss(registry, **IDENTITY, token="loss-after-settlement")
+                        recovery["required_loss"] = "loss-after-settlement"
+                        with self.assertRaises(ValueError):
+                            _recover_pinned_first_buy_settlement(
+                                registry, **dict(recovery, required_loss="wrong-loss"))
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                             pending[:5] + ("loss-after-settlement",) + pending[6:])
+                    final = row[:5] + (recovery["required_loss"],) + row[6:9] + (
+                        2, expected, None, None, 0)
+                    self._assert_classification(
+                        registry, recovery, "COMMITTED_SUCCESSOR_PENDING",
+                        pending[:5] + (recovery["required_loss"],) + pending[6:])
+                    self._spawn(_cold_settlement_recovery, (registry, recovery, final), 0)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), committed_dump)
+                        state = fixture.components(db)[0]._snapshot()
+                self.assertEqual((state.cash, state.reserved_cash, state.available_cash),
+                                 (D(94999), D(0), D(94999)))
+                self.assertEqual(state.positions, (("SPY", 100, D(5001)),))
+                self.assertEqual(final[9:], (2, expected, None, None, 0))
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), final)
+                with closing(fixture.connect(store, journal)) as db:
+                    self.assertEqual(commitment(db, catalog), expected)
+                    self.assertEqual(len(_SettlementCursor(db).snapshot()), 1)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+                    self.assertEqual(fixture.pin(db), pin)
+                    before = tuple(db.iterdump())
+                with self.assertRaises(ValueError):
+                    _settle_pinned_first_buy(registry, **call)
+                self._assert_classification(
+                    registry, recovery, "FINALIZED_SUCCESSOR", final)
+                self.assertEqual(_recover_pinned_first_buy_settlement(
+                    registry, **recovery), final)
+                with closing(fixture.connect(store, journal)) as db:
+                    self.assertEqual(tuple(db.iterdump()), before)

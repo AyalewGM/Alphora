@@ -26,9 +26,14 @@ if case == "before_book":
     os._exit(73)
 book = OfflineReservations(book_path, session_id="2026-11-02", storage_mode="reopen")
 prefix = "TEMP " if case == "temporary" else ""
-book._db.execute("CREATE " + prefix + "TRIGGER guard_side_effect "
-    "AFTER UPDATE ON reconciliation_guard WHEN NEW.state='CHECKING' "
-    "BEGIN UPDATE book_meta SET value=value WHERE key='cash'; END")
+if case == "both_rejected":
+    # Preserve the failure where neither local transition can persist.
+    book._db.execute("CREATE TRIGGER guard_side_effect BEFORE UPDATE "
+        "ON reconciliation_guard BEGIN SELECT RAISE(IGNORE); END")
+else:
+    book._db.execute("CREATE " + prefix + "TRIGGER guard_side_effect "
+        "AFTER UPDATE ON reconciliation_guard WHEN NEW.state='CHECKING' "
+        "BEGIN UPDATE book_meta SET value=value WHERE key='cash'; END")
 try:
     book.begin_reconciliation()
 except ValueError as exc:
@@ -53,7 +58,7 @@ def _provision(path, journal):
 class IndependentVetoPrepareTests(unittest.TestCase):
     def test_reopen_after_actual_guard_failure_and_abrupt_death(self):
         for journal in ("DELETE", "WAL"):
-            for case in ("before_book", "persistent", "temporary"):
+            for case in ("before_book", "persistent", "temporary", "both_rejected"):
                 with self.subTest(journal=journal, case=case), tempfile.TemporaryDirectory() as tmp:
                     veto, bp = Path(tmp) / "veto.sqlite", Path(tmp) / "book.sqlite"
                     _provision(veto, journal)
@@ -67,8 +72,15 @@ class IndependentVetoPrepareTests(unittest.TestCase):
                     with closing(sqlite3.connect(bp)) as db:
                         db.execute("DROP TRIGGER IF EXISTS guard_side_effect")
                         db.commit()
-                        self.assertEqual(db.execute("SELECT state FROM reconciliation_guard").fetchall(),
-                                         [("CLEAR",)])
+                        # The conditional trigger permits the new local FATAL
+                        # fallback; before-book death and double rejection
+                        # still leave no local veto. In every case the
+                        # independently prepared PENDING record must survive.
+                        expected = ("FATAL" if case in ("persistent", "temporary")
+                                    else "CLEAR")
+                        self.assertEqual(db.execute(
+                            "SELECT state,token FROM reconciliation_guard").fetchall(),
+                            [(expected, None)])
                         self.assertEqual(db.execute("SELECT value FROM book_meta WHERE key='cash'").fetchall(),
                                          [("100000",)])
                     self.assertEqual(_observe_veto(veto, portfolio=PORTFOLIO),

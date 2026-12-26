@@ -1,8 +1,9 @@
 """Cold legacy manager containment after failed guard publication.
 
 Disposable local stores only, with a mocked dispatch boundary. This checks
-persistent unexpected-trigger refusal, not durable independent quarantine,
-full runtime admission or permission to dispatch.
+persistent unexpected-trigger refusal and local FATAL fallback, not
+durable independent quarantine, full runtime admission or permission to
+dispatch.
 """
 from contextlib import closing
 from pathlib import Path
@@ -53,7 +54,7 @@ from alphora.broker.manager import PaperOrderManager
 from alphora.broker.paper import PaperBrokerAdapter
 from alphora.decision import EntryPlan
 from alphora.orders import OrderLedger
-from alphora.reconcile import reconcile
+from alphora.reconcile import Reconciliation, reconcile
 from alphora.reservations import OfflineReservations
 from alphora.risk import BuyProposal, PaperAccount
 
@@ -64,9 +65,25 @@ try:
     venue = PaperBrokerAdapter()
     manager = PaperOrderManager(book=book, ledger=ledger, adapter=venue)
     at = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
-    cert = reconcile(book, ledger, venue, at=at)
-    if cert.status != "CLEAN":
-        raise AssertionError(cert)
+    if case == "clear":
+        cert = reconcile(book, ledger, venue, at=at)
+        if cert.status != "CLEAN":
+            raise AssertionError(cert)
+    else:
+        # Direct inspection must now refuse BEFORE reading venue truth.
+        # Still independently test manager refusal with a caller-forged
+        # CLEAN certificate, so the existing admission test is not bypassed.
+        expected_read = "RECONCILIATION_GUARDED"
+        with patch.object(venue, "account_snapshot") as read:
+            try:
+                reconcile(book, ledger, venue, at=at)
+            except ValueError as exc:
+                assert str(exc) == expected_read, repr(exc)
+                assert read.call_count == 0
+            else:
+                raise AssertionError("unguarded direct observation")
+        cert = Reconciliation("CLEAN", session, at, (), D("100000"),
+                              D("100000"), 0)
     key = "a" * 64
     plan = EntryPlan(True, "PAPER_BUY_ALLOWED",
                      BuyProposal("SPY", D("20"), D("50"), D("48")), key)
@@ -101,7 +118,7 @@ finally:
 class ColdGuardAdmissionDiagnosticTests(unittest.TestCase):
     def test_failed_publication_vs_durable_checking_and_fatal(self):
         for journal in ("DELETE", "WAL"):
-            for case, expected in (("failed", "CLEAR"), ("checking", "CHECKING"),
+            for case, expected in (("failed", "FATAL"), ("checking", "CHECKING"),
                                    ("fatal", "FATAL"), ("clear", "CLEAR")):
                 with self.subTest(journal=journal, case=case), tempfile.TemporaryDirectory() as tmp:
                     bp, lp = Path(tmp) / "book.sqlite", Path(tmp) / "ledger.sqlite"

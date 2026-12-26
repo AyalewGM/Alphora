@@ -91,6 +91,20 @@ def _read(db, identity):
     return row
 
 
+def _require_enrollment(row, expected):
+    """Compare immutable enrollment fields against the original external pin.
+
+    LOSS, revision and operation state are checked by their own transitions.
+    None is retained only for unpinned restricted fixtures; an enrolled
+    composition must carry the same non-None pin through every boundary.
+    This comparison is not external registry authentication or rollback proof.
+    """
+    if expected is not None and (
+            type(expected) is not tuple or len(expected) != 8
+            or row[:5] + row[6:9] != expected):
+        raise ValueError(_ERROR)
+
+
 def _store(registry, row, store):
     authority, expected = _path(row[3]), _path(row[6])
     actual = Path(store).absolute()
@@ -137,7 +151,7 @@ def _transition(registry, identity, transform, store=None):
 
 
 def _prearm_operation(registry, *, portfolio, authority, epoch, store,
-                      revision, prior, operation):
+                      revision, prior, operation, _expected_row=None):
     """Durable PENDING before financial mutation; does not authorize a write."""
     _advanceable_revision(revision)
     _digest(prior)
@@ -146,6 +160,8 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
         raise ValueError(_ERROR)
 
     def transform(row):
+        if _expected_row is not None and row != _expected_row:
+            raise ValueError(_ERROR)
         if row[5] is not None or row[9:] != (revision, prior, None, None, 0):
             raise ValueError(_ERROR)
         return ("UPDATE main.veto_registry_v3 SET operation=? WHERE id=1 "
@@ -156,8 +172,68 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
     return _transition(registry, (portfolio, authority, epoch), transform, store)
 
 
+def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
+                             operation):
+    """Publish PENDING before opening or inspecting the financial store.
+
+    Restricted owner prerequisite: the caller must authenticate the registry
+    location and continuity, complete expected registry row, and catalog
+    independently of BOTH candidate stores. Trusted directories and
+    cooperating writers only. No authentication, enrollment, recovery,
+    settlement, financial DML, or permission to dispatch is supplied here.
+    Never derive expected_row or catalog from a request or stale target.
+    Release the registry lock after durable publication, before acquiring the
+    financial lock; subsequent joint verification uses financial-then-registry
+    order, consistent with the V3 fence. A missing, stale or invalid store
+    intentionally leaves PENDING; never clear or blindly retry after failure.
+    """
+    from ._financial_connection_policy import _open_enrolled_financial_connection
+    from ._financial_preflight import _financial_state_commitment_locked
+
+    if (type(expected_row) is not tuple or len(expected_row) != 14
+            or type(expected_row[0]) is not int or expected_row[0] != 1
+            or expected_catalog is None or expected_row[5] is not None
+            or expected_row[11:] != (None, None, 0)):
+        raise ValueError(_ERROR)
+    portfolio, authority, epoch = tuple(map(
+        _identity, (expected_row[1], expected_row[2], expected_row[4])))
+    if portfolio == authority:
+        raise ValueError(_ERROR)
+    revision, prior = _advanceable_revision(expected_row[9]), _digest(expected_row[10])
+    _identity(operation)
+    store = _path(expected_row[6])
+    identity = (portfolio, authority, epoch)
+    pending = expected_row[:11] + (operation, None, 0)
+
+    def prepare(row):
+        if row != expected_row:
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET operation=? WHERE id=1 "
+                "AND revision=? AND commitment=? AND veto IS NULL "
+                "AND operation IS NULL AND expected IS NULL AND commit_started=0",
+                (operation, revision, prior), pending)
+
+    # Do not inspect the financial or authority path in this transition.
+    # The exact authenticated registry pin is the only publication predicate.
+    # _transition commits and cold-reads the new row before returning.
+    _transition(registry, identity, prepare)
+    # The independent pin, not candidate file metadata, selects the store.
+    with _open_enrolled_financial_connection(
+            str(store), device=expected_row[7], inode=expected_row[8]) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _financial_state_commitment_locked(db, expected_catalog) != prior:
+            raise ValueError(_ERROR)
+        registry = Path(registry).absolute()
+        with closing(_open(registry)) as registry_db:
+            registry_db.execute("BEGIN IMMEDIATE")
+            if _read(registry_db, identity) != pending:
+                raise ValueError(_ERROR)
+            _store(registry, pending, store)
+    return pending
+
+
 def _stage_expected(registry, *, portfolio, authority, epoch, store,
-                    revision, prior, operation, expected):
+                    revision, prior, operation, expected, expected_enrollment=None):
     """One-time staging before financial COMMIT; no-op digest is ambiguous."""
     _advanceable_revision(revision)
     _digest(prior)
@@ -167,6 +243,7 @@ def _stage_expected(registry, *, portfolio, authority, epoch, store,
         raise ValueError(_ERROR)
 
     def transform(row):
+        _require_enrollment(row, expected_enrollment)
         if row[5] is not None or row[9:] != (revision, prior, operation, None, 0):
             raise ValueError(_ERROR)
         return ("UPDATE main.veto_registry_v3 SET expected=? WHERE id=1 "
@@ -214,7 +291,8 @@ class _StagedCommitFence:
 
     def __init__(self, registry, *, portfolio, authority, epoch, store,
                  revision, prior, operation, expected, expected_catalog=None,
-                 trusted_request_digest=None):
+                 trusted_request_digest=None, expected_enrollment=None):
+        self._expected_enrollment = expected_enrollment
         self._registry = Path(registry).absolute()
         self._identity = tuple(map(_identity, (portfolio, authority, epoch)))
         if self._identity[0] == self._identity[1] or store is None:
@@ -258,6 +336,7 @@ class _StagedCommitFence:
         with closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = _read(db, self._identity)
+            _require_enrollment(row, self._expected_enrollment)
             _store(self._registry, row, self._store_path)
             if row[5] is not None or row[9:] != (*self._state, 0):
                 raise ValueError(_ERROR)
@@ -274,7 +353,7 @@ class _StagedCommitFence:
                     raise ValueError(_ERROR)
                 history = _receipt_history_locked(financial_db, self._expected_catalog)
                 if (len(history) != self._state[0]
-                        or any(row[1:3] != self._identity[:2] for row in history)):
+                        or any(row[1:4] != self._identity for row in history)):
                     raise ValueError(_ERROR)
                 self._prior_receipts = history
             self._bound_db = financial_db
@@ -306,6 +385,7 @@ class _StagedCommitFence:
         # The intervening unlocked interval is safe for cooperating LOSS
         # writers: the next transaction rechecks the complete consumed row.
         def consume(row):
+            _require_enrollment(row, self._expected_enrollment)
             if row[5] is not None or row[9:] != (*self._state, 0):
                 raise ValueError(_ERROR)
             return ("UPDATE main.veto_registry_v3 SET commit_started=1 "
@@ -317,6 +397,7 @@ class _StagedCommitFence:
         with closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = _read(db, self._identity)
+            _require_enrollment(row, self._expected_enrollment)
             _store(self._registry, row, self._store_path)
             if row != consumed or row[5] is not None or row[9:] != (*self._state, 1):
                 raise ValueError(_ERROR)

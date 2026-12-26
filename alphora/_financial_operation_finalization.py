@@ -10,7 +10,8 @@ covered. No operational OMS caller is enabled here.
 from contextlib import closing
 from pathlib import Path
 
-from ._financial_operation_registry import _digest, _read, _store
+from ._financial_connection_policy import _open_enrolled_financial_connection
+from ._financial_operation_registry import _digest, _read, _store, _require_enrollment
 from ._financial_operation_receipt import _receipt_row, _receipt_history_locked
 from ._financial_preflight import _financial_state_commitment_locked
 from ._independent_veto_prepare import _identity, _open
@@ -19,7 +20,8 @@ _ERROR = "FINANCIAL_OPERATION_FINALIZATION_UNVERIFIED"
 
 
 def _finalize_committed_operation(registry, *, store, expected_catalog,
-                                  expected, required_loss=None, **operation_identity):
+                                  expected, required_loss=None, expected_enrollment=None,
+                                  **operation_identity):
     """Advance only a consumed, durably committed exact successor.
 
     Own a fresh financial write lock (no financial DML), then the registry
@@ -29,7 +31,9 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
     If an independently trusted witness already records LOSS, required_loss
     pins that exact token before any registry DML and during cold readback.
     None means no external LOSS assertion, NOT proof of CLEAR. This helper
-    cannot authenticate, fetch or protect the witness itself.
+    cannot authenticate, fetch or protect the witness itself. A supplied
+    enrollment pin must be the original independently authenticated immutable
+    registry fields, not a new pin derived from the finalization candidate.
     """
     receipt = _receipt_row(**operation_identity)
     successor, portfolio, authority, epoch, operation, prior, _ = receipt
@@ -46,7 +50,19 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
     pending = (successor - 1, prior, operation, expected, 1)
     finalized = (successor, expected, None, None, 0)
 
-    with closing(_open(store)) as financial:
+    # Obtain the identity from the assumed independently trusted registry,
+    # not from stat() on the caller-selected financial file. Do not hold
+    # this preliminary registry lock while acquiring the financial lock.
+    # The subsequent financial -> registry lock order remains unchanged.
+    with closing(_open(registry)) as enrollment:
+        enrollment.execute("BEGIN IMMEDIATE")
+        pin = _read(enrollment, identity)
+        _require_enrollment(pin, expected_enrollment)
+        _store(registry, pin, store)
+        if required_loss is not None and pin[5] != required_loss:
+            raise ValueError(_ERROR)
+    with _open_enrolled_financial_connection(
+            str(store), device=pin[7], inode=pin[8]) as financial:
         financial.execute("BEGIN IMMEDIATE")
         # Compute strict main-only evidence before integrity_check, which
         # can introduce a temp namespace even without application DML.
@@ -62,6 +78,8 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
             db.execute("BEGIN IMMEDIATE")
             old = _read(db, identity)
             _store(registry, old, store)
+            if old[:5] != pin[:5] or old[6:9] != pin[6:9]:
+                raise ValueError(_ERROR)
             if required_loss is not None and old[5] != required_loss:
                 raise ValueError(_ERROR)
             if old[9:] == pending:

@@ -107,8 +107,22 @@ def _recover_failed_write(db, original):
             raise original from disposal
 
 
+def _reject_receipt_store(db):
+    """Reject the protected namespace, even if empty or malformed.
+
+    Constructors also call this before persistent journal configuration.
+    This observation is not enrollment evidence or a cross-connection lock;
+    the writer must repeat it inside BEGIN IMMEDIATE.
+    """
+    if db.execute(
+            "SELECT 1 FROM main.sqlite_master "
+            "WHERE lower(name)='financial_operation_receipts_v1' LIMIT 1"
+    ).fetchone() is not None:
+        raise ValueError("PROTECTED_FINANCIAL_OWNER_REQUIRED")
+
+
 @contextmanager
-def _legacy_financial_write(db):
+def _legacy_financial_write(db, *, reject_receipt_store=False):
     """Contain acknowledgements for standalone writers; not admission authority.
 
     Legacy callers remain outside protected financial continuity. Never retry
@@ -118,6 +132,8 @@ def _legacy_financial_write(db):
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
     try:
         db.execute("BEGIN IMMEDIATE")
+        if reject_receipt_store:
+            _reject_receipt_store(db)
         yield
         db.execute("COMMIT")
     except BaseException as original:

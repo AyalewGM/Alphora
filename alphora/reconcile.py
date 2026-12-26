@@ -53,10 +53,7 @@ def _aware(value):
             and value.utcoffset() is not None)
 
 
-def reconcile(book: OfflineReservations, ledger: OrderLedger,
-              adapter: BrokerAdapter, *, at,
-              cash_epsilon: D = D("0.01")) -> Reconciliation:
-    """Diff book/ledger vs venue truth into a Reconciliation certificate."""
+def _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon):
     if (not isinstance(book, OfflineReservations)
             or not isinstance(ledger, OrderLedger)
             or not hasattr(adapter, "open_orders")
@@ -67,6 +64,34 @@ def reconcile(book: OfflineReservations, ledger: OrderLedger,
     if ledger.session_id != book.snapshot().session_id:
         raise ValueError("SESSION_MISMATCH")
 
+def reconcile(book: OfflineReservations, ledger: OrderLedger,
+              adapter: BrokerAdapter, *, at,
+              cash_epsilon: D = D("0.01")) -> Reconciliation:
+    """Guard direct legacy inspection before reading or returning a verdict.
+
+    A successfully committed CHECKING marker survives an interrupted read
+    or verdict publication. A caller cannot clear another check's token.
+    This is local single-session containment, NOT protected authority:
+    failed initial publication and book rollback still require independent
+    durable prearm. No operational authority is conferred by this wrapper.
+    """
+    _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon)
+    token = book.begin_reconciliation()
+    if token is None:
+        raise ValueError("RECONCILIATION_GUARDED")
+    # Do not clear CHECKING in finally: exception or unknown publication
+    # outcome is precisely the reason to retain the admission veto.
+    result = _observe_reconciliation(book, ledger, adapter, at=at,
+                                     cash_epsilon=cash_epsilon)
+    book.finish_reconciliation(token, fatal=(result.status == FATAL))
+    return result
+
+
+def _observe_reconciliation(book: OfflineReservations, ledger: OrderLedger,
+                            adapter: BrokerAdapter, *, at,
+                            cash_epsilon: D = D("0.01")) -> Reconciliation:
+    """Internal observation only; runner owns the surrounding guard lifecycle."""
+    _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon)
     diffs = []
     book_snap = book.snapshot()
     venue_snap = adapter.account_snapshot()
