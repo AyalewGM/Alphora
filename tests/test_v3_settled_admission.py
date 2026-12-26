@@ -312,6 +312,69 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     with closing(sqlite3.connect(registry)) as reg:
                         self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(), row)
 
+    def test_reserved_settlement_rejects_receipt_only_store(self):
+        # The generic V3 owner also supports a receipt-only catalog without
+        # capacity reservations. The reserved settlement token is not a
+        # valid operation there either, even with an exact staged successor.
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                store, reference, registry, authority = (root / name for name in
+                    ("financial.db", "reference.db", "registry.db", "authority.db"))
+                _create_financial_store(store, **GENESIS)
+                _create_financial_store(reference, **GENESIS)
+                catalog = _reference_financial_catalog(**GENESIS)
+                with closing(fixture.connect(store, journal)) as db:
+                    prior = commitment(db, catalog)
+                args = dict(**IDENTITY, revision=0, prior=prior,
+                            operation="settle", request_digest=REQUEST)
+                with closing(fixture.connect(reference, journal)) as db:
+                    self.assertEqual(commitment(db, catalog), prior)
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        _append_receipt_locked(db, catalog, **args)
+                        expected = _financial_state_commitment_locked(db, catalog)
+                    finally:
+                        db.rollback()
+                self.assertNotEqual(expected, prior)
+                with closing(sqlite3.connect(authority)) as db:
+                    db.execute("CREATE TABLE evidence (value TEXT)")
+                    db.commit()
+                stat = store.stat()
+                enrollment = (1, "portfolio", "authority", str(authority), "epoch",
+                              None, str(store), stat.st_dev, stat.st_ino, 0,
+                              prior, None, None, 0)
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute("PRAGMA journal_mode=" + journal)
+                    db.execute(_OPERATION_DDL)
+                    db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               enrollment)
+                    db.commit()
+                op = dict(**IDENTITY, store=store, revision=0, prior=prior,
+                          operation="settle")
+                _prearm_pinned_operation(registry, expected_row=enrollment,
+                                         expected_catalog=catalog, operation="settle")
+                _stage_expected(registry, **op, expected=expected)
+                with closing(sqlite3.connect(registry)) as db:
+                    row = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                with closing(fixture.connect(store, journal)) as db:
+                    fence = _StagedCommitFence(
+                        registry, **op, expected=expected, expected_catalog=catalog,
+                        trusted_request_digest=REQUEST)
+                    parts, pin = fixture.components(db), fixture.pin(db)
+                    dump, changes = tuple(db.iterdump()), db.total_changes
+                    with self.assertRaisesRegex(ValueError, "FINANCIAL_TYPED_SETTLEMENT_REQUIRED"):
+                        with owner(db, parts, pin, fence):
+                            self.fail("Receipt-only owner yielded for settlement")
+                    self.assertFalse(db.in_transaction)
+                    self.assertFalse(fence._used)
+                    self.assertEqual(db.total_changes, changes)
+                    self.assertEqual(tuple(db.iterdump()), dump)
+                    self.assertEqual(commitment(db, catalog), prior)
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                     row)
+
     def test_receipt_precedes_admission_and_late_loss_rolls_back_both(self):
         self._exercise_receipt_admission(enrolled=False)
 
