@@ -77,6 +77,18 @@ def _cold_pinned_recovery(registry, recovery, expected_final):
         raise AssertionError("cold recovery returned an unexpected authority row")
 
 
+def _die_after_unpublished_pinned_loss(registry, pin):
+    """A real child observes a synthetic LOSS but cannot commit its veto."""
+    from alphora._financial_operation_registry import _publish_pinned_loss
+    try:
+        _publish_pinned_loss(registry, expected_row=pin, token="unpublished-loss")
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+            os._exit(79)
+        raise
+    raise AssertionError("LOSS unexpectedly published while registry locked")
+
+
 class V3SettledAdmissionTests(unittest.TestCase):
     def _spawn_pinned_worker(self, target, args, *, exitcode):
         process = multiprocessing.get_context("spawn").Process(target=target, args=args)
@@ -91,6 +103,52 @@ class V3SettledAdmissionTests(unittest.TestCase):
                 process.join(10)
             process.close()
 
+
+    def test_idle_registry_unpublished_loss_must_deny_distinct_pinned_admission(self):
+        # Required safety regression, expected RED until independent monitor
+        # authority is integrated. Do not skip or convert to expectedFailure.
+        # No dispatch or financial mutation: exercise real pinned prearm only.
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                store = Path(tmp) / "financial.db"
+                registry = Path(tmp) / "registry.db"
+                authority = Path(tmp) / "authority.db"
+                _create_financial_store(store, **GENESIS)
+                catalog = _reference_financial_catalog(**GENESIS)
+                with closing(fixture.connect(store, journal)) as db:
+                    prior = commitment(db, catalog)
+                    original = tuple(db.iterdump())
+                with closing(sqlite3.connect(authority)) as db:
+                    db.execute("CREATE TABLE evidence (value TEXT)")
+                    db.commit()
+                stat = store.stat()
+                pin = (1, "portfolio", "authority", str(authority), "epoch",
+                       None, str(store), stat.st_dev, stat.st_ino, 0,
+                       prior, None, None, 0)
+                with closing(sqlite3.connect(registry, isolation_level=None)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                     (journal.lower(),))
+                    db.execute(_OPERATION_DDL)
+                    db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               pin)
+                    db.execute("BEGIN IMMEDIATE")
+                    self._spawn_pinned_worker(_die_after_unpublished_pinned_loss,
+                                              (registry, pin), exitcode=79)
+                    db.execute("ROLLBACK")
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                     pin)
+                # The old CLEAR pin is now stale as observation authority.
+                # A fresh contender must not infer permission from that row.
+                try:
+                    with self.assertRaises(ValueError, msg="unpublished LOSS must deny new prearm"):
+                        _prearm_pinned_operation(
+                            registry, expected_row=pin, expected_catalog=catalog,
+                            operation="distinct-buy")
+                finally:
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), prior)
+                        self.assertEqual(tuple(db.iterdump()), original)
 
     def test_first_full_buy_settlement_predecessor_is_read_only_and_pinned(self):
         from alphora._financial_capacity_reservation import (
