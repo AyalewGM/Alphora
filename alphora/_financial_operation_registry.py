@@ -267,6 +267,46 @@ def _publish_loss(registry, *, portfolio, authority, epoch, token):
     return _transition(registry, (portfolio, authority, epoch), transform)
 
 
+def _publish_pinned_loss(registry, *, expected_row, token):
+    """Publish or confirm a sticky LOSS using independent enrollment evidence.
+
+    The caller must authenticate the registry path, enrollment pin, observed
+    LOSS and stable token independently of the candidate databases. This is
+    a restricted publication primitive, not a monitor, retry queue or BUY
+    authority. It intentionally never opens the financial store. A busy or
+    uncertain registry raises; the caller must retain the unresolved veto and
+    must not infer permission from the absence of a committed token.
+
+    A later revision in the same enrolled epoch does not cancel a LOSS.
+    A lower revision or different commitment at the pinned revision is
+    rejected. Same-token replay only confirms the identical sticky veto;
+    it never replaces another token, clears pending work, or grants admission.
+    """
+    if (type(expected_row) is not tuple or len(expected_row) != 14
+            or type(expected_row[0]) is not int or expected_row[0] != 1):
+        raise ValueError(_ERROR)
+    _identity(token)
+    portfolio, authority, epoch = tuple(map(
+        _identity, (expected_row[1], expected_row[2], expected_row[4])))
+    minimum_revision = _revision(expected_row[9])
+    prior = _digest(expected_row[10])
+    enrollment = expected_row[:5] + expected_row[6:9]
+    if expected_row[5] not in (None, token):
+        raise ValueError(_ERROR)
+
+    def transform(row):
+        _require_enrollment(row, enrollment)
+        if (row[9] < minimum_revision
+                or (row[9] == minimum_revision and row[10] != prior)
+                or row[5] not in (None, token)):
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET veto=? WHERE id=1 "
+                "AND (veto IS NULL OR veto=?)",
+                (token, token), row[:5] + (token,) + row[6:])
+
+    return _transition(registry, (portfolio, authority, epoch), transform)
+
+
 class _StagedCommitFence:
     """Restricted V3 COMMIT/LOSS serialization, not admission authority.
 
