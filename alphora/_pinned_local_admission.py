@@ -122,3 +122,34 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
         registry, **op, expected_catalog=expected_catalog, expected=expected,
         request_digest=trusted_request_digest, expected_enrollment=enrollment)
     return created, reserved, final
+
+
+def _recover_pinned_first_buy(registry, *, expected_row, expected_catalog,
+                              operation, expected, trusted_request_digest,
+                              required_loss):
+    """Finalize an interrupted first admission without re-running admission.
+
+    All pins, including the original prearm row and explicit LOSS witness
+    (None means no asserted witness), must come from the same independent
+    operator evidence used for admission, never from either candidate DB.
+    Only the exact committed successor or its current-revision finalized
+    replay can succeed. No financial DML, dispatch, fresh admission, or
+    retry of an uncertain write. This is restricted accounting recovery,
+    not runtime authentication or resistance to external registry rollback.
+    """
+    if (type(expected_row) is not tuple or len(expected_row) != 14
+            or type(expected_row[0]) is not int or expected_row[0] != 1
+            or type(expected_row[9]) is not int or expected_row[9] != 0
+            or expected_row[5] is not None
+            or expected_row[11:] != (None, None, 0)
+            or expected_catalog is None
+            or _digest(expected) == _digest(expected_row[10])):
+        raise ValueError(_ERROR)
+    return _finalize_committed_operation(
+        registry, portfolio=expected_row[1], authority=expected_row[2],
+        epoch=expected_row[4], store=expected_row[6], revision=0,
+        prior=expected_row[10], operation=operation, expected=expected,
+        expected_catalog=expected_catalog,
+        request_digest=_digest(trusted_request_digest),
+        expected_enrollment=expected_row[:5] + expected_row[6:9],
+        required_loss=required_loss)
