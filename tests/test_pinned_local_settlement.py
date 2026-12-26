@@ -89,6 +89,48 @@ def _pause_at_fence(registry, call, ready, release, expect_loss):
                 raise AssertionError("first contender did not settle")
 
 
+def _pause_after_consumption(registry, call, ready, release, locked):
+    """Pause at the real consumed transition, or inside the reacquired lock."""
+    from unittest.mock import patch
+    from alphora import _financial_operation_registry as registry_module
+
+    def pause():
+        ready.set()
+        if not release.wait(25):
+            raise AssertionError("parent failed to release consumed fence")
+
+    original_transition = registry_module._transition
+    original_hold = _StagedCommitFence.hold
+
+    def transition(*args, **kwargs):
+        result = original_transition(*args, **kwargs)
+        if result[11] == "settle" and result[13] == 1:
+            # _transition has committed and closed its cold-read connection.
+            pause()
+        return result
+
+    @contextmanager
+    def hold(fence, db):
+        with original_hold(fence, db):
+            pause()
+            yield
+
+    if locked:
+        with patch.object(_StagedCommitFence, "hold", hold):
+            result, _, _ = _settle_pinned_first_buy(registry, **call)
+            if not ready.is_set() or (result.status, result.filled) != ("FILLED", 100):
+                raise AssertionError("locked fence did not settle")
+    else:
+        with patch.object(registry_module, "_transition", transition):
+            try:
+                _settle_pinned_first_buy(registry, **call)
+            except ValueError:
+                if not ready.is_set():
+                    raise AssertionError("rejected before durable consume")
+            else:
+                raise AssertionError("settlement succeeded despite durable postconsume LOSS")
+
+
 def _cold_settlement_recovery(registry, recovery, expected_final):
     if _recover_pinned_first_buy_settlement(registry, **recovery) != expected_final:
         raise AssertionError("unexpected cold settlement recovery row")
@@ -128,6 +170,47 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_competing_settlement_attempt(self):
         self._exercise_settlement("competing")
+
+    def test_independent_loss_after_consume_before_registry_relock(self):
+        self._exercise_settlement("postconsume_loss")
+
+    def test_busy_loss_during_held_registry_lock_is_not_published(self):
+        self._exercise_settlement("busy_loss")
+
+    def _race_after_consumption(self, registry, call, pending, locked):
+        ctx = multiprocessing.get_context("spawn")
+        ready, release = ctx.Event(), ctx.Event()
+        process = ctx.Process(target=_pause_after_consumption,
+                              args=(registry, call, ready, release, locked))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(25), "worker did not durably consume")
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            if locked:
+                # A real separate writer cannot publish while the fence
+                # holds BEGIN IMMEDIATE. Busy is not durable LOSS evidence.
+                with self.assertRaises(sqlite3.OperationalError) as error:
+                    _publish_loss(registry, **IDENTITY, token="busy-loss")
+                self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            else:
+                _publish_loss(registry, **IDENTITY, token="loss-after-consume")
+                pending = pending[:5] + ("loss-after-consume",) + pending[6:]
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            release.set()
+            process.join(30)
+            self.assertFalse(process.is_alive(), "settlement worker did not finish")
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+        return pending
 
     def _race_at_fence(self, registry, call, pending, expect_loss):
         ctx = multiprocessing.get_context("spawn")
@@ -280,15 +363,19 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 recovery = dict(expected_row=row, expected_catalog=catalog,
                                 expected=expected, trusted_request_digest=request,
                                 required_loss=None)
-                if mode in ("consumed", "preconsume_loss"):
+                if mode in ("consumed", "preconsume_loss", "postconsume_loss"):
                     pending = row[:11] + ("settle", expected, 0)
                     if mode == "consumed":
                         self._spawn(_die_after_consumption, (registry, call), 79)
                         pending = pending[:13] + (1,)
-                    else:
+                    elif mode == "preconsume_loss":
                         pending = self._race_at_fence(
                             registry, call, pending, expect_loss=True)
                         recovery["required_loss"] = "loss-before-consume"
+                    else:
+                        pending = self._race_after_consumption(
+                            registry, call, pending[:13] + (1,), locked=False)
+                        recovery["required_loss"] = "loss-after-consume"
                     # Neither a consumed attempt nor a sticky veto proves a
                     # financial commit. Preserve exact predecessor and quarantine.
                     with closing(fixture.connect(store, journal)) as db:
@@ -331,10 +418,15 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 if mode == "normal":
                     result, state, final = _settle_pinned_first_buy(registry, **call)
                     self.assertEqual((result.status, result.filled), ("FILLED", 100))
-                elif mode == "competing":
-                    self._race_at_fence(
-                        registry, call, row[:11] + ("settle", expected, 0),
-                        expect_loss=False)
+                elif mode in ("competing", "busy_loss"):
+                    if mode == "competing":
+                        self._race_at_fence(
+                            registry, call, row[:11] + ("settle", expected, 0),
+                            expect_loss=False)
+                    else:
+                        self._race_after_consumption(
+                            registry, call, row[:11] + ("settle", expected, 1),
+                            locked=True)
                     final = row[:9] + (2, expected, None, None, 0)
                     with closing(fixture.connect(store, journal)) as db:
                         state = fixture.components(db)[0]._snapshot()
