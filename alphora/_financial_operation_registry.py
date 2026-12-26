@@ -91,6 +91,20 @@ def _read(db, identity):
     return row
 
 
+def _require_enrollment(row, expected):
+    """Compare immutable enrollment fields against the original external pin.
+
+    LOSS, revision and operation state are checked by their own transitions.
+    None is retained only for unpinned restricted fixtures; an enrolled
+    composition must carry the same non-None pin through every boundary.
+    This comparison is not external registry authentication or rollback proof.
+    """
+    if expected is not None and (
+            type(expected) is not tuple or len(expected) != 8
+            or row[:5] + row[6:9] != expected):
+        raise ValueError(_ERROR)
+
+
 def _store(registry, row, store):
     authority, expected = _path(row[3]), _path(row[6])
     actual = Path(store).absolute()
@@ -219,7 +233,7 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
 
 
 def _stage_expected(registry, *, portfolio, authority, epoch, store,
-                    revision, prior, operation, expected):
+                    revision, prior, operation, expected, expected_enrollment=None):
     """One-time staging before financial COMMIT; no-op digest is ambiguous."""
     _advanceable_revision(revision)
     _digest(prior)
@@ -229,6 +243,7 @@ def _stage_expected(registry, *, portfolio, authority, epoch, store,
         raise ValueError(_ERROR)
 
     def transform(row):
+        _require_enrollment(row, expected_enrollment)
         if row[5] is not None or row[9:] != (revision, prior, operation, None, 0):
             raise ValueError(_ERROR)
         return ("UPDATE main.veto_registry_v3 SET expected=? WHERE id=1 "
@@ -276,7 +291,8 @@ class _StagedCommitFence:
 
     def __init__(self, registry, *, portfolio, authority, epoch, store,
                  revision, prior, operation, expected, expected_catalog=None,
-                 trusted_request_digest=None):
+                 trusted_request_digest=None, expected_enrollment=None):
+        self._expected_enrollment = expected_enrollment
         self._registry = Path(registry).absolute()
         self._identity = tuple(map(_identity, (portfolio, authority, epoch)))
         if self._identity[0] == self._identity[1] or store is None:
@@ -320,6 +336,7 @@ class _StagedCommitFence:
         with closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = _read(db, self._identity)
+            _require_enrollment(row, self._expected_enrollment)
             _store(self._registry, row, self._store_path)
             if row[5] is not None or row[9:] != (*self._state, 0):
                 raise ValueError(_ERROR)
@@ -368,6 +385,7 @@ class _StagedCommitFence:
         # The intervening unlocked interval is safe for cooperating LOSS
         # writers: the next transaction rechecks the complete consumed row.
         def consume(row):
+            _require_enrollment(row, self._expected_enrollment)
             if row[5] is not None or row[9:] != (*self._state, 0):
                 raise ValueError(_ERROR)
             return ("UPDATE main.veto_registry_v3 SET commit_started=1 "
@@ -379,6 +397,7 @@ class _StagedCommitFence:
         with closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = _read(db, self._identity)
+            _require_enrollment(row, self._expected_enrollment)
             _store(self._registry, row, self._store_path)
             if row != consumed or row[5] is not None or row[9:] != (*self._state, 1):
                 raise ValueError(_ERROR)

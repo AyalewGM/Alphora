@@ -73,13 +73,18 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
                     operation=operation)
     if _capacity_request_digest(**identity, **reservation) != _digest(trusted_request_digest):
         raise ValueError(_ERROR)
+    # Retain the original independent enrollment across the unlocked gaps.
+    # Never adopt a replacement authority/store pin from a later registry read.
+    enrollment = expected_row[:5] + expected_row[6:9]
     _prearm_pinned_operation(registry, expected_row=expected_row,
                              expected_catalog=expected_catalog, operation=operation)
     op = dict(**identity, store=expected_row[6], revision=0)
-    _stage_expected(registry, **op, expected=expected)
+    _stage_expected(registry, **op, expected=expected,
+                    expected_enrollment=enrollment)
     fence = _StagedCommitFence(registry, **op, expected=expected,
                                expected_catalog=expected_catalog,
-                               trusted_request_digest=trusted_request_digest)
+                               trusted_request_digest=trusted_request_digest,
+                               expected_enrollment=enrollment)
     with _open_enrolled_financial_connection(
             expected_row[6], device=expected_row[7], inode=expected_row[8]) as db:
         # No legacy constructor, independent commit, or raw writer escapes.
@@ -115,5 +120,5 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
                 fee_budget=fee_budget, expected_snapshot=snapshot, now=now)
     final = _finalize_committed_operation(
         registry, **op, expected_catalog=expected_catalog, expected=expected,
-        request_digest=trusted_request_digest)
+        request_digest=trusted_request_digest, expected_enrollment=enrollment)
     return created, reserved, final

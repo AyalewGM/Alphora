@@ -270,6 +270,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
             for scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
                              "wrapper_wrong_successor", "wrapper_wrong_request",
                              "wrapper_concurrent",
+                             "wrapper_repin_after_prearm", "wrapper_repin_after_stage",
+                             "wrapper_repin_before_commit", "wrapper_repin_after_commit",
                              "misclassified", "wrong_quantity", "late_loss",
                              "wrong_symbol", "wrong_limit", "wrong_stop", "missing_stop",
                              "checkpoint_loss_before", "checkpoint_loss_late"):
@@ -401,6 +403,51 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                        side_effect=RuntimeError("injected finalization interruption")):
                                 with self.assertRaisesRegex(RuntimeError, "injected finalization interruption"):
                                     _admit_pinned_first_buy(registry, **call)
+                        elif scenario.startswith("wrapper_repin_"):
+                            # The original external enrollment is unchanged.
+                            # Simulate a valid-looking alternate authority path
+                            # between real protocol boundaries. No mock replaces
+                            # the underlying financial or registry transactions.
+                            alternate = root / "alternate_authority.db"
+                            with closing(sqlite3.connect(alternate)) as db:
+                                db.execute("CREATE TABLE evidence (value TEXT)")
+                                db.commit()
+                            from alphora._local_buy_admission import (
+                                _apply_fresh_local_buy_admission_locked,
+                            )
+                            target, real, before = {
+                                "wrapper_repin_after_prearm": (
+                                    "_prearm_pinned_operation", _prearm_pinned_operation, False),
+                                "wrapper_repin_after_stage": (
+                                    "_stage_expected", _stage_expected, False),
+                                "wrapper_repin_before_commit": (
+                                    "_apply_fresh_local_buy_admission_locked",
+                                    _apply_fresh_local_buy_admission_locked, False),
+                                "wrapper_repin_after_commit": (
+                                    "_finalize_committed_operation",
+                                    _finalize_committed_operation, True),
+                            }[scenario]
+
+                            def repin():
+                                with closing(sqlite3.connect(registry)) as db:
+                                    db.execute("UPDATE veto_registry_v3 SET authority_path=?",
+                                               (str(alternate),))
+                                    db.commit()
+
+                            def interleave(*a, **kw):
+                                if before:
+                                    repin()
+                                result = real(*a, **kw)
+                                if not before:
+                                    repin()
+                                return result
+
+                            with patch("alphora._pinned_local_admission." + target,
+                                       side_effect=interleave) as intercepted:
+                                with self.assertRaisesRegex(
+                                        ValueError, "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"):
+                                    _admit_pinned_first_buy(registry, **call)
+                                intercepted.assert_called_once()
                         elif scenario == "wrapper_concurrent":
                             # Race identical immutable pins through the actual
                             # registry and financial writer on separate threads.
@@ -446,6 +493,12 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             self.assertEqual(observed, enrollment[:11] + ("op", staged, 0))
                         elif scenario == "wrapper_post_commit_loss":
                             self.assertEqual(observed, enrollment[:11] + ("op", expected, 1))
+                        elif scenario.startswith("wrapper_repin_"):
+                            changed = enrollment[:3] + (str(alternate),) + enrollment[4:11]
+                            self.assertEqual(observed, changed + (
+                                "op",
+                                None if scenario == "wrapper_repin_after_prearm" else expected,
+                                int(scenario == "wrapper_repin_after_commit")))
                         # A rejected request before prearm can be corrected;
                         # all prearmed or completed attempts must reject replay.
                         if scenario != "wrapper_wrong_request":
@@ -491,7 +544,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             self.assertFalse(db.in_transaction)
                     with closing(fixture.connect(store, journal)) as db:
                         accepted = scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
-                                                "wrapper_concurrent")
+                                                "wrapper_concurrent", "wrapper_repin_after_commit")
                         self.assertEqual(commitment(db, catalog), expected if accepted else prior)
                         for table in ("orders", "buy_intents", "financial_operation_receipts_v1",
                                       "financial_capacity_reservations_v1"):
