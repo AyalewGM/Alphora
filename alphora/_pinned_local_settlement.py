@@ -1,0 +1,220 @@
+"""Restricted, independently pinned first synthetic BUY settlement.
+
+No operational caller, authentication provider, venue adapter, market data,
+dispatch, or multi-session support. This commits a single CLEAR-state local
+lifecycle and its financial effects; incurred external fills under LOSS are
+a different recovery contract. The caller must independently authenticate
+all pins. Never retry a failed mutation or derive authorization from a store.
+"""
+from dataclasses import replace
+from datetime import timezone
+from functools import partial
+
+from ._financial_capacity_reservation import (
+    _capacity_history_locked, _first_full_buy_settlement_request_digest,
+    _require_staged_first_full_buy_settlement_locked,
+)
+from ._financial_connection_policy import _open_enrolled_financial_connection
+from ._financial_operation_finalization import _finalize_committed_operation
+from ._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked
+from ._financial_operation_registry import (
+    _StagedCommitFence, _digest, _prearm_pinned_operation, _stage_expected,
+)
+from ._financial_preflight import (
+    _checkpoint_evidence_locked, _reference_financial_catalog,
+    _require_checkpoint_pin, _require_financial_snapshot_locked,
+    _require_provisional_checkpoint_genesis,
+)
+from ._local_settlement_cursor import (
+    _SettlementCursor, _cursor_settlement_scope, _apply_cursor_bound_full_fill_locked,
+)
+from ._scoped_financial_transaction import _scoped_financial_write
+from ._settlement_request_evidence import _hash
+from .broker._local_venue_lifecycle import _LocalVenueLifecycle, LIFECYCLE_TABLES
+from .broker.base import FillEvent
+from .orders import FillView, OrderLedger, _aware
+from .reservations import OfflineReservations
+from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
+from .session_equity import SessionEquityCheckpoint, SessionEquityState
+
+_ERROR = "PINNED_FIRST_SETTLEMENT_UNVERIFIED"
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError(_ERROR)
+
+
+def _first_source(venue, order_id, attempt):
+    """Bind actual immutable order, event and fill rows, not local labels alone."""
+    orders, fills, events = venue.snapshot()
+    _require(len(orders) == len(fills) == 1 and len(events) == 2)
+    binding, fill = orders[0], fills[0]
+    accepted, terminal = events
+    _require(binding[1] == fill[2] == order_id
+             and accepted[0] == 1 and terminal[0] == 2
+             and accepted[2] == terminal[2] == binding[0] == fill[1]
+             and accepted[3] == "ACCEPTED" and terminal[3] == "FILLED"
+             and terminal[5] == fill[0])
+    return (
+        (1, accepted[1], order_id, attempt, "ACCEPTED", None,
+         _hash(b"alphora-first-buy-acceptance-v1", (binding, accepted))),
+        (2, terminal[1], order_id, attempt, "FILLED", fill[0],
+         _hash(b"alphora-first-buy-fill-v1", (binding, accepted, fill, terminal))),
+    )
+
+
+def _ack_locked(ledger, order_id, venue_id, now):
+    """Checked provisional ACK, after the owner has accepted the local binding."""
+    ledger._verify()
+    view = ledger._order_row(order_id)
+    _require(view.status == "SENT" and view.broker_order_id is None)
+    before = ledger._capture_unchanged_rows(order_id)
+    detail = {"broker_order_id": venue_id}
+    result = ledger._transition(view, "ACKED", now, kind="ACKED", detail=detail,
+                                broker_order_id=venue_id, set_broker=True)
+    _require(result == replace(view, status="ACKED", broker_order_id=venue_id,
+                               updated_at=now.astimezone(timezone.utc)))
+    ledger._verify_unchanged_rows(order_id, before, "ACKED", detail, now)
+    ledger._verify()
+    return result
+
+
+def _operation_identity(expected_row, expected, expected_catalog, request):
+    _require(type(expected_row) is tuple and len(expected_row) == 14
+             and type(expected_row[0]) is int and expected_row[0] == 1
+             and type(expected_row[9]) is int and expected_row[9] == 1
+             and expected_row[5] is None and expected_row[11:] == (None, None, 0)
+             and expected_catalog is not None and _digest(expected) != _digest(expected_row[10]))
+    _digest(request)
+    return dict(portfolio=expected_row[1], authority=expected_row[2],
+                epoch=expected_row[4], store=expected_row[6], revision=1,
+                prior=expected_row[10], operation="settle")
+
+
+def _settle_pinned_first_buy(registry, *, expected_row, expected_catalog,
+                             expected, trusted_request_digest, checkpoint_pin,
+                             venue_config, evidence, fill, now):
+    """One fixed typed synthetic settlement; never expose a transaction callback.
+
+    Only the first full BUY at its limit with zero configured slippage is
+    supported. The checkpoint remains immutable (no synthetic mark authority).
+    No second admission or subsequent lifecycle is enabled by this operation.
+    On any exception after prearm, quarantine PENDING; never blindly retry.
+    """
+    op = _operation_identity(expected_row, expected, expected_catalog,
+                             trusted_request_digest)
+    _require(type(evidence) is dict and type(fill) is FillView
+             and type(checkpoint_pin) is tuple and len(checkpoint_pin) == 2
+             and type(checkpoint_pin[0]) is SessionEquityState
+             and _aware(now) and fill.occurred_at == now)
+    evidence = evidence.copy()
+    scope = evidence.get("scope")
+    state = checkpoint_pin[0]
+    _require(type(scope) is tuple and len(scope) == 5
+             and scope[:3] == (op["portfolio"], op["authority"], op["epoch"])
+             and evidence.get("prior") == op["prior"] and evidence.get("revision") == 1
+             and scope[3] == state.session_id and state.revision == 0
+             and state.opening_equity == state.last_equity == INITIAL_EQUITY
+             and not state.halted and venue_config.slippage_bps == 0
+             and fill.fee == venue_config.fee_per_order)
+    _require(expected_catalog == _reference_financial_catalog(
+        session_id=scope[3], venue_config=venue_config,
+        checkpoint_opening_receipt=state.opening_receipt,
+        receipt_bearing=True, capacity_bearing=True))
+    _require(_first_full_buy_settlement_request_digest(operation="settle", **evidence)
+             == trusted_request_digest)
+    source = evidence["source"]
+    order_id, attempt = source[0][2:4]
+    _require(fill.client_order_id == order_id and fill.fill_id == source[1][5]
+             and fill.qty == evidence["quantities"][0])
+    admission = ((1, evidence["trusted_admission_request"]),)
+    enrollment = expected_row[:5] + expected_row[6:9]
+    _prearm_pinned_operation(registry, expected_row=expected_row,
+                             expected_catalog=expected_catalog, operation="settle")
+    _stage_expected(registry, **op, expected=expected, expected_enrollment=enrollment)
+    fence = _StagedCommitFence(registry, **op, expected=expected,
+                               expected_catalog=expected_catalog,
+                               trusted_request_digest=trusted_request_digest,
+                               expected_enrollment=enrollment)
+    with _open_enrolled_financial_connection(
+            op["store"], device=expected_row[7], inode=expected_row[8]) as db:
+        book = OfflineReservations.__new__(OfflineReservations)
+        book._db, book._policy = db, DEFAULT_RISK_POLICY
+        book._dispatch_fence_active = False
+        ledger = OrderLedger.__new__(OrderLedger)
+        ledger._db, ledger._session = db, scope[3]
+        venue, cursor = _LocalVenueLifecycle(db), _SettlementCursor(db)
+        checkpoint = SessionEquityCheckpoint(db)
+        reads, tables = _cursor_settlement_scope(book, ledger, venue, cursor)
+        # This fixed owner alone registers venue writes, then narrows its
+        # own scope back to the canonical posting helper's read-only venue.
+        tables["venue"] = LIFECYCLE_TABLES
+        reads["session_checkpoint"] = lambda: _checkpoint_evidence_locked(checkpoint)
+        tables["session_checkpoint"] = ()
+        reads["operation_receipt"] = lambda: _receipt_history_locked(db, expected_catalog)
+        tables["operation_receipt"] = ("financial_operation_receipts_v1",)
+        reads["capacity_reservation"] = lambda: _capacity_history_locked(db, expected_catalog)
+        tables["capacity_reservation"] = ()
+        with _scoped_financial_write(
+                db, reads, tables, commit_fence=fence,
+                capacity_catalog=expected_catalog,
+                capacity_admission_pins=(admission, admission)) as tx:
+            tx.check(_require_financial_snapshot_locked, db, expected_catalog,
+                     session_id=scope[3], venue_config=venue_config,
+                     settled_policy_revision=scope[4])
+            tx.check(_require_provisional_checkpoint_genesis, db,
+                     session_id=scope[3], opening_receipt=state.opening_receipt)
+            tx.require_at_commit(_require_checkpoint_pin, checkpoint, checkpoint_pin)
+            original_capacity = tx.check(
+                _require_staged_first_full_buy_settlement_locked,
+                db, expected_catalog, fence=fence,
+                trusted_request_digest=trusted_request_digest, **evidence)
+            old = tx.check(ledger._order_row, order_id)
+            initial = tx.check(book._snapshot)
+            tx.check(_require, not initial.halted and old.created_at <= now
+                     and old.qty == fill.qty and old.limit_price == fill.price)
+            tx.apply("operation_receipt", partial(
+                _append_receipt_locked, db, expected_catalog,
+                portfolio=op["portfolio"], authority=op["authority"], epoch=op["epoch"],
+                revision=1, prior=op["prior"], operation="settle",
+                request_digest=trusted_request_digest))
+            tx.apply("ledger", ledger._mark_sent_locked, order_id, now=now,
+                     require_dispatch_slot=True)
+            binding = tx.apply(
+                "venue", venue.accept, event_id=source[0][1], client_order_id=order_id,
+                session_id=scope[3], policy_revision=scope[4], symbol=old.symbol,
+                side="BUY", quantity=old.qty, limit_price=old.limit_price, at=now)
+            tx.apply("ledger", _ack_locked, ledger, order_id, binding.broker_order_id, now)
+            event = FillEvent(fill.fill_id, binding.broker_order_id, order_id, old.symbol,
+                              "BUY", fill.qty, fill.price, fill.fee, now)
+            tx.check(_require, tx.apply("venue", venue.terminate, binding,
+                                       event_id=source[1][1], kind="FILLED", at=now, fill=event))
+            tx.require_at_commit(lambda: _require(_first_source(venue, order_id, attempt) == source))
+            # No subsequent venue mutation is possible through the registered
+            # component. The fixed posting primitive retains its exact scope test.
+            tx._tables["venue"] = frozenset()
+            result, snapshot = _apply_cursor_bound_full_fill_locked(
+                tx, book, ledger, venue, cursor, order_id,
+                terminal_event_id=source[1][1], expected_session=scope[3],
+                expected_policy_revision=scope[4], expected_receipt=fill, now=now)
+            tx.require_at_commit(lambda: _require(
+                _capacity_history_locked(db, expected_catalog) == original_capacity
+                and ledger._order_row(order_id) == result and book._snapshot() == snapshot
+                and result.status == "FILLED" and result.filled == old.qty
+                and not snapshot.halted and not snapshot.pending and not snapshot.reserved_cash))
+    final = _finalize_committed_operation(
+        registry, **op, expected_catalog=expected_catalog, expected=expected,
+        request_digest=trusted_request_digest, expected_enrollment=enrollment)
+    return result, snapshot, final
+
+
+def _recover_pinned_first_buy_settlement(registry, *, expected_row, expected_catalog,
+                                         expected, trusted_request_digest, required_loss):
+    """Finalize the exact committed successor without replaying its financial effects."""
+    op = _operation_identity(expected_row, expected, expected_catalog, trusted_request_digest)
+    return _finalize_committed_operation(
+        registry, **op, expected_catalog=expected_catalog, expected=expected,
+        request_digest=trusted_request_digest,
+        expected_enrollment=expected_row[:5] + expected_row[6:9],
+        required_loss=required_loss)

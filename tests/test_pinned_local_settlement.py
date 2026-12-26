@@ -1,0 +1,165 @@
+"""Restricted protected synthetic settlement; no operational or market claim."""
+from contextlib import closing
+from datetime import timedelta
+from decimal import Decimal as D
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from alphora._financial_capacity_reservation import (
+    _append_capacity_reservation_locked, _capacity_history_locked,
+    _capacity_request_digest, _first_full_buy_settlement_request_digest,
+)
+from alphora._financial_genesis import _create_financial_store
+from alphora._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked
+from alphora._financial_operation_registry import _OPERATION_DDL
+from alphora._financial_preflight import (
+    _financial_state_commitment_locked, _reference_financial_catalog,
+)
+from alphora._local_settlement_cursor import _SettlementCursor, _observed_rows
+from alphora._local_full_buy import _local_settlement_scope
+from alphora._pinned_local_settlement import (
+    _settle_pinned_first_buy, _recover_pinned_first_buy_settlement,
+)
+from alphora._scoped_financial_transaction import _scoped_financial_write
+from alphora._settlement_effect_projection import _project_source, _quantity_capacity_evidence
+from alphora._settlement_request_evidence import _hash
+from alphora.broker.base import FillEvent
+from alphora.orders import FillView
+import test_checkpoint_admission_pin_regressions as fixture
+from test_v3_settled_admission import GENESIS, IDENTITY, commitment
+
+
+class PinnedFirstSettlementTests(unittest.TestCase):
+    def test_positive_commit_and_readonly_recovery(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                store, reference = root / "financial.db", root / "reference.db"
+                genesis = dict(GENESIS, capacity_bearing=True)
+                _create_financial_store(store, **genesis)
+                catalog = _reference_financial_catalog(**genesis)
+                now = fixture.NOW + timedelta(seconds=1)
+                fill = FillView("fill-1", fixture.OID, 100, D(50), D(1), now)
+                scope = ("portfolio", "authority", "epoch", fixture.SESSION, "r1")
+                with closing(fixture.connect(store, journal)) as db:
+                    prior = commitment(db, catalog)
+                    reservation = dict(
+                        revision=0, session=fixture.SESSION, policy="r1",
+                        order=fixture.OID, attempt="attempt", shares=100,
+                        other_receipts=1, other_rows=50, other_bytes=100000,
+                        max_cell=1024, admission_digest="a"*64)
+                    admission = _capacity_request_digest(
+                        **IDENTITY, prior=prior, operation="admit", **reservation)
+                    parts = fixture.components(db)
+                    reads, tables = _local_settlement_scope(*parts)
+                    # Fixture only: stage the exact pre-existing financial
+                    # admission on the target, not a runtime authorization.
+                    from alphora.session_equity import SessionEquityCheckpoint
+                    from alphora._financial_preflight import _checkpoint_evidence_locked
+                    checkpoint = SessionEquityCheckpoint(db)
+                    reads["session_checkpoint"] = lambda: _checkpoint_evidence_locked(checkpoint)
+                    tables["session_checkpoint"] = (
+                        "session_equity_checkpoint", "session_equity_marks",
+                        "session_equity_halt_events")
+                    reads["operation_receipt"] = lambda: _receipt_history_locked(db, catalog)
+                    tables["operation_receipt"] = ("financial_operation_receipts_v1",)
+                    reads["capacity_reservation"] = lambda: _capacity_history_locked(db, catalog)
+                    tables["capacity_reservation"] = ("financial_capacity_reservations_v1",)
+                    with _scoped_financial_write(
+                            db, reads, tables, capacity_catalog=catalog,
+                            capacity_admission_pins=((), ((1, admission),))) as tx:
+                        tx.apply("operation_receipt", _append_receipt_locked,
+                                 db, catalog, **IDENTITY, revision=0, prior=prior,
+                                 operation="admit", request_digest=admission)
+                        tx.apply("capacity_reservation", _append_capacity_reservation_locked,
+                                 db, catalog, trusted_request_digest=admission, **reservation)
+                        _, snapshot = fixture.admit(tx, parts)
+                        self.assertEqual(snapshot.reserved_cash, D(5001))
+                    predecessor = commitment(db, catalog)
+                    pin = fixture.pin(db)
+                    with closing(sqlite3.connect(reference)) as ref:
+                        db.backup(ref)
+                # Independently staged fixture successor in a distinct file.
+                # Use the existing local primitives, not the new typed owner.
+                with closing(fixture.connect(reference, journal)) as db:
+                    book, ledger, venue = fixture.components(db)
+                    db.execute("BEGIN IMMEDIATE")
+                    ledger._mark_sent_locked(fixture.OID, now=now, require_dispatch_slot=True)
+                    binding = venue.accept(event_id="accept", client_order_id=fixture.OID,
+                                           session_id=fixture.SESSION, policy_revision="r1",
+                                           symbol="SPY", side="BUY", quantity=100,
+                                           limit_price=D(50), at=now)
+                    view = ledger._order_row(fixture.OID)
+                    ledger._transition(view, "ACKED", now, kind="ACKED",
+                                       detail={"broker_order_id": binding.broker_order_id},
+                                       broker_order_id=binding.broker_order_id, set_broker=True)
+                    venue.terminate(binding, event_id="filled", kind="FILLED", at=now,
+                                    fill=FillEvent("fill-1", binding.broker_order_id,
+                                                   fixture.OID, "SPY", "BUY", 100, D(50), D(1), now))
+                    orders, fills, events = venue.snapshot()
+                    source = (
+                        (1, "accept", fixture.OID, "attempt", "ACCEPTED", None,
+                         _hash(b"alphora-first-buy-acceptance-v1", (orders[0], events[0]))),
+                        (2, "filled", fixture.OID, "attempt", "FILLED", "fill-1",
+                         _hash(b"alphora-first-buy-fill-v1",
+                               (orders[0], events[0], fills[0], events[1]))),
+                    )
+                    source_pin, _ = _project_source(scope=scope, source=source)
+                    evidence = dict(scope=scope, revision=1, prior=predecessor,
+                                    source=source, trusted_source_digest=source_pin,
+                                    quantities=(100, 100))
+                    capacity_pin, _ = _quantity_capacity_evidence(**evidence, prospective=())
+                    evidence.update(trusted_capacity_digest=capacity_pin,
+                                    trusted_admission_request=admission)
+                    request = _first_full_buy_settlement_request_digest(
+                        operation="settle", **evidence)
+                    _append_receipt_locked(db, catalog, **IDENTITY, revision=1,
+                                           prior=predecessor, operation="settle",
+                                           request_digest=request)
+                    ledger._record_fill_locked(fixture.OID, "fill-1", 100, D(50),
+                                               fee=D(1), occurred_at=now, now=now)
+                    book._record_checked_buy_fill_locked(fixture.OID, "fill-1", 100, D(50),
+                                                         fee=D(1),
+                                                         expected_order=("SPY", 100, D(50), D(48)))
+                    _SettlementCursor(db)._append_locked(
+                        _observed_rows(venue, fixture.SESSION, "r1")[0])
+                    expected = _financial_state_commitment_locked(db, catalog)
+                    db.execute("COMMIT")
+                registry, authority = root / "registry.db", root / "authority.db"
+                with closing(sqlite3.connect(authority)) as auth:
+                    auth.execute("CREATE TABLE evidence (value TEXT)")
+                    auth.commit()
+                stat = store.stat()
+                row = (1, "portfolio", "authority", str(authority), "epoch",
+                       None, str(store), stat.st_dev, stat.st_ino, 1,
+                       predecessor, None, None, 0)
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute(_OPERATION_DDL)
+                    db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                    db.commit()
+                call = dict(expected_row=row, expected_catalog=catalog, expected=expected,
+                            trusted_request_digest=request, checkpoint_pin=pin,
+                            venue_config=fixture.CONFIG, evidence=evidence, fill=fill, now=now)
+                with self.assertRaises(ValueError):
+                    _settle_pinned_first_buy(registry, **dict(call, trusted_request_digest="0"*64))
+                result, state, final = _settle_pinned_first_buy(registry, **call)
+                self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                self.assertEqual((state.cash, state.reserved_cash, state.available_cash),
+                                 (D(94999), D(0), D(94999)))
+                self.assertEqual(state.positions, (("SPY", 100, D(5001)),))
+                self.assertEqual(final[9:], (2, expected, None, None, 0))
+                with closing(fixture.connect(store, journal)) as db:
+                    self.assertEqual(commitment(db, catalog), expected)
+                    self.assertEqual(len(_SettlementCursor(db).snapshot()), 1)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+                    self.assertEqual(fixture.pin(db), pin)
+                    before = tuple(db.iterdump())
+                with self.assertRaises(ValueError):
+                    _settle_pinned_first_buy(registry, **call)
+                self.assertEqual(_recover_pinned_first_buy_settlement(
+                    registry, expected_row=row, expected_catalog=catalog, expected=expected,
+                    trusted_request_digest=request, required_loss=None), final)
+                with closing(fixture.connect(store, journal)) as db:
+                    self.assertEqual(tuple(db.iterdump()), before)
