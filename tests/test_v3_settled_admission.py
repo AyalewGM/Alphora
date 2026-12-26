@@ -130,9 +130,10 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     with _scoped_financial_write(
                             db, reads, tables, capacity_catalog=catalog,
                             capacity_admission_pins=((), ((1, request),))) as tx:
-                        tx.apply("operation_receipt", _append_receipt_locked,
-                                 db, catalog, **IDENTITY, revision=0, prior=prior,
-                                 operation="admit", request_digest=request)
+                        tx.apply("operation_receipt", partial(
+                            _append_receipt_locked, db, catalog, **IDENTITY,
+                            revision=0, prior=prior, operation="admit",
+                            request_digest=request))
                         tx.apply("capacity_reservation", _append_capacity_reservation_locked,
                                  db, catalog, trusted_request_digest=request, **reservation)
                         created, reserved = fixture.admit(tx, parts)
