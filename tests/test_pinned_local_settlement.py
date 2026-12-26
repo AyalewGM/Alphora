@@ -132,6 +132,25 @@ def _pause_after_consumption(registry, call, ready, release, locked):
                 raise AssertionError("settlement succeeded despite durable postconsume LOSS")
 
 
+def _pause_classifier(registry, recovery, expected_pending, ready, release):
+    """Pause the real classifier after reading under its registry lock."""
+    from unittest.mock import patch
+    from alphora import _pinned_local_settlement as settlement
+    original = settlement._read
+
+    def read(db, identity):
+        row = original(db, identity)
+        ready.set()
+        if not release.wait(25):
+            raise AssertionError("parent failed to release classifier")
+        return row
+
+    with patch.object(settlement, "_read", read):
+        result = _classify_pinned_first_buy_settlement(registry, **recovery)
+    if result != ("COMMITTED_SUCCESSOR_PENDING", expected_pending):
+        raise AssertionError("unexpected classification at locked cut")
+
+
 def _cold_settlement_recovery(registry, recovery, expected_final):
     if _recover_pinned_first_buy_settlement(registry, **recovery) != expected_final:
         raise AssertionError("unexpected cold settlement recovery row")
@@ -177,6 +196,44 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_busy_loss_during_held_registry_lock_is_not_published(self):
         self._exercise_settlement("busy_loss")
+
+    def test_classifier_contends_with_loss_and_stale_report_is_not_authority(self):
+        self._exercise_settlement("classifier_busy")
+
+    def _race_classifier(self, registry, recovery, pending):
+        ctx = multiprocessing.get_context("spawn")
+        ready, release = ctx.Event(), ctx.Event()
+        process = ctx.Process(target=_pause_classifier,
+                              args=(registry, recovery, pending, ready, release))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(25), "classifier did not reach locked read")
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                _publish_loss(registry, **IDENTITY, token="classifier-loss")
+            self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            release.set()
+            process.join(30)
+            self.assertFalse(process.is_alive(), "classifier did not finish")
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+        # Explicit test-driver retry only. This does NOT prove that a
+        # runtime loss monitor persists or retries an unpublished LOSS.
+        _publish_loss(registry, **IDENTITY, token="classifier-loss")
+        stale = dict(recovery)
+        recovery["required_loss"] = "classifier-loss"
+        with self.assertRaises(ValueError):
+            _classify_pinned_first_buy_settlement(registry, **stale)
+        with self.assertRaises(ValueError):
+            _recover_pinned_first_buy_settlement(
+                registry, **dict(recovery, required_loss="wrong-loss"))
 
     def _race_after_consumption(self, registry, call, pending, locked):
         ctx = multiprocessing.get_context("spawn")
@@ -472,6 +529,20 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(commitment(db, catalog), expected)
                         committed_dump = tuple(db.iterdump())
+                    if mode == "classifier_busy":
+                        # A busy classification must not mutate either store.
+                        with closing(sqlite3.connect(registry)) as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            with self.assertRaises(sqlite3.OperationalError) as error:
+                                _classify_pinned_first_buy_settlement(registry, **recovery)
+                            self.assertEqual(error.exception.sqlite_errorcode,
+                                             sqlite3.SQLITE_BUSY)
+                            self.assertEqual(db.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                            db.rollback()
+                        self._race_classifier(registry, recovery, pending)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), committed_dump)
                     if mode == "postcommit_loss":
                         _publish_loss(registry, **IDENTITY, token="loss-after-settlement")
                         recovery["required_loss"] = "loss-after-settlement"
