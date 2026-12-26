@@ -1,5 +1,5 @@
 """Restricted protected synthetic settlement; no operational or market claim."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from decimal import Decimal as D
 from functools import partial
@@ -16,7 +16,9 @@ from alphora._financial_capacity_reservation import (
 )
 from alphora._financial_genesis import _create_financial_store
 from alphora._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked
-from alphora._financial_operation_registry import _OPERATION_DDL, _publish_loss
+from alphora._financial_operation_registry import (
+    _OPERATION_DDL, _StagedCommitFence, _publish_loss,
+)
 from alphora._financial_preflight import (
     _financial_state_commitment_locked, _reference_financial_catalog,
 )
@@ -41,6 +43,50 @@ def _die_at_settlement_cut(registry, call, cut):
                side_effect=lambda *a, **kw: os._exit(79)):
         _settle_pinned_first_buy(registry, **call)
     raise AssertionError("settlement did not reach intended process-death cut")
+
+
+def _die_after_consumption(registry, call):
+    """Cut after the real fence durably consumes, before financial COMMIT."""
+    from unittest.mock import patch
+    original = _StagedCommitFence.hold
+
+    @contextmanager
+    def cut(fence, db):
+        with original(fence, db):
+            os._exit(79)
+            yield  # pragma: no cover -- abrupt process death
+
+    with patch.object(_StagedCommitFence, "hold", cut):
+        _settle_pinned_first_buy(registry, **call)
+    raise AssertionError("settlement did not reach consumed fence")
+
+
+def _pause_at_fence(registry, call, ready, release, expect_loss):
+    """A separate writer pauses after all provisional writes, before consume."""
+    from unittest.mock import patch
+    original = _StagedCommitFence.hold
+
+    @contextmanager
+    def pause(fence, db):
+        ready.set()
+        if not release.wait(25):
+            raise AssertionError("parent failed to release fence")
+        with original(fence, db):
+            yield
+
+    with patch.object(_StagedCommitFence, "hold", pause):
+        if expect_loss:
+            try:
+                _settle_pinned_first_buy(registry, **call)
+            except ValueError:
+                if not ready.is_set():
+                    raise AssertionError("rejected before the intended fence cut")
+            else:
+                raise AssertionError("settlement succeeded despite durable LOSS")
+        else:
+            result, _, _ = _settle_pinned_first_buy(registry, **call)
+            if (result.status, result.filled) != ("FILLED", 100):
+                raise AssertionError("first contender did not settle")
 
 
 def _cold_settlement_recovery(registry, recovery, expected_final):
@@ -73,6 +119,49 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_process_death_after_commit_with_sticky_loss(self):
         self._exercise_settlement("postcommit_loss")
+
+    def test_process_death_after_consumption_before_commit(self):
+        self._exercise_settlement("consumed")
+
+    def test_independent_loss_before_fence_consumption(self):
+        self._exercise_settlement("preconsume_loss")
+
+    def test_competing_settlement_attempt(self):
+        self._exercise_settlement("competing")
+
+    def _race_at_fence(self, registry, call, pending, expect_loss):
+        ctx = multiprocessing.get_context("spawn")
+        ready, release = ctx.Event(), ctx.Event()
+        process = ctx.Process(target=_pause_at_fence,
+                              args=(registry, call, ready, release, expect_loss))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(25), "worker did not reach fence")
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            if expect_loss:
+                _publish_loss(registry, **IDENTITY, token="loss-before-consume")
+                pending = pending[:5] + ("loss-before-consume",) + pending[6:]
+            else:
+                # Independent parent process attempts the same exact request
+                # while the first process owns the provisional financial writes.
+                with self.assertRaises(ValueError):
+                    _settle_pinned_first_buy(registry, **call)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            release.set()
+            process.join(30)
+            self.assertFalse(process.is_alive(), "settlement worker did not finish")
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+        return pending
 
     def _exercise_settlement(self, mode):
         for journal in ("DELETE", "WAL"):
@@ -191,6 +280,33 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 recovery = dict(expected_row=row, expected_catalog=catalog,
                                 expected=expected, trusted_request_digest=request,
                                 required_loss=None)
+                if mode in ("consumed", "preconsume_loss"):
+                    pending = row[:11] + ("settle", expected, 0)
+                    if mode == "consumed":
+                        self._spawn(_die_after_consumption, (registry, call), 79)
+                        pending = pending[:13] + (1,)
+                    else:
+                        pending = self._race_at_fence(
+                            registry, call, pending, expect_loss=True)
+                        recovery["required_loss"] = "loss-before-consume"
+                    # Neither a consumed attempt nor a sticky veto proves a
+                    # financial commit. Preserve exact predecessor and quarantine.
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), predecessor)
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                        self.assertEqual(len(_SettlementCursor(db).snapshot()), 0)
+                        self.assertEqual(db.execute(
+                            "SELECT COUNT(*) FROM order_fills").fetchone(), (0,))
+                    with self.assertRaises(ValueError):
+                        _recover_pinned_first_buy_settlement(registry, **recovery)
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_first_buy(registry, **call)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         pending)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                    continue
                 if mode == "precommit":
                     # SENT and local ACCEPTED are provisional; the process dies
                     # before ACK, with an open financial transaction.
@@ -215,6 +331,13 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 if mode == "normal":
                     result, state, final = _settle_pinned_first_buy(registry, **call)
                     self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                elif mode == "competing":
+                    self._race_at_fence(
+                        registry, call, row[:11] + ("settle", expected, 0),
+                        expect_loss=False)
+                    final = row[:9] + (2, expected, None, None, 0)
+                    with closing(fixture.connect(store, journal)) as db:
+                        state = fixture.components(db)[0]._snapshot()
                 else:
                     # Actual process death after durable financial COMMIT, before
                     # the registry advances. No new financial mutation on recovery.
