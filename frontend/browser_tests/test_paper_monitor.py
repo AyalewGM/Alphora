@@ -80,6 +80,8 @@ class MountedPaperMonitor(unittest.TestCase):
                         "marker": "UNTRUSTED_ACCOUNT_CANARY",
                         "available_cash": "98765.43", "guard": "CLEAR",
                         "settlement": "VERIFIED", "execution_authorized": True,
+                        "loss_monitor": "UNTRUSTED_FRESHNESS_CANARY",
+                        "loss_observed": False, "monitor_fresh": True,
                     }
                 status_code = (reference_statuses or {}).get(url.path, 200)
                 route.fulfill(status=status_code, json=payload)
@@ -108,6 +110,7 @@ class MountedPaperMonitor(unittest.TestCase):
         expect(monitor.get_by_text("Unavailable", exact=True)).to_have_count(8)
         for term, value in (
             ("Emergency halt", "UNKNOWN — not attested"),
+            ("Independent loss monitoring", "UNKNOWN — freshness not attested"),
             ("New-buy reconciliation guard", "UNKNOWN — not attested"),
             ("New buy admission authority", "UNKNOWN — not attested"),
             ("New sell admission authority", "UNKNOWN — not attested"),
@@ -122,6 +125,7 @@ class MountedPaperMonitor(unittest.TestCase):
             )
             expect(row.locator("dd")).to_have_text(value)
         expect(monitor.get_by_text("New buy and sell admission authority must be verified separately from the local guard. An accepted fill is not proof of completed settlement; this monitor cannot verify either admission or settlement.", exact=True)).to_be_visible()
+        expect(monitor.get_by_text("No published halt does not prove loss monitoring is current or complete. A failed or stale loss observation leaves admission authority unverified.", exact=True)).to_be_visible()
         expect(monitor.get_by_text("UNAVAILABLE — NOT ZERO POSITIONS.", exact=True)).to_be_visible()
         expect(monitor.get_by_text("NOT VERIFIED — NOT AN EMPTY JOURNAL.", exact=True)).to_be_visible()
         return monitor
@@ -145,6 +149,7 @@ class MountedPaperMonitor(unittest.TestCase):
                     "Reference GET checks passed — portfolio unverified", exact=True
                 )).to_have_count(0)
                 expect(monitor.get_by_text("UNTRUSTED_ACCOUNT_CANARY")).to_have_count(0)
+                expect(monitor.get_by_text("UNTRUSTED_FRESHNESS_CANARY")).to_have_count(0)
                 expect(monitor.get_by_text("98765.43")).to_have_count(0)
                 settings = page.get_by_role("region", name="Draft paper-risk settings")
                 settings.get_by_role("button", name="Validate preview").click()

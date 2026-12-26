@@ -208,6 +208,7 @@ function App() {
           </div>
           <dl className="monitor-safety" aria-label="Paper execution safety status">
             <div><dt>Emergency halt</dt><dd>UNKNOWN — not attested</dd></div>
+            <div><dt>Independent loss monitoring</dt><dd>UNKNOWN — freshness not attested</dd></div>
             <div><dt>Reconciliation</dt><dd>NOT VERIFIED</dd></div>
             <div><dt>New-buy reconciliation guard</dt><dd>UNKNOWN — not attested</dd></div>
             <div><dt>New buy admission authority</dt><dd>UNKNOWN — not attested</dd></div>
@@ -217,6 +218,7 @@ function App() {
             <div><dt>Session identity</dt><dd>NOT VERIFIED</dd></div>
             <div><dt>Account snapshot as-of</dt><dd>NOT AVAILABLE</dd></div>
           </dl>
+          <p>No published halt does not prove loss monitoring is current or complete. A failed or stale loss observation leaves admission authority unverified.</p>
           <p>A reconciliation error does not prove a persistent new-buy block. A clear guard alone does not verify reconciliation or authorize orders.</p>
           <p>New buy and sell admission authority must be verified separately from the local guard. An accepted fill is not proof of completed settlement; this monitor cannot verify either admission or settlement.</p>
           <section className="monitor-records" aria-labelledby="monitor-positions-title">
