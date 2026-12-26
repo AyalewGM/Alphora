@@ -164,15 +164,26 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     successor_request = _first_full_buy_settlement_request_digest(
                         operation="settle", **good)
                     # Synthetic owner-supplied enrollment and staging evidence.
-                    # The expected successor is a placeholder: no COMMIT is
-                    # permitted in this read-only predecessor test.
+                    # Deliberately stage a receipt-only successor, not an actual
+                    # fill. The admission-only common owner must not commit it
+                    # under the reserved settlement token, even with an exact
+                    # matching state commitment and independently supplied pin.
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        _append_receipt_locked(
+                            db, catalog, **IDENTITY, revision=1, prior=committed,
+                            operation="settle", request_digest=successor_request)
+                        expected = _financial_state_commitment_locked(db, catalog)
+                    finally:
+                        db.execute("ROLLBACK")
+                    self.assertNotEqual(expected, committed)
+                    self.assertEqual(commitment(db, catalog), committed)
                     registry = Path(tmp) / "registry.db"
                     authority = Path(tmp) / "authority.db"
                     with closing(sqlite3.connect(authority)) as auth:
                         auth.execute("CREATE TABLE evidence (value TEXT)")
                         auth.commit()
                     stat = store.stat()
-                    expected = "e"*64 if committed != "e"*64 else "f"*64
                     row = (1, "portfolio", "authority", str(authority), "epoch",
                            None, str(store), stat.st_dev, stat.st_ino, 1,
                            committed, "settle", expected, 0)
@@ -277,6 +288,29 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         _require_first_full_buy_settlement_predecessor_locked(
                             db, catalog, **good)
+
+                    # A fresh, eligible fence with a real receipt-only expected
+                    # commitment must still be rejected by the existing owner.
+                    # No caller callback, receipt append or attempt consumption.
+                    pin = fixture.pin(db)
+                    reads, tables = _local_settlement_scope(*fixture.components(db))
+                    fresh = make_fence()
+                    dump = tuple(db.iterdump())
+                    changes = db.total_changes
+                    with self.assertRaisesRegex(ValueError, "FINANCIAL_TYPED_SETTLEMENT_REQUIRED"):
+                        with _verified_settled_financial_write(
+                                db, reads, tables, session_id=fixture.SESSION,
+                                venue_config=fixture.CONFIG, settled_policy_revision="r1",
+                                checkpoint_pin=pin, commit_fence=fresh,
+                                capacity_admission_pins=(((1, request),), ((1, request),))):
+                            self.fail("Admission-only owner yielded for settlement")
+                    self.assertFalse(db.in_transaction)
+                    self.assertFalse(fresh._used)
+                    self.assertEqual(db.total_changes, changes)
+                    self.assertEqual(tuple(db.iterdump()), dump)
+                    self.assertEqual(commitment(db, catalog), committed)
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(), row)
 
     def test_receipt_precedes_admission_and_late_loss_rolls_back_both(self):
         self._exercise_receipt_admission(enrolled=False)
