@@ -150,6 +150,90 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         self.assertEqual(commitment(db, catalog), prior)
                         self.assertEqual(tuple(db.iterdump()), original)
 
+    def test_observation_prearm_precedes_callback_and_never_releases_pending(self):
+        from time import monotonic_ns
+        from alphora._financial_operation_registry import (
+            _observe_after_pinned_prearm, _publish_pinned_loss,
+        )
+        for journal in ("DELETE", "WAL"):
+            for outcome in ("safe", "loss", "unknown", "exception", "late", "racing-loss", "busy-loss"):
+                with (self.subTest(journal=journal, outcome=outcome),
+                      tempfile.TemporaryDirectory() as tmp):
+                    store, registry, authority = (
+                        Path(tmp) / name for name in
+                        ("financial.db", "registry.db", "authority.db"))
+                    _create_financial_store(store, **GENESIS)
+                    catalog = _reference_financial_catalog(**GENESIS)
+                    with closing(fixture.connect(store, journal)) as db:
+                        prior = commitment(db, catalog)
+                        original = tuple(db.iterdump())
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute("CREATE TABLE evidence (value TEXT)")
+                        db.commit()
+                    stat = store.stat()
+                    pin = (1, "portfolio", "authority", str(authority), "epoch",
+                           None, str(store), stat.st_dev, stat.st_ino, 0, prior,
+                           None, None, 0)
+                    with closing(sqlite3.connect(registry, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   pin)
+                    pending = pin[:11] + ("observe-buy", None, 0)
+                    calls = []
+                    blocker = sqlite3.connect(registry, isolation_level=None)
+                    deadline = monotonic_ns() + 10_000_000_000
+
+                    def observe():
+                        calls.append(True)
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                             pending)
+                        if outcome == "exception":
+                            raise RuntimeError("observation unavailable")
+                        if outcome == "racing-loss":
+                            _publish_pinned_loss(registry, expected_row=pending, token="loss")
+                        if outcome == "busy-loss":
+                            blocker.execute("BEGIN IMMEDIATE")
+                            return False
+                        if outcome == "late":
+                            # Deterministic expired clock after durable prearm.
+                            clock.return_value = deadline
+                        return {"loss": False, "unknown": None}.get(outcome, True)
+
+                    from unittest.mock import patch
+                    try:
+                        with patch("time.monotonic_ns", wraps=monotonic_ns) as clock:
+                            kwargs = dict(expected_row=pin, expected_catalog=catalog,
+                                          operation="observe-buy", loss_token="loss",
+                                          observe=observe, deadline_ns=deadline)
+                            if outcome == "safe":
+                                self.assertEqual(_observe_after_pinned_prearm(registry, **kwargs),
+                                                 pending)
+                            else:
+                                expected_error = (RuntimeError if outcome == "exception"
+                                                  else sqlite3.OperationalError if outcome == "busy-loss"
+                                                  else ValueError)
+                                with self.assertRaises(expected_error):
+                                    _observe_after_pinned_prearm(registry, **kwargs)
+                            if blocker.in_transaction:
+                                blocker.execute("ROLLBACK")
+                            with self.assertRaises(ValueError):
+                                _prearm_pinned_operation(registry, expected_row=pin,
+                                                         expected_catalog=catalog,
+                                                         operation="distinct-buy")
+                    finally:
+                        blocker.close()
+                    self.assertEqual(calls, [True])
+                    expected = (pending[:5] + ("loss",) + pending[6:]
+                                if outcome in ("loss", "racing-loss") else pending)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         expected)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), prior)
+                        self.assertEqual(tuple(db.iterdump()), original)
+
     def test_first_full_buy_settlement_predecessor_is_read_only_and_pinned(self):
         from alphora._financial_capacity_reservation import (
             _append_capacity_reservation_locked, _capacity_request_digest,

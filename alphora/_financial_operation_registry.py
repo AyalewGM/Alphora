@@ -307,6 +307,48 @@ def _publish_pinned_loss(registry, *, expected_row, token):
     return _transition(registry, (portfolio, authority, epoch), transform)
 
 
+def _observe_after_pinned_prearm(registry, *, expected_row, expected_catalog,
+                                 operation, loss_token, observe, deadline_ns):
+    """Restricted synchronous observation prerequisite, not execution authority.
+
+    A trusted owner must select and authenticate the observer, session/marks,
+    registry and deadline independently. Never call the observer before the
+    durable PENDING transition. If observation, publication or readback fails,
+    PENDING is intentionally irreversible in this slice. A positive return
+    is the exact pending row, not a reusable CLEAR receipt or dispatch permit.
+    The caller must still enforce freshness and LOSS at the final commit
+    fence. Legacy entry points do not yet consume this prerequisite.
+    """
+    from time import monotonic_ns
+
+    _identity(loss_token)
+    if (not callable(observe) or type(deadline_ns) is not int
+            or deadline_ns <= monotonic_ns()):
+        raise ValueError(_ERROR)
+    pending = _prearm_pinned_operation(
+        registry, expected_row=expected_row, expected_catalog=expected_catalog,
+        operation=operation)
+    # Prearm can take time or fail its cold readback. Do not start an
+    # observation in either case; an acknowledged PENDING is never cleared.
+    if monotonic_ns() >= deadline_ns:
+        raise ValueError(_ERROR)
+    result = observe()
+    # Only an explicit negative observation is a LOSS. Unknown observations
+    # remain PENDING and must not be relabelled as successful publication.
+    if result is False:
+        _publish_pinned_loss(registry, expected_row=pending, token=loss_token)
+        raise ValueError(_ERROR)
+    if result is not True or monotonic_ns() >= deadline_ns:
+        raise ValueError(_ERROR)
+    identity = (pending[1], pending[2], pending[4])
+    with closing(_open(registry)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (_read(db, identity) != pending
+                or monotonic_ns() >= deadline_ns):
+            raise ValueError(_ERROR)
+    return pending
+
+
 class _StagedCommitFence:
     """Restricted V3 COMMIT/LOSS serialization, not admission authority.
 
