@@ -587,7 +587,8 @@ class OfflineReservations:
             self._persist_halt_in_transaction()
 
     def observe_daily_loss(self, account: PaperAccount, *, reconciled: bool = False,
-                           expected_snapshot: PaperBookSnapshot | None = None):
+                           expected_snapshot: PaperBookSnapshot | None = None,
+                           _reconciliation_token: str | None = None):
         """Persist a one-way offline halt from a caller-asserted account mark.
 
         This is an explicit observation operation, NOT a live monitoring feed.
@@ -603,16 +604,35 @@ class OfflineReservations:
             raise ValueError("INVALID_EXPECTED_BOOK_SNAPSHOT")
         with self._write():
             snapshot = self._snapshot()
-            if expected_snapshot is not None and (
-                    snapshot != expected_snapshot
-                    or self._guard_state()[0] != "CLEAR"):
+            state, token = self._guard_state()
+            # The local runner prearms CHECKING before computing the mark.
+            # Only that exact owner may complete the observation and clear
+            # CHECKING, atomically with any irreversible loss halt. The
+            # public snapshot masks the actual terminal flag while guarded.
+            if _reconciliation_token is not None:
+                if (type(_reconciliation_token) is not str
+                        or state != "CHECKING" or token != _reconciliation_token
+                        or expected_snapshot is None
+                        or replace(snapshot, halted=self._meta("halted") == "1")
+                        != expected_snapshot):
+                    raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+            elif expected_snapshot is not None and (
+                    snapshot != expected_snapshot or state != "CLEAR"):
                 raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+
+            def complete_observation():
+                if _reconciliation_token is not None:
+                    self._persist_guard_in_transaction(
+                        previous_state="CHECKING", previous_token=token,
+                        state="CLEAR", token=None)
+                return self._snapshot()
+
             # The public snapshot is also halted while reconciliation is
             # CHECKING/FATAL. Only an already-persisted terminal halt may
             # skip the loss observer: the guard must not swallow a real
             # breached mark that needs a permanent book_meta write.
             if self._meta("halted") == "1":
-                return snapshot
+                return complete_observation()
             if (account.session_id != snapshot.session_id
                     or account.session_open_equity != INITIAL_EQUITY
                     or account.cash != snapshot.cash):
@@ -639,7 +659,7 @@ class OfflineReservations:
             if (account.halted or account.day_pnl <= loss_floor
                     or account.equity <= equity_floor):
                 self._persist_halt_in_transaction()
-                return self._snapshot()
+                return complete_observation()
             # A finite Decimal can still overflow the active arithmetic
             # context, or round a near-boundary P&L comparison. Such marks
             # are not a trustworthy reconciled snapshot: veto fail-closed.
@@ -652,7 +672,7 @@ class OfflineReservations:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
             if account.cash > account.equity or pnl_gap > D("0.01"):
                 raise ValueError("INCONSISTENT_ACCOUNT_STATE")
-            return snapshot
+            return complete_observation()
 
     def reserve_buy(self, intent_id: str, account: PaperAccount,
                     proposal: BuyProposal, *, fee_budget: D = D(0),

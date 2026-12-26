@@ -228,6 +228,25 @@ class PaperSessionRunner:
             self._fatal_recon_seen = True
         return certificate
 
+    def _observe_guarded_daily_loss(self, snapshot, marks):
+        """Prearm local quarantine before evaluating a reconciled equity mark.
+
+        The exact snapshot is checked again under the book writer. A failed
+        observation or process death after prearm retains CHECKING on reopen.
+        This local guard is not the independent registry/monitor authority.
+        """
+        try:
+            token = self._book.begin_reconciliation()
+            if token is None:
+                raise ValueError("LOSS_OBSERVATION_UNAVAILABLE")
+            account = self._account(snapshot, marks)
+            return self._book.observe_daily_loss(
+                account, reconciled=True, expected_snapshot=snapshot,
+                _reconciliation_token=token)
+        except BaseException:
+            self._fatal_recon_seen = True
+            raise
+
     def _stop_of(self, symbol):
         for order in sorted(self._ledger.orders(),
                             key=lambda o: o.created_at, reverse=True):
@@ -422,9 +441,7 @@ class PaperSessionRunner:
             if entry_mark_verified:
                 # Do not value an uncertified post-exit snapshot: missing
                 # marks must not bypass terminal reconciliation/containment.
-                account = self._account(snap, marks)
-                self._book.observe_daily_loss(
-                    account, reconciled=True, expected_snapshot=snap)
+                self._observe_guarded_daily_loss(snap, marks)
             # Entries: only signals the caller marked eligible.
             for sym, signal in sorted(day.signals.items()):
                 if sym not in marks:
@@ -485,9 +502,7 @@ class PaperSessionRunner:
             # prevent terminal containment of an uncertified account.
             final_recon = self._reconcile_observed(at=now)
             if final_recon.status == "CLEAN" and not self._fatal_recon_seen:
-                settled_account = self._account(final, marks)
-                final = self._book.observe_daily_loss(
-                    settled_account, reconciled=True, expected_snapshot=final)
+                final = self._observe_guarded_daily_loss(final, marks)
             else:
                 # A FATAL encountered earlier is not cleared merely because
                 # the venue auto-expired its unknown order. Settle already

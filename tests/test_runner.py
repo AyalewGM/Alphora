@@ -732,9 +732,65 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(other.snapshot().pending,
                              (("competing-hold", "SPY", 1, D("50")),))
             self.assertFalse(self.ledger.orders())
-            self.assertFalse(other.snapshot().halted)
+            # A changed snapshot now leaves the prearmed loss observation
+            # quarantined rather than returning to CLEAR on failed evidence.
+            self.assertTrue(other.snapshot().halted)
+            self.assertTrue(other.reconciliation_guarded())
         finally:
             other.close()
+
+    def test_failed_loss_publication_retains_guard_on_reopen(self):
+        from unittest.mock import patch
+
+        first = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        self.assertEqual(first.days[0].positions, (("SPY", 200, D("10000")),))
+        original_orders = self.ledger.orders()
+        later = PaperSessionRunner(book=self.book, ledger=self.ledger,
+                                   adapter=self.venue, take_profit_pct=D("100"))
+        snap = self.book.snapshot()
+        # At $40 the existing 200 shares lose exactly $2,000. The actual
+        # guarded observation must prearm before evaluating and publishing
+        # this LOSS. Model failure of the terminal flag write itself.
+        with patch.object(self.book, "_persist_halt_in_transaction",
+                          side_effect=OSError("loss publication failed")) as fail:
+            with self.assertRaisesRegex(OSError, "loss publication failed"):
+                later._observe_guarded_daily_loss(snap, {"SPY": D("40")})
+            fail.assert_called_once()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().cash, snap.cash)
+        self.assertEqual(self.book.snapshot().positions, snap.positions)
+        self.assertEqual(self.ledger.orders(), original_orders)
+
+        # A fresh local runtime cannot treat the transient write failure
+        # as CLEAR. Do not re-evaluate or dispatch another BUY.
+        reopened = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                       session_id="2026-11-02")
+        try:
+            fresh = PaperSessionRunner(book=reopened, ledger=self.ledger,
+                                       adapter=self.venue)
+            with patch.object(self.venue, "dispatch",
+                              side_effect=AssertionError("unexpected dispatch")) as dispatch:
+                report = fresh.run((day(2, "40", {"SPY": WATCH}),))
+                dispatch.assert_not_called()
+            self.assertTrue(report.halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertEqual(self.ledger.orders(), original_orders)
+            self.assertEqual(reopened.snapshot().positions, snap.positions)
+        finally:
+            reopened.close()
+
+    def test_guarded_loss_success_commits_halt_and_clears_only_checking(self):
+        self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        snap = self.book.snapshot()
+        # Above the inclusive threshold, the guard completes without a halt.
+        clear = self.runner._observe_guarded_daily_loss(snap, {"SPY": D("40.01")})
+        self.assertFalse(clear.halted)
+        self.assertFalse(self.book.reconciliation_guarded())
+        halted = self.runner._observe_guarded_daily_loss(clear, {"SPY": D("40")})
+        self.assertTrue(halted.halted)
+        self.assertFalse(self.book.reconciliation_guarded())
+        self.assertEqual(self.book._meta("halted"), "1")
 
     def test_clean_terminal_reconciliation_allows_precise_fee_loss_observation(self):
         # The paper report must value settled positions and the order fee,
