@@ -189,3 +189,45 @@ test("clearing or replacing an imported-only symbol never falls back to a fake z
   assert.ok(replaceHandler.indexOf("setImported(null)") < replaceHandler.indexOf(fallback));
   assert.ok(jsx.includes('const showingLocal = imported?.symbol === selected;'));
 });
+
+
+// Native wrapping labels provide the actual accessible names of the draft
+// fields. An overriding aria-label can make visible words impossible to use
+// with speech control. Source-level guard only; verify names in a browser.
+for (const [name, visibleLabel] of [
+  [
+    "startingEquityUsd",
+    "Starting capital for a new simulated portfolio (USD)"
+  ],
+  [
+    "perTradePct",
+    "Planned risk per trade (%)"
+  ],
+  [
+    "allocationPct",
+    "Maximum per-instrument allocation (%)"
+  ],
+  [
+    "dailyLossPct",
+    "Daily-loss shutdown (%)"
+  ],
+  [
+    "rebalanceFrequency",
+    "Rebalancing cadence"
+  ]
+]) {
+  test("draft field accessible name follows its visible label: " + name, () => {
+    const start = jsx.indexOf('<form onSubmit={previewRiskDraft}');
+    assert.ok(start >= 0);
+    const form = jsx.slice(start, jsx.indexOf("</form>", start));
+    const block = [...form.matchAll(/<label>([\s\S]*?)<\/label>/g)]
+      .map(match => match[1])
+      .find(value => value.includes('name="' + name + '"'));
+    assert.ok(block, name + " must have a wrapping label");
+    assert.equal(block.slice(0, block.indexOf("<")).trim(), visibleLabel);
+    assert.match(block, /<(?:input|select)\b/);
+    assert.doesNotMatch(block, /\baria-label(?:ledby)?\s*=/);
+    assert.ok(block.includes("aria-describedby="));
+    assert.ok(block.includes("aria-invalid="));
+  });
+}
