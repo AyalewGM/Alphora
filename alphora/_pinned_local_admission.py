@@ -14,7 +14,7 @@ from ._financial_capacity_reservation import (
 from ._financial_connection_policy import _open_enrolled_financial_connection
 from ._financial_operation_finalization import _finalize_committed_operation
 from ._financial_operation_registry import (
-    _StagedCommitFence, _digest, _prearm_pinned_operation, _stage_expected,
+    _StagedCommitFence, _digest, _observe_after_pinned_prearm, _stage_expected,
 )
 from ._financial_preflight import (
     _reference_financial_catalog, _require_provisional_checkpoint_genesis,
@@ -34,7 +34,8 @@ _ERROR = "PINNED_FIRST_ADMISSION_UNVERIFIED"
 def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
                            operation, expected, trusted_request_digest,
                            checkpoint_pin, venue_config, reservation,
-                           proposal, fee_budget, now):
+                           proposal, fee_budget, now, observe=None,
+                           observation_deadline_ns=None, loss_token=None):
     """Bind existing owner primitives without exposing a writer or dispatch.
 
     Publish independent PENDING before opening the financial store; construct
@@ -43,6 +44,10 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
     never retry on exception: commitment may have occurred. Even successful
     finalization is not permission to dispatch. The independently authenticated
     evidence source and operational integration remain separate requirements.
+    The restricted owner must supply a trusted synchronous observer. Its
+    response must echo the exact scope and explicitly report CLEAR or LOSS.
+    Matching scope is not authentication; never expose this interface to
+    request-selected callbacks, and never treat its result as dispatch authority.
     """
     if (type(expected_row) is not tuple or len(expected_row) != 14
             or type(expected_row[9]) is not int or expected_row[9] != 0
@@ -76,15 +81,32 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
     # Retain the original independent enrollment across the unlocked gaps.
     # Never adopt a replacement authority/store pin from a later registry read.
     enrollment = expected_row[:5] + expected_row[6:9]
-    _prearm_pinned_operation(registry, expected_row=expected_row,
-                             expected_catalog=expected_catalog, operation=operation)
+    if not callable(observe) or observation_deadline_ns is None or loss_token is None:
+        raise ValueError(_ERROR)
+    # Bind the observation to the original independent enrollment, predecessor,
+    # request, session, policy, mark cut and deadline, not merely CLEAR state.
+    scope = (expected_row, operation, trusted_request_digest, session, policy,
+             checkpoint_pin, observation_deadline_ns)
+
+    def observe_scope():
+        response = observe(scope)
+        if (type(response) is not tuple or len(response) != 2
+                or response[0] != scope or type(response[1]) is not bool):
+            return None
+        return response[1]
+
+    _observe_after_pinned_prearm(
+        registry, expected_row=expected_row, expected_catalog=expected_catalog,
+        operation=operation, loss_token=loss_token, observe=observe_scope,
+        deadline_ns=observation_deadline_ns)
     op = dict(**identity, store=expected_row[6], revision=0)
     _stage_expected(registry, **op, expected=expected,
                     expected_enrollment=enrollment)
     fence = _StagedCommitFence(registry, **op, expected=expected,
                                expected_catalog=expected_catalog,
                                trusted_request_digest=trusted_request_digest,
-                               expected_enrollment=enrollment)
+                               expected_enrollment=enrollment,
+                               observation_deadline_ns=observation_deadline_ns)
     with _open_enrolled_financial_connection(
             expected_row[6], device=expected_row[7], inode=expected_row[8]) as db:
         # No legacy constructor, independent commit, or raw writer escapes.

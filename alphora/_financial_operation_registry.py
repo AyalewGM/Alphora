@@ -373,8 +373,11 @@ class _StagedCommitFence:
 
     def __init__(self, registry, *, portfolio, authority, epoch, store,
                  revision, prior, operation, expected, expected_catalog=None,
-                 trusted_request_digest=None, expected_enrollment=None):
+                 trusted_request_digest=None, expected_enrollment=None,
+                 observation_deadline_ns=None):
         self._expected_enrollment = expected_enrollment
+        self._observation_deadline_ns = observation_deadline_ns
+        self._require_observation_fresh()
         self._registry = Path(registry).absolute()
         self._identity = tuple(map(_identity, (portfolio, authority, epoch)))
         if self._identity[0] == self._identity[1] or store is None:
@@ -390,6 +393,17 @@ class _StagedCommitFence:
         self._prior_receipts = None
         self._trusted_request_digest = (None if trusted_request_digest is None
                                         else _digest(trusted_request_digest))
+
+    def _require_observation_fresh(self):
+        # Restricted callers that provide an observation deadline must not
+        # carry it across an expired final commit fence. Other experimental
+        # fences still have no observation authority and are not runtime-safe.
+        from time import monotonic_ns
+
+        deadline = self._observation_deadline_ns
+        if deadline is not None and (type(deadline) is not int
+                                     or monotonic_ns() >= deadline):
+            raise ValueError(_ERROR)
 
     def _verify_commitment(self, financial_db, expected):
         from ._financial_preflight import _financial_state_commitment_locked
@@ -414,6 +428,7 @@ class _StagedCommitFence:
         """
         if self._used:
             raise ValueError(_ERROR)
+        self._require_observation_fresh()
         self._require_connection(financial_db)
         with closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -467,6 +482,7 @@ class _StagedCommitFence:
         # The intervening unlocked interval is safe for cooperating LOSS
         # writers: the next transaction rechecks the complete consumed row.
         def consume(row):
+            self._require_observation_fresh()
             _require_enrollment(row, self._expected_enrollment)
             if row[5] is not None or row[9:] != (*self._state, 0):
                 raise ValueError(_ERROR)
@@ -483,6 +499,7 @@ class _StagedCommitFence:
             _store(self._registry, row, self._store_path)
             if row != consumed or row[5] is not None or row[9:] != (*self._state, 1):
                 raise ValueError(_ERROR)
+            self._require_observation_fresh()
             # No registry connection escapes. The same-registry LOSS writer
             # cannot commit while this lock is held. A busy LOSS attempt is
             # not durable publication and must not be reported as one.

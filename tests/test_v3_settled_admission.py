@@ -60,6 +60,11 @@ def owner(db, parts, pin, fence=None):
         settled_policy_revision="r1", checkpoint_pin=pin, commit_fence=fence)
 
 
+def _synthetic_clear_observation(scope):
+    # Synthetic fixture only; deliberately not an authentication provider.
+    return scope, True
+
+
 def _die_after_pinned_financial_commit(registry, call):
     """Fresh interpreter exits before the registry finalizer, with no cleanup."""
     from unittest.mock import patch
@@ -729,7 +734,9 @@ class V3SettledAdmissionTests(unittest.TestCase):
             for scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
                              "wrapper_post_commit_recovery", "wrapper_wrong_successor", "wrapper_wrong_request",
                              "wrapper_crash_clear", "wrapper_crash_loss", "wrapper_crash_late_loss",
-                             "wrapper_concurrent",
+                             "wrapper_concurrent", "wrapper_observation_missing",
+                             "wrapper_observation_mismatch", "wrapper_observation_loss",
+                             "wrapper_observation_expired_after_stage",
                              "wrapper_repin_after_prearm", "wrapper_repin_after_stage",
                              "wrapper_repin_before_commit", "wrapper_repin_after_commit",
                              "misclassified", "wrong_quantity", "late_loss",
@@ -840,6 +847,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         # only its lower-level transaction primitives.
                         from unittest.mock import patch
                         from alphora._pinned_local_admission import _admit_pinned_first_buy
+                        from alphora._financial_operation_registry import _observe_after_pinned_prearm
+                        from time import monotonic_ns
                         with closing(fixture.connect(store, journal)) as db:
                             checkpoint_pin = fixture.pin(db)
                         enrollment = (1, "portfolio", "authority", str(authority), "epoch",
@@ -855,8 +864,32 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
                                     reservation=reservation,
                                     proposal=BuyProposal("SPY", D(100), D(50), D(48)),
-                                    fee_budget=D(1), now=fixture.NOW)
-                        if scenario.startswith("wrapper_crash_"):
+                                    fee_budget=D(1), now=fixture.NOW,
+                                    observe=_synthetic_clear_observation,
+                                    observation_deadline_ns=monotonic_ns() + 60_000_000_000,
+                                    loss_token="observation-loss")
+                        if scenario == "wrapper_observation_missing":
+                            call.pop("observe")
+                            with self.assertRaises(ValueError):
+                                _admit_pinned_first_buy(registry, **call)
+                        elif scenario in ("wrapper_observation_mismatch", "wrapper_observation_loss"):
+                            if scenario == "wrapper_observation_mismatch":
+                                call["observe"] = lambda scope: (scope[:3] + ("wrong-session",) + scope[4:], True)
+                            else:
+                                call["observe"] = lambda scope: (scope, False)
+                            with self.assertRaises(ValueError):
+                                _admit_pinned_first_buy(registry, **call)
+                        elif scenario == "wrapper_observation_expired_after_stage":
+                            def expire_after_stage(*a, **kw):
+                                result = _stage_expected(*a, **kw)
+                                clock.return_value = call["observation_deadline_ns"]
+                                return result
+                            with patch("time.monotonic_ns", wraps=monotonic_ns) as clock:
+                                with patch("alphora._pinned_local_admission._stage_expected",
+                                           side_effect=expire_after_stage):
+                                    with self.assertRaises(ValueError):
+                                        _admit_pinned_first_buy(registry, **call)
+                        elif scenario.startswith("wrapper_crash_"):
                             # The parent retains the original independent synthetic pins.
                             # A genuinely fresh process exits at the actual post-COMMIT cut.
                             self._spawn_pinned_worker(_die_after_pinned_financial_commit,
@@ -882,7 +915,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             )
                             target, real, before = {
                                 "wrapper_repin_after_prearm": (
-                                    "_prearm_pinned_operation", _prearm_pinned_operation, False),
+                                    "_observe_after_pinned_prearm", _observe_after_pinned_prearm, False),
                                 "wrapper_repin_after_stage": (
                                     "_stage_expected", _stage_expected, False),
                                 "wrapper_repin_before_commit": (
@@ -952,8 +985,15 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             observed = db.execute("SELECT * FROM veto_registry_v3").fetchone()
                         if scenario in ("exact", "wrapper_concurrent"):
                             self.assertEqual(observed, enrollment[:9] + (1, expected, None, None, 0))
-                        elif scenario == "wrapper_wrong_request":
+                        elif scenario in ("wrapper_wrong_request", "wrapper_observation_missing"):
                             self.assertEqual(observed, enrollment)
+                        elif scenario == "wrapper_observation_mismatch":
+                            self.assertEqual(observed, enrollment[:11] + ("op", None, 0))
+                        elif scenario == "wrapper_observation_loss":
+                            self.assertEqual(observed, enrollment[:5] + ("observation-loss",) +
+                                             enrollment[6:11] + ("op", None, 0))
+                        elif scenario == "wrapper_observation_expired_after_stage":
+                            self.assertEqual(observed, enrollment[:11] + ("op", expected, 0))
                         elif scenario == "wrapper_wrong_successor":
                             self.assertEqual(observed, enrollment[:11] + ("op", staged, 0))
                         elif (scenario in ("wrapper_post_commit_loss", "wrapper_post_commit_recovery")
