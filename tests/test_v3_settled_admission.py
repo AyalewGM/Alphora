@@ -65,6 +65,11 @@ def _synthetic_clear_observation(scope):
     return scope, True
 
 
+def _die_during_pinned_observation(scope):
+    # The actual owner calls this only after acknowledged durable prearm.
+    os._exit(79)
+
+
 def _die_after_pinned_financial_commit(registry, call):
     """Fresh interpreter exits before the registry finalizer, with no cleanup."""
     from unittest.mock import patch
@@ -737,6 +742,10 @@ class V3SettledAdmissionTests(unittest.TestCase):
                              "wrapper_concurrent", "wrapper_observation_missing",
                              "wrapper_observation_mismatch", "wrapper_observation_loss",
                              "wrapper_observation_expired_after_stage",
+                             "wrapper_observation_prearm_busy",
+                             "wrapper_observation_death",
+                             "wrapper_observation_expired_after_mutation",
+                             "wrapper_observation_expired_after_consume",
                              "wrapper_repin_after_prearm", "wrapper_repin_after_stage",
                              "wrapper_repin_before_commit", "wrapper_repin_after_commit",
                              "misclassified", "wrong_quantity", "late_loss",
@@ -879,6 +888,55 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 call["observe"] = lambda scope: (scope, False)
                             with self.assertRaises(ValueError):
                                 _admit_pinned_first_buy(registry, **call)
+                        elif scenario == "wrapper_observation_prearm_busy":
+                            from unittest.mock import Mock
+                            call["observe"] = Mock(side_effect=AssertionError(
+                                "observer must not run before durable prearm"))
+                            with closing(sqlite3.connect(registry, isolation_level=None)) as blocker:
+                                blocker.execute("BEGIN IMMEDIATE")
+                                try:
+                                    with self.assertRaises(sqlite3.OperationalError) as failure:
+                                        _admit_pinned_first_buy(registry, **call)
+                                    self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                                    call["observe"].assert_not_called()
+                                finally:
+                                    blocker.execute("ROLLBACK")
+                        elif scenario == "wrapper_observation_death":
+                            call["observe"] = _die_during_pinned_observation
+                            # Fresh process invokes the actual owner with the
+                            # original parent-supplied pins.
+                            self._spawn_pinned_worker(
+                                partial(_admit_pinned_first_buy, **call),
+                                (registry,), exitcode=79)
+                            call["observe"] = _synthetic_clear_observation
+                        elif scenario in ("wrapper_observation_expired_after_mutation",
+                                          "wrapper_observation_expired_after_consume"):
+                            from alphora import _financial_operation_registry as registry_module
+                            from alphora._local_buy_admission import _apply_fresh_local_buy_admission_locked
+                            # Execute actual DML and durable consume; change
+                            # only the synthetic monotonic clock.
+                            def mutate(*a, **kw):
+                                result = _apply_fresh_local_buy_admission_locked(*a, **kw)
+                                clock.return_value = call["observation_deadline_ns"]
+                                return result
+
+                            real_transition = registry_module._transition
+
+                            def consume(*a, **kw):
+                                result = real_transition(*a, **kw)
+                                if result[13] == 1:
+                                    clock.return_value = call["observation_deadline_ns"]
+                                return result
+
+                            target, effect = (
+                                ("alphora._pinned_local_admission._apply_fresh_local_buy_admission_locked", mutate)
+                                if scenario == "wrapper_observation_expired_after_mutation"
+                                else ("alphora._financial_operation_registry._transition", consume))
+                            with patch("time.monotonic_ns", wraps=monotonic_ns) as clock:
+                                with patch(target, side_effect=effect) as intercepted:
+                                    with self.assertRaises(ValueError):
+                                        _admit_pinned_first_buy(registry, **call)
+                                    self.assertTrue(intercepted.called)
                         elif scenario == "wrapper_observation_expired_after_stage":
                             def expire_after_stage(*a, **kw):
                                 result = _stage_expected(*a, **kw)
@@ -985,15 +1043,19 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             observed = db.execute("SELECT * FROM veto_registry_v3").fetchone()
                         if scenario in ("exact", "wrapper_concurrent"):
                             self.assertEqual(observed, enrollment[:9] + (1, expected, None, None, 0))
-                        elif scenario in ("wrapper_wrong_request", "wrapper_observation_missing"):
+                        elif scenario in ("wrapper_wrong_request", "wrapper_observation_missing",
+                                          "wrapper_observation_prearm_busy"):
                             self.assertEqual(observed, enrollment)
-                        elif scenario == "wrapper_observation_mismatch":
+                        elif scenario in ("wrapper_observation_mismatch", "wrapper_observation_death"):
                             self.assertEqual(observed, enrollment[:11] + ("op", None, 0))
                         elif scenario == "wrapper_observation_loss":
                             self.assertEqual(observed, enrollment[:5] + ("observation-loss",) +
                                              enrollment[6:11] + ("op", None, 0))
-                        elif scenario == "wrapper_observation_expired_after_stage":
-                            self.assertEqual(observed, enrollment[:11] + ("op", expected, 0))
+                        elif scenario in ("wrapper_observation_expired_after_stage",
+                                          "wrapper_observation_expired_after_mutation",
+                                          "wrapper_observation_expired_after_consume"):
+                            self.assertEqual(observed, enrollment[:11] + ("op", expected,
+                                             int(scenario == "wrapper_observation_expired_after_consume")))
                         elif scenario == "wrapper_wrong_successor":
                             self.assertEqual(observed, enrollment[:11] + ("op", staged, 0))
                         elif (scenario in ("wrapper_post_commit_loss", "wrapper_post_commit_recovery")
@@ -1007,7 +1069,18 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 int(scenario == "wrapper_repin_after_commit")))
                         # A rejected request before prearm can be corrected;
                         # all prearmed or completed attempts must reject replay.
-                        if scenario != "wrapper_wrong_request":
+                        if scenario in ("wrapper_observation_death",
+                                        "wrapper_observation_expired_after_mutation",
+                                        "wrapper_observation_expired_after_consume"):
+                            # Cold reopen denies a distinct old-CLEAR intent.
+                            with self.assertRaises(ValueError):
+                                _prearm_pinned_operation(
+                                    registry, expected_row=enrollment,
+                                    expected_catalog=catalog, operation="distinct-buy")
+                            with closing(sqlite3.connect(registry)) as db:
+                                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                                 observed)
+                        if scenario not in ("wrapper_wrong_request", "wrapper_observation_prearm_busy"):
                             with self.assertRaises(ValueError):
                                 _admit_pinned_first_buy(registry, **call)
                             with closing(sqlite3.connect(registry)) as db:
