@@ -1,6 +1,7 @@
 """V3 + settled checkpoint + local reservation composition, synthetic only.
 
-No manager/dispatch, runtime enrollment, authenticated marks or recovery.
+No manager/dispatch, runtime enrollment or authenticated marks. Restricted
+first-admission accounting recovery is exercised, not operational recovery.
 The reference successor is produced on a separate synthetic store; this
 tests integration of existing invariants, not independent financial economics.
 """
@@ -8,6 +9,8 @@ from contextlib import closing
 from decimal import Decimal as D
 from functools import partial
 from pathlib import Path
+import multiprocessing
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -57,7 +60,37 @@ def owner(db, parts, pin, fence=None):
         settled_policy_revision="r1", checkpoint_pin=pin, commit_fence=fence)
 
 
+def _die_after_pinned_financial_commit(registry, call):
+    """Fresh interpreter exits before the registry finalizer, with no cleanup."""
+    from unittest.mock import patch
+    from alphora._pinned_local_admission import _admit_pinned_first_buy
+    with patch("alphora._pinned_local_admission._finalize_committed_operation",
+               side_effect=lambda *a, **kw: os._exit(79)):
+        _admit_pinned_first_buy(registry, **call)
+    raise AssertionError("financial commit did not reach the intended crash cut")
+
+
+def _cold_pinned_recovery(registry, recovery, expected_final):
+    """Use the original parent-supplied pins, never reconstruct from either DB."""
+    from alphora._pinned_local_admission import _recover_pinned_first_buy
+    if _recover_pinned_first_buy(registry, **recovery) != expected_final:
+        raise AssertionError("cold recovery returned an unexpected authority row")
+
+
 class V3SettledAdmissionTests(unittest.TestCase):
+    def _spawn_pinned_worker(self, target, args, *, exitcode):
+        process = multiprocessing.get_context("spawn").Process(target=target, args=args)
+        process.start()
+        try:
+            process.join(30)
+            self.assertFalse(process.is_alive(), "pinned worker did not finish")
+            self.assertEqual(process.exitcode, exitcode)
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+
     def test_receipt_precedes_admission_and_late_loss_rolls_back_both(self):
         self._exercise_receipt_admission(enrolled=False)
 
@@ -269,6 +302,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
         for journal in ("DELETE", "WAL"):
             for scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
                              "wrapper_post_commit_recovery", "wrapper_wrong_successor", "wrapper_wrong_request",
+                             "wrapper_crash_clear", "wrapper_crash_loss", "wrapper_crash_late_loss",
                              "wrapper_concurrent",
                              "wrapper_repin_after_prearm", "wrapper_repin_after_stage",
                              "wrapper_repin_before_commit", "wrapper_repin_after_commit",
@@ -396,7 +430,12 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     reservation=reservation,
                                     proposal=BuyProposal("SPY", D(100), D(50), D(48)),
                                     fee_budget=D(1), now=fixture.NOW)
-                        if scenario in ("wrapper_post_commit_loss", "wrapper_post_commit_recovery"):
+                        if scenario.startswith("wrapper_crash_"):
+                            # The parent retains the original independent synthetic pins.
+                            # A genuinely fresh process exits at the actual post-COMMIT cut.
+                            self._spawn_pinned_worker(_die_after_pinned_financial_commit,
+                                                      (registry, call), exitcode=79)
+                        elif scenario in ("wrapper_post_commit_loss", "wrapper_post_commit_recovery"):
                             # Inject uncertainty precisely after the real
                             # financial COMMIT but before registry finalization.
                             with patch("alphora._pinned_local_admission._finalize_committed_operation",
@@ -491,7 +530,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             self.assertEqual(observed, enrollment)
                         elif scenario == "wrapper_wrong_successor":
                             self.assertEqual(observed, enrollment[:11] + ("op", staged, 0))
-                        elif scenario in ("wrapper_post_commit_loss", "wrapper_post_commit_recovery"):
+                        elif (scenario in ("wrapper_post_commit_loss", "wrapper_post_commit_recovery")
+                              or scenario.startswith("wrapper_crash_")):
                             self.assertEqual(observed, enrollment[:11] + ("op", expected, 1))
                         elif scenario.startswith("wrapper_repin_"):
                             changed = enrollment[:3] + (str(alternate),) + enrollment[4:11]
@@ -545,7 +585,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as db:
                         accepted = scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
                                                 "wrapper_concurrent", "wrapper_repin_after_commit",
-                                                "wrapper_post_commit_recovery")
+                                                "wrapper_post_commit_recovery") or scenario.startswith("wrapper_crash_")
                         self.assertEqual(commitment(db, catalog), expected if accepted else prior)
                         for table in ("orders", "buy_intents", "financial_operation_receipts_v1",
                                       "financial_capacity_reservations_v1"):
@@ -565,8 +605,9 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             registry, store=store, expected_catalog=catalog,
                             expected=expected, **args)
                         self.assertEqual(final[9:], (1, expected, None, None, 0))
-                    elif scenario in ("post_commit_loss", "wrapper_post_commit_loss",
-                                      "wrapper_post_commit_recovery"):
+                    elif (scenario in ("post_commit_loss", "wrapper_post_commit_loss",
+                                       "wrapper_post_commit_recovery")
+                          or scenario.startswith("wrapper_crash_")):
                         # The actual simulated CREATED order, hold, receipt and
                         # capacity reservation have committed; registry is still
                         # consumed/PENDING. An independently published LOSS must
@@ -575,7 +616,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
                         self.assertIsNone(pending[5])
                         self.assertEqual(pending[9:], (0, prior, "op", expected, 1))
-                        loss_witness = None if scenario == "wrapper_post_commit_recovery" else "loss"
+                        loss_witness = ("loss" if scenario in ("post_commit_loss", "wrapper_post_commit_loss",
+                                                               "wrapper_crash_loss") else None)
                         if loss_witness:
                             _publish_loss(registry, **IDENTITY, token=loss_witness)
                         # The wrapper receives original external pins on cold
@@ -594,13 +636,39 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                          + enrollment[4:]),
                                     dict(expected=wrong),
                                     dict(trusted_request_digest=wrong),
-                                    dict(expected_row=enrollment[:9] + (1,) + enrollment[10:])):
+                                    dict(expected_row=enrollment[:9] + (1,) + enrollment[10:]),
+                                    dict(required_loss="wrong-loss")):
                                 with self.assertRaises(ValueError):
                                     _recover_pinned_first_buy(registry, **(recovery | invalid))
                                 with closing(sqlite3.connect(registry)) as db:
                                     self.assertEqual(db.execute(
                                         "SELECT * FROM veto_registry_v3").fetchone(), before_recovery)
-                            final = _recover_pinned_first_buy(registry, **recovery)
+                            if scenario == "wrapper_crash_late_loss":
+                                # Publish a cooperating LOSS after finalization
+                                # commits but before its fresh readback.
+                                from alphora import _financial_operation_finalization as finalizer
+                                real_open = finalizer._open
+                                openings = []
+
+                                def publish_before_readback(path):
+                                    openings.append(path)
+                                    if len(openings) == 3:
+                                        _publish_loss(registry, **IDENTITY, token="loss")
+                                    return real_open(path)
+
+                                with patch.object(finalizer, "_open", side_effect=publish_before_readback):
+                                    final = _recover_pinned_first_buy(registry, **recovery)
+                                self.assertEqual(len(openings), 3)
+                                loss_witness = "loss"
+                            elif scenario.startswith("wrapper_crash_"):
+                                expected_final = (enrollment[:5] + (loss_witness,) +
+                                                  enrollment[6:9] + (1, expected, None, None, 0))
+                                self._spawn_pinned_worker(_cold_pinned_recovery,
+                                                          (registry, recovery, expected_final),
+                                                          exitcode=0)
+                                final = _recover_pinned_first_buy(registry, **recovery)
+                            else:
+                                final = _recover_pinned_first_buy(registry, **recovery)
                             self.assertEqual(_recover_pinned_first_buy(registry, **recovery), final)
                             with self.assertRaises(ValueError):
                                 _admit_pinned_first_buy(registry, **call)
