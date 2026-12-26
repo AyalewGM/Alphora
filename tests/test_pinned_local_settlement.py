@@ -26,6 +26,7 @@ from alphora._local_settlement_cursor import _SettlementCursor, _observed_rows
 from alphora._local_full_buy import _local_settlement_scope
 from alphora._pinned_local_settlement import (
     _settle_pinned_first_buy, _recover_pinned_first_buy_settlement,
+    _classify_pinned_first_buy_settlement,
 )
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._settlement_effect_projection import _project_source, _quantity_capacity_evidence
@@ -246,6 +247,32 @@ class PinnedFirstSettlementTests(unittest.TestCase):
             process.close()
         return pending
 
+    def _assert_classification(self, registry, recovery, status, expected_registry):
+        store = recovery["expected_row"][6]
+        with closing(sqlite3.connect(store)) as db:
+            before = tuple(db.iterdump())
+        self.assertEqual(_classify_pinned_first_buy_settlement(
+            registry, **recovery), (status, expected_registry))
+        # Independent pins are mandatory; a different LOSS token or
+        # successor digest must not be accepted, even on replay.
+        for change in (dict(required_loss="wrong-loss"),
+                       dict(expected="0"*64),
+                       dict(expected_row=recovery["expected_row"][:8]
+                            + (recovery["expected_row"][8] + 1,)
+                            + recovery["expected_row"][9:])):
+            with self.assertRaises((ValueError, RuntimeError)):
+                _classify_pinned_first_buy_settlement(
+                    registry, **dict(recovery, **change))
+        if status != "QUARANTINED_PREDECESSOR":
+            with self.assertRaises(ValueError):
+                _classify_pinned_first_buy_settlement(
+                    registry, **dict(recovery, trusted_request_digest="0"*64))
+        with closing(sqlite3.connect(registry)) as db:
+            self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                             expected_registry)
+        with closing(sqlite3.connect(store)) as db:
+            self.assertEqual(tuple(db.iterdump()), before)
+
     def _exercise_settlement(self, mode):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
@@ -384,6 +411,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         self.assertEqual(len(_SettlementCursor(db).snapshot()), 0)
                         self.assertEqual(db.execute(
                             "SELECT COUNT(*) FROM order_fills").fetchone(), (0,))
+                    self._assert_classification(
+                        registry, recovery, "QUARANTINED_PREDECESSOR", pending)
                     with self.assertRaises(ValueError):
                         _recover_pinned_first_buy_settlement(registry, **recovery)
                     with self.assertRaises(ValueError):
@@ -405,6 +434,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(sqlite3.connect(registry)) as db:
                         pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
                     self.assertEqual(pending, row[:11] + ("settle", expected, 0))
+                    self._assert_classification(
+                        registry, recovery, "QUARANTINED_PREDECESSOR", pending)
                     with self.assertRaises(ValueError):
                         _recover_pinned_first_buy_settlement(registry, **recovery)
                     with self.assertRaises(ValueError):
@@ -452,6 +483,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                              pending[:5] + ("loss-after-settlement",) + pending[6:])
                     final = row[:5] + (recovery["required_loss"],) + row[6:9] + (
                         2, expected, None, None, 0)
+                    self._assert_classification(
+                        registry, recovery, "COMMITTED_SUCCESSOR_PENDING",
+                        pending[:5] + (recovery["required_loss"],) + pending[6:])
                     self._spawn(_cold_settlement_recovery, (registry, recovery, final), 0)
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), committed_dump)
@@ -470,6 +504,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     before = tuple(db.iterdump())
                 with self.assertRaises(ValueError):
                     _settle_pinned_first_buy(registry, **call)
+                self._assert_classification(
+                    registry, recovery, "FINALIZED_SUCCESSOR", final)
                 self.assertEqual(_recover_pinned_first_buy_settlement(
                     registry, **recovery), final)
                 with closing(fixture.connect(store, journal)) as db:

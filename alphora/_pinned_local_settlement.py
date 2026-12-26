@@ -6,7 +6,9 @@ lifecycle and its financial effects; incurred external fills under LOSS are
 a different recovery contract. The caller must independently authenticate
 all pins. Never retry a failed mutation or derive authorization from a store.
 """
+from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from datetime import timezone
 from functools import partial
 
@@ -16,15 +18,18 @@ from ._financial_capacity_reservation import (
 )
 from ._financial_connection_policy import _open_enrolled_financial_connection
 from ._financial_operation_finalization import _finalize_committed_operation
-from ._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked
+from ._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked, _receipt_row
 from ._financial_operation_registry import (
     _StagedCommitFence, _digest, _prearm_pinned_operation, _stage_expected,
+    _read, _require_enrollment, _store,
 )
 from ._financial_preflight import (
     _checkpoint_evidence_locked, _reference_financial_catalog,
+    _financial_state_commitment_locked,
     _require_checkpoint_pin, _require_financial_snapshot_locked,
     _require_provisional_checkpoint_genesis,
 )
+from ._independent_veto_prepare import _identity, _open
 from ._local_settlement_cursor import (
     _SettlementCursor, _cursor_settlement_scope, _apply_cursor_bound_full_fill_locked,
 )
@@ -218,3 +223,61 @@ def _recover_pinned_first_buy_settlement(registry, *, expected_row, expected_cat
         request_digest=trusted_request_digest,
         expected_enrollment=expected_row[:5] + expected_row[6:9],
         required_loss=required_loss)
+
+
+def _classify_pinned_first_buy_settlement(
+        registry, *, expected_row, expected_catalog, expected,
+        trusted_request_digest, required_loss):
+    """Read-only classification of a staged, interrupted first BUY.
+
+    Every pin, including registry location and LOSS evidence, must come
+    from independent trusted evidence. No authentication provider is
+    implemented here. None for required_loss means only that no durable
+    token is expected in this observation; it is NOT proof of CLEAR or
+    absence of an observed-but-unpublished LOSS. Never authorize admission,
+    retry, reset, or even registry finalization from this report alone.
+    Finalization must independently reverify the exact successor.
+    """
+    op = _operation_identity(expected_row, expected, expected_catalog,
+                             trusted_request_digest)
+    identity = (op["portfolio"], op["authority"], op["epoch"])
+    enrollment = expected_row[:5] + expected_row[6:9]
+    receipt = _receipt_row(
+        **{k: v for k, v in op.items() if k != "store"},
+        request_digest=trusted_request_digest)
+    if required_loss is not None:
+        required_loss = _identity(required_loss)
+    registry = Path(registry).absolute()
+    store = Path(op["store"])
+    _require(registry.resolve(strict=True) == registry
+             and store.resolve(strict=True) == store
+             and not store.samefile(registry))
+    pending = (1, op["prior"], "settle", expected)
+    finalized = (2, expected, None, None, 0)
+    # Use the original enrollment to open the financial store; acquire
+    # locks in financial -> registry order, without either store's DML.
+    with _open_enrolled_financial_connection(
+            str(store), device=expected_row[7], inode=expected_row[8]) as financial:
+        financial.execute("BEGIN IMMEDIATE")
+        observed = _financial_state_commitment_locked(financial, expected_catalog)
+        history = _receipt_history_locked(financial, expected_catalog)
+        _require(all(row[1:4] == identity for row in history))
+        _require(not financial.execute("PRAGMA main.foreign_key_check").fetchall()
+                 and financial.execute("PRAGMA main.integrity_check").fetchall() == [("ok",)])
+        with closing(_open(registry)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _read(db, identity)
+            _require_enrollment(row, enrollment)
+            _store(registry, row, store)
+            _require(row[5] == required_loss)
+            if (row[9:13] == pending and observed == op["prior"]
+                    and len(history) == 1):
+                # No successor receipt exists: the request itself cannot
+                # be confirmed on the financial side. Keep PENDING intact.
+                return "QUARANTINED_PREDECESSOR", row
+            if observed == expected and len(history) == 2 and history[-1] == receipt:
+                if row[9:] == (*pending, 1):
+                    return "COMMITTED_SUCCESSOR_PENDING", row
+                if row[9:] == finalized:
+                    return "FINALIZED_SUCCESSOR", row
+            raise ValueError(_ERROR)
