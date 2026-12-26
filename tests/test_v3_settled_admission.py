@@ -99,6 +99,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
             _require_first_full_buy_settlement_predecessor_locked,
             _first_full_buy_settlement_request_digest,
             _require_pinned_first_full_buy_settlement_locked,
+            _require_staged_first_full_buy_settlement_locked,
         )
         from alphora._settlement_effect_projection import (
             _project_source, _quantity_capacity_evidence,
@@ -160,6 +161,35 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     trusted_admission_request=request)
 
                     good = evidence()
+                    successor_request = _first_full_buy_settlement_request_digest(
+                        operation="settle", **good)
+                    # Synthetic owner-supplied enrollment and staging evidence.
+                    # The expected successor is a placeholder: no COMMIT is
+                    # permitted in this read-only predecessor test.
+                    registry = Path(tmp) / "registry.db"
+                    authority = Path(tmp) / "authority.db"
+                    with closing(sqlite3.connect(authority)) as auth:
+                        auth.execute("CREATE TABLE evidence (value TEXT)")
+                        auth.commit()
+                    stat = store.stat()
+                    expected = "e"*64 if committed != "e"*64 else "f"*64
+                    row = (1, "portfolio", "authority", str(authority), "epoch",
+                           None, str(store), stat.st_dev, stat.st_ino, 1,
+                           committed, "settle", expected, 0)
+                    enrollment = row[:5] + row[6:9]
+                    with closing(sqlite3.connect(registry)) as reg:
+                        reg.execute(_OPERATION_DDL)
+                        reg.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    row)
+                        reg.commit()
+
+                    def make_fence(pin=successor_request, enrollment_pin=enrollment):
+                        return _StagedCommitFence(
+                            registry, **IDENTITY, store=store, revision=1,
+                            prior=committed, operation="settle", expected=expected,
+                            expected_catalog=catalog, trusted_request_digest=pin,
+                            expected_enrollment=enrollment_pin)
+
                     db.execute("BEGIN IMMEDIATE")
                     try:
                         before = _capacity_history_locked(db, catalog)
@@ -209,6 +239,36 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 db, catalog, operation="settle",
                                 trusted_request_digest=_first_full_buy_settlement_request_digest(
                                     operation="settle", **wrong_admission), **wrong_admission)
+                        # An arbitrary operation cannot mint a fresh typed pin.
+                        with self.assertRaises(ValueError):
+                            _first_full_buy_settlement_request_digest(
+                                operation="other-operation", **good)
+                        fence = make_fence()
+                        with self.assertRaises(ValueError):
+                            _require_staged_first_full_buy_settlement_locked(
+                                db, catalog, fence=fence,
+                                trusted_request_digest=successor_request, **good)
+                        fence._require_unconsumed(db)
+                        self.assertEqual(_require_staged_first_full_buy_settlement_locked(
+                            db, catalog, fence=fence,
+                            trusted_request_digest=successor_request, **good), before)
+                        for bad_fence in (make_fence("0"*64),
+                                          make_fence(enrollment_pin=None)):
+                            bad_fence._require_unconsumed(db)
+                            with self.assertRaises(ValueError):
+                                _require_staged_first_full_buy_settlement_locked(
+                                    db, catalog, fence=bad_fence,
+                                    trusted_request_digest=successor_request, **good)
+                        for changed in (changed_source, evidence(previous=prior),
+                                        evidence(owner=scope[:-1]+("other-policy",))):
+                            with self.assertRaises(ValueError):
+                                _require_staged_first_full_buy_settlement_locked(
+                                    db, catalog, fence=fence,
+                                    trusted_request_digest=successor_request, **changed)
+                        self.assertFalse(fence._used)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                             row)
                         self.assertEqual(db.total_changes, count)
                         self.assertEqual(_capacity_history_locked(db, catalog), before)
                         self.assertEqual(_financial_state_commitment_locked(db, catalog), committed)

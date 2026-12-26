@@ -378,7 +378,10 @@ def _first_full_buy_settlement_request_digest(
     """
     from ._settlement_effect_projection import _verify_quantity_capacity
 
-    if (type(revision) is not int or revision != 1
+    # This first-lifecycle successor has one reserved operation identifier.
+    # The registry currently stores an opaque operation string, not a kind.
+    if (type(operation) is not str or operation != "settle"
+            or type(revision) is not int or revision != 1
             or type(source) is not tuple or len(source) != 2
             or any(type(row) is not tuple or len(row) != 7 for row in source)
             or source[0][4] != "ACCEPTED" or source[1][4] != "FILLED"
@@ -413,3 +416,34 @@ def _require_pinned_first_full_buy_settlement_locked(
         raise ValueError(_ERROR)
     return _require_first_full_buy_settlement_predecessor_locked(
         db, expected_catalog, **evidence)
+
+
+def _require_staged_first_full_buy_settlement_locked(
+        db, expected_catalog, *, fence, trusted_request_digest, **evidence):
+    """Bind the typed successor to an already checked common-owner fence.
+
+    Call immediately after the common owner's unconsumed-fence check and
+    BEFORE appending a successor receipt. This checks consistency only:
+    the original enrollment and request must be independently authenticated.
+    It neither consumes the registry attempt nor authorizes settlement.
+    No callback, receipt, or financial mutation is performed here.
+    """
+    from ._financial_operation_registry import _StagedCommitFence
+
+    if (not db.in_transaction or type(fence) is not _StagedCommitFence
+            or fence._used or fence._bound_db is not db
+            or fence._expected_enrollment is None
+            or fence._expected_catalog != expected_catalog
+            or fence._trusted_request_digest != _digest(trusted_request_digest)):
+        raise ValueError(_ERROR)
+    scope = evidence.get("scope")
+    if (type(scope) is not tuple or len(scope) != 5
+            or fence._identity != scope[:3]
+            or fence._state[:3] != (
+                evidence.get("revision"), evidence.get("prior"), "settle")
+            or fence._prior_receipts != _receipt_history_locked(db, expected_catalog)):
+        raise ValueError(_ERROR)
+    fence._require_connection(db)
+    return _require_pinned_first_full_buy_settlement_locked(
+        db, expected_catalog, operation="settle",
+        trusted_request_digest=trusted_request_digest, **evidence)
