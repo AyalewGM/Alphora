@@ -311,3 +311,56 @@ def _require_created_buy_capacity_locked(db, expected_catalog, *, session, polic
             db, ledger, _LocalVenueLifecycle(db), session)
     except FinancialTransactionError as exc:
         raise ValueError(_ERROR) from exc
+
+
+def _require_first_full_buy_settlement_predecessor_locked(
+        db, expected_catalog, *, scope, revision, prior, source,
+        trusted_source_digest, quantities, trusted_capacity_digest,
+        trusted_admission_request):
+    """Read-only predecessor gate for a restricted first full-BUY successor.
+
+    Run under the common writer BEFORE the provisional successor receipt.
+    Source is the independently pinned *proposed* two-event synthetic
+    successor, not proof that acceptance or a fill already occurred.
+    Require the sole existing admission and exact original share obligation.
+    Return immutable reservation history for a later commit postcondition.
+    No source authentication, receipt append, venue mutation, capacity
+    credit, dispatch, settlement execution or recovery is granted here.
+    """
+    if (not db.in_transaction or type(revision) is not int or revision != 1
+            or type(scope) is not tuple or len(scope) != 5
+            or type(source) is not tuple or len(source) != 2
+            or any(type(row) is not tuple or len(row) != 7 for row in source)
+            or source[0][4] != "ACCEPTED" or source[1][4] != "FILLED"
+            or source[0][2:4] != source[1][2:4]
+            or type(quantities) is not tuple or len(quantities) != 2
+            or quantities[0] != quantities[1]):
+        raise ValueError(_ERROR)
+    if not _require_capacity_participation_locked(db, expected_catalog):
+        raise ValueError(_ERROR)
+    receipts = _receipt_history_locked(db, expected_catalog)
+    reservations = _capacity_history_locked(db, expected_catalog)
+    if (len(receipts) != 1 or len(reservations) != 1
+            or receipts[0][6] != _digest(trusted_admission_request)
+            or reservations[0][:6] != (
+                1, scope[3], scope[4], *source[0][2:4], quantities[0])):
+        raise ValueError(_ERROR)
+    _require_admission_participation_locked(
+        db, expected_catalog, ((1, trusted_admission_request),))
+    _require_created_buy_capacity_locked(
+        db, expected_catalog, session=scope[3], policy=scope[4])
+    # This first lifecycle must not silently incorporate unrelated venue,
+    # fill or cursor history. Generalized multi-order settlement is separate.
+    for table in ("local_venue_order_v1", "local_venue_fill_v1",
+                  "local_venue_lifecycle_v1", "local_settlement_cursor_v1",
+                  "order_fills", "hypothetical_fills", "hypothetical_sells"):
+        if db.execute("SELECT 1 FROM main." + table + " LIMIT 1").fetchone():
+            raise ValueError(_ERROR)
+    if _require_settlement_reservation_coverage_locked(
+            db, expected_catalog, scope=scope, revision=revision, prior=prior,
+            source=source, trusted_source_digest=trusted_source_digest,
+            quantities=quantities, prospective=(),
+            trusted_capacity_digest=trusted_capacity_digest) != (0, 0):
+        raise ValueError(_ERROR)
+    _require_reserved_capacity_locked(db, expected_catalog)
+    return reservations

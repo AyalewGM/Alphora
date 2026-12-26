@@ -91,6 +91,101 @@ class V3SettledAdmissionTests(unittest.TestCase):
                 process.join(10)
             process.close()
 
+
+    def test_first_full_buy_settlement_predecessor_is_read_only_and_pinned(self):
+        from alphora._financial_capacity_reservation import (
+            _append_capacity_reservation_locked, _capacity_request_digest,
+            _capacity_history_locked,
+            _require_first_full_buy_settlement_predecessor_locked,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                store = Path(tmp) / "financial.db"
+                genesis = dict(GENESIS, capacity_bearing=True)
+                _create_financial_store(store, **genesis)
+                catalog = _reference_financial_catalog(**genesis)
+                with closing(fixture.connect(store, journal)) as db:
+                    prior = commitment(db, catalog)
+                    reservation = dict(
+                        revision=0, session=fixture.SESSION, policy="r1",
+                        order=fixture.OID, attempt="attempt", shares=100,
+                        other_receipts=1, other_rows=0, other_bytes=0,
+                        max_cell=128, admission_digest="a"*64)
+                    request = _capacity_request_digest(
+                        **IDENTITY, prior=prior, operation="admit", **reservation)
+                    parts = fixture.components(db)
+                    reads, tables = _local_settlement_scope(*parts)
+                    checkpoint = SessionEquityCheckpoint(db)
+                    reads["session_checkpoint"] = lambda: _checkpoint_evidence_locked(checkpoint)
+                    tables["session_checkpoint"] = (
+                        "session_equity_checkpoint", "session_equity_marks",
+                        "session_equity_halt_events")
+                    reads["operation_receipt"] = lambda: _receipt_history_locked(db, catalog)
+                    tables["operation_receipt"] = ("financial_operation_receipts_v1",)
+                    reads["capacity_reservation"] = lambda: _capacity_history_locked(db, catalog)
+                    tables["capacity_reservation"] = ("financial_capacity_reservations_v1",)
+                    with _scoped_financial_write(
+                            db, reads, tables, capacity_catalog=catalog,
+                            capacity_admission_pins=((), ((1, request),))) as tx:
+                        tx.apply("operation_receipt", _append_receipt_locked,
+                                 db, catalog, **IDENTITY, revision=0, prior=prior,
+                                 operation="admit", request_digest=request)
+                        tx.apply("capacity_reservation", _append_capacity_reservation_locked,
+                                 db, catalog, trusted_request_digest=request, **reservation)
+                        created, reserved = fixture.admit(tx, parts)
+                        self.assertEqual(created.status, "CREATED")
+                        self.assertEqual(reserved.reserved_cash, D(5001))
+                    committed = commitment(db, catalog)
+                with closing(fixture.connect(store, journal)) as db:
+                    scope = ("portfolio", "authority", "epoch", fixture.SESSION, "r1")
+                    source = ((1, "accept", fixture.OID, "attempt", "ACCEPTED",
+                               None, "a"*64),
+                              (2, "filled", fixture.OID, "attempt", "FILLED",
+                               "fill-1", "b"*64))
+
+                    def evidence(rows=source, quantities=(100, 100), owner=scope,
+                                 previous=committed, revision=1):
+                        source_pin, _ = _project_source(scope=owner, source=rows)
+                        args = dict(scope=owner, revision=revision, prior=previous,
+                                    source=rows, trusted_source_digest=source_pin,
+                                    quantities=quantities)
+                        pin, _ = _quantity_capacity_evidence(**args, prospective=())
+                        return dict(args, trusted_capacity_digest=pin,
+                                    trusted_admission_request=request)
+
+                    good = evidence()
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        before = _capacity_history_locked(db, catalog)
+                        count = db.total_changes
+                        self.assertEqual(_require_first_full_buy_settlement_predecessor_locked(
+                            db, catalog, **good), before)
+                        for bad in (
+                                dict(good, trusted_admission_request="0"*64),
+                                dict(good, trusted_source_digest="0"*64),
+                                dict(good, trusted_capacity_digest="0"*64),
+                                evidence(quantities=(99, 99)),
+                                evidence(previous=prior),
+                                evidence(revision=2),
+                                evidence(owner=scope[:-1]+("other-policy",)),
+                                dict(good, source=(source[0], source[1][:3]+("other-attempt",)+source[1][4:])),
+                                evidence(rows=(source[0], source[1][:4]+("PARTIAL_FILL",)+source[1][5:]),
+                                         quantities=(100, 99))):
+                            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                                _require_first_full_buy_settlement_predecessor_locked(
+                                    db, catalog, **bad)
+                        self.assertEqual(db.total_changes, count)
+                        self.assertEqual(_capacity_history_locked(db, catalog), before)
+                        self.assertEqual(_financial_state_commitment_locked(db, catalog), committed)
+                    finally:
+                        db.execute("ROLLBACK")
+                    with self.assertRaises(ValueError):
+                        _require_first_full_buy_settlement_predecessor_locked(
+                            db, catalog, **good)
+
     def test_receipt_precedes_admission_and_late_loss_rolls_back_both(self):
         self._exercise_receipt_admission(enrolled=False)
 
