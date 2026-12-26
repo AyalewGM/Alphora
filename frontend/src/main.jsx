@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import "./styles.css";
 import { APPROVED_POLICY, loadLocalReadOnlyStatus } from "./api.js";
 import { parseLocalDailySnapshot } from "./local-bars.js";
@@ -87,11 +88,14 @@ function App() {
       setRiskDraftError("");
       setRiskDraftInvalidField(null);
     } catch (error) {
-      setRiskPreview(null);
-      setRiskDraftInvalidField(error.field ?? null);
-      setRiskDraftError(describeRiskDraftError(error));
-      // Move keyboard focus to the invalid control, without discarding input.
       const control = error.field && event.currentTarget.elements.namedItem(error.field);
+      // React batches event updates. Commit the error and its accessible
+      // association before focus so the focused control exposes the error.
+      flushSync(() => {
+        setRiskPreview(null);
+        setRiskDraftInvalidField(error.field ?? null);
+        setRiskDraftError(describeRiskDraftError(error));
+      });
       if (control && typeof control.focus === "function") control.focus();
     }
   }
@@ -205,11 +209,16 @@ function App() {
           <dl className="monitor-safety" aria-label="Paper execution safety status">
             <div><dt>Emergency halt</dt><dd>UNKNOWN — not attested</dd></div>
             <div><dt>Reconciliation</dt><dd>NOT VERIFIED</dd></div>
+            <div><dt>New-buy reconciliation guard</dt><dd>UNKNOWN — not attested</dd></div>
+            <div><dt>New buy admission authority</dt><dd>UNKNOWN — not attested</dd></div>
+            <div><dt>New sell admission authority</dt><dd>UNKNOWN — not attested</dd></div>
             <div><dt>Effective policy revision</dt><dd>NOT AVAILABLE</dd></div>
             <div><dt>Effective policy receipt</dt><dd>NOT AVAILABLE</dd></div>
             <div><dt>Session identity</dt><dd>NOT VERIFIED</dd></div>
             <div><dt>Account snapshot as-of</dt><dd>NOT AVAILABLE</dd></div>
           </dl>
+          <p>A reconciliation error does not prove a persistent new-buy block. A clear guard alone does not verify reconciliation or authorize orders.</p>
+          <p>New buy and sell admission authority must be verified separately from the local guard. An accepted fill is not proof of completed settlement; this monitor cannot verify either admission or settlement.</p>
           <section className="monitor-records" aria-labelledby="monitor-positions-title">
             <h3 id="monitor-positions-title">Positions and pending exposure</h3>
             <p>Read-only account holdings and working reservations require a verified ledger and independent marks.</p>
@@ -240,27 +249,27 @@ function App() {
           </div>
           <form onSubmit={previewRiskDraft} noValidate>
             <label>Starting capital for a new simulated portfolio (USD)
-              <input aria-label="Draft new portfolio starting equity USD" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="startingEquityUsd" aria-invalid={riskDraftInvalidField === "startingEquityUsd"} value={riskDraft.startingEquityUsd} onChange={event => changeRiskDraft("startingEquityUsd", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "startingEquityUsd" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Planned risk per trade (%)
-              <input aria-label="Draft planned risk per trade percent" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="perTradePct" aria-invalid={riskDraftInvalidField === "perTradePct"} value={riskDraft.perTradePct} onChange={event => changeRiskDraft("perTradePct", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "perTradePct" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Maximum per-instrument allocation (%)
-              <input aria-label="Draft maximum instrument allocation percent" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="allocationPct" aria-invalid={riskDraftInvalidField === "allocationPct"} value={riskDraft.allocationPct} onChange={event => changeRiskDraft("allocationPct", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "allocationPct" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Daily-loss shutdown (%)
-              <input aria-label="Draft daily loss shutdown percent" inputMode="decimal" type="text"
+              <input inputMode="decimal" type="text"
                 name="dailyLossPct" aria-invalid={riskDraftInvalidField === "dailyLossPct"} value={riskDraft.dailyLossPct} onChange={event => changeRiskDraft("dailyLossPct", event.target.value)}
                 aria-describedby={riskDraftInvalidField === "dailyLossPct" ? "draft-limit-note draft-error" : "draft-limit-note"} />
             </label>
             <label>Rebalancing cadence
-              <select aria-label="Draft rebalancing cadence" name="rebalanceFrequency" aria-invalid={riskDraftInvalidField === "rebalanceFrequency"} value={riskDraft.rebalanceFrequency}
+              <select name="rebalanceFrequency" aria-invalid={riskDraftInvalidField === "rebalanceFrequency"} value={riskDraft.rebalanceFrequency}
                 onChange={event => changeRiskDraft("rebalanceFrequency", event.target.value)} aria-describedby={riskDraftInvalidField === "rebalanceFrequency" ? "draft-limit-note draft-error" : "draft-limit-note"}>
                 <option value="daily">Daily (default)</option>
                 <option value="weekly">Weekly (proposal only)</option>
