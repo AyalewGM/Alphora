@@ -80,7 +80,7 @@ def _pause_at_fence(registry, call, ready, release, expect_loss,
     with patch.object(_StagedCommitFence, "hold", pause):
         if expect_loss:
             try:
-                _settle_pinned_first_buy(registry, **call)
+                post(registry, **call)
             except ValueError:
                 if not ready.is_set():
                     raise AssertionError("rejected before the intended fence cut")
@@ -186,6 +186,15 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_incurred_wrong_successor_quarantines(self):
         self._exercise_settlement("incurred_wrong_successor")
+
+    def test_incurred_loss_before_prearm_retains_obligation(self):
+        self._exercise_settlement("incurred_initial_loss")
+
+    def test_incurred_loss_before_consumption_quarantines(self):
+        self._exercise_settlement("incurred_preconsume_loss")
+
+    def test_incurred_committed_successor_finalizes_with_sticky_loss(self):
+        self._exercise_settlement("incurred_postcommit_loss")
 
     def test_positive_commit_and_readonly_recovery(self):
         self._exercise_settlement("normal")
@@ -533,8 +542,30 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         with closing(fixture.connect(store, journal)) as target:
                             incurred_dump = tuple(target.iterdump())
                         pending = row[:11] + ("settle", successor, 0)
-                        if mode in ("incurred_precommit", "incurred_wrong_successor"):
-                            if mode == "incurred_precommit":
+                        if mode == "incurred_initial_loss":
+                            _publish_loss(registry, **IDENTITY, token="incurred-existing-loss")
+                            loss_row = row[:5] + ("incurred-existing-loss",) + row[6:]
+                            for _ in range(2):
+                                with self.assertRaises(ValueError):
+                                    _post_pinned_incurred_first_buy(registry, **call)
+                            with closing(sqlite3.connect(registry)) as reg:
+                                self.assertEqual(reg.execute(
+                                    "SELECT * FROM veto_registry_v3").fetchone(), loss_row)
+                            with closing(fixture.connect(store, journal)) as target:
+                                self.assertEqual(tuple(target.iterdump()), incurred_dump)
+                                self.assertEqual(commitment(target, catalog), existing["prior"])
+                                self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
+                                self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
+                                self.assertEqual(len(_SettlementCursor(target).snapshot()), 0)
+                            continue
+                        if mode in ("incurred_precommit", "incurred_wrong_successor",
+                                    "incurred_preconsume_loss"):
+                            if mode == "incurred_preconsume_loss":
+                                pending = self._race_at_fence(
+                                    registry, call, pending, expect_loss=True,
+                                    post=_post_pinned_incurred_first_buy)
+                                recovery["required_loss"] = "loss-before-consume"
+                            elif mode == "incurred_precommit":
                                 self._spawn(_die_after_consumption,
                                             (registry, call, _post_pinned_incurred_first_buy), 79)
                                 pending = pending[:13] + (1,)
@@ -560,7 +591,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
                                 self.assertEqual(len(_SettlementCursor(target).snapshot()), 0)
                             continue
-                        if mode == "incurred_postcommit":
+                        if mode in ("incurred_postcommit", "incurred_postcommit_loss"):
                             self._spawn(_die_at_settlement_cut,
                                         (registry, call, "_finalize_committed_operation",
                                          _post_pinned_incurred_first_buy), 79)
@@ -568,9 +599,20 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             with closing(fixture.connect(store, journal)) as target:
                                 self.assertEqual(commitment(target, catalog), successor)
                                 committed_dump = tuple(target.iterdump())
+                            if mode == "incurred_postcommit_loss":
+                                _publish_loss(registry, **IDENTITY, token="incurred-committed-loss")
+                                pending = pending[:5] + ("incurred-committed-loss",) + pending[6:]
+                                recovery["required_loss"] = "incurred-committed-loss"
+                                with self.assertRaises(ValueError):
+                                    _recover_pinned_first_buy_settlement(
+                                        registry, **dict(recovery, required_loss=None))
+                                with closing(sqlite3.connect(registry)) as reg:
+                                    self.assertEqual(reg.execute(
+                                        "SELECT * FROM veto_registry_v3").fetchone(), pending)
                             self._assert_classification(
                                 registry, recovery, "COMMITTED_SUCCESSOR_PENDING", pending)
-                            final = row[:9] + (2, successor, None, None, 0)
+                            final = row[:5] + (recovery["required_loss"],) + row[6:9] + (
+                                2, successor, None, None, 0)
                             self._spawn(_cold_settlement_recovery,
                                         (registry, recovery, final), 0)
                             with closing(fixture.connect(store, journal)) as target:
@@ -603,7 +645,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         self.assertEqual(_recover_pinned_first_buy_settlement(
                             registry, expected_row=row, expected_catalog=catalog,
                             expected=successor, trusted_request_digest=trusted,
-                            required_loss=None), final)
+                            required_loss=recovery["required_loss"]), final)
+                        self._assert_classification(
+                            registry, recovery, "FINALIZED_SUCCESSOR", final)
                         with closing(fixture.connect(store, journal)) as target:
                             self.assertEqual(tuple(target.iterdump()), final_dump)
                         continue
