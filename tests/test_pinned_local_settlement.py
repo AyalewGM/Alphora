@@ -158,6 +158,12 @@ def _cold_settlement_recovery(registry, recovery, expected_final):
         raise AssertionError("unexpected cold settlement recovery row")
 
 
+def _cold_owner_loss_recovery(root, expected_final):
+    from alphora._owner_loss_settlement_recovery import finalize_owner_pinned_loss_successor
+    if finalize_owner_pinned_loss_successor(trust_root=root) != expected_final:
+        raise AssertionError("unexpected owner-pinned cold settlement recovery row")
+
+
 class PinnedFirstSettlementTests(unittest.TestCase):
     def _spawn(self, target, args, expected_exit):
         process = multiprocessing.get_context("spawn").Process(target=target, args=args)
@@ -404,7 +410,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                      pending)
             provision(doc)
-            self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=root), final)
+            self._spawn(_cold_owner_loss_recovery, (root, final), 0)
             self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=root), final)
 
     def _exercise_settlement(self, mode):
