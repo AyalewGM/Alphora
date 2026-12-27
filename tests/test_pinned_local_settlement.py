@@ -330,8 +330,14 @@ class PinnedFirstSettlementTests(unittest.TestCase):
             registry, **recovery), (status, expected_registry))
         # Independent pins are mandatory; a different LOSS token or
         # successor digest must not be accepted, even on replay.
+        # The wrong-successor fixture itself uses an all-zero expected pin.
+        # A negative control must differ from both the supplied successor
+        # and the prior commitment, regardless of the selected scenario.
+        other_successor = next(digit * 64 for digit in "012"
+                               if digit * 64 not in (recovery["expected"],
+                                                     recovery["expected_row"][10]))
         for change in (dict(required_loss="wrong-loss"),
-                       dict(expected="0"*64),
+                       dict(expected=other_successor),
                        dict(expected_row=recovery["expected_row"][:8]
                             + (recovery["expected_row"][8] + 1,)
                             + recovery["expected_row"][9:])):
