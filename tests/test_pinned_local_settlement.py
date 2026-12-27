@@ -188,7 +188,58 @@ def _die_during_owner_loss_post(root, evidence, fill, cut):
     raise AssertionError("owner LOSS posting did not reach the intended cut")
 
 
+def _competing_owner_loss_post(root, evidence, fill, ready, start):
+    """Two independent interpreters submit the same authenticated receipt."""
+    from alphora._owner_loss_settlement_recovery import _post_owner_pinned_loss_incurred
+    ready.set()
+    if not start.wait(25):
+        raise AssertionError("parent did not start owner contention")
+    try:
+        result, snapshot, final = _post_owner_pinned_loss_incurred(
+            trust_root=root, evidence=evidence, fill=fill)
+    except ValueError as exc:
+        if str(exc) != "PINNED_FIRST_SETTLEMENT_UNVERIFIED":
+            raise
+        raise SystemExit(23) from exc
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+            raise
+        raise SystemExit(24) from exc
+    if ((result.status, result.filled) != ("FILLED", 100)
+            or (snapshot.cash, snapshot.reserved_cash) != (D(95099), D(0))
+            or final[9] != 2):
+        raise AssertionError("unexpected successful owner settlement")
+
+
 class PinnedFirstSettlementTests(unittest.TestCase):
+    def _race_owner_loss_post(self, root, evidence, fill):
+        ctx = multiprocessing.get_context("spawn")
+        start = ctx.Event()
+        ready = [ctx.Event(), ctx.Event()]
+        processes = [ctx.Process(target=_competing_owner_loss_post,
+                                 args=(root, evidence, fill, event, start))
+                     for event in ready]
+        started = []
+        try:
+            for process in processes:
+                process.start()
+                started.append(process)
+            for event in ready:
+                self.assertTrue(event.wait(25), "owner contender not ready")
+            start.set()
+            for process in started:
+                process.join(30)
+                self.assertFalse(process.is_alive(), "owner contender hung")
+            self.assertIn(sorted(process.exitcode for process in started),
+                          ([0, 23], [0, 24]))
+        finally:
+            start.set()
+            for process in started:
+                if process.is_alive():
+                    process.kill()
+                    process.join(10)
+                process.close()
+
     def _spawn(self, target, args, expected_exit):
         process = multiprocessing.get_context("spawn").Process(target=target, args=args)
         process.start()
@@ -228,6 +279,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_owner_pinned_incurred_posts_once_under_dual_loss(self):
         self._exercise_settlement("incurred_dual_loss_post")
+
+    def test_owner_pinned_incurred_competing_posting(self):
+        self._exercise_settlement("incurred_dual_loss_competing")
 
     def test_owner_pinned_incurred_wrong_successor_quarantines(self):
         self._exercise_settlement("incurred_dual_loss_wrong_successor")
@@ -694,7 +748,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         pending = row[:11] + ("settle", successor, 0)
                         if mode in ("incurred_dual_loss_evidence", "incurred_dual_loss_mismatch",
                                     "incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
-                                    "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit"):
+                                    "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit",
+                                    "incurred_dual_loss_competing"):
                             import json
                             from hashlib import sha256
                             from alphora._independent_veto_prepare import _prepare_registered_veto
@@ -783,7 +838,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
                                     self.assertEqual(_SettlementCursor(target).snapshot(), ())
                                 if mode in ("incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
-                                            "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit"):
+                                            "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit",
+                                            "incurred_dual_loss_competing"):
                                     def post():
                                         return _post_owner_pinned_loss_incurred(
                                             trust_root=trust, evidence=existing, fill=fill)
@@ -856,6 +912,34 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                         provision(post_manifest)
                                         with self.assertRaises(ValueError):
                                             post()  # never retry a consumed attempt
+                                    elif mode == "incurred_dual_loss_competing":
+                                        # A valid posting domain with inconsistent pins must
+                                        # not consume the attempt before genuine contention.
+                                        for change in (dict(loss="wrong-posting-loss"),
+                                                       dict(request="0"*64)):
+                                            provision(dict(post_manifest, **change))
+                                            with self.assertRaises(ValueError):
+                                                post()
+                                            self.assertEqual(dumps(), original)
+                                        provision(post_manifest)
+                                        self._race_owner_loss_post(trust, existing, fill)
+                                        expected_final = row[:5] + (manifest["loss"],) + row[6:9] + (2, successor, None, None, 0)
+                                        with closing(sqlite3.connect(registry)) as reg:
+                                            self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(), expected_final)
+                                        with closing(sqlite3.connect(authority)) as auth:
+                                            self.assertEqual(auth.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
+                                                             (1, "PENDING", manifest["loss"]))
+                                        with closing(fixture.connect(store, journal)) as target:
+                                            state = fixture.components(target)[0]._snapshot()
+                                            self.assertEqual(commitment(target, catalog), successor)
+                                            self.assertEqual((state.cash, state.reserved_cash), (D(95099), D(0)))
+                                            self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
+                                            self.assertEqual(len(_SettlementCursor(target).snapshot()), 1)
+                                            self.assertEqual(target.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+                                        after = dumps()
+                                        with self.assertRaises(ValueError):
+                                            post()
+                                        self.assertEqual(dumps(), after)
                                     else:
                                         provision(post_manifest)
                                         result, snapshot, final = post()
