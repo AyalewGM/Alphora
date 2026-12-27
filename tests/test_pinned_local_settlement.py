@@ -27,7 +27,7 @@ from alphora._local_settlement_cursor import _SettlementCursor, _observed_rows
 from alphora._local_full_buy import _local_settlement_scope
 from alphora._pinned_local_settlement import (
     _settle_pinned_first_buy, _recover_pinned_first_buy_settlement,
-    _classify_pinned_first_buy_settlement,
+    _classify_pinned_first_buy_settlement, _post_pinned_incurred_first_buy,
 )
 from alphora._scoped_financial_transaction import _scoped_financial_write
 from alphora._settlement_effect_projection import _project_source, _quantity_capacity_evidence
@@ -38,16 +38,16 @@ import test_checkpoint_admission_pin_regressions as fixture
 from test_v3_settled_admission import GENESIS, IDENTITY, commitment
 
 
-def _die_at_settlement_cut(registry, call, cut):
+def _die_at_settlement_cut(registry, call, cut, post=_settle_pinned_first_buy):
     """Exit a fresh interpreter with no cleanup, at a specific mutation cut."""
     from unittest.mock import patch
     with patch("alphora._pinned_local_settlement." + cut,
                side_effect=lambda *a, **kw: os._exit(79)):
-        _settle_pinned_first_buy(registry, **call)
+        post(registry, **call)
     raise AssertionError("settlement did not reach intended process-death cut")
 
 
-def _die_after_consumption(registry, call):
+def _die_after_consumption(registry, call, post=_settle_pinned_first_buy):
     """Cut after the real fence durably consumes, before financial COMMIT."""
     from unittest.mock import patch
     original = _StagedCommitFence.hold
@@ -59,11 +59,12 @@ def _die_after_consumption(registry, call):
             yield  # pragma: no cover -- abrupt process death
 
     with patch.object(_StagedCommitFence, "hold", cut):
-        _settle_pinned_first_buy(registry, **call)
+        post(registry, **call)
     raise AssertionError("settlement did not reach consumed fence")
 
 
-def _pause_at_fence(registry, call, ready, release, expect_loss):
+def _pause_at_fence(registry, call, ready, release, expect_loss,
+                    post=_settle_pinned_first_buy):
     """A separate writer pauses after all provisional writes, before consume."""
     from unittest.mock import patch
     original = _StagedCommitFence.hold
@@ -86,7 +87,7 @@ def _pause_at_fence(registry, call, ready, release, expect_loss):
             else:
                 raise AssertionError("settlement succeeded despite durable LOSS")
         else:
-            result, _, _ = _settle_pinned_first_buy(registry, **call)
+            result, _, _ = post(registry, **call)
             if (result.status, result.filled) != ("FILLED", 100):
                 raise AssertionError("first contender did not settle")
 
@@ -173,6 +174,18 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_incurred_price_improved_predecessor_and_protected_posting(self):
         self._exercise_settlement("incurred_predecessor")
+
+    def test_incurred_process_death_before_commit(self):
+        self._exercise_settlement("incurred_precommit")
+
+    def test_incurred_process_death_after_commit(self):
+        self._exercise_settlement("incurred_postcommit")
+
+    def test_incurred_competing_posting(self):
+        self._exercise_settlement("incurred_competing")
+
+    def test_incurred_wrong_successor_quarantines(self):
+        self._exercise_settlement("incurred_wrong_successor")
 
     def test_positive_commit_and_readonly_recovery(self):
         self._exercise_settlement("normal")
@@ -274,11 +287,12 @@ class PinnedFirstSettlementTests(unittest.TestCase):
             process.close()
         return pending
 
-    def _race_at_fence(self, registry, call, pending, expect_loss):
+    def _race_at_fence(self, registry, call, pending, expect_loss,
+                       post=_settle_pinned_first_buy):
         ctx = multiprocessing.get_context("spawn")
         ready, release = ctx.Event(), ctx.Event()
         process = ctx.Process(target=_pause_at_fence,
-                              args=(registry, call, ready, release, expect_loss))
+                              args=(registry, call, ready, release, expect_loss, post))
         process.start()
         try:
             self.assertTrue(ready.wait(25), "worker did not reach fence")
@@ -292,7 +306,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 # Independent parent process attempts the same exact request
                 # while the first process owns the provisional financial writes.
                 with self.assertRaises(ValueError):
-                    _settle_pinned_first_buy(registry, **call)
+                    post(registry, **call)
             with closing(sqlite3.connect(registry)) as db:
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                  pending)
@@ -344,7 +358,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 catalog = _reference_financial_catalog(**genesis)
                 now = fixture.NOW + timedelta(seconds=1)
                 fill = FillView("fill-1", fixture.OID, 100,
-                                D(49) if mode == "incurred_predecessor" else D(50),
+                                D(49) if mode.startswith("incurred_") else D(50),
                                 D(1), now)
                 scope = ("portfolio", "authority", "epoch", fixture.SESSION, "r1")
                 with closing(fixture.connect(store, journal)) as db:
@@ -421,7 +435,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     trusted_admission_request=admission)
                     request = _first_full_buy_settlement_request_digest(
                         operation="settle", **evidence)
-                    if mode == "incurred_predecessor":
+                    if mode.startswith("incurred_"):
                         from dataclasses import replace
                         from alphora._pinned_local_settlement import (
                             _incurred_first_buy_request_digest,
@@ -507,8 +521,68 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     expected=successor, trusted_request_digest=trusted,
                                     checkpoint_pin=pin, venue_config=fixture.CONFIG,
                                     evidence=existing, fill=fill, now=now)
-                        result, settled, final = _post_pinned_incurred_first_buy(registry, **call)
-                        self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                        recovery = dict(expected_row=row, expected_catalog=catalog,
+                                        expected=successor, trusted_request_digest=trusted,
+                                        required_loss=None)
+                        with closing(fixture.connect(store, journal)) as target:
+                            incurred_dump = tuple(target.iterdump())
+                        pending = row[:11] + ("settle", successor, 0)
+                        if mode in ("incurred_precommit", "incurred_wrong_successor"):
+                            if mode == "incurred_precommit":
+                                self._spawn(_die_after_consumption,
+                                            (registry, call, _post_pinned_incurred_first_buy), 79)
+                                pending = pending[:13] + (1,)
+                            else:
+                                wrong = "0"*64
+                                self.assertNotIn(wrong, (successor, existing["prior"]))
+                                call["expected"] = recovery["expected"] = wrong
+                                with self.assertRaises(ValueError):
+                                    _post_pinned_incurred_first_buy(registry, **call)
+                                pending = pending[:12] + (wrong, 0)
+                            self._assert_classification(
+                                registry, recovery, "QUARANTINED_PREDECESSOR", pending)
+                            with self.assertRaises(ValueError):
+                                _recover_pinned_first_buy_settlement(registry, **recovery)
+                            with self.assertRaises(ValueError):
+                                _post_pinned_incurred_first_buy(registry, **call)
+                            with closing(sqlite3.connect(registry)) as reg:
+                                self.assertEqual(reg.execute(
+                                    "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                            with closing(fixture.connect(store, journal)) as target:
+                                self.assertEqual(tuple(target.iterdump()), incurred_dump)
+                                self.assertEqual(commitment(target, catalog), existing["prior"])
+                                self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
+                                self.assertEqual(len(_SettlementCursor(target).snapshot()), 0)
+                            continue
+                        if mode == "incurred_postcommit":
+                            self._spawn(_die_at_settlement_cut,
+                                        (registry, call, "_finalize_committed_operation",
+                                         _post_pinned_incurred_first_buy), 79)
+                            pending = pending[:13] + (1,)
+                            with closing(fixture.connect(store, journal)) as target:
+                                self.assertEqual(commitment(target, catalog), successor)
+                                committed_dump = tuple(target.iterdump())
+                            self._assert_classification(
+                                registry, recovery, "COMMITTED_SUCCESSOR_PENDING", pending)
+                            final = row[:9] + (2, successor, None, None, 0)
+                            self._spawn(_cold_settlement_recovery,
+                                        (registry, recovery, final), 0)
+                            with closing(fixture.connect(store, journal)) as target:
+                                self.assertEqual(tuple(target.iterdump()), committed_dump)
+                        elif mode == "incurred_competing":
+                            self._race_at_fence(registry, call, pending, expect_loss=False,
+                                                post=_post_pinned_incurred_first_buy)
+                            final = row[:9] + (2, successor, None, None, 0)
+                        else:
+                            result, settled, final = _post_pinned_incurred_first_buy(registry, **call)
+                            self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                        with closing(fixture.connect(store, journal)) as target:
+                            settled = fixture.components(target)[0]._snapshot()
+                            self.assertEqual(target.execute(
+                                "SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), final)
                         self.assertEqual((settled.cash, settled.reserved_cash,
                                           settled.available_cash), (D(95099), D(0), D(95099)))
                         self.assertEqual(settled.positions, (("SPY", 100, D(4901)),))
