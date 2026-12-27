@@ -347,3 +347,107 @@ def _require_incurred_first_buy_predecessor_locked(
              and receipt.qty == order.qty)
     _verify_posted_ids(_SettlementCursor(db), ())
     return receipt, snapshot, reservations
+
+def _post_pinned_incurred_first_buy(
+        registry, *, expected_row, expected_catalog, expected,
+        trusted_request_digest, checkpoint_pin, venue_config, evidence,
+        fill, now):
+    """Restricted CLEAR-only posting of one pre-existing full synthetic BUY.
+
+    The independent owner must authenticate every pin, including the exact
+    already-incurred predecessor and projected successor. This helper does
+    not establish that authority, enroll a successor, synthesize execution,
+    dispatch, or permit posting under LOSS. Never retry an uncertain write.
+    The existing registry/commit fence remains unchanged.
+    """
+    op = _operation_identity(expected_row, expected, expected_catalog,
+                             trusted_request_digest)
+    _require(type(evidence) is dict and type(fill) is FillView
+             and type(checkpoint_pin) is tuple and len(checkpoint_pin) == 2
+             and type(checkpoint_pin[0]) is SessionEquityState
+             and _aware(now) and now >= fill.occurred_at)
+    evidence = evidence.copy()
+    scope, state = evidence.get("scope"), checkpoint_pin[0]
+    _require(type(scope) is tuple and len(scope) == 5
+             and scope[:3] == (op["portfolio"], op["authority"], op["epoch"])
+             and scope[3] == state.session_id and state.revision == 0
+             and state.opening_equity == state.last_equity == INITIAL_EQUITY
+             and not state.halted and venue_config.slippage_bps == 0
+             and fill.fee == venue_config.fee_per_order
+             and evidence.get("prior") == op["prior"]
+             and evidence.get("revision") == 1)
+    _require(expected_catalog == _reference_financial_catalog(
+        session_id=scope[3], venue_config=venue_config,
+        checkpoint_opening_receipt=state.opening_receipt,
+        receipt_bearing=True, capacity_bearing=True))
+    _require(_incurred_first_buy_request_digest(**evidence)
+             == trusted_request_digest)
+    source = evidence["source"]
+    order_id = source[0][2]
+    admission = ((1, evidence["trusted_admission_request"]),)
+    enrollment = expected_row[:5] + expected_row[6:9]
+    _prearm_pinned_operation(registry, expected_row=expected_row,
+                             expected_catalog=expected_catalog, operation="settle")
+    _stage_expected(registry, **op, expected=expected,
+                    expected_enrollment=enrollment)
+    fence = _StagedCommitFence(
+        registry, **op, expected=expected, expected_catalog=expected_catalog,
+        trusted_request_digest=trusted_request_digest,
+        expected_enrollment=enrollment)
+    with _open_enrolled_financial_connection(
+            op["store"], device=expected_row[7], inode=expected_row[8]) as db:
+        book = OfflineReservations.__new__(OfflineReservations)
+        book._db, book._policy = db, DEFAULT_RISK_POLICY
+        book._dispatch_fence_active = False
+        ledger = OrderLedger.__new__(OrderLedger)
+        ledger._db, ledger._session = db, scope[3]
+        venue, cursor = _LocalVenueLifecycle(db), _SettlementCursor(db)
+        checkpoint = SessionEquityCheckpoint(db)
+        reads, tables = _cursor_settlement_scope(book, ledger, venue, cursor)
+        reads["session_checkpoint"] = lambda: _checkpoint_evidence_locked(checkpoint)
+        tables["session_checkpoint"] = ()
+        reads["operation_receipt"] = lambda: _receipt_history_locked(db, expected_catalog)
+        tables["operation_receipt"] = ("financial_operation_receipts_v1",)
+        reads["capacity_reservation"] = lambda: _capacity_history_locked(db, expected_catalog)
+        tables["capacity_reservation"] = ()
+        with _scoped_financial_write(
+                db, reads, tables, commit_fence=fence,
+                capacity_catalog=expected_catalog,
+                capacity_admission_pins=(admission, admission)) as tx:
+            # Full settled-cursor preflight cannot hold on an unposted receipt.
+            # The incurred predecessor verifier below checks its exact empty
+            # posting cursor and existing lifecycle instead.
+            tx.check(_require_financial_snapshot_locked, db, expected_catalog,
+                     session_id=scope[3], venue_config=venue_config)
+            tx.check(_require_provisional_checkpoint_genesis, db,
+                     session_id=scope[3], opening_receipt=state.opening_receipt)
+            tx.require_at_commit(_require_checkpoint_pin, checkpoint, checkpoint_pin)
+            tx.check(_require_checkpoint_pin, checkpoint, checkpoint_pin)
+            receipt, initial, original_capacity = tx.check(
+                _require_incurred_first_buy_predecessor_locked,
+                db, book, ledger, venue, expected_catalog,
+                trusted_request_digest=trusted_request_digest,
+                expected_receipt=fill, **evidence)
+            tx.check(_require, not initial.halted)
+            original_venue = tx.check(venue.snapshot)
+            tx.apply("operation_receipt", partial(
+                _append_receipt_locked, db, expected_catalog,
+                portfolio=op["portfolio"], authority=op["authority"], epoch=op["epoch"],
+                revision=1, prior=op["prior"], operation="settle",
+                request_digest=trusted_request_digest))
+            result, snapshot = _apply_cursor_bound_full_fill_locked(
+                tx, book, ledger, venue, cursor, order_id,
+                terminal_event_id=source[1][1], expected_session=scope[3],
+                expected_policy_revision=scope[4], expected_receipt=receipt, now=now)
+            tx.require_at_commit(lambda: _require(
+                venue.snapshot() == original_venue
+                and _capacity_history_locked(db, expected_catalog) == original_capacity
+                and ledger._order_row(order_id) == result
+                and book._snapshot() == snapshot
+                and result.status == "FILLED" and result.filled == receipt.qty
+                and not snapshot.halted and not snapshot.pending
+                and not snapshot.reserved_cash))
+    final = _finalize_committed_operation(
+        registry, **op, expected_catalog=expected_catalog, expected=expected,
+        request_digest=trusted_request_digest, expected_enrollment=enrollment)
+    return result, snapshot, final

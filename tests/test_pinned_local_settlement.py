@@ -171,7 +171,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 process.join(10)
             process.close()
 
-    def test_incurred_price_improved_predecessor_is_read_only(self):
+    def test_incurred_price_improved_predecessor_and_protected_posting(self):
         self._exercise_settlement("incurred_predecessor")
 
     def test_positive_commit_and_readonly_recovery(self):
@@ -453,7 +453,79 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             check(pins=dict(existing, prior=predecessor))
                         self.assertEqual(tuple(db.iterdump()), before)
-                        db.rollback()
+                        # Re-digest a fully consistent stale envelope so the
+                        # rejection cannot be attributed to a mismatching pin.
+                        stale = dict(existing, prior=predecessor)
+                        stale["trusted_capacity_digest"], _ = _quantity_capacity_evidence(
+                            **{k: stale[k] for k in ("scope", "revision", "prior", "source",
+                                                      "trusted_source_digest", "quantities")},
+                            prospective=())
+                        stale_pin = _incurred_first_buy_request_digest(**stale)
+                        self.assertNotEqual(stale_pin, trusted)
+                        with self.assertRaises(ValueError):
+                            check(pin=stale_pin, pins=stale)
+                        self.assertEqual(tuple(db.iterdump()), before)
+                        # Retain the incurred predecessor on the distinct target.
+                        # Reference fixture then projects the successor without
+                        # using the new protected owner.
+                        db.commit()
+                        with closing(fixture.connect(store, journal)) as target:
+                            db.backup(target)
+                        db.execute("BEGIN IMMEDIATE")
+                        venue_before = venue.snapshot()
+                        _append_receipt_locked(
+                            db, catalog, **IDENTITY, revision=1,
+                            prior=existing["prior"], operation="settle",
+                            request_digest=trusted)
+                        ledger._record_fill_locked(
+                            fixture.OID, "fill-1", 100, D(49),
+                            fee=D(1), occurred_at=now, now=now)
+                        book._record_checked_buy_fill_locked(
+                            fixture.OID, "fill-1", 100, D(49), fee=D(1),
+                            expected_order=("SPY", 100, D(50), D(48)))
+                        _SettlementCursor(db)._append_locked(
+                            _observed_rows(venue, fixture.SESSION, "r1")[0])
+                        successor = _financial_state_commitment_locked(db, catalog)
+                        db.commit()
+                        from alphora._pinned_local_settlement import (
+                            _post_pinned_incurred_first_buy,
+                        )
+                        registry, authority = root / "registry.db", root / "authority.db"
+                        with closing(sqlite3.connect(authority)) as auth:
+                            auth.execute(_REGISTERED_DDL)
+                            auth.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                            auth.commit()
+                        stat = store.stat()
+                        row = (1, "portfolio", "authority", str(authority), "epoch",
+                               None, str(store), stat.st_dev, stat.st_ino, 1,
+                               existing["prior"], None, None, 0)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            reg.execute(_OPERATION_DDL)
+                            reg.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                            reg.commit()
+                        call = dict(expected_row=row, expected_catalog=catalog,
+                                    expected=successor, trusted_request_digest=trusted,
+                                    checkpoint_pin=pin, venue_config=fixture.CONFIG,
+                                    evidence=existing, fill=fill, now=now)
+                        result, settled, final = _post_pinned_incurred_first_buy(registry, **call)
+                        self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                        self.assertEqual((settled.cash, settled.reserved_cash,
+                                          settled.available_cash), (D(95099), D(0), D(95099)))
+                        self.assertEqual(settled.positions, (("SPY", 100, D(4901)),))
+                        self.assertEqual(final[9:], (2, successor, None, None, 0))
+                        with closing(fixture.connect(store, journal)) as target:
+                            self.assertEqual(commitment(target, catalog), successor)
+                            self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
+                            self.assertEqual(len(_SettlementCursor(target).snapshot()), 1)
+                            final_dump = tuple(target.iterdump())
+                        with self.assertRaises(ValueError):
+                            _post_pinned_incurred_first_buy(registry, **call)
+                        self.assertEqual(_recover_pinned_first_buy_settlement(
+                            registry, expected_row=row, expected_catalog=catalog,
+                            expected=successor, trusted_request_digest=trusted,
+                            required_loss=None), final)
+                        with closing(fixture.connect(store, journal)) as target:
+                            self.assertEqual(tuple(target.iterdump()), final_dump)
                         continue
                     _append_receipt_locked(db, catalog, **IDENTITY, revision=1,
                                            prior=predecessor, operation="settle",
