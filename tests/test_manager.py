@@ -410,12 +410,7 @@ class ManagerTests(unittest.TestCase):
                 self.mgr._send(created, now=at(1))
         self.assertEqual(self.ledger.get(KEY).status, "ACKED")
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
-        self.reopen()
-        self.assertTrue(self.book.reconciliation_guarded())
-        self.mgr.advance({"SPY": D("49")}, at=at(2))
-        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
-        self.assertEqual(self.book.snapshot().cash, D("95100"))
-        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self._assert_quarantined_late_acceptance_recovery()
 
     def test_negative_ack_never_attempts_unproven_release(self):
         from unittest.mock import patch
@@ -457,17 +452,7 @@ class ManagerTests(unittest.TestCase):
                 self.mgr._send(created, now=at(1))
         self.assertEqual(self.ledger.get(KEY).status, "SENT")
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
-        self.reopen()
-        self.assertTrue(self.book.reconciliation_guarded())
-        with patch.object(self.venue, "dispatch") as dispatch:
-            self.mgr.advance({"SPY": D("49")}, at=at(2))
-            self.mgr.sync(now=at(3))
-            dispatch.assert_not_called()
-        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
-        self.assertEqual(self.book.snapshot().cash, D("95100"))
-        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
-        self.assertEqual(len(self.ledger.fills(KEY)), 1)
-        self.assertTrue(self.book.reconciliation_guarded())
+        self._assert_quarantined_late_acceptance_recovery()
 
     def test_negative_ack_acceptance_after_absence_remains_recoverable(self):
         from unittest.mock import patch
@@ -483,16 +468,57 @@ class ManagerTests(unittest.TestCase):
         # no manager redispatch occurs.
         self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
                             client_order_id=KEY)
+        self._assert_quarantined_late_acceptance_recovery()
+
+    def _assert_quarantined_late_acceptance_recovery(self):
+        """Test discovery separately from settlement of incurred receipts."""
+        from unittest.mock import patch
+
         self.reopen()
         self.assertTrue(self.book.reconciliation_guarded())
-        with patch.object(self.venue, "dispatch") as dispatch:
-            self.mgr.advance({"SPY": D("49")}, at=at(2))
-            self.mgr.sync(now=at(3))
+        with patch.object(self.venue, "dispatch") as dispatch, \
+                patch.object(self.venue, "advance",
+                             wraps=self.venue.advance) as advance:
+            # An accepted but unfilled order is discoverable, not permission
+            # to generate a new fill while the book is quarantined.
+            self.mgr.sync(now=at(2))
+            self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+            self.assertEqual(self.ledger.get(KEY).broker_order_id,
+                             self.venue.order_by_client(KEY).broker_order_id)
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            self.assertEqual(self.book.snapshot().cash, D("100000"))
+            self.assertEqual(len(self.ledger.fills(KEY)), 0)
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(3))
+            advance.assert_not_called()
             dispatch.assert_not_called()
-        self.assertEqual(self.ledger.get(KEY).status, "FILLED")
-        self.assertEqual(self.book.snapshot().cash, D("95100"))
-        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
-        self.assertEqual(len(self.ledger.fills(KEY)), 1)
+        self.assertTrue(self.book.reconciliation_guarded())
+
+        # Fixture only: model a receipt already incurred independently of
+        # the recovering manager. This is not a production recovery authority
+        # or permission to invoke the local venue under quarantine.
+        receipts = self.venue.advance({"SPY": D("49")}, at=at(4))
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.reopen()
+        with patch.object(self.venue, "dispatch") as dispatch, \
+                patch.object(self.venue, "advance") as advance, \
+                patch.object(self.venue, "expire_session") as expiry:
+            self.mgr.sync(now=at(5))
+            self.assertEqual(self.ledger.get(KEY).status, "FILLED")
+            self.assertEqual(self.book.snapshot().cash, D("95100"))
+            self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+            self.assertEqual(len(self.ledger.fills(KEY)), 1)
+            before = (self.book.snapshot(), self.ledger.fills(KEY))
+            self.mgr.sync(now=at(6))
+            self.reopen()
+            self.mgr.sync(now=at(7))
+            self.assertEqual((self.book.snapshot(), self.ledger.fills(KEY)),
+                             before)
+            dispatch.assert_not_called()
+            advance.assert_not_called()
+            expiry.assert_not_called()
         self.assertTrue(self.book.reconciliation_guarded())
 
     def test_foreign_dispatch_ack_preserves_sent_hold(self):
