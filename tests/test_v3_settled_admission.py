@@ -1296,9 +1296,25 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     except ValueError as exc:
                                         return exc
 
-                                with ThreadPoolExecutor(max_workers=2) as pool:
-                                    futures = [pool.submit(competing_launch) for _ in range(2)]
-                                    results = [future.result(timeout=30) for future in futures]
+                                # Both launcher and fixture use the same error
+                                # token. A real wrapping spy distinguishes early
+                                # retirement denial from a late fixture rejection.
+                                from threading import Lock
+                                entries = []
+                                entry_lock = Lock()
+
+                                def observe_entry(*args, **kwargs):
+                                    with entry_lock:
+                                        entries.append((args, kwargs))
+                                    return _run_enrolled_first_fixture(*args, **kwargs)
+
+                                with launcher_patch(
+                                        "alphora._enrolled_synthetic_launcher._run_enrolled_first_fixture",
+                                        side_effect=observe_entry):
+                                    with ThreadPoolExecutor(max_workers=2) as pool:
+                                        futures = [pool.submit(competing_launch) for _ in range(2)]
+                                        results = [future.result(timeout=30) for future in futures]
+                                self.assertEqual(entries, [((raw,), {"trusted_digest": trusted})])
                                 failures = [x for x in results if isinstance(x, ValueError)]
                                 winners = [x for x in results if not isinstance(x, ValueError)]
                                 self.assertEqual(len(failures), 1, results)
