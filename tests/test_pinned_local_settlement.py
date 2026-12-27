@@ -416,6 +416,14 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 provision(dict(doc, **wrong))
                 with self.assertRaises(ValueError):
                     classify_owner_pinned_loss_settlement(trust_root=root)
+            if final is not None:
+                for wrong in (dict(request="0"*64), dict(successor="0"*64)):
+                    provision(dict(doc, **wrong))
+                    with self.assertRaises(ValueError):
+                        classify_owner_pinned_loss_settlement(trust_root=root)
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         pending)
             provision(doc)
             store = Path(recovery["expected_row"][6])
             with closing(sqlite3.connect(store)) as db:
@@ -424,6 +432,15 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                else "COMMITTED_SUCCESSOR_PENDING")
             self.assertEqual(classify_owner_pinned_loss_settlement(trust_root=root),
                              (expected_status, pending))
+            # Exercise the installed status wrapper with the actual owner
+            # classifier; substitute only the OS-provisioned path boundary.
+            from unittest.mock import patch
+            from alphora import _installed_loss_status as installed
+            with patch.object(installed, "_configured_root", return_value=root):
+                self.assertEqual(installed.read_installed_loss_status(),
+                                 dict(scope="offline-first-settlement-loss-v1",
+                                      status=expected_status, loss_verified=True,
+                                      new_admission_allowed=False, retry_allowed=False))
             with closing(sqlite3.connect(registry)) as reg:
                 self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                  pending)
@@ -437,6 +454,20 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=root), final)
                 self.assertEqual(classify_owner_pinned_loss_settlement(trust_root=root),
                                  ("FINALIZED_SUCCESSOR", final))
+                with patch.object(installed, "_configured_root", return_value=root):
+                    self.assertEqual(installed.read_installed_loss_status()["status"],
+                                     "FINALIZED_SUCCESSOR")
+                for wrong in (dict(request="0"*64), dict(successor="0"*64)):
+                    provision(dict(doc, **wrong))
+                    with self.assertRaises(ValueError):
+                        classify_owner_pinned_loss_settlement(trust_root=root)
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         final)
+                provision(doc)
+                with closing(sqlite3.connect(registry)) as reg:
+                    self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                     final)
             with closing(sqlite3.connect(store)) as db:
                 self.assertEqual(tuple(db.iterdump()), before)
 
