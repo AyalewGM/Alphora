@@ -154,7 +154,8 @@ def _financial_write(db, snapshots, *, commit_fence=None):
     """
     if commit_fence is not None:
         from ._financial_operation_registry import _StagedCommitFence
-        if type(commit_fence) is not _StagedCommitFence:
+        from ._pinned_loss_incurred import _LossIncurredCommitFence
+        if type(commit_fence) not in (_StagedCommitFence, _LossIncurredCommitFence):
             raise FinancialTransactionError("INVALID_FINANCIAL_COMMIT_FENCE")
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")

@@ -75,7 +75,17 @@ def verify_owner_pinned_loss_incurred_predecessor(*, trust_root, evidence, fill)
                                 incurred=(evidence, fill))
 
 
-def _owner_loss_recovery(trust_root, *, classify, incurred=None):
+def _post_owner_pinned_loss_incurred(*, trust_root, evidence, fill):
+    """Explicit owner-only synthetic first-receipt reconciliation, never dispatch.
+
+    A separate independently pinned manifest domain is required. A failed
+    or interrupted posting cannot be retried through this entry point.
+    """
+    return _owner_loss_recovery(trust_root, classify=False,
+                                incurred=(evidence, fill), post=True)
+
+
+def _owner_loss_recovery(trust_root, *, classify, incurred=None, post=False):
     try:
         root = Path(trust_root)
         if not root.is_absolute() or root.resolve(strict=True) != root:
@@ -98,7 +108,8 @@ def _owner_loss_recovery(trust_root, *, classify, incurred=None):
                     or set(doc) != {"fixture", "registry", "authority", "row",
                                     "successor", "request", "loss"}
                     or doc["fixture"] != ("offline-first-settlement-loss-v1" if incurred is None
-                                          else "offline-first-incurred-loss-v1")):
+                                          else ("offline-first-incurred-loss-post-v1" if post
+                                                else "offline-first-incurred-loss-v1"))):
                 raise ValueError(_ERROR)
             row = doc["row"]
             if (type(row) is not list or len(row) != 14
@@ -126,6 +137,15 @@ def _owner_loss_recovery(trust_root, *, classify, incurred=None):
                 session_id=_SESSION, venue_config=_CONFIG,
                 checkpoint_opening_receipt=_OPENING, receipt_bearing=True,
                 capacity_bearing=True)
+            if incurred is not None and post:
+                from ._pinned_loss_incurred import _post_loss_incurred_first_buy
+                return _post_loss_incurred_first_buy(
+                    registry, authority, expected_row=tuple(row),
+                    expected_catalog=catalog, expected=doc["successor"],
+                    trusted_request_digest=doc["request"], required_loss=loss,
+                    session_id=_SESSION, venue_config=_CONFIG, opening_receipt=_OPENING,
+                    evidence=incurred[0], fill=incurred[1],
+                    path_pins=(tuple(doc["registry"]), tuple(doc["authority"])))
             if incurred is not None:
                 from ._pinned_loss_incurred import _verify_loss_incurred_predecessor
                 return _verify_loss_incurred_predecessor(

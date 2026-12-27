@@ -202,6 +202,12 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_owner_pinned_incurred_predecessor_rejects_v2_only_and_mismatch(self):
         self._exercise_settlement("incurred_dual_loss_mismatch")
 
+    def test_owner_pinned_incurred_posts_once_under_dual_loss(self):
+        self._exercise_settlement("incurred_dual_loss_post")
+
+    def test_owner_pinned_incurred_wrong_successor_quarantines(self):
+        self._exercise_settlement("incurred_dual_loss_wrong_successor")
+
     def test_incurred_loss_before_consumption_quarantines(self):
         self._exercise_settlement("incurred_preconsume_loss")
 
@@ -656,12 +662,14 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         with closing(fixture.connect(store, journal)) as target:
                             incurred_dump = tuple(target.iterdump())
                         pending = row[:11] + ("settle", successor, 0)
-                        if mode in ("incurred_dual_loss_evidence", "incurred_dual_loss_mismatch"):
+                        if mode in ("incurred_dual_loss_evidence", "incurred_dual_loss_mismatch",
+                                    "incurred_dual_loss_post", "incurred_dual_loss_wrong_successor"):
                             import json
                             from hashlib import sha256
                             from alphora._independent_veto_prepare import _prepare_registered_veto
                             from alphora._owner_loss_settlement_recovery import (
                                 verify_owner_pinned_loss_incurred_predecessor,
+                                _post_owner_pinned_loss_incurred,
                             )
                             # Keep independently pinned evidence outside the
                             # candidate database directory, as required by the owner reader.
@@ -743,6 +751,46 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     self.assertEqual(tuple(target.iterdump()), incurred_dump)
                                     self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
                                     self.assertEqual(_SettlementCursor(target).snapshot(), ())
+                                if mode in ("incurred_dual_loss_post", "incurred_dual_loss_wrong_successor"):
+                                    def post():
+                                        return _post_owner_pinned_loss_incurred(
+                                            trust_root=trust, evidence=existing, fill=fill)
+                                    with self.assertRaises(ValueError):
+                                        post()  # verification domain is not posting authority
+                                    self.assertEqual(dumps(), original)
+                                    post_manifest = dict(manifest, fixture="offline-first-incurred-loss-post-v1")
+                                    if mode == "incurred_dual_loss_wrong_successor":
+                                        wrong = "0"*64
+                                        self.assertNotIn(wrong, (existing["prior"], successor))
+                                        provision(dict(post_manifest, successor=wrong))
+                                        with self.assertRaises(ValueError):
+                                            post()
+                                        with closing(fixture.connect(store, journal)) as target:
+                                            self.assertEqual(tuple(target.iterdump()), incurred_dump)
+                                        consumed = row[:5] + (manifest["loss"],) + row[6:11] + ("settle", wrong, 1)
+                                        with closing(sqlite3.connect(registry)) as reg:
+                                            self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(), consumed)
+                                        provision(post_manifest)
+                                        with self.assertRaises(ValueError):
+                                            post()  # never retry a consumed attempt
+                                    else:
+                                        provision(post_manifest)
+                                        result, snapshot, final = post()
+                                        self.assertEqual((result.status, result.filled), ("FILLED", 100))
+                                        self.assertEqual((snapshot.cash, snapshot.reserved_cash), (D(95099), D(0)))
+                                        expected_final = row[:5] + (manifest["loss"],) + row[6:9] + (2, successor, None, None, 0)
+                                        self.assertEqual(final, expected_final)
+                                        after = dumps()
+                                        with self.assertRaises(ValueError):
+                                            post()
+                                        self.assertEqual(dumps(), after)
+                                        with closing(fixture.connect(store, journal)) as target:
+                                            self.assertEqual(commitment(target, catalog), successor)
+                                            self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
+                                            self.assertEqual(len(_SettlementCursor(target).snapshot()), 1)
+                                        with closing(sqlite3.connect(authority)) as auth:
+                                            self.assertEqual(auth.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
+                                                             (1, "PENDING", manifest["loss"]))
                             continue
                         if mode == "incurred_initial_loss":
                             _publish_loss(registry, **IDENTITY, token="incurred-existing-loss")
