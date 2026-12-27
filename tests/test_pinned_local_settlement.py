@@ -196,6 +196,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_incurred_loss_before_prearm_retains_obligation(self):
         self._exercise_settlement("incurred_initial_loss")
 
+    def test_owner_pinned_incurred_predecessor_requires_dual_sticky_loss(self):
+        self._exercise_settlement("incurred_dual_loss_evidence")
+
     def test_incurred_loss_before_consumption_quarantines(self):
         self._exercise_settlement("incurred_preconsume_loss")
 
@@ -650,6 +653,74 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         with closing(fixture.connect(store, journal)) as target:
                             incurred_dump = tuple(target.iterdump())
                         pending = row[:11] + ("settle", successor, 0)
+                        if mode == "incurred_dual_loss_evidence":
+                            import json
+                            from hashlib import sha256
+                            from alphora._independent_veto_prepare import _prepare_registered_veto
+                            from alphora._owner_loss_settlement_recovery import (
+                                verify_owner_pinned_loss_incurred_predecessor,
+                            )
+                            # Keep independently pinned evidence outside the
+                            # candidate database directory, as required by the owner reader.
+                            with tempfile.TemporaryDirectory() as trusted_root:
+                                trust = Path(trusted_root)
+                                def file_pin(path):
+                                    info = path.stat()
+                                    return [str(path), info.st_dev, info.st_ino]
+                                manifest = dict(fixture="offline-first-incurred-loss-v1",
+                                                registry=file_pin(registry),
+                                                authority=file_pin(authority), row=list(row),
+                                                successor=successor, request=trusted,
+                                                loss="incurred-dual-loss")
+                                def provision(doc):
+                                    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                                                     ensure_ascii=True, allow_nan=False).encode("ascii")
+                                    (trust / "recovery.json").write_bytes(raw)
+                                    (trust / "recovery.sha256").write_text(
+                                        sha256(raw).hexdigest() + "\n", encoding="ascii")
+                                    for path in trust.iterdir():
+                                        path.chmod(0o600)
+                                def verify(**changes):
+                                    return verify_owner_pinned_loss_incurred_predecessor(
+                                        trust_root=trust, **dict(dict(evidence=existing, fill=fill), **changes))
+                                def dumps():
+                                    result = []
+                                    for path in (store, authority, registry):
+                                        with closing(sqlite3.connect(path)) as con:
+                                            result.append(tuple(con.iterdump()))
+                                    return result
+                                provision(manifest)
+                                original = dumps()
+                                with self.assertRaises(ValueError):
+                                    verify()  # neither authority has LOSS
+                                self.assertEqual(dumps(), original)
+                                _publish_loss(registry, **IDENTITY, token=manifest["loss"])
+                                original = dumps()
+                                with self.assertRaises(ValueError):
+                                    verify()  # V3-only LOSS is insufficient
+                                self.assertEqual(dumps(), original)
+                                _prepare_registered_veto(
+                                    authority, portfolio="portfolio", authority="authority",
+                                    minimum_generation=0, token=manifest["loss"])
+                                original = dumps()
+                                self.assertIsNone(verify())
+                                self.assertIsNone(verify())
+                                for wrong in (dict(fill=replace(fill, price=D(50))),
+                                              dict(evidence=dict(existing, prior=predecessor))):
+                                    with self.assertRaises(ValueError):
+                                        verify(**wrong)
+                                for change in (dict(loss="other-loss"), dict(request="0"*64),
+                                               dict(fixture="offline-first-settlement-loss-v1")):
+                                    provision(dict(manifest, **change))
+                                    with self.assertRaises(ValueError):
+                                        verify()
+                                provision(manifest)
+                                self.assertEqual(dumps(), original)
+                                with closing(fixture.connect(store, journal)) as target:
+                                    self.assertEqual(tuple(target.iterdump()), incurred_dump)
+                                    self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
+                                    self.assertEqual(_SettlementCursor(target).snapshot(), ())
+                            continue
                         if mode == "incurred_initial_loss":
                             _publish_loss(registry, **IDENTITY, token="incurred-existing-loss")
                             loss_row = row[:5] + ("incurred-existing-loss",) + row[6:]

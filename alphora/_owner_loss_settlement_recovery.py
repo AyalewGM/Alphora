@@ -63,7 +63,19 @@ def classify_owner_pinned_loss_settlement(*, trust_root):
     return _owner_loss_recovery(trust_root, classify=True)
 
 
-def _owner_loss_recovery(trust_root, *, classify):
+def verify_owner_pinned_loss_incurred_predecessor(*, trust_root, evidence, fill):
+    """Verify owner-authenticated unposted receipt and matching V2/V3 LOSS.
+
+    Distinct manifest domain; the old status/finalization manifest can never
+    authorize this check. Typed receipt/evidence must agree with the pinned
+    request and current financial predecessor. No posting is enabled and
+    successful return must not be reused as authority after locks release.
+    """
+    return _owner_loss_recovery(trust_root, classify=False,
+                                incurred=(evidence, fill))
+
+
+def _owner_loss_recovery(trust_root, *, classify, incurred=None):
     try:
         root = Path(trust_root)
         if not root.is_absolute() or root.resolve(strict=True) != root:
@@ -85,7 +97,8 @@ def _owner_loss_recovery(trust_root, *, classify):
             if (type(doc) is not dict or raw != canonical
                     or set(doc) != {"fixture", "registry", "authority", "row",
                                     "successor", "request", "loss"}
-                    or doc["fixture"] != "offline-first-settlement-loss-v1"):
+                    or doc["fixture"] != ("offline-first-settlement-loss-v1" if incurred is None
+                                          else "offline-first-incurred-loss-v1")):
                 raise ValueError(_ERROR)
             row = doc["row"]
             if (type(row) is not list or len(row) != 14
@@ -113,6 +126,14 @@ def _owner_loss_recovery(trust_root, *, classify):
                 session_id=_SESSION, venue_config=_CONFIG,
                 checkpoint_opening_receipt=_OPENING, receipt_bearing=True,
                 capacity_bearing=True)
+            if incurred is not None:
+                from ._pinned_loss_incurred import _verify_loss_incurred_predecessor
+                return _verify_loss_incurred_predecessor(
+                    registry, authority, expected_row=tuple(row),
+                    expected_catalog=catalog, expected=doc["successor"],
+                    trusted_request_digest=doc["request"], required_loss=loss,
+                    session_id=_SESSION, venue_config=_CONFIG,
+                    opening_receipt=_OPENING, evidence=incurred[0], fill=incurred[1])
             operation = (_classify_pinned_first_buy_settlement if classify
                          else _recover_pinned_first_buy_settlement)
             return operation(
