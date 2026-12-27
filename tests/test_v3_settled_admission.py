@@ -66,6 +66,15 @@ def _synthetic_clear_observation(scope):
     return scope, True
 
 
+def _die_after_external_retirement(raw, trust_root):
+    from unittest.mock import patch
+    from alphora._enrolled_synthetic_launcher import launch_enrolled_first_fixture
+    with patch("alphora._enrolled_synthetic_launcher._run_enrolled_first_fixture",
+               side_effect=lambda *a, **kw: os._exit(79)):
+        launch_enrolled_first_fixture(raw, trust_root=trust_root)
+    raise AssertionError("fixture was not reached after durable retirement")
+
+
 def _die_during_pinned_observation(scope):
     # The actual owner calls this only after acknowledged durable prearm.
     os._exit(79)
@@ -1206,8 +1215,43 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     "SELECT * FROM veto_registry_v3").fetchone(), enrollment)
                             with closing(fixture.connect(store, journal)) as db:
                                 self.assertEqual(commitment(db, catalog), prior)
-                            created, reserved, final = _run_enrolled_first_fixture(
-                                raw, trusted_digest=trusted)
+                            from alphora._enrolled_synthetic_launcher import launch_enrolled_first_fixture
+                            from unittest.mock import patch as launcher_patch
+                            # Explicitly separate owner-provisioned roots for
+                            # distinct test scenarios, not runtime re-enrollment.
+                            with tempfile.TemporaryDirectory() as external:
+                                trust = Path(external).resolve()
+                                (trust / "manifest.sha256").write_text(trusted + "\n", encoding="ascii")
+                                self._spawn_pinned_worker(
+                                    _die_after_external_retirement, (raw, trust), exitcode=79)
+                                self.assertEqual((trust / "retired").read_text(encoding="ascii"),
+                                                 trusted + "\n")
+                                with launcher_patch(
+                                        "alphora._enrolled_synthetic_launcher._run_enrolled_first_fixture"
+                                ) as forbidden:
+                                    with self.assertRaises(ValueError):
+                                        launch_enrolled_first_fixture(raw, trust_root=trust)
+                                    forbidden.assert_not_called()
+                                with closing(fixture.connect(store, journal)) as db:
+                                    self.assertEqual(commitment(db, catalog), prior)
+                            with tempfile.TemporaryDirectory() as external:
+                                trust = Path(external).resolve()
+                                with self.assertRaises(ValueError):
+                                    launch_enrolled_first_fixture(raw, trust_root=trust)
+                                (trust / "manifest.sha256").write_text(trusted + "\n", encoding="ascii")
+                                with self.assertRaises(ValueError):
+                                    launch_enrolled_first_fixture(raw + b" ", trust_root=trust)
+                                self.assertFalse((trust / "retired").exists())
+                                created, reserved, final = launch_enrolled_first_fixture(
+                                    raw, trust_root=trust)
+                                self.assertEqual((trust / "retired").read_text(encoding="ascii"),
+                                                 trusted + "\n")
+                                with launcher_patch(
+                                        "alphora._enrolled_synthetic_launcher._run_enrolled_first_fixture"
+                                ) as forbidden:
+                                    with self.assertRaises(ValueError):
+                                        launch_enrolled_first_fixture(raw, trust_root=trust)
+                                    forbidden.assert_not_called()
                             self.assertEqual(created.status, "CREATED")
                             self.assertEqual(reserved.reserved_cash, D(5001))
                             self.assertEqual(final[9:], (1, expected, None, None, 0))
