@@ -1,4 +1,4 @@
-"""Bounded installed OFFLINE LOSS status entry point (POSIX only).
+"""Bounded installed OFFLINE LOSS status entry point (Linux canonical-root scope).
 
 Run explicitly with the trusted installed interpreter:
     python -I -m alphora._installed_loss_status
@@ -7,6 +7,8 @@ The OS owner must provision /var/lib/alphora/loss-recovery-v1 privately,
 outside the candidate-store backup set, with independently retained
 recovery.json and recovery.sha256. No directory or pin is created here.
 No command-line, environment, cwd, or request-selected trust root.
+Platforms with symlinked /var (including typical macOS) fail closed;
+no platform-specific alternate root has been provisioned or accepted.
 This is historical containment evidence, not a financial balance or a
 trading permission. No finalization, posting, retry, or rollover.
 The trusted OS owner must maintain stable paths and separately retain
