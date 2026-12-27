@@ -164,6 +164,30 @@ def _cold_owner_loss_recovery(root, expected_final):
         raise AssertionError("unexpected owner-pinned cold settlement recovery row")
 
 
+def _die_during_owner_loss_post(root, evidence, fill, cut):
+    """Kill the actual owner posting path at a named durable boundary."""
+    from unittest.mock import patch
+    from alphora._owner_loss_settlement_recovery import _post_owner_pinned_loss_incurred
+    from alphora._pinned_loss_incurred import _LossIncurredCommitFence
+
+    original = _LossIncurredCommitFence.hold
+
+    @contextmanager
+    def before_commit(fence, db):
+        with original(fence, db):
+            os._exit(79)
+            yield  # pragma: no cover -- abrupt exit
+
+    if cut == "before_commit":
+        with patch.object(_LossIncurredCommitFence, "hold", before_commit):
+            _post_owner_pinned_loss_incurred(trust_root=root, evidence=evidence, fill=fill)
+    elif cut == "after_commit":
+        with patch("alphora._financial_operation_finalization._finalize_committed_operation",
+                   side_effect=lambda *args, **kwargs: os._exit(79)):
+            _post_owner_pinned_loss_incurred(trust_root=root, evidence=evidence, fill=fill)
+    raise AssertionError("owner LOSS posting did not reach the intended cut")
+
+
 class PinnedFirstSettlementTests(unittest.TestCase):
     def _spawn(self, target, args, expected_exit):
         process = multiprocessing.get_context("spawn").Process(target=target, args=args)
@@ -207,6 +231,12 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_owner_pinned_incurred_wrong_successor_quarantines(self):
         self._exercise_settlement("incurred_dual_loss_wrong_successor")
+
+    def test_owner_pinned_incurred_process_death_before_commit(self):
+        self._exercise_settlement("incurred_dual_loss_precommit")
+
+    def test_owner_pinned_incurred_process_death_after_commit(self):
+        self._exercise_settlement("incurred_dual_loss_postcommit")
 
     def test_incurred_loss_before_consumption_quarantines(self):
         self._exercise_settlement("incurred_preconsume_loss")
@@ -663,7 +693,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             incurred_dump = tuple(target.iterdump())
                         pending = row[:11] + ("settle", successor, 0)
                         if mode in ("incurred_dual_loss_evidence", "incurred_dual_loss_mismatch",
-                                    "incurred_dual_loss_post", "incurred_dual_loss_wrong_successor"):
+                                    "incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
+                                    "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit"):
                             import json
                             from hashlib import sha256
                             from alphora._independent_veto_prepare import _prepare_registered_veto
@@ -751,7 +782,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     self.assertEqual(tuple(target.iterdump()), incurred_dump)
                                     self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
                                     self.assertEqual(_SettlementCursor(target).snapshot(), ())
-                                if mode in ("incurred_dual_loss_post", "incurred_dual_loss_wrong_successor"):
+                                if mode in ("incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
+                                            "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit"):
                                     def post():
                                         return _post_owner_pinned_loss_incurred(
                                             trust_root=trust, evidence=existing, fill=fill)
@@ -759,7 +791,58 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                         post()  # verification domain is not posting authority
                                     self.assertEqual(dumps(), original)
                                     post_manifest = dict(manifest, fixture="offline-first-incurred-loss-post-v1")
-                                    if mode == "incurred_dual_loss_wrong_successor":
+                                    if mode in ("incurred_dual_loss_precommit", "incurred_dual_loss_postcommit"):
+                                        from alphora._owner_loss_settlement_recovery import (
+                                            classify_owner_pinned_loss_settlement,
+                                            finalize_owner_pinned_loss_successor,
+                                        )
+                                        provision(post_manifest)
+                                        precommit = mode == "incurred_dual_loss_precommit"
+                                        self._spawn(_die_during_owner_loss_post,
+                                                    (trust, existing, fill,
+                                                     "before_commit" if precommit else "after_commit"), 79)
+                                        consumed = row[:5] + (manifest["loss"],) + row[6:11] + ("settle", successor, 1)
+                                        with closing(sqlite3.connect(registry)) as reg:
+                                            self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(), consumed)
+                                        with closing(sqlite3.connect(authority)) as auth:
+                                            self.assertEqual(auth.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
+                                                             (1, "PENDING", manifest["loss"]))
+                                        after_cut = dumps()
+                                        with self.assertRaises(ValueError):
+                                            post()
+                                        self.assertEqual(dumps(), after_cut)
+                                        provision(dict(manifest, fixture="offline-first-settlement-loss-v1"))
+                                        expected_status = ("QUARANTINED_PREDECESSOR" if precommit
+                                                           else "COMMITTED_SUCCESSOR_PENDING")
+                                        self.assertEqual(classify_owner_pinned_loss_settlement(trust_root=trust),
+                                                         (expected_status, consumed))
+                                        self.assertEqual(dumps(), after_cut)
+                                        with closing(fixture.connect(store, journal)) as target:
+                                            state = fixture.components(target)[0]._snapshot()
+                                            self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
+                                            if precommit:
+                                                self.assertEqual(tuple(target.iterdump()), incurred_dump)
+                                                self.assertEqual(state.reserved_cash, D(5001))
+                                                self.assertEqual(_SettlementCursor(target).snapshot(), ())
+                                            else:
+                                                self.assertEqual(commitment(target, catalog), successor)
+                                                self.assertEqual((state.cash, state.reserved_cash), (D(95099), D(0)))
+                                                self.assertEqual(len(_SettlementCursor(target).snapshot()), 1)
+                                                self.assertEqual(target.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
+                                        if precommit:
+                                            with self.assertRaises(ValueError):
+                                                finalize_owner_pinned_loss_successor(trust_root=trust)
+                                            self.assertEqual(dumps(), after_cut)
+                                        else:
+                                            expected_final = row[:5] + (manifest["loss"],) + row[6:9] + (2, successor, None, None, 0)
+                                            self._spawn(_cold_owner_loss_recovery, (trust, expected_final), 0)
+                                            self.assertEqual(classify_owner_pinned_loss_settlement(trust_root=trust),
+                                                             ("FINALIZED_SUCCESSOR", expected_final))
+                                            after_final = dumps()
+                                            self.assertEqual(after_final[:2], after_cut[:2])
+                                            self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=trust), expected_final)
+                                            self.assertEqual(dumps(), after_final)
+                                    elif mode == "incurred_dual_loss_wrong_successor":
                                         wrong = "0"*64
                                         self.assertNotIn(wrong, (existing["prior"], successor))
                                         provision(dict(post_manifest, successor=wrong))
