@@ -1234,6 +1234,47 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     forbidden.assert_not_called()
                                 with closing(fixture.connect(store, journal)) as db:
                                     self.assertEqual(commitment(db, catalog), prior)
+                            # Inject file/directory sync faults against real
+                            # independently provisioned roots and actual financial
+                            # stores. No observer or financial mutation may occur.
+                            import stat as file_stat
+                            real_fsync = os.fsync
+                            for fail_directory in (False, True):
+                                with tempfile.TemporaryDirectory() as external:
+                                    trust = Path(external).resolve()
+                                    (trust / "manifest.sha256").write_text(
+                                        trusted + "\n", encoding="ascii")
+
+                                    def fail_sync(fd):
+                                        is_directory = file_stat.S_ISDIR(os.fstat(fd).st_mode)
+                                        if is_directory == fail_directory:
+                                            raise OSError("injected retirement fsync failure")
+                                        return real_fsync(fd)
+
+                                    with launcher_patch(
+                                            "alphora._enrolled_synthetic_launcher.os.fsync",
+                                            side_effect=fail_sync), launcher_patch(
+                                            "alphora._enrolled_synthetic_launcher._run_enrolled_first_fixture"
+                                    ) as forbidden:
+                                        with self.assertRaisesRegex(ValueError, "ENROLLED_SYNTHETIC_FIXTURE_UNVERIFIED"):
+                                            launch_enrolled_first_fixture(raw, trust_root=trust)
+                                        forbidden.assert_not_called()
+                                    self.assertTrue((trust / "retired").exists())
+                                    with launcher_patch(
+                                            "alphora._enrolled_synthetic_launcher._run_enrolled_first_fixture"
+                                    ) as forbidden:
+                                        with self.assertRaises(ValueError):
+                                            launch_enrolled_first_fixture(raw, trust_root=trust)
+                                        forbidden.assert_not_called()
+                                    with closing(sqlite3.connect(registry)) as db:
+                                        self.assertEqual(db.execute(
+                                            "SELECT * FROM veto_registry_v3").fetchone(), enrollment)
+                                    with closing(sqlite3.connect(authority)) as db:
+                                        self.assertEqual(db.execute(
+                                            "SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
+                                            (0, "CLEAR", None))
+                                    with closing(fixture.connect(store, journal)) as db:
+                                        self.assertEqual(commitment(db, catalog), prior)
                             with tempfile.TemporaryDirectory() as external:
                                 trust = Path(external).resolve()
                                 with self.assertRaises(ValueError):
@@ -1242,8 +1283,28 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 with self.assertRaises(ValueError):
                                     launch_enrolled_first_fixture(raw + b" ", trust_root=trust)
                                 self.assertFalse((trust / "retired").exists())
-                                created, reserved, final = launch_enrolled_first_fixture(
-                                    raw, trust_root=trust)
+                                # Compete for one independently retained root
+                                # through the actual enrolled financial owner.
+                                from concurrent.futures import ThreadPoolExecutor
+                                from threading import Barrier
+                                start = Barrier(2)
+
+                                def competing_launch():
+                                    start.wait(timeout=10)
+                                    try:
+                                        return launch_enrolled_first_fixture(raw, trust_root=trust)
+                                    except ValueError as exc:
+                                        return exc
+
+                                with ThreadPoolExecutor(max_workers=2) as pool:
+                                    futures = [pool.submit(competing_launch) for _ in range(2)]
+                                    results = [future.result(timeout=30) for future in futures]
+                                failures = [x for x in results if isinstance(x, ValueError)]
+                                winners = [x for x in results if not isinstance(x, ValueError)]
+                                self.assertEqual(len(failures), 1, results)
+                                self.assertRegex(str(failures[0]), "ENROLLED_SYNTHETIC_FIXTURE_UNVERIFIED")
+                                self.assertEqual(len(winners), 1, results)
+                                created, reserved, final = winners[0]
                                 self.assertEqual((trust / "retired").read_text(encoding="ascii"),
                                                  trusted + "\n")
                                 with launcher_patch(
