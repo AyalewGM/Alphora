@@ -6,12 +6,14 @@ V2 and the OMS do not consume this format. Do not call these functions while
 holding a lock on the same registry. Filesystem evidence is not authentication;
 the eventual common owner must bind the actual connection and trusted digest.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 import os
 import re
 
-from ._independent_veto_prepare import _identity, _open
+from ._independent_veto_prepare import (
+    _identity, _open, _read_locked, _prepare_registered_veto,
+)
 
 _ERROR = "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"
 _OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
@@ -172,6 +174,43 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
     return _transition(registry, (portfolio, authority, epoch), transform, store)
 
 
+def _pinned_authority_path(registry, enrollment):
+    """Select the independently provisioned V2 veto store from the original pin.
+
+    This is local cooperating-writer evidence only; it is not proof of
+    deployment identity, monitor health, or rollback-resistant enrollment.
+    Never create or repair the store on demand.
+    """
+    path = _path(enrollment[3])
+    try:
+        if (path.resolve(strict=True) != path or not path.is_file()
+                or path.samefile(registry)):
+            raise ValueError(_ERROR)
+    except OSError as error:
+        raise ValueError(_ERROR) from error
+    return path
+
+
+@contextmanager
+def _pinned_authority_clear(registry, enrollment):
+    """Hold the independent veto lock across the registry boundary.
+
+    Pinned operations order locks authority then registry (or financial,
+    authority, registry at the final fence). Never open the financial
+    store while holding only this authority lock.
+    """
+    path = _pinned_authority_path(registry, enrollment)
+    with closing(_open(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            state = _read_locked(db, enrollment[1], enrollment[2], 0)
+        except ValueError as error:
+            raise ValueError(_ERROR) from error
+        if state != (0, "CLEAR", None):
+            raise ValueError(_ERROR)
+        yield
+
+
 def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
                              operation):
     """Publish PENDING before opening or inspecting the financial store.
@@ -214,9 +253,11 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
                 (operation, revision, prior), pending)
 
     # Do not inspect the financial or authority path in this transition.
-    # The exact authenticated registry pin is the only publication predicate.
+    # Independently provisioned authority must be CLEAR as well as the exact pin.
     # _transition commits and cold-reads the new row before returning.
-    _transition(registry, identity, prepare)
+    enrollment = expected_row[:5] + expected_row[6:9]
+    with _pinned_authority_clear(registry, enrollment):
+        _transition(registry, identity, prepare)
     # The independent pin, not candidate file metadata, selects the store.
     with _open_enrolled_financial_connection(
             str(store), device=expected_row[7], inode=expected_row[8]) as db:
@@ -273,7 +314,7 @@ def _publish_pinned_loss(registry, *, expected_row, token):
     The caller must authenticate the registry path, enrollment pin, observed
     LOSS and stable token independently of the candidate databases. This is
     a restricted publication primitive, not a monitor, retry queue or BUY
-    authority. It intentionally never opens the financial store. A busy or
+    authority. The independent V2 store is latched before registry publication. It intentionally never opens the financial store. A busy or
     uncertain registry raises; the caller must retain the unresolved veto and
     must not infer permission from the absence of a committed token.
 
@@ -304,6 +345,17 @@ def _publish_pinned_loss(registry, *, expected_row, token):
                 "AND (veto IS NULL OR veto=?)",
                 (token, token), row[:5] + (token,) + row[6:])
 
+    # Persist the independently provisioned one-way veto FIRST. If the
+    # registry is busy or the process dies after this write, a fresh pinned
+    # admission must reject the old CLEAR registry row. A failed authority
+    # write itself is still unresolved; an authenticated monitor must
+    # invalidate eligibility before observing. No clearing path is added.
+    path = _pinned_authority_path(registry, enrollment)
+    try:
+        _prepare_registered_veto(path, portfolio=portfolio, authority=authority,
+                                 minimum_generation=0, token=token)
+    except ValueError as error:
+        raise ValueError(_ERROR) from error
     return _transition(registry, (portfolio, authority, epoch), transform)
 
 
@@ -430,7 +482,9 @@ class _StagedCommitFence:
             raise ValueError(_ERROR)
         self._require_observation_fresh()
         self._require_connection(financial_db)
-        with closing(_open(self._registry)) as db:
+        authority = (nullcontext() if self._expected_enrollment is None else
+                     _pinned_authority_clear(self._registry, self._expected_enrollment))
+        with authority, closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = _read(db, self._identity)
             _require_enrollment(row, self._expected_enrollment)
@@ -492,7 +546,9 @@ class _StagedCommitFence:
 
         consumed = _transition(self._registry, self._identity, consume,
                                self._store_path)
-        with closing(_open(self._registry)) as db:
+        authority = (nullcontext() if self._expected_enrollment is None else
+                     _pinned_authority_clear(self._registry, self._expected_enrollment))
+        with authority, closing(_open(self._registry)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = _read(db, self._identity)
             _require_enrollment(row, self._expected_enrollment)

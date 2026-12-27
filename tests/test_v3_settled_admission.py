@@ -18,6 +18,7 @@ import unittest
 from alphora._financial_genesis import _create_financial_store
 from alphora._financial_connection_policy import _open_enrolled_financial_connection
 from alphora._financial_transaction import FinancialTransactionError
+from alphora._independent_veto_prepare import _REGISTERED_DDL
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _StagedCommitFence, _prearm_operation, _stage_expected,
     _prearm_pinned_operation, _publish_loss,
@@ -129,7 +130,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     prior = commitment(db, catalog)
                     original = tuple(db.iterdump())
                 with closing(sqlite3.connect(authority)) as db:
-                    db.execute("CREATE TABLE evidence (value TEXT)")
+                    db.execute(_REGISTERED_DDL)
+                    db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                     db.commit()
                 stat = store.stat()
                 pin = (1, "portfolio", "authority", str(authority), "epoch",
@@ -148,6 +150,10 @@ class V3SettledAdmissionTests(unittest.TestCase):
                 with closing(sqlite3.connect(registry)) as db:
                     self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                      pin)
+                with closing(sqlite3.connect(authority)) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
+                        (1, "PENDING", "unpublished-loss"))
                 # The old CLEAR pin is now stale as observation authority.
                 # A fresh contender must not infer permission from that row.
                 try:
@@ -178,7 +184,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         prior = commitment(db, catalog)
                         original = tuple(db.iterdump())
                     with closing(sqlite3.connect(authority)) as db:
-                        db.execute("CREATE TABLE evidence (value TEXT)")
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                         db.commit()
                     stat = store.stat()
                     pin = (1, "portfolio", "authority", str(authority), "epoch",
@@ -333,7 +340,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     registry = Path(tmp) / "registry.db"
                     authority = Path(tmp) / "authority.db"
                     with closing(sqlite3.connect(authority)) as auth:
-                        auth.execute("CREATE TABLE evidence (value TEXT)")
+                        auth.execute(_REGISTERED_DDL)
+                        auth.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                         auth.commit()
                     stat = store.stat()
                     row = (1, "portfolio", "authority", str(authority), "epoch",
@@ -490,7 +498,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         db.rollback()
                 self.assertNotEqual(expected, prior)
                 with closing(sqlite3.connect(authority)) as db:
-                    db.execute("CREATE TABLE evidence (value TEXT)")
+                    db.execute(_REGISTERED_DDL)
+                    db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                     db.commit()
                 stat = store.stat()
                 enrollment = (1, "portfolio", "authority", str(authority), "epoch",
@@ -570,7 +579,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             self.assertEqual(reserved.reserved_cash, D(5001))
                             expected = tx.check(_financial_state_commitment_locked, db, catalog)
                     with closing(sqlite3.connect(authority)) as db:
-                        db.execute("CREATE TABLE evidence (value TEXT)")
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                         db.commit()
                     stat = store.stat()
                     # Fixture-owned enrollment pin, captured before any registry operation.
@@ -842,7 +852,8 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             apply_admission(tx, db, parts)
                             expected = tx.check(_financial_state_commitment_locked, db, catalog)
                     with closing(sqlite3.connect(authority)) as db:
-                        db.execute("CREATE TABLE evidence (value TEXT)")
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                         db.commit()
                     stat = store.stat()
                     with closing(sqlite3.connect(registry)) as db:

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from alphora._independent_veto_prepare import _REGISTERED_DDL
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _prearm_pinned_operation,
 )
@@ -18,7 +19,7 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
     def test_current_commitment_and_exact_registry_row_required(self):
         for journal in ("DELETE", "WAL"):
             for scenario in ("current", "stale_store", "stale_registry", "loss",
-                             "interrupted_before_open", "process_death_before_open"):
+                             "interrupted_before_open", "process_death_before_open", "missing_authority"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -26,7 +27,8 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
                                                    ("registry.db", "authority.db", "financial.db"))
                     # Construct separately pinned synthetic evidence.
                     with closing(sqlite3.connect(authority)) as db:
-                        db.execute("CREATE TABLE authority_fixture(value)")
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                         db.commit()
                     with closing(sqlite3.connect(store, isolation_level=None)) as db:
                         self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
@@ -56,6 +58,8 @@ class PinnedFinancialPrearmTests(unittest.TestCase):
                         db.commit()
                         before = db.execute("SELECT * FROM veto_registry_v3").fetchone()
                     args = dict(expected_row=expected, expected_catalog=catalog, operation="op")
+                    if scenario == "missing_authority":
+                        authority.unlink()
                     if scenario == "current":
                         observed = _prearm_pinned_operation(registry, **args)
                         self.assertEqual(observed, expected[:11] + ("op", None, 0))

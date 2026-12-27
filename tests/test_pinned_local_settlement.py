@@ -16,6 +16,7 @@ from alphora._financial_capacity_reservation import (
 )
 from alphora._financial_genesis import _create_financial_store
 from alphora._financial_operation_receipt import _append_receipt_locked, _receipt_history_locked
+from alphora._independent_veto_prepare import _REGISTERED_DDL
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _StagedCommitFence, _publish_loss,
 )
@@ -429,7 +430,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     db.execute("COMMIT")
                 registry, authority = root / "registry.db", root / "authority.db"
                 with closing(sqlite3.connect(authority)) as auth:
-                    auth.execute("CREATE TABLE evidence (value TEXT)")
+                    auth.execute(_REGISTERED_DDL)
+                    auth.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
                     auth.commit()
                 stat = store.stat()
                 row = (1, "portfolio", "authority", str(authority), "epoch",

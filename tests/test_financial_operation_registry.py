@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 
+from alphora._independent_veto_prepare import _REGISTERED_DDL
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _prearm_operation, _stage_expected, _publish_loss,
     _publish_pinned_loss,
@@ -22,7 +23,11 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                                          ("registry.db", "authority.db", "financial.db"))
         for path in (authority, financial):
             with closing(sqlite3.connect(path)) as db:
-                db.execute("CREATE TABLE evidence (value TEXT)")
+                if path == authority:
+                    db.execute(_REGISTERED_DDL)
+                    db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                else:
+                    db.execute("CREATE TABLE evidence (value TEXT)")
                 db.commit()
         stat = financial.stat()
         with closing(sqlite3.connect(registry)) as db:
