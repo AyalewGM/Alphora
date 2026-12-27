@@ -281,3 +281,69 @@ def _classify_pinned_first_buy_settlement(
                 if row[9:] == finalized:
                     return "FINALIZED_SUCCESSOR", row
             raise ValueError(_ERROR)
+
+
+def _incurred_first_buy_request_digest(**evidence):
+    """Separate an existing-receipt request from proposed synthetic execution.
+
+    The caller must retain this pin independently of candidate stores.
+    The digest is consistency evidence only, never authorization to post.
+    """
+    typed = _first_full_buy_settlement_request_digest(operation="settle", **evidence)
+    return _hash(b"alphora-incurred-first-buy-request-v1", (typed,))
+
+
+def _require_incurred_first_buy_predecessor_locked(
+        db, book, ledger, venue, expected_catalog, *, trusted_request_digest,
+        expected_receipt, **evidence):
+    """Verify one already-observed full BUY, without synthesizing any events.
+
+    This is a read-only prerequisite for a future protected settlement owner.
+    Require an independently pinned exact predecessor, source and capacity;
+    do not use the candidate store to mint those pins. No registry transition,
+    LOSS override, dispatch, settlement, or replay is authorized here.
+    """
+    from ._financial_capacity_reservation import (
+        _require_admission_participation_locked,
+        _require_capacity_participation_locked,
+        _require_reserved_capacity_locked,
+        _require_settlement_reservation_coverage_locked,
+    )
+    from ._local_fill_evidence import _read_lifecycle_full_fill_locked
+    from ._local_full_buy import _paired_buy_state
+    from ._local_settlement_cursor import _verify_posted_ids
+
+    _require(db.in_transaction and type(book) is OfflineReservations
+             and type(ledger) is OrderLedger and type(venue) is _LocalVenueLifecycle
+             and book._db is ledger._db is venue._db is db
+             and type(expected_receipt) is FillView
+             and _incurred_first_buy_request_digest(**evidence)
+             == _digest(trusted_request_digest))
+    scope, source = evidence["scope"], evidence["source"]
+    order_id, attempt = source[0][2:4]
+    _require(_require_capacity_participation_locked(db, expected_catalog))
+    receipts = _receipt_history_locked(db, expected_catalog)
+    reservations = _capacity_history_locked(db, expected_catalog)
+    _require(len(receipts) == len(reservations) == 1
+             and receipts[0][6] == _digest(evidence["trusted_admission_request"])
+             and reservations[0][:6] == (
+                 1, scope[3], scope[4], order_id, attempt, evidence["quantities"][0]))
+    _require_admission_participation_locked(
+        db, expected_catalog, ((1, evidence["trusted_admission_request"]),))
+    _require(_require_settlement_reservation_coverage_locked(
+        db, expected_catalog, scope=scope, revision=evidence["revision"],
+        prior=evidence["prior"], source=source,
+        trusted_source_digest=evidence["trusted_source_digest"],
+        quantities=evidence["quantities"], prospective=(),
+        trusted_capacity_digest=evidence["trusted_capacity_digest"]) == (0, 0))
+    _require_reserved_capacity_locked(db, expected_catalog)
+    _require(_first_source(venue, order_id, attempt) == source)
+    receipt = _read_lifecycle_full_fill_locked(
+        db, ledger, venue, order_id, terminal_event_id=source[1][1],
+        expected_session=scope[3], expected_policy_revision=scope[4])
+    _require(receipt == expected_receipt and receipt.qty == evidence["quantities"][0])
+    order, snapshot, posted = _paired_buy_state(book, ledger, order_id, scope[3], receipt)
+    _require(order.status == "ACKED" and order.filled == 0 and not posted
+             and receipt.qty == order.qty)
+    _verify_posted_ids(_SettlementCursor(db), ())
+    return receipt, snapshot, reservations

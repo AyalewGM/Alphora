@@ -171,6 +171,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 process.join(10)
             process.close()
 
+    def test_incurred_price_improved_predecessor_is_read_only(self):
+        self._exercise_settlement("incurred_predecessor")
+
     def test_positive_commit_and_readonly_recovery(self):
         self._exercise_settlement("normal")
 
@@ -340,7 +343,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 _create_financial_store(store, **genesis)
                 catalog = _reference_financial_catalog(**genesis)
                 now = fixture.NOW + timedelta(seconds=1)
-                fill = FillView("fill-1", fixture.OID, 100, D(50), D(1), now)
+                fill = FillView("fill-1", fixture.OID, 100,
+                                D(49) if mode == "incurred_predecessor" else D(50),
+                                D(1), now)
                 scope = ("portfolio", "authority", "epoch", fixture.SESSION, "r1")
                 with closing(fixture.connect(store, journal)) as db:
                     prior = commitment(db, catalog)
@@ -398,7 +403,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                        broker_order_id=binding.broker_order_id, set_broker=True)
                     venue.terminate(binding, event_id="filled", kind="FILLED", at=now,
                                     fill=FillEvent("fill-1", binding.broker_order_id,
-                                                   fixture.OID, "SPY", "BUY", 100, D(50), D(1), now))
+                                                   fixture.OID, "SPY", "BUY", 100, fill.price, D(1), now))
                     orders, fills, events = venue.snapshot()
                     source = (
                         (1, "accept", fixture.OID, "attempt", "ACCEPTED", None,
@@ -416,6 +421,40 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     trusted_admission_request=admission)
                     request = _first_full_buy_settlement_request_digest(
                         operation="settle", **evidence)
+                    if mode == "incurred_predecessor":
+                        from dataclasses import replace
+                        from alphora._pinned_local_settlement import (
+                            _incurred_first_buy_request_digest,
+                            _require_incurred_first_buy_predecessor_locked,
+                        )
+                        # The actual receipt-bearing predecessor differs from
+                        # the earlier CREATED admission commitment.
+                        existing = dict(evidence, prior=_financial_state_commitment_locked(db, catalog))
+                        existing["trusted_capacity_digest"], _ = _quantity_capacity_evidence(
+                            **{k: existing[k] for k in ("scope", "revision", "prior", "source",
+                                                        "trusted_source_digest", "quantities")},
+                            prospective=())
+                        trusted = _incurred_first_buy_request_digest(**existing)
+                        before = tuple(db.iterdump())
+                        def check(pin=trusted, receipt=fill, pins=existing):
+                            return _require_incurred_first_buy_predecessor_locked(
+                                db, book, ledger, venue, catalog,
+                                trusted_request_digest=pin, expected_receipt=receipt, **pins)
+                        receipt, snapshot, reservations = check()
+                        self.assertEqual(receipt, fill)
+                        self.assertEqual(snapshot.reserved_cash, D(5001))
+                        self.assertEqual(len(reservations), 1)
+                        for wrong in (replace(fill, price=D(50)), replace(fill, fee=D(2)),
+                                      replace(fill, fill_id="wrong-fill")):
+                            with self.assertRaises(ValueError):
+                                check(receipt=wrong)
+                        with self.assertRaises(ValueError):
+                            check(pin=request)
+                        with self.assertRaises(ValueError):
+                            check(pins=dict(existing, prior=predecessor))
+                        self.assertEqual(tuple(db.iterdump()), before)
+                        db.rollback()
+                        continue
                     _append_receipt_locked(db, catalog, **IDENTITY, revision=1,
                                            prior=predecessor, operation="settle",
                                            request_digest=request)
