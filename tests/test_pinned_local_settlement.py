@@ -369,10 +369,12 @@ class PinnedFirstSettlementTests(unittest.TestCase):
         with closing(sqlite3.connect(store)) as db:
             self.assertEqual(tuple(db.iterdump()), before)
 
-    def _owner_loss_recovery(self, registry, authority, recovery, pending, final):
+    def _owner_loss_recovery(self, registry, authority, recovery, pending, final=None):
         import json
         from hashlib import sha256
-        from alphora._owner_loss_settlement_recovery import finalize_owner_pinned_loss_successor
+        from alphora._owner_loss_settlement_recovery import (
+            classify_owner_pinned_loss_settlement, finalize_owner_pinned_loss_successor,
+        )
 
         def pin(path):
             info = path.stat()
@@ -409,9 +411,34 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 with closing(sqlite3.connect(registry)) as reg:
                     self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                      pending)
+            # Both paths must reject an unpinned or incorrect LOSS witness.
+            for wrong in (dict(loss=None), dict(loss="wrong-loss")):
+                provision(dict(doc, **wrong))
+                with self.assertRaises(ValueError):
+                    classify_owner_pinned_loss_settlement(trust_root=root)
             provision(doc)
-            self._spawn(_cold_owner_loss_recovery, (root, final), 0)
-            self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=root), final)
+            store = Path(recovery["expected_row"][6])
+            with closing(sqlite3.connect(store)) as db:
+                before = tuple(db.iterdump())
+            expected_status = ("QUARANTINED_PREDECESSOR" if final is None
+                               else "COMMITTED_SUCCESSOR_PENDING")
+            self.assertEqual(classify_owner_pinned_loss_settlement(trust_root=root),
+                             (expected_status, pending))
+            with closing(sqlite3.connect(registry)) as reg:
+                self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                 pending)
+            if final is None:
+                with self.assertRaises(ValueError):
+                    finalize_owner_pinned_loss_successor(trust_root=root)
+                self.assertEqual(classify_owner_pinned_loss_settlement(trust_root=root),
+                                 (expected_status, pending))
+            else:
+                self._spawn(_cold_owner_loss_recovery, (root, final), 0)
+                self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=root), final)
+                self.assertEqual(classify_owner_pinned_loss_settlement(trust_root=root),
+                                 ("FINALIZED_SUCCESSOR", final))
+            with closing(sqlite3.connect(store)) as db:
+                self.assertEqual(tuple(db.iterdump()), before)
 
     def _exercise_settlement(self, mode):
         for journal in ("DELETE", "WAL"):
@@ -628,6 +655,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 pending = pending[:12] + (wrong, 0)
                             self._assert_classification(
                                 registry, recovery, "QUARANTINED_PREDECESSOR", pending)
+                            if mode == "incurred_preconsume_loss":
+                                self._owner_loss_recovery(registry, authority, recovery, pending)
                             with self.assertRaises(ValueError):
                                 _recover_pinned_first_buy_settlement(registry, **recovery)
                             with self.assertRaises(ValueError):

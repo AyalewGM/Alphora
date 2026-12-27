@@ -1,7 +1,7 @@
-"""Owner-bound, offline first-settlement finalization during durable LOSS.
+"""Owner-bound, offline first-settlement recovery during durable LOSS.
 
-Only an already committed successor may be finalized. This is not a posting
-or dispatch API. A trusted local owner must configure the root independently
+Classification is read-only; only an already committed successor may be
+finalized. This is not a posting or dispatch API. A trusted local owner must configure the root independently
 of candidate stores and retain its pins across restart. No automatic pin
 generation, caller-provided digest, reset, or trust-root rollback protection.
 The fixed synthetic catalog is not an installed operational runtime.
@@ -17,7 +17,9 @@ from ._enrolled_synthetic_fixture import _file_pin, _DIGEST, _SESSION, _CONFIG, 
 from ._enrolled_synthetic_launcher import _owned
 from ._financial_preflight import _reference_financial_catalog
 from ._independent_veto_prepare import _identity
-from ._pinned_local_settlement import _recover_pinned_first_buy_settlement
+from ._pinned_local_settlement import (
+    _classify_pinned_first_buy_settlement, _recover_pinned_first_buy_settlement,
+)
 
 _ERROR = "OWNER_SETTLEMENT_RECOVERY_UNVERIFIED"
 
@@ -47,6 +49,21 @@ def finalize_owner_pinned_loss_successor(*, trust_root):
     finalizer independently verifies the receipt, successor, and sticky LOSS
     under its existing locks. No financial DML or posting retry is available.
     """
+    return _owner_loss_recovery(trust_root, classify=False)
+
+
+def classify_owner_pinned_loss_settlement(*, trust_root):
+    """Classify an interrupted synthetic settlement under the exact LOSS pin.
+
+    QUARANTINED_PREDECESSOR is containment evidence only: without a posted
+    receipt the financial store cannot corroborate the request digest. This
+    report never authorizes retry, posting, finalization, or clearing LOSS.
+    The same independently retained owner-root assumptions apply.
+    """
+    return _owner_loss_recovery(trust_root, classify=True)
+
+
+def _owner_loss_recovery(trust_root, *, classify):
     try:
         root = Path(trust_root)
         if not root.is_absolute() or root.resolve(strict=True) != root:
@@ -96,7 +113,9 @@ def finalize_owner_pinned_loss_successor(*, trust_root):
                 session_id=_SESSION, venue_config=_CONFIG,
                 checkpoint_opening_receipt=_OPENING, receipt_bearing=True,
                 capacity_bearing=True)
-            return _recover_pinned_first_buy_settlement(
+            operation = (_classify_pinned_first_buy_settlement if classify
+                         else _recover_pinned_first_buy_settlement)
+            return operation(
                 registry, expected_row=tuple(row), expected_catalog=catalog,
                 expected=doc["successor"], trusted_request_digest=doc["request"],
                 required_loss=loss)
