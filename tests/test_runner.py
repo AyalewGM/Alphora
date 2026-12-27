@@ -621,10 +621,56 @@ class RunnerTests(unittest.TestCase):
                             for a in actions), actions)
         self.assertEqual(len(called), 1)
         self.assertEqual({o.symbol for o in self.ledger.orders()}, {"QQQ"})
-        # The newly observed FATAL must stay latched even if expiration
-        # removes the unknown venue order before terminal reconciliation.
+        # The newly observed FATAL must stay latched; broad matching and
+        # expiry cannot mutate either the unknown order or the known hold.
         self.assertTrue(report.halted)
         self.assertTrue(self.book.snapshot().halted)
+        unknown = self.venue.order_by_client("z" * 64)
+        self.assertEqual((unknown.status, unknown.filled), ("ACCEPTED", 0))
+        self.assertFalse(self.venue.fills(unknown.broker_order_id))
+        known = self.ledger.orders()[0]
+        self.assertEqual((known.status, known.filled), ("ACKED", 0))
+        self.assertGreater(self.book.snapshot().reserved_cash, D(0))
+        self.assertIsNone(report.final_equity)
+        self.assertFalse(any(a.startswith(("FILL:", "EXPIRED:")) for a in actions))
+
+    def test_mid_session_fatal_preserves_incurred_receipts_without_bulk_mutation(self):
+        from alphora.broker.base import DispatchRequest
+        from unittest.mock import patch
+        mgr = self.runner._mgr
+        actual_entry = mgr.execute_entry
+        incurred = []
+
+        def faulty_entry(*args, **kwargs):
+            view = actual_entry(*args, **kwargs)
+            # A known accepted local fill is incurred before FATAL is observed.
+            incurred.extend(self.venue.advance({"QQQ": D("40")}, at=mt(2)))
+            self.assertEqual(len(incurred), 1)
+            self.venue.dispatch(DispatchRequest("QQQ", "BUY", 1, D("10")),
+                                client_order_id="z" * 64)
+            return view
+
+        with patch.object(mgr, "execute_entry", side_effect=faulty_entry), \
+                patch.object(mgr, "expire_session", wraps=mgr.expire_session) as expire:
+            report = self.runner.run((self._two_entry_session(),))
+        expire.assert_not_called()
+        self.assertTrue(report.halted)
+        self.assertEqual(report.days[0].recon_status, "FATAL")
+        self.assertIsNone(report.final_equity)
+        unknown = self.venue.order_by_client("z" * 64)
+        self.assertEqual((unknown.status, unknown.filled), ("ACCEPTED", 0))
+        self.assertEqual(self.venue.fills(incurred[0].broker_order_id), tuple(incurred))
+        known = self.ledger.orders()[0]
+        self.assertEqual(known.broker_order_id, incurred[0].broker_order_id)
+        self.assertEqual((known.status, known.filled), ("ACKED", 0))
+        self.assertGreater(self.book.snapshot().reserved_cash, D(0))
+        with_reopen = OfflineReservations(
+            Path(self.tmp.name) / "book.sqlite", session_id="2026-11-02")
+        try:
+            self.assertTrue(with_reopen.snapshot().halted)
+            self.assertEqual(with_reopen.snapshot().pending, self.book.snapshot().pending)
+        finally:
+            with_reopen.close()
 
     def test_terminal_reconciliation_detects_new_post_expiration_discrepancy(self):
         # Post-expiration rogue venue order must be exposed by final

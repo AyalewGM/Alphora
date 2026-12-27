@@ -366,6 +366,23 @@ class PaperSessionRunner:
             # order might execute before its FATAL divergence is detected.
             actions = []
 
+            def quarantine_before_bulk_mutation():
+                # A known FATAL or unresolved local ownership is not authority
+                # to match or expire every working venue order. Preserve all
+                # existing obligations and incurred receipts for exact-order
+                # recovery instead of creating new effects under uncertainty.
+                if not (self._fatal_recon_seen or self._book.reconciliation_guarded()):
+                    return False
+                self._fatal_recon_seen = True
+                for sym in sorted(day.signals):
+                    if sym in marks and not any(
+                            a.startswith((f"ENTRY:{sym}:", f"ENTRY_VETO:{sym}:"))
+                            for a in actions):
+                        actions.append(f"ENTRY_VETO:{sym}:FATAL_RECONCILIATION")
+                reports.append(DayReport(
+                    day.day, None, None, None, None, tuple(actions), "FATAL", True))
+                return True
+
             def advance_startup(token):
                 actions.extend(f"FILL:{e.broker_order_id}"
                                for e in self._mgr.advance(
@@ -392,6 +409,8 @@ class PaperSessionRunner:
             # Startup WARN can retain unresolved obligations. The first
             # account mark is needed only after post-exit reconciliation.
             recon = self._reconcile_observed(at=now)
+            if quarantine_before_bulk_mutation():
+                continue
             # Exits first: they free shares and cash for same-day re-entry.
             for sym, qty, cost in snap.positions:
                 if sym not in marks:
@@ -422,6 +441,8 @@ class PaperSessionRunner:
                     actions.append(f"EXIT_VETO:{sym}:{exc}")
             # Settle this day's exit fills BEFORE arming the loss halt —
             # liquidation proceeds must land in the book while it is open.
+            if quarantine_before_bulk_mutation():
+                continue
             actions.extend(f"FILL:{e.broker_order_id}"
                            for e in self._mgr.advance(marks, at=now))
             self._mgr.sync(now=now)
@@ -490,9 +511,13 @@ class PaperSessionRunner:
                     actions.append(f"ENTRY_VETO:{sym}:{exc}")
             # Orders dispatched today meet the same asserted-executable mark;
             # a limit at the mark fills same-day, then leftovers expire EOD.
+            if quarantine_before_bulk_mutation():
+                continue
             actions.extend(f"FILL:{e.broker_order_id}"
                            for e in self._mgr.advance(marks, at=now))
             self._mgr.sync(now=now)
+            if quarantine_before_bulk_mutation():
+                continue
             for broker_id in self._mgr.expire_session(at=now):
                 actions.append(f"EXPIRED:{broker_id}")
             # Entries may fill after the first observation (with simulated
