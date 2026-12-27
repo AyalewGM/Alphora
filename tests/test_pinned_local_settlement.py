@@ -603,9 +603,16 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 _publish_loss(registry, **IDENTITY, token="incurred-committed-loss")
                                 pending = pending[:5] + ("incurred-committed-loss",) + pending[6:]
                                 recovery["required_loss"] = "incurred-committed-loss"
+                                # Classification pins the exact observed LOSS state;
+                                # finalization's None means no external assertion,
+                                # not an assertion of CLEAR. A wrong explicit token
+                                # must fail without advancing the pending registry.
+                                with self.assertRaises(ValueError):
+                                    _classify_pinned_first_buy_settlement(
+                                        registry, **dict(recovery, required_loss=None))
                                 with self.assertRaises(ValueError):
                                     _recover_pinned_first_buy_settlement(
-                                        registry, **dict(recovery, required_loss=None))
+                                        registry, **dict(recovery, required_loss="wrong-loss"))
                                 with closing(sqlite3.connect(registry)) as reg:
                                     self.assertEqual(reg.execute(
                                         "SELECT * FROM veto_registry_v3").fetchone(), pending)
@@ -648,6 +655,14 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             required_loss=recovery["required_loss"]), final)
                         self._assert_classification(
                             registry, recovery, "FINALIZED_SUCCESSOR", final)
+                        if mode == "incurred_postcommit_loss":
+                            # An unasserted external token does not clear a
+                            # durable LOSS or replay a committed settlement.
+                            self.assertEqual(_recover_pinned_first_buy_settlement(
+                                registry, **dict(recovery, required_loss=None)), final)
+                            with closing(sqlite3.connect(registry)) as reg:
+                                self.assertEqual(reg.execute(
+                                    "SELECT * FROM veto_registry_v3").fetchone(), final)
                         with closing(fixture.connect(store, journal)) as target:
                             self.assertEqual(tuple(target.iterdump()), final_dump)
                         continue
