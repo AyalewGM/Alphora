@@ -348,6 +348,65 @@ class RunnerTests(unittest.TestCase):
                 else:
                     self.assertTrue(self.book.reconciliation_guarded())
 
+    def test_mid_session_nonowner_does_not_observe_after_competing_clear(self):
+        from unittest.mock import patch
+        root = Path(self.tmp.name)
+        other = OfflineReservations(root / "book.sqlite",
+                                    session_id="2026-11-02")
+        begin = self.book.begin_reconciliation
+        calls = []
+
+        def compete():
+            if not calls:
+                calls.append("startup")
+                return begin()
+            calls.append("mid-session")
+            token = other.begin_reconciliation()
+            self.assertIsNotNone(token)
+            self.assertIsNone(begin())
+            # The real competing connection finishes before the loser
+            # would read venue evidence; the book is CLEAR again.
+            self.assertFalse(other.finish_reconciliation(token, fatal=False))
+            return None
+
+        try:
+            import alphora.runner as runner_mod
+            with (patch.object(self.book, "begin_reconciliation", side_effect=compete),
+                  patch("alphora.runner.reconcile", wraps=runner_mod.reconcile) as inspect,
+                  patch.object(self.runner._mgr, "execute_entry") as entry,
+                  patch.object(self.runner._mgr, "expire_session") as expire):
+                report = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+            self.assertEqual(calls, ["startup", "mid-session"])
+            self.assertEqual(inspect.call_count, 2)  # startup pre/post only
+            entry.assert_not_called()
+            expire.assert_not_called()
+            self.assertTrue(report.halted)
+            self.assertIsNone(report.final_equity)
+            self.assertEqual(report.days[0].recon_status, "FATAL")
+            self.assertEqual(self.ledger.orders(), ())
+            self.assertEqual(self.book.snapshot().cash, D("100000"))
+            self.assertFalse(other.reconciliation_guarded())
+        finally:
+            other.close()
+
+    def test_mid_session_nonowner_preserves_active_guard_without_inspection(self):
+        from unittest.mock import patch
+        token = self.book.begin_reconciliation()
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        try:
+            runner = PaperSessionRunner(book=other, ledger=self.ledger,
+                                        adapter=self.venue)
+            with patch("alphora.runner.reconcile",
+                       side_effect=AssertionError("non-owner inspection")) as inspect:
+                self.assertIsNone(runner._reconcile_observed(at=mt(2)))
+            inspect.assert_not_called()
+            self.assertTrue(runner._fatal_recon_seen)
+            self.assertTrue(other.reconciliation_guarded())
+            self.assertFalse(self.book.finish_reconciliation(token, fatal=False))
+        finally:
+            other.close()
+
     def test_startup_advance_retains_guard_until_post_check(self):
         from unittest.mock import patch
         import alphora.runner as runner_mod

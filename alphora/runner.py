@@ -194,13 +194,12 @@ class PaperSessionRunner:
             # A prior crash or another active runner owns the check: do not
             # infer that a fresh CLEAN certificate can lift its safety stop.
             self._fatal_recon_seen = True
-            # Startup has no already-incurred work from this runner to settle.
-            # Do not inspect venue evidence or fabricate a certificate when
-            # another owner (or an unresolved prior halt) holds the guard.
-            # Mid-session recovery is still the legacy path pending the
-            # authoritative shared transaction owner integration.
-            if require_owner:
-                return None
+            # Ownership is required for every observation, not just startup.
+            # The other owner can clear its CHECKING token while an unowned
+            # inspection is in flight; a failed FATAL publication could then
+            # leave CLEAR on cold reopen. Never inspect or publish a verdict
+            # without our own durable prearm. Recovery is a separate owner.
+            return None
         try:
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
             if (startup_action is not None and token is not None
@@ -433,6 +432,9 @@ class PaperSessionRunner:
                     # A previous exit can mutate the venue, ledger and book.
                     # Refresh the certificate before each distinct SELL dispatch.
                     recon = self._reconcile_observed(at=now)
+                    if recon is None:
+                        actions.append(f"EXIT_VETO:{sym}:FATAL_RECONCILIATION")
+                        break
                     view = self._mgr.execute_exit(
                         plan, symbol=sym, limit_price=marks[sym],
                         recon=recon, fee_budget=self._fee, now=now)
@@ -457,6 +459,9 @@ class PaperSessionRunner:
             # WARN may include unsettled fills and FATAL may indicate cash
             # or position divergence. Neither certifies this account mark.
             # Do not assert reconciled=True or admit new BUYs on that basis.
+            if recon is None:
+                quarantine_before_bulk_mutation()
+                continue
             entry_mark_verified = (
                 recon.status == "CLEAN" and not self._fatal_recon_seen)
             if entry_mark_verified:
@@ -503,6 +508,9 @@ class PaperSessionRunner:
                     # open orders. A fresh certificate is required for *each*
                     # attempted dispatch, not merely once per daily mark.
                     recon = self._reconcile_observed(at=now)
+                    if recon is None:
+                        actions.append(f"ENTRY_VETO:{sym}:FATAL_RECONCILIATION")
+                        break
                     view = self._mgr.execute_entry(
                         plan, account, recon=recon, fee_budget=self._fee,
                         now=now, reconciled=True, expected_snapshot=snap)
@@ -526,6 +534,9 @@ class PaperSessionRunner:
             # Reconcile before valuation so an unavailable mark cannot
             # prevent terminal containment of an uncertified account.
             final_recon = self._reconcile_observed(at=now)
+            if final_recon is None:
+                quarantine_before_bulk_mutation()
+                continue
             if final_recon.status == "CLEAN" and not self._fatal_recon_seen:
                 final = self._observe_guarded_daily_loss(final, marks)
             else:
