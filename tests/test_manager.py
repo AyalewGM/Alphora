@@ -1061,6 +1061,86 @@ class ManagerTests(unittest.TestCase):
     def test_dispatch_fence_sell_fatal_dispatch_wins(self):
         self._exercise_dispatch_fence(side="SELL", guard="FATAL", guard_wins=False)
 
+    def test_bulk_venue_fence_denies_direct_calls_under_quarantine(self):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        token = self.book._begin_loss_observation()
+        self.assertIsNotNone(token)
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        with patch.object(self.venue, "advance", wraps=self.venue.advance) as advance, \
+                patch.object(self.venue, "expire_session",
+                             wraps=self.venue.expire_session) as expiry:
+            for owner in (None, token, "a" * 32):
+                with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                    self.mgr.advance({"SPY": D("49")}, at=at(1),
+                                     _reconciliation_token=owner)
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.expire_session(at=at(100))
+            self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                              self.venue.open_orders(),
+                              self.venue.account_snapshot()), before)
+            self.book.finish_reconciliation(None, fatal=True)
+            self.reopen()
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(2))
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.expire_session(at=at(100))
+            advance.assert_not_called()
+            expiry.assert_not_called()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.get(KEY).status, "ACKED")
+
+    def test_bulk_venue_fence_requires_exact_startup_owner(self):
+        from unittest.mock import patch
+        token = self.book.begin_reconciliation()
+        with patch.object(self.venue, "advance", wraps=self.venue.advance) as advance:
+            for wrong in (None, "a" * 32):
+                with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                    self.mgr.advance({}, at=at(1), _reconciliation_token=wrong)
+            advance.assert_not_called()
+            self.mgr.advance({}, at=at(1), _reconciliation_token=token)
+            advance.assert_called_once()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.book.finish_reconciliation(token, fatal=False)
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+            self.mgr.advance({}, at=at(2), _reconciliation_token=token)
+
+    def test_bulk_venue_fence_serializes_competing_guard_writer(self):
+        import sqlite3
+        from unittest.mock import patch
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        other._db.execute("PRAGMA busy_timeout=0")
+        try:
+            self.mgr.execute_entry(self.entry(), self.account(),
+                                   recon=self.recon(), now=at(), reconciled=True)
+            for name in ("advance", "expire_session"):
+                with self.subTest(operation=name):
+                    original = getattr(self.venue, name)
+
+                    def mutate(*args, **kwargs):
+                        with self.assertRaises(sqlite3.OperationalError) as locked:
+                            other.finish_reconciliation(None, fatal=True)
+                        self.assertEqual(locked.exception.sqlite_errorcode,
+                                         sqlite3.SQLITE_BUSY)
+                        self.assertFalse(other.reconciliation_guarded())
+                        return original(*args, **kwargs)
+
+                    with patch.object(self.venue, name, side_effect=mutate) as call:
+                        if name == "advance":
+                            self.mgr.advance({"SPY": D("51")}, at=at(1))
+                        else:
+                            self.mgr.expire_session(at=at(100))
+                        call.assert_called_once()
+            self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+            self.assertEqual(self.ledger.get(KEY).status, "EXPIRED")
+            other.finish_reconciliation(None, fatal=True)
+            self.assertTrue(self.book.reconciliation_guarded())
+        finally:
+            other.close()
+
     def test_sync_during_dispatch_does_not_release_hold(self):
         from unittest.mock import patch
 

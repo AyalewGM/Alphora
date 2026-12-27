@@ -530,6 +530,31 @@ class OfflineReservations:
             yield
 
     @contextmanager
+    def _local_bulk_venue_fence(self, *, reconciliation_token=None):
+        """Serialize legacy local matching/expiry with book guard publication.
+
+        Only CLEAR or the exact ordinary startup reconciliation token permits
+        a synchronous venue mutation. A loss-observation token never does.
+        This is a book-local writer fence, not authenticated authority or an
+        atomic transaction spanning the adapter and ledger. Settle incurred
+        receipts after releasing the lock; do not call sync inside this scope.
+        """
+        if reconciliation_token is not None and (
+                type(reconciliation_token) is not str
+                or not re.fullmatch(r"[0-9a-f]{32}", reconciliation_token)):
+            raise ValueError("RECONCILIATION_GUARDED")
+        required = (("CLEAR", None) if reconciliation_token is None
+                    else ("CHECKING", reconciliation_token))
+        with self._write():
+            if self._guard_state() != required:
+                raise ValueError("RECONCILIATION_GUARDED")
+            self._dispatch_fence_active = True
+            try:
+                yield
+            finally:
+                self._dispatch_fence_active = False
+
+    @contextmanager
     def local_new_sell_intent_fence(self):
         """Fence legacy SELL ledger creation against existing book guards.
 

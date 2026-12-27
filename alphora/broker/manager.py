@@ -507,7 +507,9 @@ class PaperOrderManager:
 
     def advance(self, marks, *, at, _reconciliation_token=None):
         """Feed caller-asserted marks to the venue, then settle fills."""
-        events = self._adapter.advance(marks, at=at)
+        with self._book._local_bulk_venue_fence(
+                reconciliation_token=_reconciliation_token):
+            events = self._adapter.advance(marks, at=at)
         if _reconciliation_token is None:
             self.sync(now=at)
         else:
@@ -516,7 +518,8 @@ class PaperOrderManager:
 
     def expire_session(self, *, at):
         """Expire venue DAY orders at session end, then settle the fallout."""
-        expired = self._adapter.expire_session(at=at)
+        with self._book._local_bulk_venue_fence():
+            expired = self._adapter.expire_session(at=at)
         self.sync(now=at)
         return expired
 
