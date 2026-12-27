@@ -199,6 +199,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_owner_pinned_incurred_predecessor_requires_dual_sticky_loss(self):
         self._exercise_settlement("incurred_dual_loss_evidence")
 
+    def test_owner_pinned_incurred_predecessor_rejects_v2_only_and_mismatch(self):
+        self._exercise_settlement("incurred_dual_loss_mismatch")
+
     def test_incurred_loss_before_consumption_quarantines(self):
         self._exercise_settlement("incurred_preconsume_loss")
 
@@ -653,7 +656,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         with closing(fixture.connect(store, journal)) as target:
                             incurred_dump = tuple(target.iterdump())
                         pending = row[:11] + ("settle", successor, 0)
-                        if mode == "incurred_dual_loss_evidence":
+                        if mode in ("incurred_dual_loss_evidence", "incurred_dual_loss_mismatch"):
                             import json
                             from hashlib import sha256
                             from alphora._independent_veto_prepare import _prepare_registered_veto
@@ -694,6 +697,26 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 with self.assertRaises(ValueError):
                                     verify()  # neither authority has LOSS
                                 self.assertEqual(dumps(), original)
+                                if mode == "incurred_dual_loss_mismatch":
+                                    _prepare_registered_veto(
+                                        authority, portfolio="portfolio", authority="authority",
+                                        minimum_generation=0, token=manifest["loss"])
+                                    original = dumps()
+                                    with self.assertRaises(ValueError):
+                                        verify()  # V2-only LOSS is insufficient
+                                    self.assertEqual(dumps(), original)
+                                    _publish_loss(registry, **IDENTITY, token="different-registry-loss")
+                                    original = dumps()
+                                    for token in (manifest["loss"], "different-registry-loss"):
+                                        provision(dict(manifest, loss=token))
+                                        with self.assertRaises(ValueError):
+                                            verify()  # neither token matches both stores
+                                        self.assertEqual(dumps(), original)
+                                    with closing(fixture.connect(store, journal)) as target:
+                                        self.assertEqual(tuple(target.iterdump()), incurred_dump)
+                                        self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
+                                        self.assertEqual(_SettlementCursor(target).snapshot(), ())
+                                    continue
                                 _publish_loss(registry, **IDENTITY, token=manifest["loss"])
                                 original = dumps()
                                 with self.assertRaises(ValueError):
