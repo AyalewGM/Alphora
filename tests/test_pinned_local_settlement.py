@@ -363,6 +363,50 @@ class PinnedFirstSettlementTests(unittest.TestCase):
         with closing(sqlite3.connect(store)) as db:
             self.assertEqual(tuple(db.iterdump()), before)
 
+    def _owner_loss_recovery(self, registry, authority, recovery, pending, final):
+        import json
+        from hashlib import sha256
+        from alphora._owner_loss_settlement_recovery import finalize_owner_pinned_loss_successor
+
+        def pin(path):
+            info = path.stat()
+            return [str(path), info.st_dev, info.st_ino]
+
+        doc = dict(fixture="offline-first-settlement-loss-v1",
+                   registry=pin(registry), authority=pin(authority),
+                   row=list(recovery["expected_row"]), successor=recovery["expected"],
+                   request=recovery["trusted_request_digest"],
+                   loss=recovery["required_loss"])
+        with tempfile.TemporaryDirectory() as trusted:
+            root = Path(trusted)
+            manifest, digest = root / "recovery.json", root / "recovery.sha256"
+
+            def provision(value):
+                raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+                manifest.write_bytes(raw)
+                digest.write_bytes(sha256(raw).hexdigest().encode("ascii") + b"\n")
+                return raw
+
+            with self.assertRaises(ValueError):
+                finalize_owner_pinned_loss_successor(trust_root=root)
+            raw = provision(doc)
+            manifest.write_bytes(raw + b" ")
+            with self.assertRaises(ValueError):
+                finalize_owner_pinned_loss_successor(trust_root=root)
+            # Even an internally consistent owner envelope must name the
+            # actual non-null sticky LOSS and exact committed successor.
+            for wrong in (dict(loss=None), dict(loss="wrong-loss"),
+                          dict(request="0"*64), dict(successor="0"*64)):
+                provision(dict(doc, **wrong))
+                with self.assertRaises(ValueError):
+                    finalize_owner_pinned_loss_successor(trust_root=root)
+                with closing(sqlite3.connect(registry)) as reg:
+                    self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                     pending)
+            provision(doc)
+            self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=root), final)
+            self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=root), final)
+
     def _exercise_settlement(self, mode):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
@@ -620,8 +664,11 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 registry, recovery, "COMMITTED_SUCCESSOR_PENDING", pending)
                             final = row[:5] + (recovery["required_loss"],) + row[6:9] + (
                                 2, successor, None, None, 0)
-                            self._spawn(_cold_settlement_recovery,
-                                        (registry, recovery, final), 0)
+                            if mode == "incurred_postcommit_loss":
+                                self._owner_loss_recovery(registry, authority, recovery, pending, final)
+                            else:
+                                self._spawn(_cold_settlement_recovery,
+                                            (registry, recovery, final), 0)
                             with closing(fixture.connect(store, journal)) as target:
                                 self.assertEqual(tuple(target.iterdump()), committed_dump)
                         elif mode == "incurred_competing":
