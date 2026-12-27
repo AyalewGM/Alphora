@@ -100,6 +100,32 @@ def _die_after_unpublished_pinned_loss(registry, pin):
     raise AssertionError("LOSS unexpectedly published while registry locked")
 
 
+def _die_after_prearmed_authority_contention(registry, pin, catalog):
+    """A real child observes LOSS only after durable registry prearm."""
+    from time import monotonic_ns
+    from alphora._financial_operation_registry import _observe_after_pinned_prearm
+    with closing(sqlite3.connect(pin[3], isolation_level=None)) as blocker:
+        def observe():
+            # The first independent veto write will be blocked, but the
+            # registry must already be durably PENDING.
+            with closing(sqlite3.connect(registry)) as db:
+                assert db.execute("SELECT * FROM veto_registry_v3").fetchone() == (
+                    pin[:11] + ("observe-loss", None, 0))
+            blocker.execute("BEGIN IMMEDIATE")
+            return False
+
+        try:
+            _observe_after_pinned_prearm(
+                registry, expected_row=pin, expected_catalog=catalog,
+                operation="observe-loss", loss_token="loss",
+                observe=observe, deadline_ns=monotonic_ns() + 10_000_000_000)
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_BUSY and blocker.in_transaction:
+                os._exit(79)
+            raise
+    raise AssertionError("expected authority contention after observation")
+
+
 class V3SettledAdmissionTests(unittest.TestCase):
     def _spawn_pinned_worker(self, target, args, *, exitcode):
         process = multiprocessing.get_context("spawn").Process(target=target, args=args)
@@ -250,6 +276,72 @@ class V3SettledAdmissionTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(commitment(db, catalog), prior)
                         self.assertEqual(tuple(db.iterdump()), original)
+
+    def test_first_authority_write_contention_after_prearm_survives_death(self):
+        # Restricted synchronous owner only. Not proof of authenticated
+        # monitor authority or safety of unprearmed publication.
+        from time import monotonic_ns
+        from alphora._financial_operation_registry import _observe_after_pinned_prearm
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                store, registry, authority = (
+                    Path(tmp) / name for name in
+                    ("financial.db", "registry.db", "authority.db"))
+                _create_financial_store(store, **GENESIS)
+                catalog = _reference_financial_catalog(**GENESIS)
+                with closing(fixture.connect(store, journal)) as db:
+                    prior = commitment(db, catalog)
+                    original = tuple(db.iterdump())
+                with closing(sqlite3.connect(authority, isolation_level=None)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                     (journal.lower(),))
+                    db.execute(_REGISTERED_DDL)
+                    db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                stat = store.stat()
+                pin = (1, "portfolio", "authority", str(authority), "epoch",
+                       None, str(store), stat.st_dev, stat.st_ino, 0,
+                       prior, None, None, 0)
+                with closing(sqlite3.connect(registry, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode=" + journal)
+                    db.execute(_OPERATION_DDL)
+                    db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               pin)
+
+                # Contention before prearm must prevent observation itself.
+                calls = []
+                with closing(sqlite3.connect(authority, isolation_level=None)) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    with self.assertRaises(sqlite3.OperationalError) as ctx:
+                        _observe_after_pinned_prearm(
+                            registry, expected_row=pin, expected_catalog=catalog,
+                            operation="blocked-observation", loss_token="loss",
+                            observe=lambda: calls.append(True) or False,
+                            deadline_ns=monotonic_ns() + 10_000_000_000)
+                    self.assertEqual(ctx.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                self.assertEqual(calls, [])
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), pin)
+
+                # Now fail the first V2 write after the observation callback.
+                # A fresh process dies without cleanup. Only the earlier V3
+                # PENDING survives; V2 remains CLEAR.
+                self._spawn_pinned_worker(_die_after_prearmed_authority_contention,
+                                          (registry, pin, catalog), exitcode=79)
+                pending = pin[:11] + ("observe-loss", None, 0)
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                     pending)
+                with closing(sqlite3.connect(authority)) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
+                        (0, "CLEAR", None))
+                with self.assertRaises(ValueError):
+                    _prearm_pinned_operation(registry, expected_row=pin,
+                                             expected_catalog=catalog,
+                                             operation="distinct-buy")
+                with closing(fixture.connect(store, journal)) as db:
+                    self.assertEqual(commitment(db, catalog), prior)
+                    self.assertEqual(tuple(db.iterdump()), original)
 
     def test_first_full_buy_settlement_predecessor_is_read_only_and_pinned(self):
         from alphora._financial_capacity_reservation import (
