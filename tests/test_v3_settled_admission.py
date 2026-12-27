@@ -838,7 +838,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
             _append_capacity_reservation_locked,
         )
         for journal in ("DELETE", "WAL"):
-            for scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
+            for scenario in ("exact", "wrapper_enrolled", "post_commit_loss", "wrapper_post_commit_loss",
                              "wrapper_post_commit_recovery", "wrapper_wrong_successor", "wrapper_wrong_request",
                              "wrapper_crash_clear", "wrapper_crash_loss", "wrapper_crash_late_loss",
                              "wrapper_concurrent", "wrapper_observation_missing",
@@ -1170,6 +1170,49 @@ class V3SettledAdmissionTests(unittest.TestCase):
                             self.assertEqual(created.status, "CREATED")
                             self.assertEqual(reserved.reserved_cash, D(5001))
                             self.assertEqual(final[9:], (1, expected, None, None, 0))
+                        elif scenario == "wrapper_enrolled":
+                            from hashlib import sha256
+                            import json
+                            from alphora._enrolled_synthetic_fixture import _run_enrolled_first_fixture
+
+                            def file_pin(path):
+                                info = path.stat()
+                                return [str(path), info.st_dev, info.st_ino]
+
+                            manifest = dict(fixture="offline-genesis-first-buy-v1",
+                                            registry=file_pin(registry),
+                                            authority=file_pin(authority),
+                                            row=list(enrollment), successor=expected)
+
+                            def wire(doc):
+                                return json.dumps(doc, sort_keys=True,
+                                                  separators=(",", ":")).encode("ascii")
+
+                            raw = wire(manifest)
+                            trusted = sha256(raw).hexdigest()
+                            for bad, digest in (
+                                    (raw, None),
+                                    (raw + b" ", trusted),
+                                    (wire(manifest | {"fixture": "unknown"}), trusted)):
+                                with self.assertRaises(ValueError):
+                                    _run_enrolled_first_fixture(bad, trusted_digest=digest)
+                            wrong_registry = manifest | {
+                                "registry": [str(registry), registry.stat().st_dev, 0]}
+                            bad = wire(wrong_registry)
+                            with self.assertRaises(ValueError):
+                                _run_enrolled_first_fixture(bad, trusted_digest=sha256(bad).hexdigest())
+                            with closing(sqlite3.connect(registry)) as db:
+                                self.assertEqual(db.execute(
+                                    "SELECT * FROM veto_registry_v3").fetchone(), enrollment)
+                            with closing(fixture.connect(store, journal)) as db:
+                                self.assertEqual(commitment(db, catalog), prior)
+                            created, reserved, final = _run_enrolled_first_fixture(
+                                raw, trusted_digest=trusted)
+                            self.assertEqual(created.status, "CREATED")
+                            self.assertEqual(reserved.reserved_cash, D(5001))
+                            self.assertEqual(final[9:], (1, expected, None, None, 0))
+                            with self.assertRaises(ValueError):
+                                _run_enrolled_first_fixture(raw, trusted_digest=trusted)
                         elif scenario == "exact":
                             created, reserved, final = _admit_pinned_first_buy(registry, **call)
                             self.assertEqual(created.status, "CREATED")
@@ -1180,7 +1223,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                 _admit_pinned_first_buy(registry, **call)
                         with closing(sqlite3.connect(registry)) as db:
                             observed = db.execute("SELECT * FROM veto_registry_v3").fetchone()
-                        if scenario in ("exact", "wrapper_concurrent"):
+                        if scenario in ("exact", "wrapper_concurrent", "wrapper_enrolled"):
                             self.assertEqual(observed, enrollment[:9] + (1, expected, None, None, 0))
                         elif scenario in ("wrapper_wrong_request", "wrapper_observation_missing",
                                           "wrapper_observation_prearm_busy"):
@@ -1267,7 +1310,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                                     attempt()
                             self.assertFalse(db.in_transaction)
                     with closing(fixture.connect(store, journal)) as db:
-                        accepted = scenario in ("exact", "post_commit_loss", "wrapper_post_commit_loss",
+                        accepted = scenario in ("exact", "wrapper_enrolled", "post_commit_loss", "wrapper_post_commit_loss",
                                                 "wrapper_concurrent", "wrapper_repin_after_commit",
                                                 "wrapper_post_commit_recovery") or scenario.startswith("wrapper_crash_")
                         self.assertEqual(commitment(db, catalog), expected if accepted else prior)
@@ -1284,7 +1327,7 @@ class V3SettledAdmissionTests(unittest.TestCase):
                         if accepted:
                             self.assertEqual(db.execute("SELECT shares FROM main.financial_capacity_reservations_v1").fetchall(),
                                              [(100,)])
-                    if scenario in ("exact", "wrapper_concurrent"):
+                    if scenario in ("exact", "wrapper_concurrent", "wrapper_enrolled"):
                         final = _finalize_committed_operation(
                             registry, store=store, expected_catalog=catalog,
                             expected=expected, **args)
