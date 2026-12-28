@@ -143,6 +143,45 @@ class SessionEquityCheckpointTests(unittest.TestCase):
             self.rollover("105000", "d" * 64)
         self.assertTrue(self.mark("102000").halted)
 
+    def test_partial_financial_catalog_cannot_use_isolated_rollover(self):
+        # Each fragment is independently sufficient to disqualify an
+        # apparently pristine checkpoint; no valid book rows are needed.
+        for marker in (
+            "ledger_meta", "orders", "order_events", "order_fills",
+            "local_venue_order_v1", "local_venue_fill_v1",
+            "local_venue_lifecycle_v1", "local_venue_quarantine_v1",
+            "local_venue_config_v1", "local_settlement_cursor_v1",
+            "financial_operation_receipts_v1",
+            "financial_capacity_reservations_v1",
+        ):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as root:
+                path = str(Path(root) / "fragment.sqlite")
+                for journal in ("DELETE", "WAL"):
+                    with self.subTest(journal=journal):
+                        with sqlite3.connect(path, isolation_level=None) as db:
+                            self.assertEqual(db.execute(
+                                "PRAGMA journal_mode=" + journal).fetchone()[0].upper(), journal)
+                            checkpoint = SessionEquityCheckpoint(db)
+                            if journal == "DELETE":
+                                checkpoint.bootstrap("2026-11-02", D("100000"), A,
+                                                     proven_new_book=True)
+                                checkpoint.observe(session_id="2026-11-02",
+                                    equity=D("105000"), receipt=B, expected_revision=0,
+                                    reconciled=True, marks_verified=True)
+                                # Deliberately malformed, empty catalog object.
+                                db.execute('CREATE TABLE "' + marker.upper() + '" (x)')
+                            before = tuple(db.iterdump())
+                            old = checkpoint.snapshot()
+                            with self.assertRaisesRegex(
+                                    ValueError, "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"):
+                                checkpoint.rollover(previous_session=old.session_id,
+                                    next_session="2026-11-03", opening_equity=D("105000"),
+                                    opening_receipt=C, expected_revision=old.revision,
+                                    reconciled=True, zero_pending=True, verified_calendar=True)
+                            self.assertEqual(checkpoint.snapshot(), old)
+                            self.assertEqual(tuple(db.iterdump()), before)
+                        db.close()
+
     def test_stale_revision_replay_and_bad_provenance_fail_closed(self):
         self.initial()
         old = self.store.snapshot()

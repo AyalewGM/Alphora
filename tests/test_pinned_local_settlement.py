@@ -588,7 +588,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
         import hashlib
         import json
         from zoneinfo import ZoneInfo
-        from alphora._financial_transaction import _financial_write
+        from alphora._financial_transaction import _financial_write, FinancialTransactionError
         from alphora._session_opening_valuation import (
             OpeningMark, _inspect_common_owner_opening_locked)
         from alphora.research.session_calendar import VenueDay, inspect_session_calendar
@@ -615,6 +615,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
             "session_id": fixture.SESSION, "event_count": 0, "tip": "0" * 64,
         }, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
         snapshots = {"financial": lambda: tuple(db.iterdump())}
+        verified = []
         with _financial_write(db, snapshots) as owner:
             owner.apply("financial", checkpoint._observe_in_transaction,
                 session_id=fixture.SESSION, equity=D("100000"),
@@ -665,6 +666,29 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     self.assertEqual(_inspect_common_owner_opening_locked(
                         db, owner=owner, **args), result)
                     self.assertEqual(tuple(db.iterdump()), before)
+                    verified.append((args, result))
+        # A verified populated valuation must not make the legacy
+        # checkpoint mutation path an operational rollover authority.
+        # Exercise the actual mutation primitive, including caught failure
+        # poisoning, for both overnight directions.
+        for evidence_args, valuation in verified:
+            with self.subTest(contained_opening=valuation.opening_equity):
+                with self.assertRaisesRegex(FinancialTransactionError,
+                                            "FINANCIAL_TRANSACTION_UNUSABLE"):
+                    with _financial_write(db, snapshots) as owner:
+                        self.assertEqual(_inspect_common_owner_opening_locked(
+                            db, owner=owner, **evidence_args), valuation)
+                        with self.assertRaisesRegex(
+                                ValueError, "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"):
+                            owner.apply("financial", checkpoint._rollover_in_transaction,
+                                previous_session=fixture.SESSION,
+                                next_session="2026-12-17",
+                                opening_equity=valuation.opening_equity,
+                                opening_receipt=valuation.evidence_receipt,
+                                expected_revision=prior.revision, reconciled=True,
+                                zero_pending=True, verified_calendar=True)
+                self.assertEqual(tuple(db.iterdump()), before)
+                self.assertEqual(checkpoint.snapshot(), prior)
         with self.assertRaises(ValueError):
             with _financial_write(db, snapshots) as owner:
                 _inspect_common_owner_opening_locked(db, owner=owner, **dict(args, marks=()))
@@ -1414,6 +1438,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as original:
                         with closing(sqlite3.connect(root / "opening-copy.db", isolation_level=None)) as copy:
                             original.backup(copy)
+                            self.assertEqual(copy.execute(
+                                "PRAGMA journal_mode=" + journal).fetchone()[0].upper(), journal)
                             copy.execute("PRAGMA foreign_keys=ON")
                             self._check_settled_opening_valuation(copy, catalog)
                         self.assertEqual(tuple(original.iterdump()), before)

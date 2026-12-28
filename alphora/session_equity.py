@@ -876,9 +876,19 @@ class SessionEquityCheckpoint:
         # financial epoch yet. Catalog evidence is deliberately sufficient
         # to refuse even an apparent replay; never infer a pristine book
         # from missing metadata rows or an unfamiliar marker shape.
+        # A partially restored or independently created OMS/venue store is
+        # not an isolated checkpoint merely because the book tables are
+        # missing. Preserve containment across all known financial catalogs,
+        # including receipt/capacity-only fragments and malformed objects.
         markers = ("book_meta", "book_equity_enrollment", "buy_intents",
                    "hypothetical_fills", "hypothetical_sells",
-                   "reconciliation_guard")
+                   "reconciliation_guard", "ledger_meta", "orders",
+                   "order_events", "order_fills", "local_venue_order_v1",
+                   "local_venue_fill_v1", "local_venue_lifecycle_v1",
+                   "local_venue_quarantine_v1", "local_venue_config_v1",
+                   "local_settlement_cursor_v1",
+                   "financial_operation_receipts_v1",
+                   "financial_capacity_reservations_v1")
         placeholders = ",".join("?" for _ in markers)
         if self._db.execute(
                 f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
