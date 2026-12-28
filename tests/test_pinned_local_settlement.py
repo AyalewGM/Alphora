@@ -588,6 +588,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
         import hashlib
         import json
         from zoneinfo import ZoneInfo
+        from alphora._financial_transaction import _financial_write
         from alphora._session_opening_valuation import (
             OpeningMark, _inspect_common_owner_opening_locked)
         from alphora.research.session_calendar import VenueDay, inspect_session_calendar
@@ -609,9 +610,13 @@ class PinnedFirstSettlementTests(unittest.TestCase):
         checkpoint = SessionEquityCheckpoint(db)
         # Fixture-only previous close: $94,999 cash + 100 x $50.01.
         # No update to the protected original or its external registry.
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            checkpoint._observe_in_transaction(
+        origin = hashlib.sha256(json.dumps({
+            "domain": "alphora-order-origin-history-v1",
+            "session_id": fixture.SESSION, "event_count": 0, "tip": "0" * 64,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+        snapshots = {"financial": lambda: tuple(db.iterdump())}
+        with _financial_write(db, snapshots) as owner:
+            owner.apply("financial", checkpoint._observe_in_transaction,
                 session_id=fixture.SESSION, equity=D("100000"),
                 receipt=fixture.MARK, expected_revision=0,
                 reconciled=True, marks_verified=True)
@@ -646,22 +651,24 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     ).encode("ascii")).hexdigest()
                     args = dict(expected_catalog=catalog, previous_session=fixture.SESSION,
                         venue_config=fixture.CONFIG, settled_policy_revision="r1",
-                        predecessor_financial_receipt=commitment, next_session="2026-12-17",
+                        predecessor_financial_receipt=commitment, origin_history_pin=(0, origin),
+                        next_session="2026-12-17",
                         calendar=calendar, expected_calendar_sha256=calendar.sha256,
                         expected_venue_mic="XNYS", final_mark_at=close,
                         final_mark_received_at=close, opening_at=opening,
                         decision_cutoff=opening, marks=(OpeningMark(
                             "SPY", D(price), opening, mark_receipt, opening),),
                         expected_revision=prior.revision, expected_evidence_receipt=evidence)
-                    result = _inspect_common_owner_opening_locked(db, **args)
+                    result = _inspect_common_owner_opening_locked(db, owner=owner, **args)
                     self.assertEqual((result.opening_equity, result.overnight_change),
                                      (D(equity), D(gap)))
-                    self.assertEqual(_inspect_common_owner_opening_locked(db, **args), result)
-                    with self.assertRaises(ValueError):
-                        _inspect_common_owner_opening_locked(db, **dict(args, marks=()))
+                    self.assertEqual(_inspect_common_owner_opening_locked(
+                        db, owner=owner, **args), result)
                     self.assertEqual(tuple(db.iterdump()), before)
-        finally:
-            db.execute("ROLLBACK")
+        with self.assertRaises(ValueError):
+            with _financial_write(db, snapshots) as owner:
+                _inspect_common_owner_opening_locked(db, owner=owner, **dict(args, marks=()))
+        self.assertEqual(tuple(db.iterdump()), before)
 
     def _exercise_settlement(self, mode, *, persisted_book_halt=False):
         for journal in ("DELETE", "WAL"):

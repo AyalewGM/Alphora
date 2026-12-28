@@ -165,9 +165,11 @@ class OpeningValuationTests(unittest.TestCase):
         from contextlib import closing
         from pathlib import Path
         from tempfile import TemporaryDirectory
+        import sqlite3
         from alphora._financial_genesis import _create_financial_store
         from alphora._financial_preflight import (
             _financial_state_commitment_locked, _reference_financial_catalog)
+        from alphora._financial_transaction import _financial_write, FinancialTransactionError
         from alphora._session_opening_valuation import _inspect_common_owner_opening_locked
         from alphora.session_equity import SessionEquityCheckpoint
         import test_checkpoint_admission_pin_regressions as fixture
@@ -175,6 +177,10 @@ class OpeningValuationTests(unittest.TestCase):
         genesis = dict(session_id=self.prior.session_id, venue_config=fixture.CONFIG,
                        checkpoint_opening_receipt=A)
         catalog = _reference_financial_catalog(**genesis)
+        origin = hashlib.sha256(json.dumps({
+            "domain": "alphora-order-origin-history-v1",
+            "session_id": self.prior.session_id, "event_count": 0, "tip": "0" * 64,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), TemporaryDirectory() as root:
                 path = Path(root) / "financial.db"
@@ -186,54 +192,70 @@ class OpeningValuationTests(unittest.TestCase):
                         session_id=self.prior.session_id, equity=D("100000"),
                         receipt=B, expected_revision=0,
                         reconciled=True, marks_verified=True)
+                    commitment = _financial_state_commitment_locked(db, catalog)
                     db.execute("COMMIT")
                     before = tuple(db.iterdump())
-                    db.execute("BEGIN IMMEDIATE")
+                    snapshots = {"financial": lambda: tuple(db.iterdump())}
+                    args = dict(expected_catalog=catalog,
+                        previous_session=self.prior.session_id, venue_config=fixture.CONFIG,
+                        settled_policy_revision="r1",
+                        predecessor_financial_receipt=commitment,
+                        origin_history_pin=(0, origin),
+                        next_session="2026-11-30", calendar=self.calendar,
+                        expected_calendar_sha256=self.calendar.sha256,
+                        expected_venue_mic="XNYS", final_mark_at=self.close,
+                        final_mark_received_at=self.close, opening_at=self.open,
+                        decision_cutoff=self.open, marks=(), expected_revision=1,
+                        expected_evidence_receipt=self.pin(
+                            "", "100000", cash="100000", positions=[],
+                            predecessor=commitment))
+                    with _financial_write(db, snapshots) as owner:
+                        result = _inspect_common_owner_opening_locked(db, owner=owner, **args)
+                        self.assertEqual(result.opening_equity, D("100000"))
+                        self.assertEqual(_inspect_common_owner_opening_locked(
+                            db, owner=owner, **args), result)
+                        with closing(sqlite3.connect(path, timeout=0,
+                                                     isolation_level=None)) as competitor:
+                            with self.assertRaises(sqlite3.OperationalError):
+                                competitor.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    # A bare deferred transaction is not a common owner.
+                    db.execute("BEGIN")
+                    db.execute("SELECT * FROM main.book_meta").fetchall()
                     try:
-                        commitment = _financial_state_commitment_locked(db, catalog)
-                        args = dict(expected_catalog=catalog,
-                            previous_session=self.prior.session_id, venue_config=fixture.CONFIG,
-                            settled_policy_revision="r1",
-                            predecessor_financial_receipt=commitment,
-                            next_session="2026-11-30", calendar=self.calendar,
-                            expected_calendar_sha256=self.calendar.sha256,
-                            expected_venue_mic="XNYS", final_mark_at=self.close,
-                            final_mark_received_at=self.close, opening_at=self.open,
-                            decision_cutoff=self.open, marks=(), expected_revision=1,
-                            expected_evidence_receipt=self.pin(
-                                "", "100000", cash="100000", positions=[],
-                                predecessor=commitment))
-                        self.assertEqual(_inspect_common_owner_opening_locked(db, **args).opening_equity,
-                                         D("100000"))
-                        with self.assertRaisesRegex(ValueError, "OPENING_FINANCIAL_PREDECESSOR_MISMATCH"):
-                            _inspect_common_owner_opening_locked(
-                                db, **dict(args, predecessor_financial_receipt="f" * 64))
-                        with self.assertRaisesRegex(ValueError, "UNVERIFIED_OPENING_PREDECESSOR"):
-                            _inspect_common_owner_opening_locked(db, **dict(args, expected_revision=2))
-                        self.assertEqual(tuple(db.iterdump()), before)
+                        with self.assertRaisesRegex(ValueError, "OPENING_COMMON_OWNER_REQUIRED"):
+                            _inspect_common_owner_opening_locked(db, owner=None, **args)
+                        with self.assertRaisesRegex(FinancialTransactionError,
+                                                    "NESTED_FINANCIAL_TRANSACTION"):
+                            with _financial_write(db, snapshots):
+                                self.fail("deferred transaction accepted")
                     finally:
                         db.execute("ROLLBACK")
-                    with self.assertRaisesRegex(ValueError, "FINANCIAL_PREFLIGHT_TRANSACTION_REQUIRED"):
-                        _inspect_common_owner_opening_locked(db, **args)
-                    self.assertEqual(tuple(db.iterdump()), before)
-                    # A structurally valid CHECKING or FATAL guard is not a
-                    # reconciled book. Re-pin each changed predecessor so the
-                    # rejection cannot be attributed to a stale digest.
+                    for changes, error in (
+                        (dict(predecessor_financial_receipt="f" * 64),
+                         "OPENING_FINANCIAL_PREDECESSOR_MISMATCH"),
+                        (dict(expected_revision=2), "UNVERIFIED_OPENING_PREDECESSOR"),
+                        (dict(origin_history_pin=(0, "f" * 64)), "ORIGIN_HISTORY_PIN_MISMATCH"),
+                        (dict(origin_history_pin=None), "OPENING_ORIGIN_HISTORY_PIN_REQUIRED"),
+                    ):
+                        with self.subTest(changes=changes), self.assertRaisesRegex(Exception, error):
+                            with _financial_write(db, snapshots) as owner:
+                                _inspect_common_owner_opening_locked(db, owner=owner,
+                                                                     **dict(args, **changes))
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    # Re-pin each guarded fixture so the rejection is not
+                    # attributable to a stale financial commitment.
                     for guard, token in (("CHECKING", "a" * 32), ("FATAL", None)):
-                        with self.subTest(guard=guard):
-                            db.execute("BEGIN IMMEDIATE")
-                            try:
-                                db.execute("UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
-                                           (guard, token))
+                        with self.subTest(guard=guard), self.assertRaisesRegex(
+                                ValueError, "OPENING_OBLIGATIONS_OR_HALT_UNRESOLVED"):
+                            with _financial_write(db, snapshots) as owner:
+                                owner.apply("financial", db.execute,
+                                    "UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
+                                    (guard, token))
                                 changed = _financial_state_commitment_locked(db, catalog)
                                 pinned = dict(args, predecessor_financial_receipt=changed,
                                               expected_evidence_receipt=self.pin(
                                                   "", "100000", cash="100000",
                                                   positions=[], predecessor=changed))
-                                guarded = tuple(db.iterdump())
-                                with self.assertRaisesRegex(ValueError, "OPENING_OBLIGATIONS_OR_HALT_UNRESOLVED"):
-                                    _inspect_common_owner_opening_locked(db, **pinned)
-                                self.assertEqual(tuple(db.iterdump()), guarded)
-                            finally:
-                                db.execute("ROLLBACK")
-                            self.assertEqual(tuple(db.iterdump()), before)
+                                _inspect_common_owner_opening_locked(db, owner=owner, **pinned)
+                        self.assertEqual(tuple(db.iterdump()), before)

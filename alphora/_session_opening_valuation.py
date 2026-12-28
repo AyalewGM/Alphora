@@ -171,8 +171,35 @@ def inspect_opening_valuation(
 
 
 def _inspect_common_owner_opening_locked(
+    db, *, owner, expected_catalog, previous_session, venue_config,
+    settled_policy_revision, predecessor_financial_receipt, origin_history_pin,
+    **opening_evidence,
+):
+    """Use the actual common writer's read-only check, not a bare SQLite tx.
+
+    Only trusted internal owners may call this prerequisite. The owner is
+    acquired by the existing BEGIN IMMEDIATE seam; a caller-held deferred
+    transaction cannot enter that seam. Failure poisons the whole owner.
+    This neither authenticates pins nor grants mutation/rollover authority.
+    """
+    from ._financial_transaction import _FinancialWrite
+    from ._scoped_financial_transaction import _ScopedFinancialWrite
+
+    underlying = owner._tx if type(owner) is _ScopedFinancialWrite else owner
+    if type(underlying) is not _FinancialWrite or underlying._db is not db:
+        raise ValueError("OPENING_COMMON_OWNER_REQUIRED")
+    return owner.check(
+        _inspect_opening_snapshot_locked, db, expected_catalog=expected_catalog,
+        previous_session=previous_session, venue_config=venue_config,
+        settled_policy_revision=settled_policy_revision,
+        predecessor_financial_receipt=predecessor_financial_receipt,
+        origin_history_pin=origin_history_pin, **opening_evidence)
+
+
+def _inspect_opening_snapshot_locked(
     db, *, expected_catalog, previous_session, venue_config,
-    settled_policy_revision, predecessor_financial_receipt, **opening_evidence,
+    settled_policy_revision, predecessor_financial_receipt, origin_history_pin,
+    **opening_evidence,
 ):
     """Read-only rollover prerequisite on the existing common financial owner.
 
@@ -186,6 +213,7 @@ def _inspect_common_owner_opening_locked(
     from ._financial_preflight import (
         _financial_state_commitment_locked, _require_financial_snapshot_locked,
     )
+    from .orders import OrderLedger
     from .reservations import OfflineReservations
     from .risk import DEFAULT_RISK_POLICY
     from .session_equity import SessionEquityCheckpoint
@@ -200,6 +228,14 @@ def _inspect_common_owner_opening_locked(
     if (_financial_state_commitment_locked(db, expected_catalog)
             != predecessor_financial_receipt):
         raise ValueError("OPENING_FINANCIAL_PREDECESSOR_MISMATCH")
+    if type(origin_history_pin) is not tuple or len(origin_history_pin) != 2:
+        raise ValueError("OPENING_ORIGIN_HISTORY_PIN_REQUIRED")
+    ledger = OrderLedger.__new__(OrderLedger)
+    ledger._db = db
+    ledger._session = previous_session
+    ledger._require_origin_history_locked(
+        expected_session=previous_session, legacy_prefix_count=origin_history_pin[0],
+        expected_prefix_receipt=origin_history_pin[1])
     book = OfflineReservations.__new__(OfflineReservations)
     book._db = db
     book._policy = DEFAULT_RISK_POLICY

@@ -435,10 +435,13 @@ class OrderLedger:
         to roll over, or a replacement for the common financial-owner pin.
         The current single-session restrictions remain in _verify().
         """
+        # Do not initialize SQLite's temp database on an otherwise clean
+        # connection: common-owner financial commitments require main only.
+        databases = [row[1] for row in self._db.execute("PRAGMA database_list")]
         if (not self._db.in_transaction
-                or [row[1] for row in self._db.execute("PRAGMA database_list")
-                    if row[1] != "temp"] != ["main"]
-                or self._db.execute("SELECT 1 FROM sqlite_temp_master LIMIT 1").fetchone()):
+                or [name for name in databases if name != "temp"] != ["main"]
+                or ("temp" in databases and self._db.execute(
+                    "SELECT 1 FROM sqlite_temp_master LIMIT 1").fetchone())):
             raise LedgerIntegrityError("ORIGIN_HISTORY_TRANSACTION_REQUIRED")
         if (not _session_date(expected_session)
                 or expected_session != self._session
