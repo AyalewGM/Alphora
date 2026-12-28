@@ -4,6 +4,7 @@ Only a fresh common store, one observed unposted full fill, and the existing
 restricted BUY/SELL accounting helpers are supported. No automatic replay,
 migration, partial/interleaved fills, authenticated history or broker access.
 """
+from decimal import Inexact, localcontext
 from types import MethodType
 
 from ._financial_connection_policy import verify_financial_connection
@@ -19,7 +20,8 @@ from ._scoped_financial_transaction import (
     _ScopedFinancialWrite, _scoped_financial_write,
 )
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle, _full_fill_digest
-from .orders import OrderLedger
+from .orders import OrderLedger, _parse_dt
+from .risk import INITIAL_EQUITY
 from .reservations import OfflineReservations, _BookReplay, _decimal
 
 _TABLE = "local_settlement_cursor_v1"
@@ -86,9 +88,20 @@ def _verify_posted_ids(cursor, expected):
     # full-fill cursor. A set of IDs alone cannot distinguish side swaps,
     # incorrect origin, or economically different receipt payloads.
     _require(db.in_transaction and len(ids) == len(expected))
+    # Read raw receipt identities as well as joined projections. An inner
+    # join must not silently drop an orphan, and a dict must not collapse a
+    # duplicate. This checks the posted prefix only; the next venue fill may
+    # legitimately remain unposted until the enclosing transaction settles it.
+    raw_ledger = tuple(r[0] for r in db.execute("SELECT fill_id FROM main.order_fills"))
+    raw_buys = tuple(r[0] for r in db.execute("SELECT id FROM main.hypothetical_fills"))
+    raw_sells = tuple(r[0] for r in db.execute("SELECT id FROM main.hypothetical_sells"))
+    _require(len(raw_ledger) == len(ids) and set(raw_ledger) == ids
+             and len(raw_buys) + len(raw_sells) == len(ids)
+             and not set(raw_buys).intersection(raw_sells)
+             and set(raw_buys) | set(raw_sells) == ids)
     ledger = {r[0]: r[1:] for r in db.execute(
         "SELECT f.fill_id,f.client_order_id,o.session_id,o.symbol,o.side,"
-        "f.qty,f.price,f.fee FROM main.order_fills f "
+        "f.qty,f.price,f.fee,f.occurred_at FROM main.order_fills f "
         "JOIN main.orders o ON o.client_order_id=f.client_order_id")}
     buys = {r[0]: r[1:] for r in db.execute(
         "SELECT f.id,f.intent_id,i.symbol,f.qty,f.price,f.fee "
@@ -115,11 +128,12 @@ def _verify_posted_ids(cursor, expected):
         row = source.get(fill)
         _require(row is not None and _full_fill_digest(row) == digest
                  and row[3:5] == (session, policy))
-        _, _, client, _, _, symbol, side, qty, price, fee, _, _ = row
+        _, _, client, _, _, symbol, side, qty, price, fee, occurred, _ = row
         price, fee = _decimal(price), _decimal(fee)
         actual = ledger[fill]
         _require(actual[:5] == (client, session, symbol, side, qty)
-                 and tuple(map(_decimal, actual[5:])) == (price, fee))
+                 and tuple(map(_decimal, actual[5:7])) == (price, fee)
+                 and _parse_dt(actual[7]) == _parse_dt(occurred))
         if side == "BUY":
             _require(fill in buys)
             entry = buys[fill]
@@ -136,6 +150,20 @@ def _verify_posted_ids(cursor, expected):
     # This is an additional consistency check, not authority or migration.
     # The legacy snapshot and BUY-after-SELL veto remain mandatory.
     return replay
+
+
+def _require_replay_matches_book(replay, snapshot):
+    """Compare the ordered projection to the verified bounded book snapshot.
+
+    This is an additional invariant, not a replacement for history authority,
+    pending-obligation checks or the existing genesis cash anchor.
+    """
+    with localcontext() as context:
+        context.traps[Inexact] = True
+        _require(snapshot.cash + replay.spent_cash - replay.sold_cash == INITIAL_EQUITY
+                 and snapshot.positions == tuple((sym, *replay.holdings[sym])
+                                                 for sym in sorted(replay.holdings))
+                 and snapshot.realized_pnl == replay.realized)
 
 
 def _cursor_settlement_scope(book, ledger, venue, cursor):
@@ -230,7 +258,8 @@ def _apply_cursor_bound_full_fill_locked(tx, book, ledger, venue, cursor,
         # sole outer COMMIT, not merely when returning provisional results.
         _require(_observed_rows(venue, expected_session,
                                 expected_policy_revision) == observed)
-        _verify_posted_ids(cursor, observed)
+        replay = _verify_posted_ids(cursor, observed)
+        _require_replay_matches_book(replay, book._snapshot())
         _require_posted_full_fill_concordance_locked(
             db, ledger, venue, expected_session=expected_session,
             expected_policy_revision=expected_policy_revision)

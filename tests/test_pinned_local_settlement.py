@@ -1473,6 +1473,33 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
                     self.assertEqual(fixture.pin(db), pin)
                     before = tuple(db.iterdump())
+                    if mode == "normal":
+                        # Real finalized fixture store, reopened with its real
+                        # FK schema. Deliberate fault remains uncommitted and
+                        # is rolled back before any subsequent recovery check.
+                        from alphora._financial_transaction import FinancialTransactionError
+                        from alphora._local_settlement_cursor import (
+                            _verify_posted_ids, _require_replay_matches_book,
+                        )
+                        book, _, venue = fixture.components(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            observed = _observed_rows(venue, fixture.SESSION, "r1")
+                            cursor = _SettlementCursor(db)
+                            replay = _verify_posted_ids(cursor, observed)
+                            snapshot = book._snapshot()
+                            _require_replay_matches_book(replay, snapshot)
+                            replay.realized += D("0.01")
+                            with self.assertRaises(FinancialTransactionError):
+                                _require_replay_matches_book(replay, snapshot)
+                            db.execute("UPDATE order_fills SET occurred_at=? WHERE fill_id=?",
+                                       ((now + timedelta(seconds=1)).isoformat(), "fill-1"))
+                            with self.assertRaises(FinancialTransactionError):
+                                _verify_posted_ids(cursor, observed)
+                        finally:
+                            db.execute("ROLLBACK")
+                        self.assertEqual(tuple(db.iterdump()), before)
+                        self.assertEqual(commitment(db, catalog), expected)
                 with self.assertRaises(ValueError):
                     _settle_pinned_first_buy(registry, **call)
                 self._assert_classification(

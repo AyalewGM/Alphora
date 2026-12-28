@@ -21,7 +21,8 @@ class PostedCursorEconomicsTests(unittest.TestCase):
                 client_order_id TEXT,session_id TEXT,policy_revision TEXT,symbol TEXT,
                 side TEXT,quantity INTEGER,price TEXT,fee TEXT,occurred_at TEXT,version INTEGER);
             CREATE TABLE orders(client_order_id TEXT,session_id TEXT,symbol TEXT,side TEXT);
-            CREATE TABLE order_fills(fill_id TEXT,client_order_id TEXT,qty INTEGER,price TEXT,fee TEXT);
+            CREATE TABLE order_fills(fill_id TEXT,client_order_id TEXT,qty INTEGER,price TEXT,fee TEXT,
+                occurred_at TEXT);
             CREATE TABLE buy_intents(id TEXT,symbol TEXT);
             CREATE TABLE hypothetical_fills(id TEXT,intent_id TEXT,qty INTEGER,price TEXT,fee TEXT);
             CREATE TABLE hypothetical_sells(id TEXT,sequence INTEGER,symbol TEXT,
@@ -45,8 +46,8 @@ class PostedCursorEconomicsTests(unittest.TestCase):
                             (i * 2, row[1], "FILLED", ident, digest))
             self.db.execute("INSERT INTO local_settlement_cursor_v1 VALUES(?,?,?,?,?,?)", row)
             self.db.execute("INSERT INTO orders VALUES(?,?,?,?)", (client, session, "SPY", side))
-            self.db.execute("INSERT INTO order_fills VALUES(?,?,?,?,?)",
-                            (ident, client, qty, price, fee))
+            self.db.execute("INSERT INTO order_fills VALUES(?,?,?,?,?,?)",
+                            (ident, client, qty, price, fee, source[10]))
             if side == "BUY":
                 self.db.execute("INSERT INTO buy_intents VALUES(?,?)", (client, "SPY"))
                 self.db.execute("INSERT INTO hypothetical_fills VALUES(?,?,?,?,?)",
@@ -72,6 +73,7 @@ class PostedCursorEconomicsTests(unittest.TestCase):
                 "UPDATE orders SET side='SELL' WHERE client_order_id='order-1'",
                 "UPDATE orders SET session_id='2026-12-17' WHERE client_order_id='order-1'",
                 "UPDATE order_fills SET fee='.61' WHERE fill_id='fill-1'",
+                "UPDATE order_fills SET occurred_at='2026-12-16T15:01:00+00:00' WHERE fill_id='fill-1'",
                 "UPDATE hypothetical_fills SET fee='.61' WHERE id='fill-1'",
                 "UPDATE local_venue_lifecycle_v1 SET event_id='wrong' WHERE sequence=2",
                 "UPDATE local_venue_fill_v1 SET price='101' WHERE fill_id='fill-1'",
@@ -83,6 +85,25 @@ class PostedCursorEconomicsTests(unittest.TestCase):
                 self.db.execute(statement)
                 before = tuple(self.db.iterdump())
                 with self.assertRaises((FinancialTransactionError, ValueError)):
+                    self.verify()
+                self.assertEqual(tuple(self.db.iterdump()), before)
+                self.db.execute("ROLLBACK TO mutation")
+                self.db.execute("RELEASE mutation")
+        self.verify()
+
+    def test_raw_orphan_and_duplicate_receipts_not_hidden_by_join(self):
+        for statement in (
+                "INSERT INTO order_fills VALUES('orphan','missing',1,'1','0','2026-12-16T15:00:00+00:00')",
+                "INSERT INTO hypothetical_fills VALUES('orphan','missing',1,'1','0')",
+                "INSERT INTO order_fills SELECT * FROM order_fills WHERE fill_id='fill-1'",
+                "INSERT INTO hypothetical_fills SELECT * FROM hypothetical_fills WHERE id='fill-1'",
+                "INSERT INTO hypothetical_sells SELECT * FROM hypothetical_sells WHERE id='fill-2'",
+        ):
+            with self.subTest(statement=statement):
+                self.db.execute("SAVEPOINT mutation")
+                self.db.execute(statement)
+                before = tuple(self.db.iterdump())
+                with self.assertRaises(FinancialTransactionError):
                     self.verify()
                 self.assertEqual(tuple(self.db.iterdump()), before)
                 self.db.execute("ROLLBACK TO mutation")
