@@ -133,3 +133,56 @@ class CheckpointBuyVetoRegression(unittest.TestCase):
                         self.assertEqual(tuple(db.iterdump()), before)
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
                     self.assertTrue(rejected, "CHECKPOINT_BUY_VETO_MISSING")
+
+    def test_clear_checkpoint_rejects_different_account_mark(self):
+        # A verified-looking CLEAR flag is insufficient if the admission
+        # account presents a different valuation. Keep both the checkpoint
+        # and all financial rows unchanged on rejection.
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "financial.db"
+                _create_financial_store(path, session_id=SESSION, venue_config=CONFIG,
+                                        checkpoint_opening_receipt=OPENING)
+                with closing(connect(path, journal)) as db:
+                    parts = components(db)
+                    original = pin(db)
+                    with owner(db, parts, original) as tx:
+                        current = tx.apply(
+                            "session_checkpoint",
+                            SessionEquityCheckpoint(db)._observe_in_transaction,
+                            session_id=SESSION, equity=D("99000"), receipt=MARK,
+                            expected_revision=0, reconciled=True, marks_verified=True)
+                        self.assertFalse(current.halted)
+                with closing(connect(path, journal)) as db:
+                    current_pin = pin(db)
+                    self.assertEqual(current_pin[0], current)
+                    parts = components(db)
+                    before = tuple(db.iterdump())
+                    with self.assertRaisesRegex(
+                            FinancialTransactionError, "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+                        with owner(db, parts, current_pin) as tx:
+                            admit(tx, parts)  # deliberately stale $100k assertion
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    self.assertEqual(pin(db), current_pin)
+                    # A subsequent consistent synthetic mark restores the
+                    # matching-account positive control without erasing history.
+                    with owner(db, parts, current_pin) as tx:
+                        recovered = tx.apply(
+                            "session_checkpoint",
+                            SessionEquityCheckpoint(db)._observe_in_transaction,
+                            session_id=SESSION, equity=D("100000"), receipt="d" * 64,
+                            expected_revision=current.revision,
+                            reconciled=True, marks_verified=True)
+                        self.assertFalse(recovered.halted)
+                    recovered_pin = pin(db)
+                    self.assertEqual(recovered_pin[0].observations, 2)
+                    with self.assertRaises(RollBackControl):
+                        with owner(db, parts, recovered_pin) as tx:
+                            created, book = admit(tx, parts)
+                            self.assertEqual(created.status, "CREATED")
+                            self.assertEqual(book.reserved_cash, D(5001))
+                            raise RollBackControl()
+                    self.assertEqual(pin(db), recovered_pin)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM main.orders").fetchone(), (0,))
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM main.buy_intents").fetchone(), (0,))
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
