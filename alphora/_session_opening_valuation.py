@@ -260,3 +260,98 @@ def _inspect_opening_snapshot_locked(
         positions=tuple((symbol, qty) for symbol, qty, _ in snapshot.positions),
         predecessor_financial_receipt=predecessor_financial_receipt,
         **opening_evidence)
+
+@dataclass(frozen=True)
+class PinnedRolloverPlan:
+    """Provisional request identity, not an authorized or committed transition."""
+
+    valuation: OpeningValuation
+    registry_identity: tuple
+    registry_revision: int
+    predecessor_financial_receipt: str
+    successor_financial_receipt: str
+    origin_history_pin: tuple
+    settled_policy_revision: str
+    request_digest: str
+
+
+def _bind_rollover_request(
+    valuation, *, registry_identity, registry_revision,
+    predecessor_financial_receipt, successor_financial_receipt,
+    origin_history_pin, settled_policy_revision, expected_request_digest,
+):
+    """Bind a prospective CAS request to an externally retained digest.
+
+    No registry reads, successor construction, mutation, or authentication
+    are performed here. The future protected writer must authenticate the
+    external digest and enrollment, stage precisely this successor, and
+    recheck it at COMMIT. This helper must never grant admission.
+    """
+    from ._financial_operation_registry import _advanceable_revision
+    from ._independent_veto_prepare import _identity
+
+    if (type(valuation) is not OpeningValuation
+            or type(registry_identity) is not tuple or len(registry_identity) != 3
+            or registry_identity[0] == registry_identity[1]
+            or type(origin_history_pin) is not tuple or len(origin_history_pin) != 2
+            or type(origin_history_pin[0]) is not int
+            or not 0 <= origin_history_pin[0] < 2**63
+            or type(settled_policy_revision) is not str
+            or not 0 < len(settled_policy_revision) <= 128
+            or not settled_policy_revision.strip()):
+        raise ValueError("INVALID_PINNED_ROLLOVER_REQUEST")
+    for field in registry_identity:
+        _identity(field)
+    _advanceable_revision(registry_revision)
+    for digest in (predecessor_financial_receipt, successor_financial_receipt,
+                   origin_history_pin[1], valuation.evidence_receipt,
+                   expected_request_digest):
+        _receipt(digest)
+    if predecessor_financial_receipt == successor_financial_receipt:
+        raise ValueError("ROLLOVER_SUCCESSOR_MUST_CHANGE")
+    payload = {
+        "domain": "alphora-paper-rollover-request-v1",
+        "registry_identity": list(registry_identity),
+        "registry_revision": registry_revision,
+        "previous_session": valuation.previous_session,
+        "next_session": valuation.next_session,
+        "checkpoint_revision": valuation.predecessor_revision,
+        "predecessor_financial_receipt": predecessor_financial_receipt,
+        "successor_financial_receipt": successor_financial_receipt,
+        "opening_evidence_receipt": valuation.evidence_receipt,
+        "origin_history_pin": list(origin_history_pin),
+        "settled_policy_revision": settled_policy_revision,
+    }
+    digest = hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")).hexdigest()
+    if digest != expected_request_digest:
+        raise ValueError("ROLLOVER_REQUEST_PIN_MISMATCH")
+    return PinnedRolloverPlan(
+        valuation, registry_identity, registry_revision,
+        predecessor_financial_receipt, successor_financial_receipt,
+        origin_history_pin, settled_policy_revision, digest)
+
+
+def _inspect_pinned_rollover_request_locked(
+    db, *, owner, registry_identity, registry_revision,
+    successor_financial_receipt, expected_request_digest, **opening_evidence,
+):
+    """Verify valuation plus exact prospective transition under one owner.
+
+    A valid request digest is only a prerequisite. It is not a trusted
+    registry read or an executable CAS. In particular, no session may be
+    advanced and no halt may be cleared on the basis of this result.
+    A mismatched request poisons the same financial transaction owner.
+    """
+    valuation = _inspect_common_owner_opening_locked(
+        db, owner=owner, **opening_evidence)
+    return owner.check(
+        _bind_rollover_request, valuation, registry_identity=registry_identity,
+        registry_revision=registry_revision,
+        predecessor_financial_receipt=opening_evidence["predecessor_financial_receipt"],
+        successor_financial_receipt=successor_financial_receipt,
+        origin_history_pin=opening_evidence["origin_history_pin"],
+        settled_policy_revision=opening_evidence["settled_policy_revision"],
+        expected_request_digest=expected_request_digest)
+

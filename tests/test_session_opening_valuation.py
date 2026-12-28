@@ -170,7 +170,8 @@ class OpeningValuationTests(unittest.TestCase):
         from alphora._financial_preflight import (
             _financial_state_commitment_locked, _reference_financial_catalog)
         from alphora._financial_transaction import _financial_write, FinancialTransactionError
-        from alphora._session_opening_valuation import _inspect_common_owner_opening_locked
+        from alphora._session_opening_valuation import (
+            _inspect_common_owner_opening_locked, _inspect_pinned_rollover_request_locked)
         from alphora.session_equity import SessionEquityCheckpoint
         import test_checkpoint_admission_pin_regressions as fixture
 
@@ -218,6 +219,64 @@ class OpeningValuationTests(unittest.TestCase):
                                                      isolation_level=None)) as competitor:
                             with self.assertRaises(sqlite3.OperationalError):
                                 competitor.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    # Independently serialize the prospective protected CAS
+                    # request. A hypothetical successor pin here is not proof
+                    # of any real successor or authenticated registry.
+                    request_payload = {
+                        "domain": "alphora-paper-rollover-request-v1",
+                        "registry_identity": ["portfolio", "authority", "epoch"],
+                        "registry_revision": 7,
+                        "previous_session": self.prior.session_id,
+                        "next_session": "2026-11-30",
+                        "checkpoint_revision": 1,
+                        "predecessor_financial_receipt": commitment,
+                        "successor_financial_receipt": "e" * 64,
+                        "opening_evidence_receipt": args["expected_evidence_receipt"],
+                        "origin_history_pin": [0, origin],
+                        "settled_policy_revision": "r1",
+                    }
+                    request = dict(args, registry_identity=("portfolio", "authority", "epoch"),
+                        registry_revision=7, successor_financial_receipt="e" * 64,
+                        expected_request_digest=hashlib.sha256(json.dumps(
+                            request_payload, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=True).encode("ascii")).hexdigest())
+                    with _financial_write(db, snapshots) as owner:
+                        plan = _inspect_pinned_rollover_request_locked(db, owner=owner, **request)
+                        self.assertEqual(plan.valuation.opening_equity, D("100000"))
+                        self.assertEqual(plan.registry_revision, 7)
+                        self.assertEqual(plan.request_digest, request["expected_request_digest"])
+                        self.assertEqual(plan.origin_history_pin, (0, origin))
+                        self.assertEqual(_inspect_pinned_rollover_request_locked(
+                            db, owner=owner, **request), plan)
+                    for substitutions in (
+                        dict(registry_revision=8),
+                        dict(registry_identity=("portfolio", "authority", "other")),
+                        dict(successor_financial_receipt="f" * 64),
+                        dict(expected_request_digest="f" * 64),
+                    ):
+                        with self.subTest(substitutions=substitutions), self.assertRaisesRegex(
+                                FinancialTransactionError, "FINANCIAL_TRANSACTION_UNUSABLE"):
+                            with _financial_write(db, snapshots) as owner:
+                                # Catch the rejection INSIDE the transaction;
+                                # owner must still prevent its final commit.
+                                with self.assertRaisesRegex(ValueError, "ROLLOVER_REQUEST_PIN_MISMATCH"):
+                                    _inspect_pinned_rollover_request_locked(
+                                        db, owner=owner, **dict(request, **substitutions))
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    # A preceding provisional write must roll back too, even
+                    # when the caller catches the opening verification error.
+                    with self.assertRaisesRegex(FinancialTransactionError,
+                                                "FINANCIAL_TRANSACTION_UNUSABLE"):
+                        with _financial_write(db, snapshots) as owner:
+                            owner.apply("financial", checkpoint._observe_in_transaction,
+                                session_id=self.prior.session_id, equity=D("100001"),
+                                receipt="e" * 64, expected_revision=1,
+                                reconciled=True, marks_verified=True)
+                            with self.assertRaisesRegex(ValueError,
+                                    "OPENING_FINANCIAL_PREDECESSOR_MISMATCH"):
+                                _inspect_pinned_rollover_request_locked(
+                                    db, owner=owner, **request)
                     self.assertEqual(tuple(db.iterdump()), before)
                     # A bare deferred transaction is not a common owner.
                     db.execute("BEGIN")
