@@ -242,7 +242,7 @@ class FinancialPreflightTests(unittest.TestCase):
                         fields = (e[0], e[1], e[3], origin[2], origin[3], *settled, prior)
                         encoded = json.dumps((fields, origin, e), ensure_ascii=True,
                                              separators=(",", ":")).encode("ascii")
-                        digest = hashlib.sha256(b"alphora-settlement-journal-v1\\0" + encoded).hexdigest()
+                        digest = hashlib.sha256(b"alphora-settlement-journal-v1\x00" + encoded).hexdigest()
                         db.execute("INSERT INTO local_settlement_journal_v1 VALUES (?,?,?,?,?,?,?,?,?,?)",
                                    fields + (digest,))
                         prior = digest

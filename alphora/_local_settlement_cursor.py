@@ -163,7 +163,8 @@ def _journal_projection(venue, posted):
                   settlement_session, settlement_policy, effect, prior)
         payload = json.dumps((fields, order, event), ensure_ascii=True,
                              separators=(",", ":")).encode("ascii")
-        digest = hashlib.sha256(b"alphora-settlement-journal-v1\\0" + payload).hexdigest()
+        # V1 domain separator is exactly one NUL byte, not literal backslash-zero.
+        digest = hashlib.sha256(b"alphora-settlement-journal-v1\x00" + payload).hexdigest()
         rows.append(fields + (digest,))
         prior = digest
     _require(tuple(row[0] for row in rows if row[2] == "FILLED") ==
