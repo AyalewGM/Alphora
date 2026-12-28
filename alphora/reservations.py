@@ -83,6 +83,70 @@ def _decimal(value):
         raise ValueError("BOOK_STATE_CORRUPT") from exc
 
 
+class _BookReplay:
+    """Economic transitions in caller-supplied settlement order.
+
+    Reused by the legacy bounded replay. An interleaved history requires
+    independently authenticated global order, identity, session provenance,
+    and exact receipt coverage before calling these transitions. This class
+    neither establishes that evidence nor authorizes admission or rollover.
+    """
+
+    def __init__(self):
+        self.holdings = {}
+        self.spent_cash = D(0)
+        self.sold_cash = D(0)
+        self.realized = D(0)
+
+    def buy(self, symbol, qty, price, fee):
+        if (not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
+                or not _integer_shares(qty) or not _money(price, positive=True)
+                or not _money(fee)):
+            raise ValueError("BOOK_STATE_CORRUPT")
+        held_qty, old_cost = self.holdings.get(symbol, (0, D(0)))
+        try:
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                cost = old_cost + qty * price + fee
+                spent = self.spent_cash + (qty * price + fee)
+        except DecimalException as exc:
+            raise ValueError("BOOK_STATE_CORRUPT") from exc
+        self.holdings[symbol] = (held_qty + qty, cost)
+        self.spent_cash = spent
+
+    def sell(self, symbol, qty, price, fee, basis_retired):
+        if (not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
+                or not _integer_shares(qty)
+                or not _money(price, positive=True) or not _money(fee)
+                or not _money(basis_retired, positive=True)):
+            raise ValueError("BOOK_STATE_CORRUPT")
+        old_qty, old_cost = self.holdings.get(symbol, (0, D(0)))
+        if qty > old_qty or fee > price * qty:
+            raise ValueError("BOOK_STATE_CORRUPT")
+        try:
+            with localcontext() as context:
+                context.prec = 50
+                context.traps[Inexact] = False
+                expected_basis = (old_cost if qty == old_qty else
+                                  (old_cost * qty / old_qty).quantize(
+                                      D("0.01"), rounding=ROUND_HALF_EVEN))
+                proceeds = qty * price - fee
+                sold = self.sold_cash + proceeds
+                realized = self.realized + (proceeds - expected_basis)
+                remaining_cost = old_cost - expected_basis
+        except DecimalException as exc:
+            raise ValueError("BOOK_STATE_CORRUPT") from exc
+        if (expected_basis != basis_retired or remaining_cost < 0
+                or (qty != old_qty and remaining_cost <= 0)):
+            raise ValueError("BOOK_STATE_CORRUPT")
+        if qty == old_qty:
+            del self.holdings[symbol]
+        else:
+            self.holdings[symbol] = (old_qty - qty, remaining_cost)
+        self.sold_cash = sold
+        self.realized = realized
+
+
 @dataclass(frozen=True)
 class PaperBookSnapshot:
     cash: D
@@ -411,9 +475,8 @@ class OfflineReservations:
                 except DecimalException as exc:
                     raise ValueError("BOOK_STATE_CORRUPT") from exc
                 active.append((ident, symbol, qty - filled, remaining))
-        holdings = {}
+        economics = _BookReplay()
         fill_totals = {}
-        spent_cash = D(0)
         for fill_id, intent_id, qty, price, fee in self._db.execute(
             "SELECT id,intent_id,qty,price,fee FROM hypothetical_fills"
         ):
@@ -425,22 +488,17 @@ class OfflineReservations:
                 raise ValueError("BOOK_STATE_CORRUPT")
             old_qty, old_fees = fill_totals.get(intent_id, (0, D(0)))
             symbol = intents[intent_id][0]
-            held_qty, old_cost = holdings.get(symbol, (0, D(0)))
             try:
                 with localcontext() as context:
                     context.traps[Inexact] = True
                     updated_fees = old_fees + fee
-                    updated_cost = old_cost + qty * price + fee
-                    spent_cash += qty * price + fee
             except DecimalException as exc:
                 raise ValueError("BOOK_STATE_CORRUPT") from exc
+            economics.buy(symbol, qty, price, fee)
             fill_totals[intent_id] = (old_qty + qty, updated_fees)
-            holdings[symbol] = held_qty + qty, updated_cost
         # Replay SELLs in sequence after all BUYs. New BUYs are forbidden
         # after the first SELL in this bounded phase, so chronological order
         # cannot be reordered to create synthetic short exposure.
-        sold_cash = D(0)
-        realized = D(0)
         sell_sequence = 0
         rows = self._db.execute(
             "SELECT id,sequence,symbol,qty,price,fee,basis_retired "
@@ -449,42 +507,15 @@ class OfflineReservations:
             raise ValueError("BOOK_STATE_CORRUPT")
         for sell_id, sequence, symbol, qty, price_raw, fee_raw, basis_raw in rows:
             price, fee, basis_retired = map(_decimal, (price_raw, fee_raw, basis_raw))
-            old_qty, old_cost = holdings.get(symbol, (0, D(0)))
             if (not isinstance(sell_id, str) or not _ID.fullmatch(sell_id)
-                    or type(sequence) is not int or sequence != sell_sequence + 1
-                    or not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
-                    or not _integer_shares(qty) or qty > old_qty
-                    or not _money(price, positive=True) or not _money(fee)
-                    or not _money(basis_retired, positive=True)
-                    or fee > price * qty or old_qty < 1):
+                    or type(sequence) is not int or sequence != sell_sequence + 1):
                 raise ValueError("BOOK_STATE_CORRUPT")
-            try:
-                with localcontext() as context:
-                    context.prec = 50
-                    # Partial cost basis is deliberately half-even cent
-                    # rounded; unlike cash arithmetic it may be inexact.
-                    context.traps[Inexact] = False
-                    expected_basis = (old_cost if qty == old_qty else
-                                      (old_cost * qty / old_qty).quantize(
-                                          D("0.01"), rounding=ROUND_HALF_EVEN))
-                    proceeds = qty * price - fee
-                    sold_cash += proceeds
-                    realized += proceeds - expected_basis
-                    remaining_cost = old_cost - expected_basis
-            except DecimalException as exc:
-                raise ValueError("BOOK_STATE_CORRUPT") from exc
-            if (expected_basis != basis_retired or remaining_cost < 0
-                    or (qty != old_qty and remaining_cost <= 0)):
-                raise ValueError("BOOK_STATE_CORRUPT")
-            if qty == old_qty:
-                del holdings[symbol]
-            else:
-                holdings[symbol] = (old_qty - qty, remaining_cost)
+            economics.sell(symbol, qty, price, fee, basis_retired)
             sell_sequence += 1
         try:
             with localcontext() as context:
                 context.traps[Inexact] = True
-                reconstructed_cash = cash + spent_cash - sold_cash
+                reconstructed_cash = cash + economics.spent_cash - economics.sold_cash
                 available_cash = cash - reserved
         except DecimalException as exc:
             raise ValueError("BOOK_STATE_CORRUPT") from exc
@@ -493,10 +524,11 @@ class OfflineReservations:
                        for ident, row in intents.items())):
             raise ValueError("BOOK_STATE_CORRUPT")
         return PaperBookSnapshot(cash, reserved, available_cash,
-                                 tuple((sym, *holdings[sym]) for sym in sorted(holdings)),
+                                 tuple((sym, *economics.holdings[sym])
+                                       for sym in sorted(economics.holdings)),
                                  tuple(active), (halted == "1" or self._guard_state()[0] != "CLEAR"),
                                  self._meta("session_id"),
-                                 realized)
+                                 economics.realized)
 
     def _require_legacy_dispatch_namespace(self):
         """Narrow admission containment, not full schema/continuity proof.
