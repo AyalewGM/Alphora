@@ -1,6 +1,6 @@
 """Restricted protected synthetic settlement; no operational or market claim."""
 from contextlib import closing, contextmanager
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import Decimal as D
 from functools import partial
 from pathlib import Path
@@ -1492,10 +1492,21 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             replay.realized += D("0.01")
                             with self.assertRaises(FinancialTransactionError):
                                 _require_replay_matches_book(replay, snapshot)
+                            utc = now.astimezone(timezone.utc)
+                            equivalent = utc.astimezone(timezone(timedelta(hours=-5))).isoformat()
                             db.execute("UPDATE order_fills SET occurred_at=? WHERE fill_id=?",
-                                       ((now + timedelta(seconds=1)).isoformat(), "fill-1"))
-                            with self.assertRaises(FinancialTransactionError):
-                                _verify_posted_ids(cursor, observed)
+                                       (equivalent, "fill-1"))
+                            _require_replay_matches_book(_verify_posted_ids(cursor, observed), snapshot)
+                            for invalid in (
+                                    (utc + timedelta(seconds=1)).isoformat(),
+                                    utc.replace(tzinfo=None).isoformat(),
+                                    utc.isoformat(timespec="microseconds").replace("+00:00", "9+00:00"),
+                                    "not-a-time"):
+                                with self.subTest(occurred_at=invalid):
+                                    db.execute("UPDATE order_fills SET occurred_at=? WHERE fill_id=?",
+                                               (invalid, "fill-1"))
+                                    with self.assertRaises(FinancialTransactionError):
+                                        _verify_posted_ids(cursor, observed)
                         finally:
                             db.execute("ROLLBACK")
                         self.assertEqual(tuple(db.iterdump()), before)

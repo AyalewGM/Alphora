@@ -6,6 +6,7 @@ migration, partial/interleaved fills, authenticated history or broker access.
 """
 from decimal import Inexact, localcontext
 from types import MethodType
+import re
 
 from ._financial_connection_policy import verify_financial_connection
 from ._financial_transaction import FinancialTransactionError
@@ -30,6 +31,21 @@ _TABLE = "local_settlement_cursor_v1"
 def _require(ok):
     if not ok:
         raise FinancialTransactionError("LOCAL_SETTLEMENT_CURSOR_MISMATCH")
+
+
+# Persisted receipt instants use ISO calendar dates, explicit whole-minute
+# offsets and at most six fractional second digits. fromisoformat alone
+# silently truncates excess fractional digits and normalizes some offsets.
+_RECEIPT_INSTANT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+def _receipt_instant(value):
+    """Reject lossy timestamp encodings before comparing receipt instants."""
+    _require(type(value) is str and _RECEIPT_INSTANT.fullmatch(value) is not None)
+    return _parse_dt(value)
 
 
 def _install_local_settlement_cursor(db):
@@ -133,7 +149,7 @@ def _verify_posted_ids(cursor, expected):
         actual = ledger[fill]
         _require(actual[:5] == (client, session, symbol, side, qty)
                  and tuple(map(_decimal, actual[5:7])) == (price, fee)
-                 and _parse_dt(actual[7]) == _parse_dt(occurred))
+                 and _receipt_instant(actual[7]) == _receipt_instant(occurred))
         if side == "BUY":
             _require(fill in buys)
             entry = buys[fill]

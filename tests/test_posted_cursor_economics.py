@@ -91,6 +91,49 @@ class PostedCursorEconomicsTests(unittest.TestCase):
                 self.db.execute("RELEASE mutation")
         self.verify()
 
+    def test_receipt_instant_precision_and_offset(self):
+        for value, accepted in (
+                ("2026-12-16T10:00:00-05:00", True),
+                ("2026-12-16T15:00:00.000000Z", True),
+                ("2026-12-16T15:00:00.000001+00:00", False),
+                ("2026-12-16T15:00:00.0000001+00:00", False),
+                ("2026-12-16T15:00:00.0000009+00:00", False),
+                ("2026-12-16T15:00:00", False),
+                ("2026-12-16T14:00:00-00:60", False),
+                ("not-a-time", False)):
+            with self.subTest(value=value):
+                self.db.execute("SAVEPOINT mutation")
+                try:
+                    self.db.execute("UPDATE order_fills SET occurred_at=? WHERE fill_id='fill-1'",
+                                    (value,))
+                    before = tuple(self.db.iterdump())
+                    if accepted:
+                        self.verify()
+                    else:
+                        with self.assertRaises(FinancialTransactionError):
+                            self.verify()
+                    self.assertEqual(tuple(self.db.iterdump()), before)
+                finally:
+                    self.db.execute("ROLLBACK TO mutation")
+                    self.db.execute("RELEASE mutation")
+        self.verify()
+
+    def test_source_overprecision_rejected_even_with_matching_digest(self):
+        source = list(self.db.execute(
+            "SELECT * FROM local_venue_fill_v1 WHERE fill_id='fill-1'").fetchone())
+        source[10] = "2026-12-16T15:00:00.0000009+00:00"
+        digest = _full_fill_digest(source)
+        self.db.execute("UPDATE local_venue_fill_v1 SET occurred_at=? WHERE fill_id='fill-1'",
+                        (source[10],))
+        self.db.execute("UPDATE local_venue_lifecycle_v1 SET fill_digest=? WHERE fill_id='fill-1'",
+                        (digest,))
+        self.db.execute("UPDATE local_settlement_cursor_v1 SET fill_digest=? WHERE fill_id='fill-1'",
+                        (digest,))
+        first = self.expected[0]
+        expected = ((first[0], first[1], first[2], digest, first[4], first[5]),) + self.expected[1:]
+        with self.assertRaises(FinancialTransactionError):
+            _verify_posted_ids(_SettlementCursor(self.db), expected)
+
     def test_raw_orphan_and_duplicate_receipts_not_hidden_by_join(self):
         for statement in (
                 "INSERT INTO order_fills VALUES('orphan','missing',1,'1','0','2026-12-16T15:00:00+00:00')",
