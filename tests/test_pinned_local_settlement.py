@@ -4,6 +4,8 @@ from datetime import timedelta, timezone
 from decimal import Decimal as D
 from functools import partial
 from pathlib import Path
+import hashlib
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -36,6 +38,28 @@ from alphora.broker.base import FillEvent
 from alphora.orders import FillView
 import test_checkpoint_admission_pin_regressions as fixture
 from test_v3_settled_admission import GENESIS, IDENTITY, commitment
+
+
+
+def _seed_reference_first_fill_journal(db, venue):
+    """Fixture-only independent expected journal for the known first fill."""
+    orders, fills, events = venue.snapshot()
+    assert len(orders) == len(fills) == 1 and len(events) == 2
+    order, = orders
+    assert order[2:4] == (fixture.SESSION, "r1")
+    assert [(e[0], e[1], e[3], e[5]) for e in events] == [
+        (1, "accept", "ACCEPTED", None), (2, "filled", "FILLED", "fill-1")]
+    prior = "0" * 64
+    for event, settlement in zip(events, ((None, None, None),
+                                         (fixture.SESSION, "r1", "fill-1"))):
+        fields = (event[0], event[1], event[3], fixture.SESSION, "r1",
+                  *settlement, prior)
+        encoded = json.dumps((fields, order, event), ensure_ascii=True,
+                             separators=(",", ":")).encode("ascii")
+        digest = hashlib.sha256(b"alphora-settlement-journal-v1\0" + encoded).hexdigest()
+        db.execute("INSERT INTO local_settlement_journal_v1 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                   fields + (digest,))
+        prior = digest
 
 
 def _die_at_settlement_cut(registry, call, cut, post=_settle_pinned_first_buy):
@@ -900,6 +924,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 expected_order=("SPY", 100, D(50), D(48)))
                         _SettlementCursor(db)._append_locked(
                             _observed_rows(venue, fixture.SESSION, "r1")[0])
+                        _seed_reference_first_fill_journal(db, venue)
                         successor = _financial_state_commitment_locked(db, catalog)
                         db.commit()
                         from alphora._pinned_local_settlement import (
@@ -1303,6 +1328,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                                          expected_order=("SPY", 100, D(50), D(48)))
                     _SettlementCursor(db)._append_locked(
                         _observed_rows(venue, fixture.SESSION, "r1")[0])
+                    _seed_reference_first_fill_journal(db, venue)
                     expected = _financial_state_commitment_locked(db, catalog)
                     db.execute("COMMIT")
                 registry, authority = root / "registry.db", root / "authority.db"
