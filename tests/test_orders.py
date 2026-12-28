@@ -430,6 +430,121 @@ class OrderLedgerTests(unittest.TestCase):
         with sqlite3.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT * FROM order_events").fetchall(), before)
 
+    def test_origin_history_pin_rejects_rehashed_prefix_and_new_legacy_receipts(self):
+        db = self.ledger._db
+        self.create()
+        self.ledger.mark_sent(self.oid, now=at(1))
+        self.ledger.mark_acked(self.oid, "brk", now=at(2))
+        self.ledger.record_fill(self.oid, "f1", 100, D("50"),
+                                fee=D("1"), occurred_at=at(3), now=at(3))
+
+        def rehash_as_legacy(sequence):
+            previous = "0" * 64
+            for seq, canonical in db.execute(
+                    "SELECT sequence,canonical FROM order_events ORDER BY sequence"
+                    ).fetchall():
+                if seq == sequence:
+                    event = json.loads(canonical)
+                    del event["detail"]["receipt_version"]
+                    del event["detail"]["originating_session"]
+                    canonical = json.dumps(event, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=True, allow_nan=False)
+                digest = sha256((previous + "\n" + canonical).encode()).hexdigest()
+                db.execute("UPDATE order_events SET canonical=?,event_id=?,"
+                           "previous_hash=?,record_hash=? WHERE sequence=?",
+                           (canonical, sha256(canonical.encode()).hexdigest(),
+                            previous, digest, seq))
+                previous = digest
+
+        def pinned(count, tip):
+            return sha256(json.dumps({
+                "domain": "alphora-order-origin-history-v1",
+                "session_id": "2026-11-02", "event_count": count, "tip": tip,
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+        def require(count, pin):
+            self.ledger._require_origin_history_locked(
+                expected_session="2026-11-02", legacy_prefix_count=count,
+                expected_prefix_receipt=pin)
+
+        count, tip = db.execute(
+            "SELECT sequence,record_hash FROM order_events ORDER BY sequence DESC LIMIT 1"
+        ).fetchone()
+        original_pin = pinned(count, tip)
+        with self.assertRaisesRegex(LedgerIntegrityError, "TRANSACTION_REQUIRED"):
+            require(count, original_pin)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            require(count, original_pin)
+            rehash_as_legacy(1)
+            self.ledger._verify()  # internally consistent, but not the pinned history
+            with self.assertRaisesRegex(LedgerIntegrityError, "PIN_MISMATCH"):
+                require(count, original_pin)
+            # Fixture only: model a pre-existing genuine legacy prefix and
+            # independently retain its exact boundary before any new order.
+            legacy_tip = db.execute(
+                "SELECT record_hash FROM order_events WHERE sequence=?", (count,)
+            ).fetchone()[0]
+            legacy_pin = pinned(count, legacy_tip)
+            require(count, legacy_pin)
+            db.commit()
+        finally:
+            if db.in_transaction:
+                db.rollback()
+
+        other = "b" * 64
+        self.create(other, now=at(4))
+        before = db.execute("SELECT * FROM order_events ORDER BY sequence").fetchall()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            require(count, legacy_pin)
+            self.assertEqual(db.execute(
+                "SELECT * FROM order_events ORDER BY sequence").fetchall(), before)
+            rehash_as_legacy(count + 1)
+            self.ledger._verify()  # legacy shape alone still passes structural verification
+            with self.assertRaisesRegex(LedgerIntegrityError, "VERSION_DOWNGRADE"):
+                require(count, legacy_pin)
+        finally:
+            db.rollback()
+        self.reopen()
+        db = self.ledger._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            require(count, legacy_pin)
+            self.assertEqual(db.execute(
+                "SELECT * FROM order_events ORDER BY sequence").fetchall(), before)
+            self.assertEqual(self.ledger._verify()[self.oid].filled, 100)
+            self.assertEqual(db.execute("SELECT fee FROM order_fills").fetchone()[0], "1")
+        finally:
+            db.rollback()
+
+    def test_origin_history_pin_rejects_invalid_boundary_and_session(self):
+        self.create()
+        db = self.ledger._db
+        pin = sha256(json.dumps({
+            "domain": "alphora-order-origin-history-v1",
+            "session_id": "2026-11-02", "event_count": 0, "tip": "0" * 64,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            args = dict(expected_session="2026-11-02", legacy_prefix_count=0,
+                        expected_prefix_receipt=pin)
+            self.ledger._require_origin_history_locked(**args)
+            for change, error in (
+                    ({"expected_session": "2026-11-03"}, "PIN_INVALID"),
+                    ({"legacy_prefix_count": True}, "PIN_INVALID"),
+                    ({"legacy_prefix_count": -1}, "PIN_INVALID"),
+                    ({"legacy_prefix_count": 2}, "PIN_MISMATCH"),
+                    ({"expected_prefix_receipt": "f" * 64}, "PIN_MISMATCH")):
+                with self.subTest(change=change), self.assertRaisesRegex(
+                        LedgerIntegrityError, error):
+                    self.ledger._require_origin_history_locked(**{**args, **change})
+            db.execute("CREATE TEMP TABLE orders(x)")
+            with self.assertRaisesRegex(LedgerIntegrityError, "TRANSACTION_REQUIRED"):
+                self.ledger._require_origin_history_locked(**args)
+        finally:
+            db.rollback()
+
     def test_corrupt_order_row_fails_closed_on_reopen(self):
         self.create()
         self.ledger.mark_sent(self.oid, now=at(1))

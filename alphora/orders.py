@@ -424,6 +424,55 @@ class OrderLedger:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders
 
+    def _require_origin_history_locked(self, *, expected_session,
+                                       legacy_prefix_count, expected_prefix_receipt):
+        """Verify an independently retained legacy-history boundary.
+
+        The pin binds the originating session, exact event count and chain tip
+        (including every historical order ID and receipt). All CREATED events
+        after that boundary must use V2. This is a read-only prerequisite on
+        the caller's serialized transaction, NOT a source of trust, permission
+        to roll over, or a replacement for the common financial-owner pin.
+        The current single-session restrictions remain in _verify().
+        """
+        if (not self._db.in_transaction
+                or [row[1] for row in self._db.execute("PRAGMA database_list")
+                    if row[1] != "temp"] != ["main"]
+                or self._db.execute("SELECT 1 FROM sqlite_temp_master LIMIT 1").fetchone()):
+            raise LedgerIntegrityError("ORIGIN_HISTORY_TRANSACTION_REQUIRED")
+        if (not _session_date(expected_session)
+                or expected_session != self._session
+                or type(legacy_prefix_count) is not int
+                or not 0 <= legacy_prefix_count <= 2**63 - 1
+                or type(expected_prefix_receipt) is not str
+                or not _EVENT_ID.fullmatch(expected_prefix_receipt)):
+            raise LedgerIntegrityError("ORIGIN_HISTORY_PIN_INVALID")
+        self._verify()
+        if legacy_prefix_count:
+            row = self._db.execute(
+                "SELECT record_hash FROM main.order_events WHERE sequence=?",
+                (legacy_prefix_count,)).fetchone()
+            if row is None:
+                raise LedgerIntegrityError("ORIGIN_HISTORY_PIN_MISMATCH")
+            tip = row[0]
+        else:
+            tip = _GENESIS
+        payload = json.dumps({
+            "domain": "alphora-order-origin-history-v1",
+            "session_id": expected_session,
+            "event_count": legacy_prefix_count,
+            "tip": tip,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if sha256(payload.encode("ascii")).hexdigest() != expected_prefix_receipt:
+            raise LedgerIntegrityError("ORIGIN_HISTORY_PIN_MISMATCH")
+        for (canonical,) in self._db.execute(
+                "SELECT canonical FROM main.order_events WHERE sequence>? "
+                "ORDER BY sequence", (legacy_prefix_count,)):
+            event = json.loads(canonical)
+            if (event["kind"] == "CREATED"
+                    and type(event["detail"].get("receipt_version")) is not int):
+                raise LedgerIntegrityError("ORIGIN_HISTORY_VERSION_DOWNGRADE")
+
     @staticmethod
     def _replay_lifecycle(view, event):
         """Derive the materialized state from the writer's legal event sequence.
