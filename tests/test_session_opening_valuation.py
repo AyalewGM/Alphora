@@ -39,21 +39,29 @@ class OpeningValuationTests(unittest.TestCase):
             "2026-11-27", D("100000"), D("100000"), A, B, 1, 1,
             False, policy, policy.receipt())
 
-    def pin(self, price, equity):
+    def pin(self, price, equity, *, cash="90000", positions=None,
+            predecessor=C, received=None, cutoff=None):
+        received = received or self.open
+        cutoff = cutoff or self.open
+        if positions is None:
+            positions = [["ABC", 100, price, M,
+                          received.astimezone(timezone.utc).isoformat()]]
         # Independent fixture serialization; do not obtain the expected pin
         # from the function under test.
         payload = {
-            "domain": "alphora-paper-opening-valuation-v1",
+            "domain": "alphora-paper-opening-valuation-v2",
             "previous_session": "2026-11-27", "next_session": "2026-11-30",
             "previous_revision": 1, "previous_opening_receipt": A,
             "previous_mark_receipt": B, "previous_opening_equity": "100000",
             "previous_close_equity": "100000",
             "policy_receipt": self.prior.policy_receipt,
-            "predecessor_financial_receipt": C,
+            "predecessor_financial_receipt": predecessor,
             "calendar_receipt": self.calendar.sha256, "venue": "XNYS",
             "previous_close_at": self.close.astimezone(timezone.utc).isoformat(),
             "opening_at": self.open.astimezone(timezone.utc).isoformat(),
-            "cash": "90000", "positions": [["ABC", 100, price, M]],
+            "final_mark_received_at": self.close.astimezone(timezone.utc).isoformat(),
+            "decision_cutoff": cutoff.astimezone(timezone.utc).isoformat(),
+            "cash": cash, "positions": positions,
             "opening_equity": equity,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True,
@@ -63,8 +71,9 @@ class OpeningValuationTests(unittest.TestCase):
         args = dict(prior=self.prior, next_session="2026-11-30",
                     calendar=self.calendar, expected_calendar_sha256=self.calendar.sha256,
                     expected_venue_mic="XNYS", final_mark_at=self.close,
-                    opening_at=self.open, cash=D("90000"), positions=(("ABC", 100),),
-                    marks=(OpeningMark("ABC", D(price), self.open, M),),
+                    opening_at=self.open, final_mark_received_at=self.close,
+                    decision_cutoff=self.open, cash=D("90000"), positions=(("ABC", 100),),
+                    marks=(OpeningMark("ABC", D(price), self.open, M, self.open),),
                     predecessor_financial_receipt=C, expected_revision=1,
                     expected_evidence_receipt=self.pin(price, equity))
         args.update(changes)
@@ -87,7 +96,7 @@ class OpeningValuationTests(unittest.TestCase):
                         scaled(D(current)), policy_scaled(D(".02"))), halted)
 
     def test_missing_duplicate_stale_or_extra_marks_rejected(self):
-        valid = OpeningMark("ABC", D("150"), self.open, M)
+        valid = OpeningMark("ABC", D("150"), self.open, M, self.open)
         for changes in (
             {"marks": ()},
             {"positions": (("ABC", 100), ("ABC", 100)), "marks": (valid, valid)},
@@ -125,9 +134,85 @@ class OpeningValuationTests(unittest.TestCase):
             with self.subTest(prior=prior), self.assertRaises(ValueError):
                 self.check(prior=prior)
         with self.assertRaises(ValueError):
-            self.check(marks=(OpeningMark("ABC", D("150.00001"), self.open, M),))
+            self.check(marks=(OpeningMark("ABC", D("150.00001"), self.open, M, self.open),))
 
     def test_exact_repeat_is_read_only_and_same_result(self):
         self.assertEqual(self.check(), self.check())
         self.assertEqual(self.prior.revision, 1)
         self.assertFalse(self.prior.halted)
+
+
+    def test_availability_cutoff_and_corrected_receipt(self):
+        delayed = self.open + timedelta(seconds=1)
+        mark = OpeningMark("ABC", D("150"), self.open, M, delayed)
+        with self.assertRaisesRegex(ValueError, "OPENING_MARK_UNAVAILABLE_AT_DECISION"):
+            self.check(marks=(mark,))
+        result = self.check(marks=(mark,), decision_cutoff=delayed,
+                            expected_evidence_receipt=self.pin(
+                                "150", "105000", received=delayed, cutoff=delayed))
+        self.assertEqual(result.opening_equity, D("105000"))
+        for changes in (
+            {"marks": (replace(mark, received_at=self.open - timedelta(seconds=1)),)},
+            {"marks": (replace(mark, received_at=self.open, source_receipt="e" * 64),)},
+            {"decision_cutoff": self.open - timedelta(seconds=1)},
+            {"decision_cutoff": self.open.replace(hour=16, minute=0)},
+            {"final_mark_received_at": delayed},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.check(**changes)
+
+    def test_common_owner_reads_locked_book_and_rejects_changed_pin(self):
+        from contextlib import closing
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from alphora._financial_genesis import _create_financial_store
+        from alphora._financial_preflight import (
+            _financial_state_commitment_locked, _reference_financial_catalog)
+        from alphora._session_opening_valuation import _inspect_common_owner_opening_locked
+        from alphora.session_equity import SessionEquityCheckpoint
+        import test_checkpoint_admission_pin_regressions as fixture
+
+        genesis = dict(session_id=self.prior.session_id, venue_config=fixture.CONFIG,
+                       checkpoint_opening_receipt=A)
+        catalog = _reference_financial_catalog(**genesis)
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), TemporaryDirectory() as root:
+                path = Path(root) / "financial.db"
+                _create_financial_store(path, **genesis)
+                with closing(fixture.connect(path, journal)) as db:
+                    checkpoint = SessionEquityCheckpoint(db)
+                    db.execute("BEGIN IMMEDIATE")
+                    checkpoint._observe_in_transaction(
+                        session_id=self.prior.session_id, equity=D("100000"),
+                        receipt=B, expected_revision=0,
+                        reconciled=True, marks_verified=True)
+                    db.execute("COMMIT")
+                    before = tuple(db.iterdump())
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        commitment = _financial_state_commitment_locked(db, catalog)
+                        args = dict(expected_catalog=catalog,
+                            previous_session=self.prior.session_id, venue_config=fixture.CONFIG,
+                            settled_policy_revision="r1",
+                            predecessor_financial_receipt=commitment,
+                            next_session="2026-11-30", calendar=self.calendar,
+                            expected_calendar_sha256=self.calendar.sha256,
+                            expected_venue_mic="XNYS", final_mark_at=self.close,
+                            final_mark_received_at=self.close, opening_at=self.open,
+                            decision_cutoff=self.open, marks=(), expected_revision=1,
+                            expected_evidence_receipt=self.pin(
+                                "", "100000", cash="100000", positions=[],
+                                predecessor=commitment))
+                        self.assertEqual(_inspect_common_owner_opening_locked(db, **args).opening_equity,
+                                         D("100000"))
+                        with self.assertRaisesRegex(ValueError, "OPENING_FINANCIAL_PREDECESSOR_MISMATCH"):
+                            _inspect_common_owner_opening_locked(
+                                db, **dict(args, predecessor_financial_receipt="f" * 64))
+                        with self.assertRaisesRegex(ValueError, "UNVERIFIED_OPENING_PREDECESSOR"):
+                            _inspect_common_owner_opening_locked(db, **dict(args, expected_revision=2))
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    finally:
+                        db.execute("ROLLBACK")
+                    with self.assertRaisesRegex(ValueError, "FINANCIAL_PREFLIGHT_TRANSACTION_REQUIRED"):
+                        _inspect_common_owner_opening_locked(db, **args)
+                    self.assertEqual(tuple(db.iterdump()), before)

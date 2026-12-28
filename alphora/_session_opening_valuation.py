@@ -27,6 +27,7 @@ class OpeningMark:
     price: Decimal
     observed_at: datetime
     source_receipt: str
+    received_at: datetime
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,8 @@ def _symbol(value):
 
 def inspect_opening_valuation(
     prior, *, next_session, calendar, expected_calendar_sha256,
-    expected_venue_mic, final_mark_at, opening_at, cash, positions, marks,
+    expected_venue_mic, final_mark_at, final_mark_received_at, opening_at,
+    decision_cutoff, cash, positions, marks,
     predecessor_financial_receipt, expected_revision, expected_evidence_receipt,
 ):
     """Compare a complete opening valuation to an independently retained pin.
@@ -62,6 +64,8 @@ def inspect_opening_valuation(
     Inputs are canonical offline evidence, not attestations of authenticity.
     Positions are (symbol, integer shares) pairs. Marks must cover exactly
     those positions at the verified opening instant, with source receipts.
+    Availability timestamps must precede the pinned decision cutoff. They
+    are claims until verified against independently retained source records.
     No rounding to fit the current cent-only checkpoint is permitted.
     The returned plan is NOT permission to mutate any store.
     """
@@ -94,6 +98,13 @@ def inspect_opening_valuation(
         final_mark_at=final_mark_at, rollover_at=opening_at)
     if _utc(opening_at) != window.next_open_utc:
         raise ValueError("OPENING_INSTANT_REQUIRED")
+    cutoff = _utc(decision_cutoff)
+    final_received = _utc(final_mark_received_at)
+    next_close = _utc(next(day.closes_at for day in calendar.days
+                           if day.day.isoformat() == next_session))
+    if (not window.next_open_utc <= cutoff < next_close
+            or not window.previous_close_utc <= final_received <= window.next_open_utc):
+        raise ValueError("OPENING_DECISION_CHRONOLOGY_UNVERIFIED")
     if (type(positions) is not tuple or type(marks) is not tuple
             or len(positions) > MAX_POSITIONS or len(marks) != len(positions)):
         raise ValueError("INCOMPLETE_OPENING_MARKS")
@@ -117,17 +128,21 @@ def inspect_opening_valuation(
         if (symbol not in quantities or symbol in entries
                 or _utc(mark.observed_at) != window.next_open_utc):
             raise ValueError("INCOMPLETE_OR_STALE_OPENING_MARK")
+        received = _utc(mark.received_at)
+        if not window.next_open_utc <= received <= cutoff:
+            raise ValueError("OPENING_MARK_UNAVAILABLE_AT_DECISION")
         _receipt(mark.source_receipt)
         price = quote_scaled(mark.price)
         equity += quantities[symbol] * price
         entries[symbol] = [symbol, quantities[symbol],
-                           encode_valuation(price), mark.source_receipt]
+                           encode_valuation(price), mark.source_receipt,
+                           received.isoformat()]
     if entries.keys() != quantities.keys() or not 0 < equity < AGGREGATE_CAP:
         raise ValueError("INVALID_OPENING_EQUITY")
     # Current checkpoint supports cents only. Reject rather than round.
     cash_scaled(as_decimal(equity))
     payload = {
-        "domain": "alphora-paper-opening-valuation-v1",
+        "domain": "alphora-paper-opening-valuation-v2",
         "previous_session": prior.session_id, "next_session": next_session,
         "previous_revision": expected_revision,
         "previous_opening_receipt": prior.opening_receipt,
@@ -139,6 +154,8 @@ def inspect_opening_valuation(
         "calendar_receipt": window.calendar_sha256, "venue": window.venue_mic,
         "previous_close_at": window.previous_close_utc.isoformat(),
         "opening_at": window.next_open_utc.isoformat(),
+        "final_mark_received_at": final_received.isoformat(),
+        "decision_cutoff": cutoff.isoformat(),
         "cash": encode_valuation(cash_units),
         "positions": [entries[symbol] for symbol in sorted(entries)],
         "opening_equity": encode_valuation(equity),
@@ -151,3 +168,58 @@ def inspect_opening_valuation(
     return OpeningValuation(prior.session_id, next_session, expected_revision,
                             as_decimal(previous_close), as_decimal(equity),
                             as_decimal(equity - previous_close), digest)
+
+
+def _inspect_common_owner_opening_locked(
+    db, *, expected_catalog, previous_session, venue_config,
+    settled_policy_revision, predecessor_financial_receipt, **opening_evidence,
+):
+    """Read-only rollover prerequisite on the existing common financial owner.
+
+    Invoke through tx.check on its serialized writer. Neither this check nor
+    the result authorizes rollover. Independently authenticated external pins,
+    owner/file identity, operation finalization and all external vetoes are
+    still required. The initial supported predecessor contains only fully
+    posted orders (or no orders); cancelled/expired/partial history fails closed.
+    Cash and quantities are derived from the durable book, never caller values.
+    """
+    from ._financial_preflight import (
+        _financial_state_commitment_locked, _require_financial_snapshot_locked,
+    )
+    from .reservations import OfflineReservations
+    from .risk import DEFAULT_RISK_POLICY
+    from .session_equity import SessionEquityCheckpoint
+
+    _receipt(predecessor_financial_receipt)
+    if (type(settled_policy_revision) is not str
+            or not settled_policy_revision.strip()):
+        raise ValueError("FINANCIAL_SETTLED_POLICY_REQUIRED")
+    _require_financial_snapshot_locked(
+        db, expected_catalog, session_id=previous_session,
+        venue_config=venue_config, settled_policy_revision=settled_policy_revision)
+    if (_financial_state_commitment_locked(db, expected_catalog)
+            != predecessor_financial_receipt):
+        raise ValueError("OPENING_FINANCIAL_PREDECESSOR_MISMATCH")
+    book = OfflineReservations.__new__(OfflineReservations)
+    book._db = db
+    book._policy = DEFAULT_RISK_POLICY
+    book._dispatch_fence_active = False
+    snapshot = book._snapshot()
+    prior = SessionEquityCheckpoint(db)._snapshot_in_transaction()
+    if prior.session_id != previous_session or snapshot.session_id != previous_session:
+        raise ValueError("SESSION_MISMATCH")
+    if (snapshot.halted or snapshot.pending or snapshot.reserved_cash != Decimal(0)
+            or db.execute("SELECT 1 FROM main.orders WHERE status != 'FILLED' LIMIT 1").fetchone()
+            or db.execute("SELECT 1 FROM main.buy_intents WHERE status != 'FILLED' LIMIT 1").fetchone()):
+        raise ValueError("OPENING_OBLIGATIONS_OR_HALT_UNRESOLVED")
+    # Require all venue bindings to have a corresponding fully posted ledger
+    # order. Full-fill economics and settlement cursor were checked above.
+    ledger_ids = set(db.execute("SELECT broker_order_id FROM main.orders"))
+    venue_ids = set(db.execute("SELECT broker_order_id FROM main.local_venue_order_v1"))
+    if ledger_ids != venue_ids:
+        raise ValueError("OPENING_VENUE_OBLIGATIONS_UNRESOLVED")
+    return inspect_opening_valuation(
+        prior, cash=snapshot.cash,
+        positions=tuple((symbol, qty) for symbol, qty, _ in snapshot.positions),
+        predecessor_financial_receipt=predecessor_financial_receipt,
+        **opening_evidence)
