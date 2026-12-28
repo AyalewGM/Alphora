@@ -698,6 +698,74 @@ class SessionEquityCheckpointTests(unittest.TestCase):
                                             "IMMUTABLE_SESSION_ROLLOVER"):
                     self.conn.execute(statement)
 
+    def test_versioned_rollover_persists_close_and_open_separately(self):
+        self.initial()
+        self.mark("105000")
+        old = self.store.snapshot()
+        # Even source-bearing evidence cannot authorize an overnight gap
+        # through the isolated legacy entry point.
+        params = dict(previous_session=old.session_id,
+                      next_session="2026-11-03", opening_receipt=C,
+                      opening_source_receipt="d" * 64,
+                      expected_revision=old.revision, reconciled=True,
+                      zero_pending=True, verified_calendar=True)
+        with self.assertRaisesRegex(ValueError, "OPENING_EQUITY_MISMATCH"):
+            self.store.rollover(opening_equity=D("95000"), **params)
+        self.assertEqual(self.store.snapshot(), old)
+        result = self.store.rollover(opening_equity=D("105000"), **params)
+        self.assertEqual(self.conn.execute(
+            "SELECT receipt_version,previous_close_equity,opening_equity "
+            "FROM session_equity_rollovers").fetchall(), [(2, "105000", "105000")])
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), result)
+        self.assertEqual(self.store.rollover(opening_equity=D("105000"), **params),
+                         result)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE_SESSION_ROLLOVER"):
+            self.conn.execute(
+                "UPDATE session_equity_rollovers SET previous_close_equity='104999.99'")
+        # Simulate offline tampering that bypassed the trigger. The retained
+        # final mark still discriminates a forged V2 closing amount.
+        self.conn.execute("DROP TRIGGER session_equity_rollovers_no_update")
+        self.conn.execute(
+            "UPDATE session_equity_rollovers SET previous_close_equity='104999.99'")
+        with self.assertRaisesRegex(ValueError, "SESSION_CHECKPOINT_CORRUPT"):
+            self.store.snapshot()
+
+    def test_legacy_rollover_schema_retains_original_contract(self):
+        self.initial()
+        # Reconstruct the exact released V1 table before the first rollover;
+        # this is a synthetic compatibility fixture, not an online migration.
+        triggers = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND tbl_name='session_equity_rollovers'").fetchall()
+        self.conn.execute("DROP TABLE session_equity_rollovers")
+        self.conn.execute("""CREATE TABLE session_equity_rollovers (
+            ordinal INTEGER PRIMARY KEY CHECK(ordinal >= 1),
+            previous_session TEXT NOT NULL, next_session TEXT NOT NULL UNIQUE,
+            previous_mark_receipt TEXT NOT NULL, opening_receipt TEXT NOT NULL,
+            opening_equity TEXT NOT NULL, revision INTEGER NOT NULL,
+            opening_source_receipt TEXT
+        )""")
+        for (sql,) in triggers:
+            self.conn.execute(sql)
+        self.mark("105000")
+        result = self.rollover("105000")
+        self.assertEqual(len(self.store._immutable_history()[2][0]), 8)
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.assertEqual(self.store.snapshot(), result)
+        self.mark("110000", "d" * 64)
+        before = self.store.snapshot()
+        self.assertEqual(self.store.rollover(
+            previous_session=before.session_id, next_session="2026-11-04",
+            opening_equity=D("110000"), opening_receipt="e" * 64,
+            expected_revision=before.revision, reconciled=True,
+            zero_pending=True, verified_calendar=True).opening_equity, D("110000"))
+        self.assertTrue(all(len(row) == 8 for row in self.store._immutable_history()[2]))
+
     def test_removed_or_tampered_prior_session_receipt_vetoes_replay(self):
         self.initial()
         self.mark("105000", B)
