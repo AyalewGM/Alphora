@@ -18,9 +18,9 @@ from ._local_full_sell import _apply_local_full_sell_locked
 from ._scoped_financial_transaction import (
     _ScopedFinancialWrite, _scoped_financial_write,
 )
-from .broker._local_venue_lifecycle import _LocalVenueLifecycle
+from .broker._local_venue_lifecycle import _LocalVenueLifecycle, _full_fill_digest
 from .orders import OrderLedger
-from .reservations import OfflineReservations
+from .reservations import OfflineReservations, _BookReplay, _decimal
 
 _TABLE = "local_settlement_cursor_v1"
 
@@ -82,10 +82,60 @@ def _verify_posted_ids(cursor, expected):
     _require(cursor.snapshot() == expected)
     db = cursor._db
     ids = {r[2] for r in expected}
-    ledger = {r[0] for r in db.execute("SELECT fill_id FROM main.order_fills")}
-    buys = {r[0] for r in db.execute("SELECT id FROM main.hypothetical_fills")}
-    sells = {r[0] for r in db.execute("SELECT id FROM main.hypothetical_sells")}
-    _require(ledger == ids and not buys.intersection(sells) and buys | sells == ids)
+    # The persisted venue sequence is the ordering source for this bounded
+    # full-fill cursor. A set of IDs alone cannot distinguish side swaps,
+    # incorrect origin, or economically different receipt payloads.
+    _require(db.in_transaction and len(ids) == len(expected))
+    ledger = {r[0]: r[1:] for r in db.execute(
+        "SELECT f.fill_id,f.client_order_id,o.session_id,o.symbol,o.side,"
+        "f.qty,f.price,f.fee FROM main.order_fills f "
+        "JOIN main.orders o ON o.client_order_id=f.client_order_id")}
+    buys = {r[0]: r[1:] for r in db.execute(
+        "SELECT f.id,f.intent_id,i.symbol,f.qty,f.price,f.fee "
+        "FROM main.hypothetical_fills f "
+        "JOIN main.buy_intents i ON i.id=f.intent_id")}
+    sells = {r[0]: r[1:] for r in db.execute(
+        "SELECT id,sequence,symbol,qty,price,fee,basis_retired "
+        "FROM main.hypothetical_sells")}
+    _require(set(ledger) == ids and not set(buys).intersection(sells)
+             and set(buys) | set(sells) == ids)
+    # Include the source event identity and the immutable fill digest, not a
+    # new sequence reconstructed from book IDs or receipt arrival timestamps.
+    source = {r[0]: r for r in db.execute(
+        "SELECT * FROM main.local_venue_fill_v1")}
+    events = {r[0]: r[1:] for r in db.execute(
+        "SELECT sequence,event_id,kind,fill_id,fill_digest "
+        "FROM main.local_venue_lifecycle_v1")}
+    replay = _BookReplay()
+    previous_sequence = sell_sequence = 0
+    for sequence, event, fill, digest, session, policy in expected:
+        _require(type(sequence) is int and sequence > previous_sequence
+                 and events.get(sequence) == (event, "FILLED", fill, digest))
+        previous_sequence = sequence
+        row = source.get(fill)
+        _require(row is not None and _full_fill_digest(row) == digest
+                 and row[3:5] == (session, policy))
+        _, _, client, _, _, symbol, side, qty, price, fee, _, _ = row
+        price, fee = _decimal(price), _decimal(fee)
+        actual = ledger[fill]
+        _require(actual[:5] == (client, session, symbol, side, qty)
+                 and tuple(map(_decimal, actual[5:])) == (price, fee))
+        if side == "BUY":
+            _require(fill in buys)
+            entry = buys[fill]
+            _require(entry[:3] == (client, symbol, qty)
+                     and tuple(map(_decimal, entry[3:])) == (price, fee))
+            replay.buy(symbol, qty, price, fee)
+        else:
+            _require(side == "SELL" and fill in sells)
+            sell_sequence += 1
+            entry = sells[fill]
+            _require(entry[:3] == (sell_sequence, symbol, qty)
+                     and tuple(map(_decimal, entry[3:5])) == (price, fee))
+            replay.sell(symbol, qty, price, fee, _decimal(entry[5]))
+    # This is an additional consistency check, not authority or migration.
+    # The legacy snapshot and BUY-after-SELL veto remain mandatory.
+    return replay
 
 
 def _cursor_settlement_scope(book, ledger, venue, cursor):

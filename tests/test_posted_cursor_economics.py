@@ -1,0 +1,97 @@
+"""Restricted cursor coverage tests on detached synthetic SQLite evidence."""
+import sqlite3
+import unittest
+from decimal import Decimal as D
+
+from alphora._financial_transaction import FinancialTransactionError
+from alphora._local_settlement_cursor import _SettlementCursor, _verify_posted_ids
+from alphora.broker._local_venue_lifecycle import _full_fill_digest
+
+
+class PostedCursorEconomicsTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE local_settlement_cursor_v1(sequence INTEGER,event_id TEXT,
+                fill_id TEXT,fill_digest TEXT,session_id TEXT,policy_revision TEXT);
+            CREATE TABLE local_venue_lifecycle_v1(sequence INTEGER,event_id TEXT,
+                kind TEXT,fill_id TEXT,fill_digest TEXT);
+            CREATE TABLE local_venue_fill_v1(fill_id TEXT,broker_order_id TEXT,
+                client_order_id TEXT,session_id TEXT,policy_revision TEXT,symbol TEXT,
+                side TEXT,quantity INTEGER,price TEXT,fee TEXT,occurred_at TEXT,version INTEGER);
+            CREATE TABLE orders(client_order_id TEXT,session_id TEXT,symbol TEXT,side TEXT);
+            CREATE TABLE order_fills(fill_id TEXT,client_order_id TEXT,qty INTEGER,price TEXT,fee TEXT);
+            CREATE TABLE buy_intents(id TEXT,symbol TEXT);
+            CREATE TABLE hypothetical_fills(id TEXT,intent_id TEXT,qty INTEGER,price TEXT,fee TEXT);
+            CREATE TABLE hypothetical_sells(id TEXT,sequence INTEGER,symbol TEXT,
+                qty INTEGER,price TEXT,fee TEXT,basis_retired TEXT);
+        """)
+        self.expected = []
+        for i, (side, qty, price, fee, basis) in enumerate((
+                ("BUY", 60, "100", ".60", None),
+                ("SELL", 24, "110", ".24", "2400.24"),
+                ("BUY", 30, "120", ".30", None),
+                ("SELL", 18, "125", ".18", "1963.82")), 1):
+            ident, client = f"fill-{i}", f"order-{i}"
+            session = "2026-12-16" if i < 3 else "2026-12-17"
+            source = (ident, f"paper-{i}", client, session, "r1", "SPY", side,
+                      qty, price, fee, "2026-12-16T15:00:00+00:00", 1)
+            digest = _full_fill_digest(source)
+            row = (i * 2, f"event-{i}", ident, digest, session, "r1")
+            self.expected.append(row)
+            self.db.execute("INSERT INTO local_venue_fill_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", source)
+            self.db.execute("INSERT INTO local_venue_lifecycle_v1 VALUES(?,?,?,?,?)",
+                            (i * 2, row[1], "FILLED", ident, digest))
+            self.db.execute("INSERT INTO local_settlement_cursor_v1 VALUES(?,?,?,?,?,?)", row)
+            self.db.execute("INSERT INTO orders VALUES(?,?,?,?)", (client, session, "SPY", side))
+            self.db.execute("INSERT INTO order_fills VALUES(?,?,?,?,?)",
+                            (ident, client, qty, price, fee))
+            if side == "BUY":
+                self.db.execute("INSERT INTO buy_intents VALUES(?,?)", (client, "SPY"))
+                self.db.execute("INSERT INTO hypothetical_fills VALUES(?,?,?,?,?)",
+                                (ident, client, qty, price, fee))
+            else:
+                self.db.execute("INSERT INTO hypothetical_sells VALUES(?,?,?,?,?,?,?)",
+                                (ident, i // 2, "SPY", qty, price, fee, basis))
+        self.expected = tuple(self.expected)
+
+    def verify(self):
+        return _verify_posted_ids(_SettlementCursor(self.db), self.expected)
+
+    def test_ordered_economics_and_origin_coverage(self):
+        before = tuple(self.db.iterdump())
+        replay = self.verify()
+        self.assertEqual(D("100000") - replay.spent_cash + replay.sold_cash, D("95288.68"))
+        self.assertEqual(replay.holdings, {"SPY": (48, D("5236.84"))})
+        self.assertEqual(replay.realized, D("525.52"))
+        self.assertEqual(tuple(self.db.iterdump()), before)
+
+    def test_equal_ids_do_not_prove_side_origin_or_economics(self):
+        for statement in (
+                "UPDATE orders SET side='SELL' WHERE client_order_id='order-1'",
+                "UPDATE orders SET session_id='2026-12-17' WHERE client_order_id='order-1'",
+                "UPDATE order_fills SET fee='.61' WHERE fill_id='fill-1'",
+                "UPDATE hypothetical_fills SET fee='.61' WHERE id='fill-1'",
+                "UPDATE local_venue_lifecycle_v1 SET event_id='wrong' WHERE sequence=2",
+                "UPDATE local_venue_fill_v1 SET price='101' WHERE fill_id='fill-1'",
+                "UPDATE hypothetical_sells SET sequence=7 WHERE id='fill-2'",
+                "UPDATE hypothetical_sells SET basis_retired='2400.25' WHERE id='fill-2'",
+        ):
+            with self.subTest(statement=statement):
+                self.db.execute("SAVEPOINT mutation")
+                self.db.execute(statement)
+                before = tuple(self.db.iterdump())
+                with self.assertRaises((FinancialTransactionError, ValueError)):
+                    self.verify()
+                self.assertEqual(tuple(self.db.iterdump()), before)
+                self.db.execute("ROLLBACK TO mutation")
+                self.db.execute("RELEASE mutation")
+        self.verify()
+
+    def test_missing_cursor_row_and_reordered_receipts_rejected(self):
+        with self.assertRaises(FinancialTransactionError):
+            _verify_posted_ids(_SettlementCursor(self.db), self.expected[::-1])
+        self.db.execute("DELETE FROM local_settlement_cursor_v1 WHERE sequence=2")
+        with self.assertRaises(FinancialTransactionError):
+            self.verify()
