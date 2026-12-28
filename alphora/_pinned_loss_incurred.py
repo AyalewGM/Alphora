@@ -76,9 +76,11 @@ def _verify_loss_incurred_predecessor(
                     db, book, ledger, _LocalVenueLifecycle(db), expected_catalog,
                     trusted_request_digest=trusted_request_digest,
                     expected_receipt=fill, **evidence)
-                # This slice does not settle a book already halted internally.
-                # External LOSS remains latched even with a genesis checkpoint.
-                _require(not snapshot.halted and receipt == fill)
+                # Admit only a clean reconciliation guard. A persisted book
+                # halt may coexist with the independently authenticated LOSS
+                # predecessor; CHECKING/FATAL is a separate unresolved state.
+                _require(book._guard_state()[0] == "CLEAR" and receipt == fill
+                         and snapshot.halted == (book._meta("halted") == "1"))
                 _require(db.total_changes == veto.total_changes == reg.total_changes == 0)
                 _require(_read_locked(veto, identity[0], identity[1], 1)
                          == (1, "PENDING", loss) and _read(reg, identity) == loss_row)
@@ -124,6 +126,7 @@ class _LossIncurredCommitFence:
                  and self.evidence.get("revision") == 1
                  and venue_config.slippage_bps == 0 and fill.fee == venue_config.fee_per_order)
         self.db, self.history, self.used = None, None, False
+        self._halted_fill_used = False
 
     def _require_observation_fresh(self):
         # This narrow fence does not authorize market observations. Recheck
@@ -171,7 +174,8 @@ class _LossIncurredCommitFence:
                     db, book, ledger, _LocalVenueLifecycle(db), self.catalog,
                     trusted_request_digest=self.request, expected_receipt=self.fill,
                     **self.evidence)
-                _require(receipt == self.fill and not snapshot.halted)
+                _require(receipt == self.fill and book._guard_state()[0] == "CLEAR"
+                         and snapshot.halted == (book._meta("halted") == "1"))
                 history = _receipt_history_locked(db, self.catalog)
                 _require(len(history) == 1 and history[0][1:4] == self.identity
                          and db.total_changes == veto.total_changes == reg.total_changes == 0)
@@ -189,6 +193,28 @@ class _LossIncurredCommitFence:
                 self._registry_locked(reg, self.consumed)
                 self._authority_locked(veto)
         self.db, self.history = db, history
+
+    def _authorize_halted_book_fill(self, book, intent_id, fill_id, qty,
+                                    price, fee, expected_order):
+        """One exact book write, only after durable fence consumption.
+
+        Trusted private owner contract, not protection against arbitrary
+        Python/SQL. The outer transaction verifies the pinned successor
+        and retains both independent LOSS latches around COMMIT.
+        """
+        _require(type(book) is OfflineReservations and self.db is book._db
+                 and self.history is not None and not self.used
+                 and not self._halted_fill_used)
+        self._require_connection(book._db)
+        _require(book._meta("halted") == "1"
+                 and book._guard_state()[0] == "CLEAR"
+                 and book._meta("session_id") == self.session
+                 and expected_order is not None
+                 and (intent_id, fill_id, qty, price, fee) ==
+                 (self.fill.client_order_id, self.fill.fill_id,
+                  self.fill.qty, self.fill.price, self.fill.fee)
+                 and intent_id == self.evidence["source"][0][2])
+        self._halted_fill_used = True
 
     @contextmanager
     def hold(self, db):
@@ -257,7 +283,8 @@ def _post_loss_incurred_first_buy(registry, authority, **pins):
                 _require_incurred_first_buy_predecessor_locked, db, book, ledger, venue,
                 catalog, trusted_request_digest=fence.request, expected_receipt=fill,
                 **evidence)
-            tx.check(_require, not initial.halted)
+            tx.check(_require, book._guard_state()[0] == "CLEAR"
+                     and initial.halted == (book._meta("halted") == "1"))
             original_venue = tx.check(venue.snapshot)
             tx.apply("operation_receipt", partial(
                 _append_receipt_locked, db, catalog, portfolio=op["portfolio"],
@@ -273,7 +300,10 @@ def _post_loss_incurred_first_buy(registry, authority, **pins):
                 and _capacity_history_locked(db, catalog) == original_capacity
                 and ledger._order_row(order_id) == result and book._snapshot() == snapshot
                 and result.status == "FILLED" and result.filled == receipt.qty
-                and not snapshot.halted and not snapshot.pending and not snapshot.reserved_cash))
+                and snapshot.halted == initial.halted
+                and (book._meta("halted") == "1") == initial.halted
+                and book._guard_state()[0] == "CLEAR"
+                and not snapshot.pending and not snapshot.reserved_cash))
     # Finalization is only metadata reconciliation of the exact committed
     # successor, never a financial replay. Both LOSS latches remain set.
     fence._require_observation_fresh()

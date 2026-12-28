@@ -104,8 +104,9 @@ class _SqlScope:
 
 
 class _ScopedFinancialWrite:
-    def __init__(self, tx, guard, tables, registered_snapshots=None):
+    def __init__(self, tx, guard, tables, registered_snapshots=None, *, commit_fence=None):
         self._tx, self._guard, self._tables = tx, guard, tables
+        self._commit_fence = commit_fence
         self._registered_snapshots = dict(registered_snapshots or {})
         self._final_checks = []
 
@@ -177,7 +178,8 @@ def _scoped_financial_write(db, snapshots, write_tables, *, commit_fence=None,
         db.set_progress_handler(guard.progress, 1)
         with _financial_write(db, wrapped, commit_fence=commit_fence) as tx:
             with guard.scope():
-                scoped = _ScopedFinancialWrite(tx, guard, tables, registered)
+                scoped = _ScopedFinancialWrite(
+                    tx, guard, tables, registered, commit_fence=commit_fence)
                 from ._financial_capacity_reservation import (
                     _require_capacity_participation_locked,
                     _require_admission_participation_locked,

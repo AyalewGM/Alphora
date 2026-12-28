@@ -1063,7 +1063,7 @@ class OfflineReservations:
             return self._snapshot()
 
     def _record_buy_fill_locked(self, intent_id, fill_id, qty, price, *,
-                                fee, expected_order):
+                                fee, expected_order, _loss_fence=None):
         """Shared synthetic settlement; caller owns rollback and commit."""
         if not self._db.in_transaction:
             raise ValueError("BOOK_TRANSACTION_REQUIRED")
@@ -1093,7 +1093,16 @@ class OfflineReservations:
                         D(existing[2]) != price or D(existing[3]) != fee):
                     raise ValueError("CONFLICTING_FILL_ID")
             return self._snapshot()
-        if self._meta("halted") == "1":
+        if _loss_fence is not None:
+            # This is not a general allow-halted switch. Only the consumed,
+            # exact-receipt LOSS owner on this connection may post a new
+            # already-incurred obligation while the durable book halt stays set.
+            from ._pinned_loss_incurred import _LossIncurredCommitFence
+            if type(_loss_fence) is not _LossIncurredCommitFence:
+                raise ValueError("INVALID_LOSS_RECONCILIATION_FENCE")
+            _loss_fence._authorize_halted_book_fill(
+                self, intent_id, fill_id, qty, price, fee, expected_order)
+        elif self._meta("halted") == "1":
             raise ValueError("PAPER_BOOK_HALTED")
         if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
             raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
@@ -1138,7 +1147,7 @@ class OfflineReservations:
 
 
     def _record_checked_buy_fill_locked(self, intent_id, fill_id, qty, price, *,
-                                        fee, expected_order):
+                                        fee, expected_order, _loss_fence=None):
         """Checked provisional BUY fill for the disconnected shared owner.
 
         Reuse the existing receipt arithmetic, but verify the entire intended
@@ -1152,9 +1161,10 @@ class OfflineReservations:
             raise ValueError("CHECKED_BUY_FILL_PRECONDITION")
         before = self._transaction_rows()
         changes = self._db.total_changes
+        loss_kwargs = {} if _loss_fence is None else {"_loss_fence": _loss_fence}
         result = self._record_buy_fill_locked(
             intent_id, fill_id, qty, price, fee=fee,
-            expected_order=expected_order)
+            expected_order=expected_order, **loss_kwargs)
         if any(row[0] == fill_id for row in before[2]):
             expected, count = before, 0
         else:

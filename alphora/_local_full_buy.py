@@ -147,8 +147,8 @@ def _apply_local_full_buy_locked(tx, book, ledger, venue, order_id, *,
         terminal_event_id=terminal_event_id, expected_session=expected_session,
         expected_policy_revision=expected_policy_revision)
     tx.check(require, receipt == expected_receipt)
-    order, _, before = tx.check(_paired_buy_state, book, ledger, order_id,
-                                expected_session, receipt)
+    order, before_state, before = tx.check(_paired_buy_state, book, ledger, order_id,
+                                           expected_session, receipt)
     # A caller-supplied observation must not predate the execution or
     # the last durable order update (including late ACK or prior posting).
     # This is a local causal check, not trusted clock/session provenance.
@@ -157,10 +157,17 @@ def _apply_local_full_buy_locked(tx, book, ledger, venue, order_id, *,
     result = tx.apply("ledger", ledger._record_fill_locked, order_id,
                       receipt.fill_id, receipt.qty, receipt.price,
                       fee=receipt.fee, occurred_at=receipt.occurred_at, now=now)
+    # Only propagate the actual outer owner fence, never a caller boolean.
+    # Ordinary checked BUY and CLEAR settlement retain their existing veto.
+    loss_kwargs = {}
+    if before_state.halted:
+        from ._pinned_loss_incurred import _LossIncurredCommitFence
+        if type(tx._commit_fence) is _LossIncurredCommitFence:
+            loss_kwargs["_loss_fence"] = tx._commit_fence
     state = tx.apply("book", book._record_checked_buy_fill_locked, order_id,
                      receipt.fill_id, receipt.qty, receipt.price, fee=receipt.fee,
                      expected_order=(order.symbol, order.qty, order.limit_price,
-                                     order.stop_price))
+                                     order.stop_price), **loss_kwargs)
     actual, snapshot, after = tx.check(_paired_buy_state, book, ledger,
                                        order_id, expected_session, receipt)
     expected = dict(before)

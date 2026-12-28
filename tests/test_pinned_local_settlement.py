@@ -280,6 +280,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_owner_pinned_incurred_posts_once_under_dual_loss(self):
         self._exercise_settlement("incurred_dual_loss_post")
 
+    def test_owner_pinned_incurred_preserves_persisted_book_halt(self):
+        self._exercise_settlement("incurred_dual_loss_book_halted")
+
     def test_owner_pinned_incurred_competing_posting(self):
         self._exercise_settlement("incurred_dual_loss_competing")
 
@@ -660,6 +663,11 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             _incurred_first_buy_request_digest,
                             _require_incurred_first_buy_predecessor_locked,
                         )
+                        # Fixture-only manual halt after the synthetic receipt
+                        # is incurred, before independently pinning the predecessor.
+                        halted_book = mode == "incurred_dual_loss_book_halted"
+                        if halted_book:
+                            book._persist_halt_in_transaction()
                         # The actual receipt-bearing predecessor differs from
                         # the earlier CREATED admission commitment.
                         existing = dict(evidence, prior=_financial_state_commitment_locked(db, catalog))
@@ -713,9 +721,32 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         ledger._record_fill_locked(
                             fixture.OID, "fill-1", 100, D(49),
                             fee=D(1), occurred_at=now, now=now)
-                        book._record_checked_buy_fill_locked(
-                            fixture.OID, "fill-1", 100, D(49), fee=D(1),
-                            expected_order=("SPY", 100, D(50), D(48)))
+                        if halted_book:
+                            # Ordinary checked fill is still denied. Project the
+                            # independent expected successor by fixture-only SQL,
+                            # never invoking the protected production posting path.
+                            before_book = book._transaction_rows()
+                            with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                                book._record_checked_buy_fill_locked(
+                                    fixture.OID, "fill-1", 100, D(49), fee=D(1),
+                                    expected_order=("SPY", 100, D(50), D(48)))
+                            self.assertEqual(book._transaction_rows(), before_book)
+                            with self.assertRaisesRegex(ValueError, "INVALID_LOSS_RECONCILIATION_FENCE"):
+                                book._record_checked_buy_fill_locked(
+                                    fixture.OID, "fill-1", 100, D(49), fee=D(1),
+                                    expected_order=("SPY", 100, D(50), D(48)),
+                                    _loss_fence=object())
+                            self.assertEqual(book._transaction_rows(), before_book)
+                            db.execute("INSERT INTO hypothetical_fills(id,intent_id,qty,price,fee) "
+                                       "VALUES(?,?,?,?,?)", ("fill-1", fixture.OID, 100, "49", "1"))
+                            db.execute("UPDATE book_meta SET value='95099' WHERE key='cash'")
+                            db.execute("UPDATE buy_intents SET filled=100, fees_paid='1', "
+                                       "status='FILLED' WHERE id=?", (fixture.OID,))
+                            self.assertTrue(book._snapshot().halted)
+                        else:
+                            book._record_checked_buy_fill_locked(
+                                fixture.OID, "fill-1", 100, D(49), fee=D(1),
+                                expected_order=("SPY", 100, D(50), D(48)))
                         _SettlementCursor(db)._append_locked(
                             _observed_rows(venue, fixture.SESSION, "r1")[0])
                         successor = _financial_state_commitment_locked(db, catalog)
@@ -749,7 +780,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         if mode in ("incurred_dual_loss_evidence", "incurred_dual_loss_mismatch",
                                     "incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
                                     "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit",
-                                    "incurred_dual_loss_competing"):
+                                    "incurred_dual_loss_competing", "incurred_dual_loss_book_halted"):
                             import json
                             from hashlib import sha256
                             from alphora._independent_veto_prepare import _prepare_registered_veto
@@ -839,7 +870,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     self.assertEqual(_SettlementCursor(target).snapshot(), ())
                                 if mode in ("incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
                                             "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit",
-                                            "incurred_dual_loss_competing"):
+                                            "incurred_dual_loss_competing", "incurred_dual_loss_book_halted"):
                                     def post():
                                         return _post_owner_pinned_loss_incurred(
                                             trust_root=trust, evidence=existing, fill=fill)
@@ -945,6 +976,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                         result, snapshot, final = post()
                                         self.assertEqual((result.status, result.filled), ("FILLED", 100))
                                         self.assertEqual((snapshot.cash, snapshot.reserved_cash), (D(95099), D(0)))
+                                        self.assertEqual(snapshot.halted, halted_book)
                                         expected_final = row[:5] + (manifest["loss"],) + row[6:9] + (2, successor, None, None, 0)
                                         self.assertEqual(final, expected_final)
                                         after = dumps()
@@ -955,6 +987,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                             self.assertEqual(commitment(target, catalog), successor)
                                             self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
                                             self.assertEqual(len(_SettlementCursor(target).snapshot()), 1)
+                                            self.assertEqual(target.execute(
+                                                "SELECT value FROM book_meta WHERE key='halted'").fetchone(),
+                                                ("1" if halted_book else "0",))
                                         with closing(sqlite3.connect(authority)) as auth:
                                             self.assertEqual(auth.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
                                                              (1, "PENDING", manifest["loss"]))
