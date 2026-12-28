@@ -14,7 +14,9 @@ import unittest
 from alphora._financial_genesis import _create_financial_store
 from alphora._financial_preflight import _verified_settled_financial_write
 from alphora._financial_transaction import FinancialTransactionError
-from alphora._local_buy_admission import _apply_fresh_local_buy_admission_locked
+from alphora._local_buy_admission import (
+    _apply_fresh_local_buy_admission_locked, _require_checkpoint_buy_veto,
+)
 from alphora._local_full_buy import _local_settlement_scope
 from alphora.broker._local_venue_config import _LocalVenueConfig
 from alphora.broker._local_venue_lifecycle import _LocalVenueLifecycle
@@ -71,10 +73,11 @@ def owner(db, parts, checkpoint_pin):
         settled_policy_revision="r1", checkpoint_pin=checkpoint_pin)
 
 
-def admit(tx, parts):
+def admit(tx, parts, *, account=None):
     book, ledger, venue = parts
     return _apply_fresh_local_buy_admission_locked(
         tx, book, ledger, venue, OID,
+        account if account is not None else
         PaperAccount(D(100000), D(100000), D(100000), D(0), SESSION),
         BuyProposal("SPY", D(100), D(50), D(48)),
         fee_budget=D(1), expected_snapshot=tx.check(book._snapshot), now=NOW)
@@ -162,6 +165,31 @@ class CheckpointBuyVetoRegression(unittest.TestCase):
                             FinancialTransactionError, "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
                         with owner(db, parts, current_pin) as tx:
                             admit(tx, parts)  # deliberately stale $100k assertion
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    self.assertEqual(pin(db), current_pin)
+                    # Discriminate the checkpoint comparison from the
+                    # independent cash-only accounting invariant. A matching
+                    # $99k mark can pass the veto, but this $100k cash-only
+                    # fixture cannot legitimately admit a $99k account.
+                    matching = PaperAccount(
+                        D(99000), D(100000), D(100000), D(-1000), SESSION)
+                    with owner(db, parts, current_pin) as tx:
+                        tx.check(_require_checkpoint_buy_veto, tx, db, SESSION,
+                                 account=matching)
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    with self.assertRaisesRegex(
+                            ValueError, "RISK_VETO:UNBACKED_ACCOUNT_EQUITY"):
+                        with owner(db, parts, current_pin) as tx:
+                            admit(tx, parts, account=matching)
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    # Keep current equity fixed and alter only the opening
+                    # baseline and its corresponding reported P&L.
+                    wrong_opening = PaperAccount(
+                        D(99000), D(101000), D(100000), D(-2000), SESSION)
+                    with self.assertRaisesRegex(
+                            FinancialTransactionError, "FRESH_LOCAL_BUY_ADMISSION_MISMATCH"):
+                        with owner(db, parts, current_pin) as tx:
+                            admit(tx, parts, account=wrong_opening)
                     self.assertEqual(tuple(db.iterdump()), before)
                     self.assertEqual(pin(db), current_pin)
                     # A subsequent consistent synthetic mark restores the
