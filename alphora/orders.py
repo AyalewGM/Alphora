@@ -185,6 +185,20 @@ def _digest(previous, canonical):
     return sha256((previous + "\n" + canonical).encode("utf-8")).hexdigest()
 
 
+def _created_detail_matches(actual, legacy_detail, originating_session):
+    """V2 binds session identity into the hashed CREATED receipt.
+
+    Retain byte-identical legacy receipts under the existing single-session
+    verifier. Before rollover the common owner must independently pin legacy
+    historical origin. This helper never authorizes a new session or replay.
+    """
+    if actual == legacy_detail:
+        return True
+    return (type(actual.get("receipt_version")) is int
+            and actual == {**legacy_detail, "receipt_version": 2,
+                           "originating_session": originating_session})
+
+
 class OrderLedger:
     """SQLite-transactional paper order ledger; no execution methods exist.
 
@@ -378,11 +392,14 @@ class OrderLedger:
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             if order_id in unmatched_created:
                 # The first event for every order must be its unique CREATED.
-                # LIMIT, paper mode and session are enforced by row validation.
+                # V1 bytes retained; V2 also binds the originating session.
+                # Single-session row checks remain mandatory for both.
+                legacy, created_at = unmatched_created.pop(order_id)
                 if (obj["kind"] != "CREATED"
                         or type(obj["detail"].get("qty")) is not int
-                        or unmatched_created.pop(order_id) !=
-                        (obj["detail"], obj["occurred_at"])):
+                        or obj["occurred_at"] != created_at
+                        or not _created_detail_matches(
+                            obj["detail"], legacy, orders[order_id].session_id)):
                     raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             elif obj["kind"] == "CREATED":
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
@@ -646,7 +663,8 @@ class OrderLedger:
             "symbol": symbol, "side": side, "qty": qty,
             "limit_price": str(limit_price),
             "stop_price": str(stop_price) if stop_price is not None else None,
-            "time_in_force": time_in_force}
+            "time_in_force": time_in_force,
+            "receipt_version": 2, "originating_session": self._session}
         self._append_event(client_order_id, "CREATED", detail, now)
         actual = self._order_row(client_order_id)
         stamp = now.astimezone(timezone.utc)
@@ -947,7 +965,8 @@ class OrderLedger:
                     "stop_price": str(view.stop_price) if view.stop_price is not None else None,
                     "time_in_force": view.time_in_force,
                 }
-                if (events[0]["detail"] != created
+                if (not _created_detail_matches(
+                            events[0]["detail"], created, view.session_id)
                         or events[1]["detail"].get("reason") != view.terminal_reason
                         or events[0]["occurred_at"] != _iso(view.created_at)
                         or events[1]["occurred_at"] != _iso(view.updated_at)):
@@ -984,7 +1003,8 @@ class OrderLedger:
                     "stop_price": str(view.stop_price) if view.stop_price is not None else None,
                     "time_in_force": view.time_in_force,
                 }
-                if (events[0]["detail"] != created
+                if (not _created_detail_matches(
+                            events[0]["detail"], created, view.session_id)
                         or view.terminal_reason is not None
                         or events[0]["occurred_at"] != _iso(view.created_at)
                         or events[1]["occurred_at"] != _iso(view.updated_at)):

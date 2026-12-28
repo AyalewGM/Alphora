@@ -1,5 +1,7 @@
 """Offline order-ledger lifecycle, idempotency, integrity and restart tests."""
 import sqlite3
+import json
+from hashlib import sha256
 import subprocess
 import sys
 import tempfile
@@ -381,6 +383,52 @@ class OrderLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "LEDGER_REOPEN_MISMATCH"):
             OrderLedger(self.path, session_id="2026-11-03")
         self.ledger = OrderLedger(self.path, session_id="2026-11-02")
+
+    def test_created_v2_origin_rejects_coordinated_session_relabel(self):
+        self.create()
+        self.ledger.mark_sent(self.oid, now=at(1))
+        self.ledger.mark_acked(self.oid, "brk", now=at(2))
+        self.ledger.record_fill(self.oid, "f1", 100, D("50"),
+                                fee=D("1"), occurred_at=at(3), now=at(3))
+        before = self.ledger.get(self.oid)
+        self.ledger.close()
+        with sqlite3.connect(self.path) as conn:
+            history = conn.execute("SELECT * FROM order_events ORDER BY sequence").fetchall()
+            detail = json.loads(history[0][3])["detail"]
+            self.assertEqual(detail["receipt_version"], 2)
+            self.assertEqual(detail["originating_session"], "2026-11-02")
+            conn.execute("UPDATE ledger_meta SET value='2026-11-03' WHERE key='session_id'")
+            conn.execute("UPDATE orders SET session_id='2026-11-03'")
+        with self.assertRaises(LedgerIntegrityError):
+            OrderLedger(self.path, session_id="2026-11-03")
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT * FROM order_events ORDER BY sequence").fetchall(), history)
+            conn.execute("UPDATE ledger_meta SET value='2026-11-02' WHERE key='session_id'")
+            conn.execute("UPDATE orders SET session_id='2026-11-02'")
+        self.ledger = OrderLedger(self.path, session_id="2026-11-02")
+        self.assertEqual(self.ledger.get(self.oid), before)
+        self.assertEqual(self.ledger.fills(self.oid)[0].fee, D("1"))
+
+    def test_legacy_created_receipt_remains_byte_identical_on_reopen(self):
+        self.create()
+        self.ledger.close()
+        with sqlite3.connect(self.path) as conn:
+            canonical, previous = conn.execute(
+                "SELECT canonical,previous_hash FROM order_events").fetchone()
+            event = json.loads(canonical)
+            del event["detail"]["receipt_version"]
+            del event["detail"]["originating_session"]
+            legacy = json.dumps(event, sort_keys=True, separators=(",", ":"),
+                                ensure_ascii=True, allow_nan=False)
+            conn.execute("UPDATE order_events SET canonical=?,event_id=?,record_hash=?",
+                         (legacy, sha256(legacy.encode()).hexdigest(),
+                          sha256((previous + "\n" + legacy).encode()).hexdigest()))
+            before = conn.execute("SELECT * FROM order_events").fetchall()
+        self.ledger = OrderLedger(self.path, session_id="2026-11-02")
+        self.assertEqual(self.create().session_id, "2026-11-02")
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM order_events").fetchall(), before)
 
     def test_corrupt_order_row_fails_closed_on_reopen(self):
         self.create()
