@@ -33,12 +33,12 @@ class FinalCheckpointVetoDiscrimination(unittest.TestCase):
                     phase = "early"
                     original = admission._require_checkpoint_buy_veto
 
-                    def instrument(tx, db, session):
+                    def instrument(tx, db, session, *, account=None):
                         if phase == "final" and skip:
                             events.append((phase, "suppressed"))
                             return
                         try:
-                            original(tx, db, session)
+                            original(tx, db, session, account=account)
                         except FinancialTransactionError:
                             events.append((phase, "rejected"))
                             raise
