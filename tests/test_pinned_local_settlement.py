@@ -582,6 +582,31 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_opening_valuation_from_settled_nonempty_book(self):
         self._exercise_settlement("opening_valuation")
 
+    def test_prior_catalog_enrollment_is_quarantined_on_upgrade(self):
+        """Emulate the exact parent V1 DDL at genesis, not a target downgrade.
+
+        All subsequent fixture admission, settlement and registry receipts
+        use the actual implementation. Only the fresh reference catalog
+        factory is switched to represent the prior release. No migration.
+        """
+        from unittest.mock import patch
+        from alphora import session_equity
+
+        def legacy_genesis(*args, **kwargs):
+            # The parent 5ad4411 used this exact V1 CREATE TABLE statement.
+            # Scope the emulation to fresh genesis; actual V1 readback and
+            # financial commitment checks run with the unpatched verifier.
+            with patch.object(session_equity, "_ROLLOVER_SCHEMA_V2",
+                              session_equity._ROLLOVER_SCHEMA_V1), patch.object(
+                    session_equity.SessionEquityCheckpoint,
+                    "_rollover_schema_version", return_value=1):
+                return _create_financial_store(*args, **kwargs)
+
+        with patch("alphora._financial_preflight._create_financial_store",
+                   side_effect=legacy_genesis):
+            self._exercise_settlement("legacy_upgrade",
+                                      legacy_factory=legacy_genesis)
+
     def _check_settled_opening_valuation(self, db, catalog):
         """Detached synthetic copy of actual posted state; no rollover authority."""
         from datetime import date, datetime, timezone
@@ -694,13 +719,14 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 _inspect_common_owner_opening_locked(db, owner=owner, **dict(args, marks=()))
         self.assertEqual(tuple(db.iterdump()), before)
 
-    def _exercise_settlement(self, mode, *, persisted_book_halt=False):
+    def _exercise_settlement(self, mode, *, persisted_book_halt=False,
+                             legacy_factory=None):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 store, reference = root / "financial.db", root / "reference.db"
                 genesis = dict(GENESIS, capacity_bearing=True)
-                _create_financial_store(store, **genesis)
+                (legacy_factory or _create_financial_store)(store, **genesis)
                 catalog = _reference_financial_catalog(**genesis)
                 now = fixture.NOW + timedelta(seconds=1)
                 fill = FillView("fill-1", fixture.OID, 100,
@@ -1295,6 +1321,27 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 call = dict(expected_row=row, expected_catalog=catalog, expected=expected,
                             trusted_request_digest=request, checkpoint_pin=pin,
                             venue_config=fixture.CONFIG, evidence=evidence, fill=fill, now=now)
+                if mode == "legacy_upgrade":
+                    from unittest.mock import patch
+                    # Simulate the new binary against an enrolled V1
+                    # predecessor before prearm. The old pin is authentic
+                    # only within this synthetic fixture.
+                    with closing(sqlite3.connect(authority)) as auth:
+                        authority_before = tuple(auth.iterdump())
+                    with patch("alphora._financial_preflight._create_financial_store",
+                               _create_financial_store):
+                        self.assertNotEqual(_reference_financial_catalog(**genesis),
+                                            catalog)
+                        with self.assertRaises(ValueError):
+                            _settle_pinned_first_buy(registry, **call)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), predecessor)
+                        self.assertEqual(tuple(db.iterdump()), prior_dump)
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute(
+                            "SELECT * FROM veto_registry_v3").fetchone(), row)
+                    with closing(sqlite3.connect(authority)) as auth:
+                        self.assertEqual(tuple(auth.iterdump()), authority_before)
                 with self.assertRaises(ValueError):
                     _settle_pinned_first_buy(registry, **dict(call, trusted_request_digest="0"*64))
                 recovery = dict(expected_row=row, expected_catalog=catalog,
@@ -1356,7 +1403,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), prior_dump)
                     continue
-                if mode in ("normal", "opening_valuation"):
+                if mode in ("normal", "opening_valuation", "legacy_upgrade"):
                     result, state, final = _settle_pinned_first_buy(registry, **call)
                     self.assertEqual((result.status, result.filled), ("FILLED", 100))
                 elif mode in ("competing", "busy_loss"):
@@ -1434,6 +1481,43 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     registry, **recovery), final)
                 with closing(fixture.connect(store, journal)) as db:
                     self.assertEqual(tuple(db.iterdump()), before)
+                if mode == "legacy_upgrade":
+                    from unittest.mock import patch
+                    from alphora._financial_preflight import (
+                        _require_financial_snapshot_locked,
+                    )
+                    # Cold populated, finalized V1 state: a caller may
+                    # neither infer the current V2 catalog from the target
+                    # nor replace the independently retained V1 commitment.
+                    with patch("alphora._financial_preflight._create_financial_store",
+                               _create_financial_store):
+                        current_catalog = _reference_financial_catalog(**genesis)
+                        self.assertNotEqual(current_catalog, catalog)
+                        with closing(sqlite3.connect(
+                                store.as_uri() + "?mode=ro", uri=True,
+                                isolation_level=None)) as db:
+                            db.execute("PRAGMA query_only=ON")
+                            db.execute("BEGIN")
+                            _require_financial_snapshot_locked(
+                                db, catalog, session_id=fixture.SESSION,
+                                venue_config=fixture.CONFIG,
+                                settled_policy_revision="r1")
+                            self.assertEqual(_financial_state_commitment_locked(
+                                db, catalog), expected)
+                            with self.assertRaisesRegex(
+                                    ValueError, "FINANCIAL_STORE_SCHEMA_MISMATCH"):
+                                _require_financial_snapshot_locked(
+                                    db, current_catalog, session_id=fixture.SESSION,
+                                    venue_config=fixture.CONFIG,
+                                    settled_policy_revision="r1")
+                            with self.assertRaisesRegex(
+                                    ValueError, "FINANCIAL_STORE_SCHEMA_MISMATCH"):
+                                _financial_state_commitment_locked(db, current_catalog)
+                            db.execute("ROLLBACK")
+                            self.assertEqual(tuple(db.iterdump()), before)
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute(
+                            "SELECT * FROM veto_registry_v3").fetchone(), final)
                 if mode == "opening_valuation":
                     with closing(fixture.connect(store, journal)) as original:
                         with closing(sqlite3.connect(root / "opening-copy.db", isolation_level=None)) as copy:
