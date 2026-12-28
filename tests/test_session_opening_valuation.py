@@ -216,3 +216,24 @@ class OpeningValuationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "FINANCIAL_PREFLIGHT_TRANSACTION_REQUIRED"):
                         _inspect_common_owner_opening_locked(db, **args)
                     self.assertEqual(tuple(db.iterdump()), before)
+                    # A structurally valid CHECKING or FATAL guard is not a
+                    # reconciled book. Re-pin each changed predecessor so the
+                    # rejection cannot be attributed to a stale digest.
+                    for guard, token in (("CHECKING", "a" * 32), ("FATAL", None)):
+                        with self.subTest(guard=guard):
+                            db.execute("BEGIN IMMEDIATE")
+                            try:
+                                db.execute("UPDATE reconciliation_guard SET state=?,token=? WHERE id=1",
+                                           (guard, token))
+                                changed = _financial_state_commitment_locked(db, catalog)
+                                pinned = dict(args, predecessor_financial_receipt=changed,
+                                              expected_evidence_receipt=self.pin(
+                                                  "", "100000", cash="100000",
+                                                  positions=[], predecessor=changed))
+                                guarded = tuple(db.iterdump())
+                                with self.assertRaisesRegex(ValueError, "OPENING_OBLIGATIONS_OR_HALT_UNRESOLVED"):
+                                    _inspect_common_owner_opening_locked(db, **pinned)
+                                self.assertEqual(tuple(db.iterdump()), guarded)
+                            finally:
+                                db.execute("ROLLBACK")
+                            self.assertEqual(tuple(db.iterdump()), before)

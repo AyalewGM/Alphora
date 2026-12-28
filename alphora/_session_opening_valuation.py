@@ -208,7 +208,8 @@ def _inspect_common_owner_opening_locked(
     prior = SessionEquityCheckpoint(db)._snapshot_in_transaction()
     if prior.session_id != previous_session or snapshot.session_id != previous_session:
         raise ValueError("SESSION_MISMATCH")
-    if (snapshot.halted or snapshot.pending or snapshot.reserved_cash != Decimal(0)
+    if (book._guard_state() != ("CLEAR", None)
+            or snapshot.halted or snapshot.pending or snapshot.reserved_cash != Decimal(0)
             or db.execute("SELECT 1 FROM main.orders WHERE status != 'FILLED' LIMIT 1").fetchone()
             or db.execute("SELECT 1 FROM main.buy_intents WHERE status != 'FILLED' LIMIT 1").fetchone()):
         raise ValueError("OPENING_OBLIGATIONS_OR_HALT_UNRESOLVED")
