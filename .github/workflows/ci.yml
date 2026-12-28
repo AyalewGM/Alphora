@@ -49,6 +49,7 @@ jobs:
           print("Evidence only: vendor patch provenance and concurrent WAL acceptance require independent review.")
           PY
       - name: Verify Python loads the Ubuntu security package before tests
+        id: sqlite_preflight
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -93,6 +94,10 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Record loaded SQLite library and concurrent WAL smoke evidence
+        # Retain diagnostics after application-test failure, but never after a
+        # failed/skipped security preflight or cancellation. The test step
+        # remains mandatory; its failure still fails the job.
+        if: ${{ !cancelled() && steps.sqlite_preflight.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           python - <<'PY'
