@@ -18,7 +18,7 @@ from ._scoped_financial_transaction import _scoped_financial_write
 from ._local_fill_evidence import _require_posted_full_fill_concordance_locked
 from ._local_settlement_cursor import (
     _SettlementCursor, _observed_rows, _verify_posted_ids,
-    _require_replay_matches_book,
+    _require_replay_matches_book, _require_journal_prefix,
 )
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .reservations import OfflineReservations
@@ -310,9 +310,10 @@ def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config
         # Do not infer posted cursor progress from matching aggregates.
         # Verify every tuple against the same observed snapshot, including
         # a genuinely empty history. This does not authenticate continuity.
-        replay = _verify_posted_ids(
-            _SettlementCursor(db),
-            _observed_rows(venue, session_id, settled_policy_revision))
+        cursor = _SettlementCursor(db)
+        observed = _observed_rows(venue, session_id, settled_policy_revision)
+        _require_journal_prefix(cursor, venue, observed)
+        replay = _verify_posted_ids(cursor, observed)
         _require_replay_matches_book(replay, book_snapshot)
 
 

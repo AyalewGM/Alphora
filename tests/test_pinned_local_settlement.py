@@ -1470,6 +1470,11 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 with closing(fixture.connect(store, journal)) as db:
                     self.assertEqual(commitment(db, catalog), expected)
                     self.assertEqual(len(_SettlementCursor(db).snapshot()), 1)
+                    journal_rows = _SettlementCursor(db)._journal_snapshot()
+                    self.assertEqual([(row[0], row[2], row[7]) for row in journal_rows],
+                                     [(1, "ACCEPTED", None), (2, "FILLED", "fill-1")])
+                    self.assertEqual(journal_rows[0][8], "0" * 64)
+                    self.assertEqual(journal_rows[1][8], journal_rows[0][9])
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
                     self.assertEqual(fixture.pin(db), pin)
                     before = tuple(db.iterdump())
@@ -1479,13 +1484,20 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         # is rolled back before any subsequent recovery check.
                         from alphora._financial_transaction import FinancialTransactionError
                         from alphora._local_settlement_cursor import (
-                            _verify_posted_ids, _require_replay_matches_book,
+                            _verify_posted_ids, _require_replay_matches_book, _require_journal_prefix,
                         )
                         book, _, venue = fixture.components(db)
                         db.execute("BEGIN IMMEDIATE")
                         try:
                             observed = _observed_rows(venue, fixture.SESSION, "r1")
                             cursor = _SettlementCursor(db)
+                            self.assertEqual(_require_journal_prefix(cursor, venue, observed), journal_rows)
+                            db.execute("UPDATE local_settlement_journal_v1 SET origin_policy=? WHERE sequence=1",
+                                       ("wrong-policy",))
+                            with self.assertRaises(FinancialTransactionError):
+                                _require_journal_prefix(cursor, venue, observed)
+                            db.execute("UPDATE local_settlement_journal_v1 SET origin_policy=? WHERE sequence=1",
+                                       (journal_rows[0][4],))
                             replay = _verify_posted_ids(cursor, observed)
                             snapshot = book._snapshot()
                             _require_replay_matches_book(replay, snapshot)

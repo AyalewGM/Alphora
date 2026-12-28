@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from pathlib import Path
 import sqlite3
+import hashlib
+import json
 import tempfile
 import unittest
 
@@ -225,11 +227,25 @@ class FinancialPreflightTests(unittest.TestCase):
                         book.record_hypothetical_sell(fid, "SPY", qty, D(30))
                     # Synthetic fixture only: independently seed the expected
                     # cursor from terminal events, not the production verifier.
-                    _, _, events = venue.snapshot()
+                    orders, _, events = venue.snapshot()
                     db.executemany(
                         "INSERT INTO local_settlement_cursor_v1 VALUES (?,?,?,?,?,?)",
                         [(e[0], e[1], e[5], e[6], SESSION, "r1")
                          for e in events if e[3] == "FILLED"])
+                    # Independently seed the fresh journal format for this
+                    # deliberately non-owner historical fixture only.
+                    bindings = {row[0]: row for row in orders}
+                    prior = "0" * 64
+                    for e in events:
+                        origin = bindings[e[2]]
+                        settled = (SESSION, "r1", e[5]) if e[3] == "FILLED" else (None, None, None)
+                        fields = (e[0], e[1], e[3], origin[2], origin[3], *settled, prior)
+                        encoded = json.dumps((fields, origin, e), ensure_ascii=True,
+                                             separators=(",", ":")).encode("ascii")
+                        digest = hashlib.sha256(b"alphora-settlement-journal-v1\\0" + encoded).hexdigest()
+                        db.execute("INSERT INTO local_settlement_journal_v1 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                   fields + (digest,))
+                        prior = digest
                     return book.snapshot()
 
     def test_settled_preflight_binds_sell_posting_order(self):

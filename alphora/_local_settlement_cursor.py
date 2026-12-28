@@ -7,6 +7,8 @@ migration, partial/interleaved fills, authenticated history or broker access.
 from decimal import Inexact, localcontext
 from types import MethodType
 import re
+import hashlib
+import json
 
 from ._financial_connection_policy import verify_financial_connection
 from ._financial_transaction import FinancialTransactionError
@@ -26,6 +28,8 @@ from .risk import INITIAL_EQUITY
 from .reservations import OfflineReservations, _BookReplay, _decimal
 
 _TABLE = "local_settlement_cursor_v1"
+_JOURNAL = "local_settlement_journal_v1"
+_JOURNAL_GENESIS = "0" * 64
 
 
 def _require(ok):
@@ -63,6 +67,24 @@ def _install_local_settlement_cursor(db):
         session_id TEXT NOT NULL,
         policy_revision TEXT NOT NULL
     )""")
+    # Fresh genesis only. Existing catalogs are deliberately not upgraded
+    # from unpinned source history; the owner must reject legacy catalogs.
+    db.execute("""CREATE TABLE local_settlement_journal_v1 (
+        sequence INTEGER PRIMARY KEY REFERENCES local_venue_lifecycle_v1(sequence),
+        event_id TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK(kind IN ('ACCEPTED','FILLED','CANCELLED','EXPIRED')),
+        origin_session TEXT NOT NULL,
+        origin_policy TEXT NOT NULL,
+        settlement_session TEXT,
+        settlement_policy TEXT,
+        effect_id TEXT UNIQUE REFERENCES local_venue_fill_v1(fill_id),
+        previous_digest TEXT NOT NULL CHECK(length(previous_digest)=64),
+        digest TEXT NOT NULL CHECK(length(digest)=64),
+        CHECK ((kind='FILLED' AND settlement_session IS NOT NULL
+                AND settlement_policy IS NOT NULL AND effect_id IS NOT NULL)
+            OR (kind!='FILLED' AND settlement_session IS NULL
+                AND settlement_policy IS NULL AND effect_id IS NULL))
+    )""")
 
 
 class _SettlementCursor:
@@ -78,6 +100,81 @@ class _SettlementCursor:
         _require(self._db.in_transaction)
         self._db.execute(
             "INSERT INTO main.local_settlement_cursor_v1 VALUES (?,?,?,?,?,?)", row)
+
+
+    def _journal_snapshot(self):
+        return tuple(self._db.execute(
+            "SELECT * FROM main.local_settlement_journal_v1 ORDER BY sequence"))
+
+    def _append_journal_locked(self, previous, successor):
+        _require(self._db.in_transaction and self._journal_snapshot() == previous
+                 and successor[:len(previous)] == previous
+                 and len(successor) > len(previous))
+        self._db.executemany(
+            "INSERT INTO main.local_settlement_journal_v1 VALUES (?,?,?,?,?,?,?,?,?,?)",
+            successor[len(previous):])
+        _require(self._journal_snapshot() == successor)
+
+
+def _journal_projection(venue, posted):
+    """Bind every lifecycle event through the last posted economic effect.
+
+    This fresh-store V1 journal is covered by the common owner's exact-state
+    commitment. The hash chain alone is not external authentication. A later
+    unposted lifecycle suffix is not financial settlement evidence. Origin
+    and settlement are distinct fields, but only equal-session/policy full
+    fills are admitted in this version. Never infer missing legacy rows.
+    """
+    orders, _, events = venue.snapshot()
+    by_order = {row[0]: row for row in orders}
+    by_effect = {row[0]: row for row in posted}
+    _require(len(by_order) == len(orders) and len(by_effect) == len(posted)
+             and all(type(e[0]) is int and e[0] == i
+                     for i, e in enumerate(events, 1)))
+    end = posted[-1][0] if posted else 0
+    _require(type(end) is int and 0 <= end <= len(events))
+    rows, accepted, terminated, seen = [], set(), set(), set()
+    prior = _JOURNAL_GENESIS
+    for event in events[:end]:
+        sequence, event_id, broker, kind, at, effect, receipt_digest = event
+        order = by_order.get(broker)
+        _require(order is not None and broker not in terminated
+                 and type(event_id) is str and event_id not in seen)
+        seen.add(event_id)
+        _receipt_instant(at)
+        settlement_session = settlement_policy = None
+        origin_session, origin_policy = order[2:4]
+        if kind == "ACCEPTED":
+            _require(broker not in accepted and broker == f"paper-{sequence:08d}"
+                     and effect is None and receipt_digest is None)
+            accepted.add(broker)
+        else:
+            _require(broker in accepted and kind in ("FILLED", "CANCELLED", "EXPIRED"))
+            terminated.add(broker)
+            if kind == "FILLED":
+                row = by_effect.get(sequence)
+                _require(row is not None and row[:4] ==
+                         (sequence, event_id, effect, receipt_digest)
+                         and row[4:] == (origin_session, origin_policy))
+                settlement_session, settlement_policy = row[4:]
+            else:
+                _require(effect is None and receipt_digest is None)
+        fields = (sequence, event_id, kind, origin_session, origin_policy,
+                  settlement_session, settlement_policy, effect, prior)
+        payload = json.dumps((fields, order, event), ensure_ascii=True,
+                             separators=(",", ":")).encode("ascii")
+        digest = hashlib.sha256(b"alphora-settlement-journal-v1\\0" + payload).hexdigest()
+        rows.append(fields + (digest,))
+        prior = digest
+    _require(tuple(row[0] for row in rows if row[2] == "FILLED") ==
+             tuple(row[0] for row in posted))
+    return tuple(rows)
+
+
+def _require_journal_prefix(cursor, venue, posted):
+    expected = _journal_projection(venue, posted)
+    _require(cursor._journal_snapshot() == expected)
+    return expected
 
 
 def _observed_rows(venue, session, policy):
@@ -185,12 +282,18 @@ def _require_replay_matches_book(replay, snapshot):
 def _cursor_settlement_scope(book, ledger, venue, cursor):
     reads, tables = _local_settlement_scope(book, ledger, venue)
     reads["cursor"], tables["cursor"] = cursor.snapshot, (_TABLE,)
+    reads["settlement_journal"], tables["settlement_journal"] = (
+        cursor._journal_snapshot, (_JOURNAL,))
     return reads, tables
 
 
 def _has_cursor_settlement_scope(tx, book, ledger, venue, cursor):
     actual = tx._registered_snapshots.get("cursor")
-    return (type(actual) is MethodType
+    journal = tx._registered_snapshots.get("settlement_journal")
+    return (type(journal) is MethodType and journal.__self__ is cursor
+            and journal.__func__ is _SettlementCursor._journal_snapshot
+            and tx._tables.get("settlement_journal") == frozenset((_JOURNAL,))
+            and type(actual) is MethodType
             and actual.__self__ is cursor
             and actual.__func__ is _SettlementCursor.snapshot
             and tx._tables.get("cursor") == frozenset((_TABLE,))
@@ -245,6 +348,8 @@ def _apply_cursor_bound_full_fill_locked(tx, book, ledger, venue, cursor,
                         expected_policy_revision)
     tx.check(_require, bool(observed))
     tx.check(_verify_posted_ids, cursor, observed[:-1])
+    prior_journal = tx.check(_require_journal_prefix, cursor, venue, observed[:-1])
+    successor_journal = tx.check(_journal_projection, venue, observed)
     target = observed[-1]
     receipt = tx.check(
         _read_lifecycle_full_fill_locked, db, ledger, venue, order_id,
@@ -268,12 +373,15 @@ def _apply_cursor_bound_full_fill_locked(tx, book, ledger, venue, cursor,
         result = _apply_local_full_sell_locked(tx, book, ledger, venue,
                                                order_id, **args, **buy_evidence)
     tx.apply("cursor", cursor._append_locked, target)
+    tx.apply("settlement_journal", cursor._append_journal_locked,
+             prior_journal, successor_journal)
     def require_concordance():
         # A later allowed component write can refresh its own snapshot.
         # Rebind to this exact observed prefix and policy/session before the
         # sole outer COMMIT, not merely when returning provisional results.
         _require(_observed_rows(venue, expected_session,
                                 expected_policy_revision) == observed)
+        _require(_require_journal_prefix(cursor, venue, observed) == successor_journal)
         replay = _verify_posted_ids(cursor, observed)
         _require_replay_matches_book(replay, book._snapshot())
         _require_posted_full_fill_concordance_locked(
