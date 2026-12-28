@@ -283,6 +283,15 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_owner_pinned_incurred_preserves_persisted_book_halt(self):
         self._exercise_settlement("incurred_dual_loss_book_halted")
 
+    def test_owner_pinned_halted_incurred_process_death_before_commit(self):
+        self._exercise_settlement("incurred_dual_loss_precommit", persisted_book_halt=True)
+
+    def test_owner_pinned_halted_incurred_process_death_after_commit(self):
+        self._exercise_settlement("incurred_dual_loss_postcommit", persisted_book_halt=True)
+
+    def test_owner_pinned_halted_incurred_wrong_successor_quarantines(self):
+        self._exercise_settlement("incurred_dual_loss_wrong_successor", persisted_book_halt=True)
+
     def test_owner_pinned_incurred_competing_posting(self):
         self._exercise_settlement("incurred_dual_loss_competing")
 
@@ -570,7 +579,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
             with closing(sqlite3.connect(store)) as db:
                 self.assertEqual(tuple(db.iterdump()), before)
 
-    def _exercise_settlement(self, mode):
+    def _exercise_settlement(self, mode, *, persisted_book_halt=False):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -665,7 +674,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         )
                         # Fixture-only manual halt after the synthetic receipt
                         # is incurred, before independently pinning the predecessor.
-                        halted_book = mode == "incurred_dual_loss_book_halted"
+                        halted_book = (persisted_book_halt or
+                                       mode == "incurred_dual_loss_book_halted")
                         if halted_book:
                             book._persist_halt_in_transaction()
                         # The actual receipt-bearing predecessor differs from
@@ -906,6 +916,10 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                         self.assertEqual(dumps(), after_cut)
                                         with closing(fixture.connect(store, journal)) as target:
                                             state = fixture.components(target)[0]._snapshot()
+                                            self.assertEqual(state.halted, halted_book)
+                                            self.assertEqual(target.execute(
+                                                "SELECT value FROM book_meta WHERE key='halted'").fetchone(),
+                                                ("1" if halted_book else "0",))
                                             self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
                                             if precommit:
                                                 self.assertEqual(tuple(target.iterdump()), incurred_dump)
@@ -927,6 +941,12 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                                              ("FINALIZED_SUCCESSOR", expected_final))
                                             after_final = dumps()
                                             self.assertEqual(after_final[:2], after_cut[:2])
+                                            with closing(fixture.connect(store, journal)) as target:
+                                                self.assertEqual(fixture.components(target)[0]._snapshot().halted,
+                                                                 halted_book)
+                                                self.assertEqual(target.execute(
+                                                    "SELECT value FROM book_meta WHERE key='halted'").fetchone(),
+                                                    ("1" if halted_book else "0",))
                                             self.assertEqual(finalize_owner_pinned_loss_successor(trust_root=trust), expected_final)
                                             self.assertEqual(dumps(), after_final)
                                     elif mode == "incurred_dual_loss_wrong_successor":
@@ -943,6 +963,15 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                         provision(post_manifest)
                                         with self.assertRaises(ValueError):
                                             post()  # never retry a consumed attempt
+                                        with closing(fixture.connect(store, journal)) as target:
+                                            self.assertEqual(tuple(target.iterdump()), incurred_dump)
+                                            self.assertEqual(fixture.components(target)[0]._snapshot().halted,
+                                                             halted_book)
+                                        with closing(sqlite3.connect(authority)) as auth:
+                                            self.assertEqual(auth.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
+                                                             (1, "PENDING", manifest["loss"]))
+                                        with closing(sqlite3.connect(registry)) as reg:
+                                            self.assertEqual(reg.execute("SELECT * FROM veto_registry_v3").fetchone(), consumed)
                                     elif mode == "incurred_dual_loss_competing":
                                         # A valid posting domain with inconsistent pins must
                                         # not consume the attempt before genuine contention.
