@@ -133,7 +133,7 @@ def _journal_projection(venue, posted):
                      for i, e in enumerate(events, 1)))
     end = posted[-1][0] if posted else 0
     _require(type(end) is int and 0 <= end <= len(events))
-    rows, accepted, terminated, seen = [], set(), set(), set()
+    rows, accepted, terminated, seen = [], {}, set(), set()
     prior = _JOURNAL_GENESIS
     for event in events[:end]:
         sequence, event_id, broker, kind, at, effect, receipt_digest = event
@@ -141,15 +141,19 @@ def _journal_projection(venue, posted):
         _require(order is not None and broker not in terminated
                  and type(event_id) is str and event_id not in seen)
         seen.add(event_id)
-        _receipt_instant(at)
+        instant = _receipt_instant(at)
         settlement_session = settlement_policy = None
         origin_session, origin_policy = order[2:4]
         if kind == "ACCEPTED":
             _require(broker not in accepted and broker == f"paper-{sequence:08d}"
                      and effect is None and receipt_digest is None)
-            accepted.add(broker)
+            accepted[broker] = instant
         else:
-            _require(broker in accepted and kind in ("FILLED", "CANCELLED", "EXPIRED"))
+            # The venue writer requires terminal time >= its own acceptance.
+            # Recheck that semantic invariant during replay, including
+            # non-fill terminals. Sequence remains the global ordering source.
+            _require(broker in accepted and instant >= accepted[broker]
+                     and kind in ("FILLED", "CANCELLED", "EXPIRED"))
             terminated.add(broker)
             if kind == "FILLED":
                 row = by_effect.get(sequence)
