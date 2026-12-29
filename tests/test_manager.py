@@ -2056,6 +2056,9 @@ class ManagerTests(unittest.TestCase):
                           side_effect=OSError("local release interrupted")):
             with self.assertRaisesRegex(OSError, "local release interrupted"):
                 self.mgr.cancel(KEY, now=at(1))
+        cancelled = self.ledger.get(KEY)
+        self.assertEqual(cancelled.status, "CANCELLED")
+        self.assertEqual(self.ledger.local_cancellation_receipt(KEY), cancelled)
         self.reopen()
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.ledger.local_cancellation_receipt(KEY),
@@ -2063,13 +2066,21 @@ class ManagerTests(unittest.TestCase):
         with patch.object(self.venue, "dispatch",
                           side_effect=AssertionError("redispatch")):
             self.mgr.sync(now=at(2))
+            settled = self.book.snapshot()
+            self.assertEqual(self.ledger.get(KEY), cancelled)
+            self.reopen()
             self.mgr.sync(now=at(3))
         self.reopen()
+        self.assertEqual(self.book.snapshot(), settled)
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
         self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().positions, ())
         self.assertEqual(self.ledger.get(KEY).status, "CANCELLED")
+        self.assertEqual(self.ledger.get(KEY), cancelled)
+        self.assertEqual(self.ledger.local_cancellation_receipt(KEY), cancelled)
         self.assertEqual(self.ledger.fills(KEY), ())
         self.assertIsNone(self.venue.order_by_client(KEY))
+        self.assertEqual(self.recon(at(3)).status, "CLEAN")
 
     def test_unsent_cancel_direct_retry_preserves_guard_and_releases_once(self):
         from unittest.mock import patch
@@ -2078,14 +2089,25 @@ class ManagerTests(unittest.TestCase):
                           side_effect=OSError("local release interrupted")):
             with self.assertRaisesRegex(OSError, "local release interrupted"):
                 self.mgr.cancel(KEY, now=at(1))
+        cancelled = self.ledger.get(KEY)
+        self.assertEqual(cancelled.status, "CANCELLED")
+        self.assertEqual(self.ledger.local_cancellation_receipt(KEY), cancelled)
         self.book.finish_reconciliation(None, fatal=True)
         self.reopen()
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         with patch.object(self.venue, "dispatch", side_effect=AssertionError("redispatch")):
-            self.mgr.cancel(KEY, now=at(2))
-            self.mgr.cancel(KEY, now=at(3))
+            self.assertEqual(self.mgr.cancel(KEY, now=at(2)), cancelled)
+            settled = self.book.snapshot()
+            self.reopen()
+            self.assertEqual(self.mgr.cancel(KEY, now=at(3)), cancelled)
         self.reopen()
+        self.assertEqual(self.book.snapshot(), settled)
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
         self.assertEqual(self.book.snapshot().cash, D("100000"))
+        self.assertEqual(self.book.snapshot().positions, ())
+        self.assertEqual(self.ledger.local_cancellation_receipt(KEY), cancelled)
+        self.assertEqual(self.ledger.fills(KEY), ())
+        self.assertIsNone(self.venue.order_by_client(KEY))
         self.assertTrue(self.book.reconciliation_guarded())
 
     def test_local_cancel_receipt_read_failure_latches_guard_after_accepted_fill(self):
