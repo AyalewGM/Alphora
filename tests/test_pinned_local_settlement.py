@@ -1733,6 +1733,75 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             self.assertEqual(tuple(db.iterdump()), unchanged)
                         finally:
                             db.execute("ROLLBACK")
+                if mode == "normal":
+                    # Independently assemble the exact revision-3 successor
+                    # in a separate fixture copy, not from the candidate write.
+                    from time import monotonic_ns
+                    from alphora._pinned_full_sell_admission import (
+                        _admit_pinned_full_sell, _recover_pinned_full_sell_admission,
+                    )
+                    sell_reservation = dict(reservation, revision=2, order=args["sell_order"],
+                                            attempt=args["attempt"], admission_digest=pin)
+                    sell_request = _capacity_request_digest(
+                        **IDENTITY, prior=expected, operation="admit-sell",
+                        **sell_reservation)
+                    sell_reference = root / "sell-reference.db"
+                    sell_now = now + timedelta(seconds=1)
+                    with closing(fixture.connect(store, journal)) as db:
+                        with closing(sqlite3.connect(sell_reference)) as ref:
+                            db.backup(ref)
+                    with closing(fixture.connect(sell_reference, journal)) as db:
+                        _, ledger, _ = fixture.components(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        _append_receipt_locked(
+                            db, catalog, **IDENTITY, revision=2, prior=expected,
+                            operation="admit-sell", request_digest=sell_request)
+                        _append_capacity_reservation_locked(
+                            db, catalog, trusted_request_digest=sell_request,
+                            **sell_reservation)
+                        expected_order = ledger._create_locked(
+                            args["sell_order"], symbol="SPY", side="SELL", qty=100,
+                            limit_price=D(55), now=sell_now)
+                        sell_expected = _financial_state_commitment_locked(db, catalog)
+                        db.commit()
+                    with closing(fixture.connect(store, journal)) as db:
+                        checkpoint_pin = fixture.pin(db)
+                    call = dict(expected_row=final, expected_catalog=catalog,
+                                expected=sell_expected, trusted_request_digest=sell_request,
+                                trusted_sell_digest=pin, checkpoint_pin=checkpoint_pin,
+                                venue_config=fixture.CONFIG, request=args,
+                                reservation=sell_reservation, now=sell_now,
+                                observe=lambda scope: (scope, True),
+                                observation_deadline_ns=monotonic_ns() + 120_000_000_000,
+                                loss_token="sell-admission-loss")
+                    # A stale pin must fail before any financial or registry write.
+                    with self.assertRaises(ValueError):
+                        _admit_pinned_full_sell(
+                            registry, **dict(call, request=dict(args, limit_cents=5501)))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    created, sell_final = _admit_pinned_full_sell(registry, **call)
+                    self.assertEqual(created, expected_order)
+                    self.assertEqual(sell_final[9:], (3, sell_expected, None, None, 0))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), sell_expected)
+                        book, ledger, venue = fixture.components(db)
+                        self.assertEqual(book._snapshot(), state)
+                        self.assertEqual(ledger._order_row(args["sell_order"]), created)
+                        self.assertEqual(len(venue.snapshot()[0]), 1)
+                        self.assertEqual(db.execute(
+                            "SELECT COUNT(*) FROM financial_capacity_reservations_v1"
+                        ).fetchone(), (2,))
+                        sell_dump = tuple(db.iterdump())
+                    # Same original authorization cannot append another obligation.
+                    with self.assertRaises(ValueError):
+                        _admit_pinned_full_sell(registry, **call)
+                    recovery = {k: call[k] for k in ("expected_row", "expected_catalog",
+                                                   "expected", "trusted_request_digest")}
+                    self.assertEqual(_recover_pinned_full_sell_admission(
+                        registry, **recovery, required_loss=None), sell_final)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), sell_dump)
                 if mode == "opening_valuation":
                     with closing(fixture.connect(store, journal)) as original:
                         with closing(sqlite3.connect(root / "opening-copy.db", isolation_level=None)) as copy:
