@@ -386,6 +386,15 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_sell_admission_process_death_after_commit(self):
         self._exercise_settlement("sell_postcommit")
 
+    def test_full_sell_settlement_unknown_observation_quarantines(self):
+        self._exercise_settlement("settlement_unknown")
+
+    def test_full_sell_settlement_negative_observation_latches_loss(self):
+        self._exercise_settlement("settlement_loss")
+
+    def test_full_sell_settlement_expiry_at_commit_quarantines(self):
+        self._exercise_settlement("settlement_expiry")
+
     def test_full_sell_settlement_process_death_before_commit(self):
         self._exercise_settlement("settlement_precommit")
 
@@ -1509,7 +1518,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 if mode in ("normal", "opening_valuation", "legacy_upgrade",
                             "sell_unknown", "sell_loss", "sell_expiry",
                             "sell_precommit", "sell_postcommit",
-                            "settlement_precommit", "settlement_postcommit"):
+                            "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
                     result, state, final = _settle_pinned_first_buy(registry, **call)
                     self.assertEqual((result.status, result.filled), ("FILLED", 100))
                 elif mode in ("competing", "busy_loss"):
@@ -1737,7 +1747,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             "SELECT * FROM veto_registry_v3").fetchone(), final)
                 if mode in ("normal", "sell_unknown", "sell_loss", "sell_expiry",
                             "sell_precommit", "sell_postcommit",
-                            "settlement_precommit", "settlement_postcommit"):
+                            "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
                     # Actual protected first settlement, cold reopened. This
                     # is only a read-only gate, not a second posting.
                     from alphora._full_sell_admission_predecessor import (
@@ -1795,7 +1806,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             db.execute("ROLLBACK")
                 if mode in ("normal", "sell_unknown", "sell_loss", "sell_expiry",
                             "sell_precommit", "sell_postcommit",
-                            "settlement_precommit", "settlement_postcommit"):
+                            "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
                     # Independently assemble the exact revision-3 successor
                     # in a separate fixture copy, not from the candidate write.
                     from time import monotonic_ns
@@ -1981,7 +1993,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         registry, **recovery, required_loss=None), sell_final)
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), sell_dump)
-                if mode in ("normal", "settlement_precommit", "settlement_postcommit"):
+                if mode in ("normal", "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
                     # Independent reference copy, not a successor read from target.
                     from alphora._financial_capacity_reservation import (
                         _reserved_settlement_successor_digest,
@@ -2076,6 +2089,69 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             "SELECT * FROM veto_registry_v3").fetchone(), sell_final)
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), sell_dump)
+                    if mode in ("settlement_unknown", "settlement_loss", "settlement_expiry"):
+                        recovery = {k: sell_call[k] for k in (
+                            "expected_row", "expected_catalog", "expected",
+                            "trusted_request_digest")}
+                        if mode == "settlement_expiry":
+                            from unittest.mock import patch
+                            original_hold = _StagedCommitFence.hold
+                            cuts = []
+
+                            @contextmanager
+                            def expire_at_commit(fence, db):
+                                with original_hold(fence, db):
+                                    cuts.append(True)
+                                    with patch("time.monotonic_ns",
+                                               return_value=sell_call["observation_deadline_ns"]):
+                                        yield
+
+                            with patch.object(_StagedCommitFence, "hold", expire_at_commit):
+                                with self.assertRaises(ValueError):
+                                    _settle_pinned_full_sell(registry, **sell_call)
+                            self.assertEqual(cuts, [True])
+                            pending = sell_final[:11] + ("settle-sell", successor_commitment, 1)
+                        else:
+                            pending = sell_final[:11] + ("settle-sell", None, 0)
+                            observed = []
+
+                            def reject(observation_scope):
+                                with closing(sqlite3.connect(registry)) as reg:
+                                    self.assertEqual(reg.execute(
+                                        "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                                observed.append(observation_scope)
+                                if mode == "settlement_loss":
+                                    return observation_scope, False
+                                return observation_scope[:-1], True
+
+                            with self.assertRaises(ValueError):
+                                _settle_pinned_full_sell(registry, **dict(sell_call, observe=reject))
+                            self.assertEqual(len(observed), 1)
+                            if mode == "settlement_loss":
+                                pending = pending[:5] + (sell_call["loss_token"],) + pending[6:]
+                        with closing(sqlite3.connect(authority)) as auth:
+                            self.assertEqual(auth.execute(
+                                "SELECT * FROM veto_prepare_v2").fetchone()[-3:],
+                                (1, "PENDING", sell_call["loss_token"]) if mode == "settlement_loss"
+                                else (0, "CLEAR", None))
+                        with self.assertRaises(ValueError):
+                            _settle_pinned_full_sell(registry, **sell_call)
+                        with self.assertRaises(ValueError):
+                            _recover_pinned_full_sell_settlement(
+                                registry, **recovery,
+                                required_loss=sell_call["loss_token"] if mode == "settlement_loss" else None)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), sell_dump)
+                            self.assertEqual(commitment(db, catalog), sell_expected)
+                            book, ledger, _ = fixture.components(db)
+                            self.assertEqual(book._snapshot().cash, D(94999))
+                            self.assertEqual(book._snapshot().realized_pnl, D(0))
+                            self.assertEqual(ledger._order_row(args["sell_order"]).status, "CREATED")
+                            self.assertEqual(len(_SettlementCursor(db).snapshot()), 1)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        continue
                     if mode in ("settlement_precommit", "settlement_postcommit"):
                         recovery = {k: sell_call[k] for k in (
                             "expected_row", "expected_catalog", "expected",
