@@ -50,23 +50,72 @@ def _require(condition):
         raise ValueError(_ERROR)
 
 
-def _first_source(venue, order_id, attempt):
-    """Bind actual immutable order, event and fill rows, not local labels alone."""
+def _reserved_venue_source_locked(db, venue, expected_catalog, *, scope):
+    """Derive full-fill source evidence from actual reserved venue rows.
+
+    The common owner must authenticate the predecessor commitment and
+    enrollment independently; this projection does not authenticate a store.
+    It does not accept partial fills, cancellations, or cross-session history.
+    Preserve the existing first-settlement wire hashes for compatibility.
+    No venue mutation, financial posting, or capacity release occurs here.
+    """
+    from ._local_settlement_cursor import _receipt_instant
+    from .broker._local_venue_lifecycle import _full_fill_digest
+    from ._settlement_effect_projection import _project_source
+
+    _require(db.in_transaction and type(venue) is _LocalVenueLifecycle
+             and venue._db is db and type(scope) is tuple and len(scope) == 5)
+    reservations = _capacity_history_locked(db, expected_catalog)
+    _require(all(row[1:3] == scope[3:] for row in reservations))
+    reserved = {row[3]: (row[4], row[5]) for row in reservations}
     orders, fills, events = venue.snapshot()
-    _require(len(orders) == len(fills) == 1 and len(events) == 2)
-    binding, fill = orders[0], fills[0]
-    accepted, terminal = events
-    _require(binding[1] == fill[2] == order_id
-             and accepted[0] == 1 and terminal[0] == 2
-             and accepted[2] == terminal[2] == binding[0] == fill[1]
-             and accepted[3] == "ACCEPTED" and terminal[3] == "FILLED"
-             and terminal[5] == fill[0])
-    return (
-        (1, accepted[1], order_id, attempt, "ACCEPTED", None,
-         _hash(b"alphora-first-buy-acceptance-v1", (binding, accepted))),
-        (2, terminal[1], order_id, attempt, "FILLED", fill[0],
-         _hash(b"alphora-first-buy-fill-v1", (binding, accepted, fill, terminal))),
-    )
+    by_order = {row[0]: row for row in orders}
+    by_fill = {row[0]: row for row in fills}
+    _require(len(by_order) == len(orders) and len(by_fill) == len(fills))
+    accepted, terminal, seen_fills = {}, set(), set()
+    source, quantities = [], []
+    for sequence, event in enumerate(events, 1):
+        seq, event_id, broker, kind, at, fill_id, digest = event
+        binding = by_order.get(broker)
+        _require(type(seq) is int and seq == sequence and binding is not None
+                 and broker not in terminal and binding[2:4] == scope[3:])
+        order_id = binding[1]
+        reservation = reserved.get(order_id)
+        _require(reservation is not None and reservation[1] == binding[6])
+        attempt, qty = reservation
+        instant = _receipt_instant(at)
+        if kind == "ACCEPTED":
+            _require(broker not in accepted and broker == f"paper-{seq:08d}"
+                     and fill_id is None and digest is None)
+            accepted[broker] = event
+            payload = _hash(b"alphora-first-buy-acceptance-v1", (binding, event))
+        else:
+            first = accepted.get(broker)
+            fill = by_fill.get(fill_id)
+            _require(kind == "FILLED" and first is not None and fill is not None
+                     and fill_id not in seen_fills
+                     and fill[1:8] == binding[:7]
+                     and fill[11] == 1
+                     and _receipt_instant(fill[10]) == instant
+                     and instant >= _receipt_instant(first[4])
+                     and digest == _full_fill_digest(fill))
+            seen_fills.add(fill_id)
+            terminal.add(broker)
+            payload = _hash(b"alphora-first-buy-fill-v1",
+                            (binding, first, fill, event))
+        source.append((seq, event_id, order_id, attempt, kind, fill_id, payload))
+        quantities.append(qty)
+    _require(set(accepted) == set(by_order) and seen_fills == set(by_fill))
+    source = tuple(source)
+    _project_source(scope=scope, source=source)
+    return source, tuple(quantities)
+
+
+def _require_reserved_venue_source_locked(
+        db, venue, expected_catalog, *, scope, source, quantities):
+    """Reject re-pinned caller evidence that differs from the actual source."""
+    _require(_reserved_venue_source_locked(db, venue, expected_catalog, scope=scope)
+             == (source, quantities))
 
 
 def _ack_locked(ledger, order_id, venue_id, now):
@@ -195,7 +244,9 @@ def _settle_pinned_first_buy(registry, *, expected_row, expected_catalog,
                               "BUY", fill.qty, fill.price, fill.fee, now)
             tx.check(_require, tx.apply("venue", venue.terminate, binding,
                                        event_id=source[1][1], kind="FILLED", at=now, fill=event))
-            tx.require_at_commit(lambda: _require(_first_source(venue, order_id, attempt) == source))
+            tx.require_at_commit(
+                _require_reserved_venue_source_locked, db, venue, expected_catalog,
+                scope=scope, source=source, quantities=evidence["quantities"])
             # No subsequent venue mutation is possible through the registered
             # component. The fixed posting primitive retains its exact scope test.
             tx._tables["venue"] = frozenset()
@@ -337,7 +388,9 @@ def _require_incurred_first_buy_predecessor_locked(
         quantities=evidence["quantities"], prospective=(),
         trusted_capacity_digest=evidence["trusted_capacity_digest"]) == (0, 0))
     _require_reserved_capacity_locked(db, expected_catalog)
-    _require(_first_source(venue, order_id, attempt) == source)
+    _require_reserved_venue_source_locked(
+        db, venue, expected_catalog, scope=scope, source=source,
+        quantities=evidence["quantities"])
     receipt = _read_lifecycle_full_fill_locked(
         db, ledger, venue, order_id, terminal_event_id=source[1][1],
         expected_session=scope[3], expected_policy_revision=scope[4])
