@@ -159,3 +159,47 @@ class PostedCursorEconomicsTests(unittest.TestCase):
         self.db.execute("DELETE FROM local_settlement_cursor_v1 WHERE sequence=2")
         with self.assertRaises(FinancialTransactionError):
             self.verify()
+
+
+class SettlementJournalLifecycleTimeTests(unittest.TestCase):
+    """Detached evidence: a valid hash is not proof of causal ordering."""
+
+    def projection(self, kind, terminal_at):
+        from types import SimpleNamespace
+        from alphora._local_settlement_cursor import _journal_projection
+
+        session, policy = "2026-12-16", "r1"
+        a, b = "paper-00000001", "paper-00000003"
+        orders = ((a, "a", session, policy, "SPY", "BUY", 1, "100"),
+                  (b, "b", session, policy, "SPY", "BUY", 1, "100"))
+        digest = "a" * 64
+        effect = "fill-a" if kind == "FILLED" else None
+        events = (
+            (1, "accept-a", a, "ACCEPTED", "2026-12-16T15:00:00Z", None, None),
+            (2, "terminal-a", a, kind, terminal_at, effect,
+             digest if effect else None),
+            # Independent order: global sequence, not wall-clock sorting.
+            (3, "accept-b", b, "ACCEPTED", "2026-12-16T14:00:00Z", None, None),
+            (4, "fill-b", b, "FILLED", "2026-12-16T14:00:01Z", "fill-b", digest),
+        )
+        posted = ((4, "fill-b", "fill-b", digest, session, policy),)
+        if effect:
+            posted = ((2, "terminal-a", effect, digest, session, policy),) + posted
+        venue = SimpleNamespace(snapshot=lambda: (orders, (), events))
+        return _journal_projection(venue, posted)
+
+    def test_each_terminal_must_not_precede_its_own_acceptance(self):
+        for kind in ("FILLED", "CANCELLED", "EXPIRED"):
+            with self.subTest(kind=kind):
+                with self.assertRaises(FinancialTransactionError):
+                    self.projection(kind, "2026-12-16T14:59:59.999999Z")
+
+    def test_equal_instant_and_later_terminal_remain_valid(self):
+        for kind in ("FILLED", "CANCELLED", "EXPIRED"):
+            for at in ("2026-12-16T10:00:00-05:00",
+                       "2026-12-16T15:00:00.000001Z"):
+                with self.subTest(kind=kind, at=at):
+                    journal = self.projection(kind, at)
+                    self.assertEqual(tuple(row[2] for row in journal),
+                                     ("ACCEPTED", kind, "ACCEPTED", "FILLED"))
+                    self.assertEqual(tuple(row[0] for row in journal), (1, 2, 3, 4))

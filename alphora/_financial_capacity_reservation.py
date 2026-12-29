@@ -263,6 +263,80 @@ def _require_settlement_reservation_coverage_locked(
     return envelope
 
 
+def _reserved_settlement_successor_digest(
+        *, scope, revision, prior, admission_pins, predecessor, successor):
+    """Bind a proposed multi-order extension without authorizing financial DML.
+
+    Each witness is (source, quantities, prospective, source_digest,
+    capacity_digest). Both witnesses and the complete admission classification
+    must be independently authenticated by the common owner. The successor
+    may consume already reserved obligations only; it may not rewrite the
+    witnessed prefix. This is a same-session prerequisite, not a migration,
+    persisted-source authentication, or operational settlement entry point.
+    """
+    from ._settlement_effect_projection import _verify_quantity_capacity
+
+    if (type(admission_pins) is not tuple
+            or len(admission_pins) > _MAX_EFFECTS):
+        raise ValueError(_ERROR)
+    last = 0
+    for pin in admission_pins:
+        if (type(pin) is not tuple or len(pin) != 2
+                or type(pin[0]) is not int or not last < pin[0] <= revision):
+            raise ValueError(_ERROR)
+        _digest(pin[1])
+        last = pin[0]
+    for witness in (predecessor, successor):
+        if type(witness) is not tuple or len(witness) != 5:
+            raise ValueError(_ERROR)
+        source, quantities, prospective, source_pin, capacity_pin = witness
+        _verify_quantity_capacity(
+            scope=scope, revision=revision, prior=prior, source=source,
+            trusted_source_digest=source_pin, quantities=quantities,
+            prospective=prospective, trusted_capacity_digest=capacity_pin)
+
+    before, before_qty = predecessor[:2]
+    after, after_qty = successor[:2]
+    if (len(after) <= len(before) or after[:len(before)] != before
+            or after_qty[:len(before_qty)] != before_qty
+            or not any(row[4] != "ACCEPTED" for row in after[len(before):])):
+        raise ValueError(_ERROR)
+    return _hash(b"alphora-reserved-settlement-successor-v1\x00", (
+        scope, revision, prior, admission_pins, predecessor, successor))
+
+
+def _require_reserved_settlement_successor_locked(
+        db, expected_catalog, *, trusted_request_digest, scope, revision,
+        prior, admission_pins, predecessor, successor):
+    """Check both independently pinned histories against one durable predecessor.
+
+    Call before any successor receipt or DML under the common owner. This
+    gate neither installs a successor nor releases reserved headroom. Actual
+    source authenticity, economic effects, exact successor commitments and
+    registry fencing are separate mandatory checks; existing runtime
+    first-order and single-session restrictions are unchanged.
+    """
+    if not db.in_transaction:
+        raise ValueError(_ERROR)
+    if (_reserved_settlement_successor_digest(
+            scope=scope, revision=revision, prior=prior,
+            admission_pins=admission_pins, predecessor=predecessor,
+            successor=successor) != _digest(trusted_request_digest)):
+        raise ValueError(_ERROR)
+    if not _require_capacity_participation_locked(db, expected_catalog):
+        raise ValueError(_ERROR)
+    _require_admission_participation_locked(db, expected_catalog, admission_pins)
+    envelopes = []
+    for witness in (predecessor, successor):
+        source, quantities, prospective, source_pin, capacity_pin = witness
+        envelopes.append(_require_settlement_reservation_coverage_locked(
+            db, expected_catalog, scope=scope, revision=revision, prior=prior,
+            source=source, trusted_source_digest=source_pin, quantities=quantities,
+            prospective=prospective, trusted_capacity_digest=capacity_pin))
+    _require_reserved_capacity_locked(db, expected_catalog)
+    return tuple(envelopes), _capacity_history_locked(db, expected_catalog)
+
+
 def _require_created_buy_capacity_locked(db, expected_catalog, *, session, policy):
     """Bind the experimental V3 admission catalog to actual order and hold rows.
 

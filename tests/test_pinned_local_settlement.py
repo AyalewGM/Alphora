@@ -822,6 +822,29 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                          _hash(b"alphora-first-buy-fill-v1",
                                (orders[0], events[0], fills[0], events[1]))),
                     )
+                    # Independently constructed witness must match the actual
+                    # venue and durable reservation, not a caller-selected attempt.
+                    from alphora._pinned_local_settlement import (
+                        _require_reserved_venue_source_locked,
+                    )
+                    source_dump = tuple(db.iterdump())
+                    _require_reserved_venue_source_locked(
+                        db, venue, catalog, scope=scope, source=source,
+                        quantities=(100, 100))
+                    forged = tuple(row[:3] + ("other-attempt",) + row[4:]
+                                   for row in source)
+                    # A self-consistent new projection hash does not authenticate
+                    # the fabricated predecessor against persisted reservations.
+                    _project_source(scope=scope, source=forged)
+                    for changed, qty in ((forged, (100, 100)),
+                                         (source, (100, 99)),
+                                         (source[:-1] + (source[-1][:-1] + ("f"*64,),),
+                                          (100, 100))):
+                        with self.assertRaisesRegex(ValueError, "PINNED_FIRST_SETTLEMENT_UNVERIFIED"):
+                            _require_reserved_venue_source_locked(
+                                db, venue, catalog, scope=scope, source=changed,
+                                quantities=qty)
+                    self.assertEqual(tuple(db.iterdump()), source_dump)
                     source_pin, _ = _project_source(scope=scope, source=source)
                     evidence = dict(scope=scope, revision=1, prior=predecessor,
                                     source=source, trusted_source_digest=source_pin,
