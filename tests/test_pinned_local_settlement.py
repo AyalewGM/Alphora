@@ -1955,6 +1955,114 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         registry, **recovery, required_loss=None), sell_final)
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), sell_dump)
+                if mode == "normal":
+                    # Independent reference copy, not a successor read from target.
+                    from alphora._financial_capacity_reservation import (
+                        _reserved_settlement_successor_digest,
+                    )
+                    from alphora._pinned_full_sell_settlement import (
+                        _settle_pinned_full_sell, _recover_pinned_full_sell_settlement,
+                    )
+                    at = sell_now + timedelta(seconds=1)
+                    sold = FillView("fill-2", args["sell_order"], 100, D(55), D(1), at)
+                    with closing(fixture.connect(sell_reference, journal)) as db:
+                        book, ledger, venue = fixture.components(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        ledger._mark_sent_locked(args["sell_order"], now=at,
+                                                 require_dispatch_slot=True)
+                        binding = venue.accept(event_id="accept-sell",
+                                               client_order_id=args["sell_order"],
+                                               session_id=fixture.SESSION,
+                                               policy_revision="r1", symbol="SPY",
+                                               side="SELL", quantity=100,
+                                               limit_price=D(55), at=at)
+                        view = ledger._order_row(args["sell_order"])
+                        ledger._transition(view, "ACKED", at, kind="ACKED",
+                                           detail={"broker_order_id": binding.broker_order_id},
+                                           broker_order_id=binding.broker_order_id, set_broker=True)
+                        venue.terminate(binding, event_id="filled-sell", kind="FILLED", at=at,
+                                        fill=FillEvent("fill-2", binding.broker_order_id,
+                                                       args["sell_order"], "SPY", "SELL",
+                                                       100, D(55), D(1), at))
+                        orders, fills, events = venue.snapshot()
+                        successor_source = source + (
+                            (3, "accept-sell", args["sell_order"], args["attempt"],
+                             "ACCEPTED", None,
+                             _hash(b"alphora-first-buy-acceptance-v1",
+                                   (orders[1], events[2]))),
+                            (4, "filled-sell", args["sell_order"], args["attempt"],
+                             "FILLED", "fill-2",
+                             _hash(b"alphora-first-buy-fill-v1",
+                                   (orders[1], events[2], fills[1], events[3]))),
+                        )
+                        def witness(rows, quantities, prospective):
+                            source_pin, _ = _project_source(scope=scope, source=rows)
+                            capacity_pin, _ = _quantity_capacity_evidence(
+                                scope=scope, revision=3, prior=sell_expected, source=rows,
+                                trusted_source_digest=source_pin, quantities=quantities,
+                                prospective=prospective)
+                            return (rows, quantities, prospective, source_pin, capacity_pin)
+                        sell_evidence = dict(
+                            scope=scope, revision=3, prior=sell_expected,
+                            admission_pins=((1, admission), (3, sell_request)),
+                            predecessor=witness(source, (100, 100),
+                                                ((args["sell_order"], args["attempt"], 100),)),
+                            successor=witness(successor_source, (100,) * 4, ()))
+                        settlement_request = _reserved_settlement_successor_digest(**sell_evidence)
+                        _append_receipt_locked(
+                            db, catalog, **IDENTITY, revision=3, prior=sell_expected,
+                            operation="settle-sell", request_digest=settlement_request)
+                        ledger._record_fill_locked(args["sell_order"], "fill-2", 100, D(55),
+                                                   fee=D(1), occurred_at=at, now=at)
+                        book._record_checked_sell_fill_locked("fill-2", "SPY", 100, D(55),
+                                                             fee=D(1))
+                        cursor = _SettlementCursor(db)
+                        cursor._append_locked(_observed_rows(venue, fixture.SESSION, "r1")[1])
+                        previous = cursor._journal_snapshot()[-1][-1]
+                        for event, settlement in zip(events[2:], ((None, None, None),
+                                                     (fixture.SESSION, "r1", "fill-2"))):
+                            fields = (event[0], event[1], event[3], fixture.SESSION, "r1",
+                                      *settlement, previous)
+                            payload = json.dumps((fields, orders[1], event), ensure_ascii=True,
+                                                 separators=(",", ":")).encode("ascii")
+                            digest = hashlib.sha256(
+                                b"alphora-settlement-journal-v1" + bytes((0,)) + payload
+                            ).hexdigest()
+                            db.execute("INSERT INTO local_settlement_journal_v1 VALUES "
+                                       "(?,?,?,?,?,?,?,?,?,?)", fields + (digest,))
+                            previous = digest
+                        successor_commitment = _financial_state_commitment_locked(db, catalog)
+                        db.commit()
+                    sell_call = dict(
+                        expected_row=sell_final, expected_catalog=catalog,
+                        expected=successor_commitment, trusted_request_digest=settlement_request,
+                        checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
+                        evidence=sell_evidence, fill=sold, buy_fill=fill, now=at,
+                        observe=lambda scope: (scope, True),
+                        observation_deadline_ns=monotonic_ns() + 120_000_000_000,
+                        loss_token="sell-settlement-loss")
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_full_sell(registry, **dict(
+                            sell_call, trusted_request_digest="0" * 64))
+                    result, snapshot, settled = _settle_pinned_full_sell(registry, **sell_call)
+                    self.assertEqual(result.status, "FILLED")
+                    self.assertEqual(snapshot.cash, D(100498))
+                    self.assertEqual(snapshot.positions, ())
+                    self.assertEqual(settled[9:], (4, successor_commitment, None, None, 0))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), successor_commitment)
+                        self.assertEqual(len(_SettlementCursor(db).snapshot()), 2)
+                        self.assertEqual(len(_SettlementCursor(db)._journal_snapshot()), 4)
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM financial_capacity_reservations_v1").fetchone(), (2,))
+                        settled_dump = tuple(db.iterdump())
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_full_sell(registry, **sell_call)
+                    recovery = {k: sell_call[k] for k in ("expected_row", "expected_catalog",
+                                                        "expected", "trusted_request_digest")}
+                    self.assertEqual(_recover_pinned_full_sell_settlement(
+                        registry, **recovery, required_loss=None), settled)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), settled_dump)
                 if mode == "opening_valuation":
                     with closing(fixture.connect(store, journal)) as original:
                         with closing(sqlite3.connect(root / "opening-copy.db", isolation_level=None)) as copy:
