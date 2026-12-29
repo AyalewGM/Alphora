@@ -118,6 +118,30 @@ def _require_reserved_venue_source_locked(
              == (source, quantities))
 
 
+def _require_reserved_venue_predecessor_locked(
+        db, venue, expected_catalog, *, trusted_request_digest, scope,
+        revision, prior, admission_pins, predecessor, successor):
+    """Bind a typed settlement request to the actual pre-mutation venue.
+
+    Use before any successor receipt or venue DML in the protected owner.
+    Pins still require independent authentication and a final successor
+    source comparison under the same transaction. This is a read-only
+    prerequisite, not authorization to post or release capacity.
+    """
+    from ._financial_capacity_reservation import (
+        _require_reserved_settlement_successor_locked,
+    )
+    result = _require_reserved_settlement_successor_locked(
+        db, expected_catalog, trusted_request_digest=trusted_request_digest,
+        scope=scope, revision=revision, prior=prior,
+        admission_pins=admission_pins, predecessor=predecessor,
+        successor=successor)
+    _require_reserved_venue_source_locked(
+        db, venue, expected_catalog, scope=scope,
+        source=predecessor[0], quantities=predecessor[1])
+    return result
+
+
 def _ack_locked(ledger, order_id, venue_id, now):
     """Checked provisional ACK, after the owner has accepted the local binding."""
     ledger._verify()

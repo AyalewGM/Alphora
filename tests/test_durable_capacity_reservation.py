@@ -444,6 +444,7 @@ class DurableCapacityReservationTests(unittest.TestCase):
         )
         from alphora._pinned_local_settlement import (
             _reserved_venue_source_locked, _require_reserved_venue_source_locked,
+            _require_reserved_venue_predecessor_locked,
         )
         from alphora._settlement_effect_projection import (
             _project_source, _quantity_capacity_evidence,
@@ -486,14 +487,72 @@ class DurableCapacityReservationTests(unittest.TestCase):
 
                     a = accept("first", "accept-a", 2)
                     b = accept("second", "accept-b", 3)
-                    for binding, event, fill_id, qty in (
-                            (b, "fill-b", "receipt-b", 3),
-                            (a, "fill-a", "receipt-a", 2)):
-                        venue.terminate(
-                            binding, event_id=event, kind="FILLED", at=later,
-                            fill=FillEvent(fill_id, binding.broker_order_id,
-                                           binding.client_order_id, "SPY", "BUY",
-                                           qty, D("50"), D("0"), later))
+                    def terminal_events():
+                        for binding, event, fill_id, qty in (
+                                (b, "fill-b", "receipt-b", 3),
+                                (a, "fill-a", "receipt-a", 2)):
+                            venue.terminate(
+                                binding, event_id=event, kind="FILLED", at=later,
+                                fill=FillEvent(fill_id, binding.broker_order_id,
+                                               binding.client_order_id, "SPY", "BUY",
+                                               qty, D("50"), D("0"), later))
+
+                    # Fixture-only preview of the proposed successor. Roll it
+                    # back before validating the actual predecessor.
+                    pre_source, pre_qty = _reserved_venue_source_locked(
+                        db, venue, catalog, scope=scope)
+                    prior = _financial_state_evidence_locked(db, catalog)[0]
+                    receipts = _receipt_history_locked(db, catalog)
+                    reservations = _capacity_history_locked(db, catalog)
+                    pins = tuple((row[0], receipts[row[0]-1][6])
+                                 for row in reservations)
+                    pre_dump = tuple(db.iterdump())
+                    db.execute("SAVEPOINT preview")
+                    terminal_events()
+                    after_source, after_qty = _reserved_venue_source_locked(
+                        db, venue, catalog, scope=scope)
+                    db.execute("ROLLBACK TO preview")
+                    db.execute("RELEASE preview")
+                    self.assertEqual(tuple(db.iterdump()), pre_dump)
+
+                    def pre_witness(source, qty):
+                        source_pin, _ = _project_source(scope=scope, source=source)
+                        cap_pin, _ = _quantity_capacity_evidence(
+                            scope=scope, revision=2, prior=prior, source=source,
+                            trusted_source_digest=source_pin, quantities=qty,
+                            prospective=())
+                        return source, qty, (), source_pin, cap_pin
+
+                    args = dict(scope=scope, revision=2, prior=prior,
+                                admission_pins=pins,
+                                predecessor=pre_witness(pre_source, pre_qty),
+                                successor=pre_witness(after_source, after_qty))
+                    request = _reserved_settlement_successor_digest(**args)
+                    self.assertEqual(_require_reserved_venue_predecessor_locked(
+                        db, venue, catalog, trusted_request_digest=request,
+                        **args)[1], reservations)
+                    # A consistently re-pinned but fabricated ACCEPTED payload
+                    # passes the abstract prefix check, not the actual-source gate.
+                    fake = pre_source[0][:-1] + ("f"*64,)
+                    wrong = dict(args, predecessor=pre_witness(
+                        (fake,) + pre_source[1:], pre_qty), successor=pre_witness(
+                        (fake,) + after_source[1:], after_qty))
+                    wrong_request = _reserved_settlement_successor_digest(**wrong)
+                    _require_reserved_settlement_successor_locked(
+                        db, catalog, trusted_request_digest=wrong_request, **wrong)
+                    with self.assertRaisesRegex(ValueError,
+                                                "PINNED_FIRST_SETTLEMENT_UNVERIFIED"):
+                        _require_reserved_venue_predecessor_locked(
+                            db, venue, catalog,
+                            trusted_request_digest=wrong_request, **wrong)
+                    self.assertEqual(tuple(db.iterdump()), pre_dump)
+                    terminal_events()
+                    _require_reserved_venue_source_locked(
+                        db, venue, catalog, scope=scope, source=after_source,
+                        quantities=after_qty)
+                    with self.assertRaises(ValueError):
+                        _require_reserved_venue_predecessor_locked(
+                            db, venue, catalog, trusted_request_digest=request, **args)
                     db.execute("COMMIT")
 
                 # Verify a cold store, with both acceptances preceding either
