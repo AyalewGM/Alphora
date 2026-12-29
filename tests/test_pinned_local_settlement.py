@@ -1518,6 +1518,67 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             observed = _observed_rows(venue, fixture.SESSION, "r1")
                             cursor = _SettlementCursor(db)
                             self.assertEqual(_require_journal_prefix(cursor, venue, observed), journal_rows)
+                            # Charge the persisted journal in the actual common-store
+                            # commitment budget, not just in an isolated projection.
+                            from unittest.mock import patch
+                            from alphora import _financial_preflight as preflight
+                            digest, count, size = preflight._financial_state_evidence_locked(db, catalog)
+                            self.assertEqual(digest, expected)
+                            db.execute("SAVEPOINT journal_capacity_probe")
+                            try:
+                                db.execute("DELETE FROM local_settlement_journal_v1")
+                                omitted_digest, omitted_count, omitted_size = (
+                                    preflight._financial_state_evidence_locked(db, catalog))
+                                self.assertNotEqual(omitted_digest, digest)
+                                self.assertEqual(count - omitted_count, len(journal_rows))
+                                # Counts 0 and 2 have equal framing lengths.
+                                self.assertEqual(size - omitted_size, sum(
+                                    8 + len(preflight._commitment_row(row))
+                                    for row in journal_rows))
+                            finally:
+                                db.execute("ROLLBACK TO journal_capacity_probe")
+                                db.execute("RELEASE journal_capacity_probe")
+                            with patch.object(preflight, "_COMMITMENT_MAX_ROWS", count), patch.object(
+                                    preflight, "_COMMITMENT_MAX_ENCODED_BYTES", size):
+                                self.assertEqual(preflight._require_financial_capacity_locked(
+                                    db, catalog, additional_rows=0, additional_encoded_bytes=0),
+                                    (digest, count, size))
+                                for rows, encoded in ((1, 0), (0, 1)):
+                                    with self.assertRaisesRegex(ValueError,
+                                                                "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                                        preflight._require_financial_capacity_locked(
+                                            db, catalog, additional_rows=rows,
+                                            additional_encoded_bytes=encoded)
+                            # Recreate the incompatible pre-correction digest chain,
+                            # including the successor's previous_digest, rather than
+                            # merely corrupting one digest byte.
+                            db.execute("SAVEPOINT legacy_journal_probe")
+                            try:
+                                orders, _, events = venue.snapshot()
+                                order, = orders
+                                prior = "0" * 64
+                                for row, event in zip(journal_rows, events):
+                                    fields = row[:8] + (prior,)
+                                    payload = json.dumps((fields, order, event), ensure_ascii=True,
+                                                         separators=(",", ":")).encode("ascii")
+                                    old_digest = hashlib.sha256(
+                                        b"alphora-settlement-journal-v1" + bytes((92, 48))
+                                        + payload).hexdigest()
+                                    db.execute("UPDATE local_settlement_journal_v1 "
+                                               "SET previous_digest=?, digest=? WHERE sequence=?",
+                                               (prior, old_digest, row[0]))
+                                    prior = old_digest
+                                self.assertNotEqual(
+                                    preflight._financial_state_commitment_locked(db, catalog), digest)
+                                with self.assertRaises(FinancialTransactionError):
+                                    _require_journal_prefix(cursor, venue, observed)
+                            finally:
+                                db.execute("ROLLBACK TO legacy_journal_probe")
+                                db.execute("RELEASE legacy_journal_probe")
+                            self.assertEqual(_require_journal_prefix(cursor, venue, observed), journal_rows)
+                            self.assertEqual(
+                                preflight._financial_state_evidence_locked(db, catalog),
+                                (digest, count, size))
                             db.execute("UPDATE local_settlement_journal_v1 SET origin_policy=? WHERE sequence=1",
                                        ("wrong-policy",))
                             with self.assertRaises(FinancialTransactionError):
