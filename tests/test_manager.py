@@ -2250,15 +2250,54 @@ class ManagerTests(unittest.TestCase):
     def test_unsent_cancel_sync_preserves_hold_on_venue_conflict(self):
         self._assert_unsent_cancel_venue_conflict_retains_hold(direct=False)
 
-    def test_unsent_cancel_recovery_excludes_sent_absence(self):
+    def _assert_sent_absence_retains_hold(self, *, direct):
+        """SENT absence is not a CREATED-only cancellation receipt."""
+        from unittest.mock import patch
+
         self._created_for_local_rejection()
         self.ledger.mark_sent(KEY, now=at(1))
         self.ledger.mark_cancelled(KEY, now=at(2), confirmed_absent=True)
+        cancelled = self.ledger.get(KEY)
+        self.assertEqual(cancelled.status, "CANCELLED")
+        before = self.book.snapshot()
+        self.assertEqual(before.reserved_cash, D("5000"))
+        self.assertEqual(before.cash, D("100000"))
+        self.assertEqual(before.positions, ())
+        rows = self.ledger._transaction_rows()
+        venue_account = self.venue.account_snapshot()
+
+        # Each test has its own fixture. In particular no sync can mask
+        # a defect in the first direct cancellation retry after reopen.
+        for now in (at(3), at(4), at(5)):
+            self.reopen()
+            self.assertIsNone(self.ledger.local_cancellation_receipt(KEY))
+            self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+            self.assertEqual(self.ledger.get(KEY), cancelled)
+            with patch.object(self.venue, "dispatch",
+                              side_effect=AssertionError("redispatch")), \
+                    patch.object(self.venue, "cancel",
+                                 side_effect=AssertionError("unexpected cancel")):
+                if direct:
+                    self.assertEqual(self.mgr.cancel(KEY, now=now), cancelled)
+                else:
+                    self.mgr.sync(now=now)
+            self.assertIsNone(self.ledger.local_cancellation_receipt(KEY))
+            self.assertEqual(self.book.snapshot(), before)
+            self.assertEqual(self.ledger.get(KEY), cancelled)
+            self.assertEqual(self.ledger._transaction_rows(), rows)
+            self.assertEqual(self.ledger.fills(KEY), ())
+            self.assertIsNone(self.venue.order_by_client(KEY))
+            self.assertEqual(self.venue.account_snapshot(), venue_account)
         self.reopen()
-        self.mgr.sync(now=at(3))
-        self.mgr.cancel(KEY, now=at(4))
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertEqual(self.ledger._transaction_rows(), rows)
         self.assertIsNone(self.ledger.local_cancellation_receipt(KEY))
-        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+
+    def test_unsent_cancel_recovery_excludes_sent_absence(self):
+        self._assert_sent_absence_retains_hold(direct=False)
+
+    def test_unsent_cancel_direct_retry_excludes_sent_absence(self):
+        self._assert_sent_absence_retains_hold(direct=True)
 
     def test_unsent_cancel_mismatched_hold_preserves_unrelated_fill(self):
         other = "d" * 64
