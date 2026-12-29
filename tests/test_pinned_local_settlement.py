@@ -1685,10 +1685,11 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         _require_full_sell_predecessor_locked,
                     )
                     args = dict(scope=scope, prior=expected, buy_order=fixture.OID,
-                                sell_order="sell-next", attempt="sell-attempt",
+                                sell_order="d"*64, attempt="sell-attempt",
                                 operation="admit-sell", symbol="SPY", shares=100,
                                 basis_cents=500100, admission_request=admission,
-                                settlement_request=request, source=source)
+                                settlement_request=request, source=source,
+                                limit_cents=5500, fee_cents=100)
                     with closing(fixture.connect(store, journal)) as db:
                         db.execute("BEGIN IMMEDIATE")
                         unchanged = tuple(db.iterdump())
@@ -1708,6 +1709,25 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 with self.subTest(change=change), self.assertRaises(ValueError):
                                     check(invalid, _full_sell_admission_digest(**invalid))
                                 self.assertEqual(tuple(db.iterdump()), unchanged)
+                            # A stale authentic pin cannot be reused with changed
+                            # executable terms, including a one-cent difference.
+                            for change in (dict(limit_cents=5501), dict(fee_cents=101),
+                                           dict(sell_order="e"*64)):
+                                invalid = dict(args, **change)
+                                self.assertNotEqual(_full_sell_admission_digest(**invalid), pin)
+                                with self.subTest(change=change), self.assertRaises(ValueError):
+                                    check(invalid, pin)
+                            # Even re-pinning cannot override the verified fixed fee.
+                            for amount in (0, 99, 101):
+                                invalid = dict(args, fee_cents=amount)
+                                with self.subTest(fee=amount), self.assertRaises(ValueError):
+                                    check(invalid, _full_sell_admission_digest(**invalid))
+                            for change in (dict(sell_order="sell-next"), dict(limit_cents=True),
+                                           dict(limit_cents=0), dict(limit_cents=5500.5),
+                                           dict(fee_cents=-1), dict(fee_cents=True),
+                                           dict(limit_cents=1, fee_cents=101)):
+                                with self.subTest(change=change), self.assertRaises(ValueError):
+                                    _full_sell_admission_digest(**dict(args, **change))
                             with self.assertRaises(ValueError):
                                 check(args, "0"*64)
                             self.assertEqual(tuple(db.iterdump()), unchanged)

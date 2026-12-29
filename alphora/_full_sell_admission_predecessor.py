@@ -19,6 +19,7 @@ from ._independent_veto_prepare import _identity
 from ._pinned_local_settlement import _require_reserved_venue_source_locked
 from ._settlement_request_evidence import _hash, _MAX_EFFECTS
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
+from .orders import _ORDER_ID, _SYMBOL
 from .reservations import OfflineReservations
 from .risk import DEFAULT_RISK_POLICY
 from .session_equity import SessionEquityCheckpoint
@@ -33,22 +34,33 @@ def _require(ok):
 
 def _full_sell_admission_digest(*, scope, prior, buy_order, sell_order,
                                 attempt, operation, symbol, shares, basis_cents,
-                                admission_request, settlement_request, source):
+                                admission_request, settlement_request, source,
+                                limit_cents, fee_cents):
     _require(type(scope) is tuple and len(scope) == 5
              and type(shares) is int and 0 < shares <= _MAX_EFFECTS
              and type(basis_cents) is int and 0 < basis_cents < 10**16
+             and type(limit_cents) is int and 0 < limit_cents < 10**16
+             and type(fee_cents) is int and 0 <= fee_cents < 10**16
+             # This restricted full sale cannot incur a cash shortfall.
+             and fee_cents <= shares * limit_cents < 10**16
              and type(source) is tuple and len(source) == 2
              and all(type(row) is tuple and len(row) == 7 for row in source))
     for value in (*scope, buy_order, sell_order, attempt, operation, symbol):
         _identity(value)
-    _require(scope[0] != scope[1] and buy_order != sell_order)
+    _require(scope[0] != scope[1] and buy_order != sell_order
+             and _ORDER_ID.fullmatch(buy_order) is not None
+             and _ORDER_ID.fullmatch(sell_order) is not None
+             and _SYMBOL.fullmatch(symbol) is not None)
     for value in (prior, admission_request, settlement_request):
         _digest(value)
     from ._settlement_effect_projection import _project_source
     _project_source(scope=scope, source=source)
-    return _hash(b"alphora-full-sell-admission-v1\0", (
+    # V2 is intentionally not compatible with the incomplete V1 request.
+    # Fixed LIMIT/DAY/paper, exact per-order fee, no stop or partial sales.
+    return _hash(b"alphora-full-sell-admission-v2\0", (
         scope, 2, prior, "SELL", buy_order, sell_order, attempt, operation,
-        symbol, shares, basis_cents, admission_request, settlement_request, source))
+        symbol, shares, basis_cents, admission_request, settlement_request, source,
+        "LIMIT", "DAY", "paper", None, limit_cents, fee_cents))
 
 
 def _require_full_sell_predecessor_locked(db, catalog, *, venue_config,
@@ -100,6 +112,11 @@ def _require_full_sell_predecessor_locked(db, catalog, *, venue_config,
     with localcontext() as ctx:
         ctx.prec = 50
         basis = D(request["basis_cents"]) / D(100)
+        fee = D(request["fee_cents"]) / D(100)
+    # The exact fee is not a caller-selected risk parameter. The full
+    # financial preflight above already verified this venue configuration
+    # against the persisted immutable genesis configuration.
+    _require(fee == venue_config.fee_per_order)
     _require(book._guard_state()[0] == "CLEAR" and not state.halted
              and checkpoint.session_id == session and not checkpoint.halted
              and checkpoint.permanent_veto_reason is None
