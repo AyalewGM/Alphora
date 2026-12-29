@@ -350,6 +350,90 @@ class DurableCapacityReservationTests(unittest.TestCase):
                             coverage(**changes)
                     self.assertEqual(snapshot(db, catalog), committed)
 
+    def test_reserved_multi_order_successor_binds_exact_source_prefix(self):
+        from alphora._financial_capacity_reservation import (
+            _require_reserved_settlement_successor_locked,
+            _reserved_settlement_successor_digest,
+        )
+        from alphora._settlement_effect_projection import (
+            _project_source, _quantity_capacity_evidence,
+        )
+        scope = ("portfolio", "authority", "epoch", "session", "policy")
+        first = ((1, "accept-a", "first", "first-attempt", "ACCEPTED",
+                  None, "a"*64),
+                 (2, "partial-a", "first", "first-attempt", "PARTIAL_FILL",
+                  "fill-a1", "b"*64))
+        final = first + (
+            (3, "fill-a", "first", "first-attempt", "FILLED", "fill-a2", "c"*64),
+            (4, "accept-b", "second", "second-attempt", "ACCEPTED", None, "d"*64),
+            (5, "fill-b", "second", "second-attempt", "FILLED", "fill-b1", "e"*64))
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode="+journal)
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_DDL)
+                    db.execute(_CAPACITY_DDL)
+                    catalog = _catalog(db)
+                    admit(db, catalog, 0, snapshot(db, catalog)[0][0], "first")
+                    admit(db, catalog, 1, snapshot(db, catalog)[0][0], "second", shares=3)
+                    committed = snapshot(db, catalog)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    prior = committed[0][0]
+                    pins = tuple((row[0], committed[1][row[0]-1][6])
+                                 for row in committed[2])
+
+                    def witness(source, quantities, pending):
+                        source_pin, _ = _project_source(scope=scope, source=source)
+                        cap_pin, _ = _quantity_capacity_evidence(
+                            scope=scope, revision=2, prior=prior, source=source,
+                            trusted_source_digest=source_pin, quantities=quantities,
+                            prospective=pending)
+                        return source, quantities, pending, source_pin, cap_pin
+
+                    before = witness(first, (2, 1), (("second", "second-attempt", 3),))
+                    after = witness(final, (2, 1, 1, 3, 3), ())
+                    args = dict(scope=scope, revision=2, prior=prior,
+                                admission_pins=pins, predecessor=before, successor=after)
+                    trusted = _reserved_settlement_successor_digest(**args)
+
+                    def check(pin=trusted, **changes):
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            return _require_reserved_settlement_successor_locked(
+                                db, catalog, trusted_request_digest=pin,
+                                **dict(args, **changes))
+                        finally:
+                            db.execute("ROLLBACK")
+
+                    self.assertEqual(check(), (((5, 4), (0, 0)), committed[2]))
+                    # A fresh self-consistent hash cannot repair changed history.
+                    changed = (final[0][:-1]+("f"*64,),) + final[1:]
+                    rewritten = witness(changed, (2, 1, 1, 3, 3), ())
+                    with self.assertRaises(ValueError):
+                        _reserved_settlement_successor_digest(
+                            **dict(args, successor=rewritten))
+                    # Valid source and quantity evidence, but a foreign order has
+                    # no durable reservation even if the request is re-pinned.
+                    foreign = final[:3] + (
+                        (4, "accept-c", "third", "third-attempt", "ACCEPTED", None, "d"*64),
+                        (5, "fill-c", "third", "third-attempt", "FILLED", "fill-c1", "e"*64))
+                    wrong = witness(foreign, (2, 1, 1, 3, 3), ())
+                    wrong_pin = _reserved_settlement_successor_digest(
+                        **dict(args, successor=wrong))
+                    with self.assertRaises(ValueError):
+                        check(wrong_pin, successor=wrong)
+                    with self.assertRaises(ValueError):
+                        check("0"*64)
+                    incomplete = pins[:1]
+                    incomplete_pin = _reserved_settlement_successor_digest(
+                        **dict(args, admission_pins=incomplete))
+                    with self.assertRaises(ValueError):
+                        check(incomplete_pin, admission_pins=incomplete)
+                    # Reopen verification has made no writes or capacity releases.
+                    self.assertEqual(snapshot(db, catalog), committed)
+
     def test_wal_current_predecessor_rejects_stale_settlement_view(self):
         # Synthetic stores only. Independent pins must come from the current
         # protected owner, never from the connection being checked. An
