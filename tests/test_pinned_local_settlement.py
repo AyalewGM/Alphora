@@ -1677,6 +1677,42 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(sqlite3.connect(registry)) as reg:
                         self.assertEqual(reg.execute(
                             "SELECT * FROM veto_registry_v3").fetchone(), final)
+                if mode == "normal":
+                    # Actual protected first settlement, cold reopened. This
+                    # is only a read-only gate, not a second posting.
+                    from alphora._full_sell_admission_predecessor import (
+                        _full_sell_admission_digest,
+                        _require_full_sell_predecessor_locked,
+                    )
+                    args = dict(scope=scope, prior=expected, buy_order=fixture.OID,
+                                sell_order="sell-next", attempt="sell-attempt",
+                                operation="admit-sell", symbol="SPY", shares=100,
+                                basis_cents=500100, admission_request=admission,
+                                settlement_request=request, source=source)
+                    with closing(fixture.connect(store, journal)) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        unchanged = tuple(db.iterdump())
+                        try:
+                            def check(fields, pin):
+                                return _require_full_sell_predecessor_locked(
+                                    db, catalog, venue_config=fixture.CONFIG,
+                                    trusted_request_digest=pin, **fields)
+                            pin = _full_sell_admission_digest(**args)
+                            self.assertEqual(check(args, pin), ("SPY", 100, D("5001")))
+                            for change in (dict(symbol="QQQ"), dict(basis_cents=500000),
+                                           dict(shares=60), dict(shares=101),
+                                           dict(prior="0"*64), dict(attempt="attempt"),
+                                           dict(operation="settle"),
+                                           dict(settlement_request="0"*64)):
+                                invalid = dict(args, **change)
+                                with self.subTest(change=change), self.assertRaises(ValueError):
+                                    check(invalid, _full_sell_admission_digest(**invalid))
+                                self.assertEqual(tuple(db.iterdump()), unchanged)
+                            with self.assertRaises(ValueError):
+                                check(args, "0"*64)
+                            self.assertEqual(tuple(db.iterdump()), unchanged)
+                        finally:
+                            db.execute("ROLLBACK")
                 if mode == "opening_valuation":
                     with closing(fixture.connect(store, journal)) as original:
                         with closing(sqlite3.connect(root / "opening-copy.db", isolation_level=None)) as copy:
