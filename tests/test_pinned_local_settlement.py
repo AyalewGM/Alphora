@@ -957,7 +957,6 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                     "incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
                                     "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit",
                                     "incurred_dual_loss_competing", "incurred_dual_loss_book_halted"):
-                            import json
                             from hashlib import sha256
                             from alphora._independent_veto_prepare import _prepare_registered_veto
                             from alphora._owner_loss_settlement_recovery import (
