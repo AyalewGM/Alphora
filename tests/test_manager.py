@@ -2168,6 +2168,66 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.ledger.fills(KEY), ())
         self.assertIsNone(self.venue.order_by_client(KEY))
 
+    def _assert_unsent_cancel_venue_conflict_retains_hold(self, *, direct):
+        """A CREATED-only receipt cannot override contradictory venue evidence."""
+        from unittest.mock import patch
+
+        self._created_for_local_rejection()
+        with patch.object(self.book, "cancel_remaining",
+                          side_effect=OSError("local release interrupted")):
+            with self.assertRaisesRegex(OSError, "local release interrupted"):
+                self.mgr.cancel(KEY, now=at(1))
+        receipt = self.ledger.local_cancellation_receipt(KEY)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt, self.ledger.get(KEY))
+        self.assertEqual(receipt.status, "CANCELLED")
+        self.assertIsNone(receipt.broker_order_id)
+        before = self.book.snapshot()
+        self.assertEqual(before.reserved_cash, D("5000"))
+        self.assertEqual(before.cash, D("100000"))
+        self.assertEqual(before.positions, ())
+        rows = self.ledger._transaction_rows()
+        self.assertEqual(self.ledger.fills(KEY), ())
+
+        # Deliberately contradict the local receipt using only the in-memory
+        # paper adapter, never the manager or any external venue.
+        self.venue.dispatch(DispatchRequest("SPY", "BUY", 100, D("50")),
+                            client_order_id=KEY)
+        venue_order = self.venue.order_by_client(KEY)
+        self.assertIsNotNone(venue_order)
+        venue_account = self.venue.account_snapshot()
+        self.reopen()
+        for now in (at(2), at(3), at(4)):
+            with patch.object(self.venue, "dispatch",
+                              side_effect=AssertionError("redispatch")), \
+                    patch.object(self.venue, "cancel",
+                                 side_effect=AssertionError("unexpected cancel")):
+                with self.assertRaisesRegex(RuntimeError, "LOCAL_CANCEL_DIVERGENCE"):
+                    if direct:
+                        self.mgr.cancel(KEY, now=now)
+                    else:
+                        self.mgr.sync(now=now)
+            self.assertEqual(self.book._guard_state()[0], "FATAL")
+            self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+            self.assertEqual(self.ledger._transaction_rows(), rows)
+            self.assertEqual(self.ledger.local_cancellation_receipt(KEY), receipt)
+            self.assertEqual(self.ledger.get(KEY), receipt)
+            self.assertEqual(self.ledger.fills(KEY), ())
+            self.assertEqual(self.venue.order_by_client(KEY), venue_order)
+            self.assertEqual(self.venue.account_snapshot(), venue_account)
+            self.reopen()
+            self.assertEqual(self.book._guard_state()[0], "FATAL")
+            self.assertTrue(self.book.reconciliation_guarded())
+            self.assertEqual(self.book.snapshot(), replace(before, halted=True))
+            self.assertEqual(self.ledger._transaction_rows(), rows)
+            self.assertEqual(self.ledger.local_cancellation_receipt(KEY), receipt)
+
+    def test_unsent_cancel_direct_retry_preserves_hold_on_venue_conflict(self):
+        self._assert_unsent_cancel_venue_conflict_retains_hold(direct=True)
+
+    def test_unsent_cancel_sync_preserves_hold_on_venue_conflict(self):
+        self._assert_unsent_cancel_venue_conflict_retains_hold(direct=False)
+
     def test_unsent_cancel_recovery_excludes_sent_absence(self):
         self._created_for_local_rejection()
         self.ledger.mark_sent(KEY, now=at(1))
