@@ -149,9 +149,10 @@ def _admit_pinned_full_sell(registry, *, expected_row, expected_catalog, expecte
                 capacity_catalog=expected_catalog,
                 capacity_admission_pins=(admissions, successor_admissions)) as tx:
             tx.require_at_commit(_require_checkpoint_pin, checkpoint, checkpoint_pin)
-            tx.check(_require_full_sell_predecessor_locked, db, expected_catalog,
-                     venue_config=venue_config, trusted_request_digest=trusted_sell_digest,
-                     **request)
+            tx.check(partial(
+                _require_full_sell_predecessor_locked, db, expected_catalog,
+                venue_config=venue_config, trusted_request_digest=trusted_sell_digest,
+                **request))
             original_book = tx.check(book._transaction_rows)
             original_venue = tx.check(venue.snapshot)
             original_capacity = tx.check(_capacity_history_locked, db, expected_catalog)
