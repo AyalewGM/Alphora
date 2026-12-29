@@ -337,6 +337,12 @@ class PinnedFirstSettlementTests(unittest.TestCase):
     def test_positive_commit_and_readonly_recovery(self):
         self._exercise_settlement("normal")
 
+    def test_sell_admission_unknown_observation_quarantines(self):
+        self._exercise_settlement("sell_unknown")
+
+    def test_sell_admission_negative_observation_latches_loss(self):
+        self._exercise_settlement("sell_loss")
+
     def test_process_death_before_financial_commit(self):
         self._exercise_settlement("precommit")
 
@@ -1451,7 +1457,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), prior_dump)
                     continue
-                if mode in ("normal", "opening_valuation", "legacy_upgrade"):
+                if mode in ("normal", "opening_valuation", "legacy_upgrade",
+                            "sell_unknown", "sell_loss"):
                     result, state, final = _settle_pinned_first_buy(registry, **call)
                     self.assertEqual((result.status, result.filled), ("FILLED", 100))
                 elif mode in ("competing", "busy_loss"):
@@ -1677,7 +1684,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(sqlite3.connect(registry)) as reg:
                         self.assertEqual(reg.execute(
                             "SELECT * FROM veto_registry_v3").fetchone(), final)
-                if mode == "normal":
+                if mode in ("normal", "sell_unknown", "sell_loss"):
                     # Actual protected first settlement, cold reopened. This
                     # is only a read-only gate, not a second posting.
                     from alphora._full_sell_admission_predecessor import (
@@ -1733,7 +1740,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             self.assertEqual(tuple(db.iterdump()), unchanged)
                         finally:
                             db.execute("ROLLBACK")
-                if mode == "normal":
+                if mode in ("normal", "sell_unknown", "sell_loss"):
                     # Independently assemble the exact revision-3 successor
                     # in a separate fixture copy, not from the candidate write.
                     from time import monotonic_ns
@@ -1780,6 +1787,60 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             registry, **dict(call, request=dict(args, limit_cents=5501)))
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), before)
+                    # Already expired evidence must not prearm or call the observer.
+                    from unittest.mock import Mock
+                    expired_observer = Mock(side_effect=AssertionError("expired observer called"))
+                    with self.assertRaises(ValueError):
+                        _admit_pinned_full_sell(registry, **dict(
+                            call, observe=expired_observer,
+                            observation_deadline_ns=monotonic_ns() - 1))
+                    expired_observer.assert_not_called()
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute(
+                            "SELECT * FROM veto_registry_v3").fetchone(), final)
+                    if mode in ("sell_unknown", "sell_loss"):
+                        # Observe only after the durable pending transition, on
+                        # independent fixtures so a negative result cannot be reset.
+                        pending = final[:11] + ("admit-sell", None, 0)
+                        observed = []
+                        def reject(scope):
+                            with closing(sqlite3.connect(registry)) as reg:
+                                self.assertEqual(reg.execute(
+                                    "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                            observed.append(scope)
+                            if mode == "sell_loss":
+                                return scope, False
+                            return scope[:-1], True  # mismatched evidence is unknown
+                        with self.assertRaises(ValueError):
+                            _admit_pinned_full_sell(registry, **dict(call, observe=reject))
+                        self.assertEqual(len(observed), 1)
+                        if mode == "sell_loss":
+                            pending = pending[:5] + (call["loss_token"],) + pending[6:]
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        with closing(sqlite3.connect(authority)) as auth:
+                            authority_row = auth.execute(
+                                "SELECT * FROM veto_prepare_v2").fetchone()
+                            self.assertEqual(authority_row[-2:],
+                                ("LOSS", call["loss_token"]) if mode == "sell_loss"
+                                else ("CLEAR", None))
+                        # Cold reopen and exact original request replay must not
+                        # mutate the financial store or erase quarantine/LOSS.
+                        with self.assertRaises(ValueError):
+                            _admit_pinned_full_sell(registry, **call)
+                        with self.assertRaises(ValueError):
+                            _recover_pinned_full_sell_admission(
+                                registry, expected_row=final, expected_catalog=catalog,
+                                expected=sell_expected, trusted_request_digest=sell_request,
+                                required_loss=call["loss_token"] if mode == "sell_loss" else None)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), before)
+                            self.assertEqual(commitment(db, catalog), expected)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        continue
                     created, sell_final = _admit_pinned_full_sell(registry, **call)
                     self.assertEqual(created, expected_order)
                     self.assertEqual(sell_final[9:], (3, sell_expected, None, None, 0))
