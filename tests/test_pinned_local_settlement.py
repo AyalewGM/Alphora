@@ -1822,9 +1822,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         with closing(sqlite3.connect(authority)) as auth:
                             authority_row = auth.execute(
                                 "SELECT * FROM veto_prepare_v2").fetchone()
-                            self.assertEqual(authority_row[-2:],
-                                ("LOSS", call["loss_token"]) if mode == "sell_loss"
-                                else ("CLEAR", None))
+                            self.assertEqual(authority_row[-3:],
+                                (1, "PENDING", call["loss_token"]) if mode == "sell_loss"
+                                else (0, "CLEAR", None))
                         # Cold reopen and exact original request replay must not
                         # mutate the financial store or erase quarantine/LOSS.
                         with self.assertRaises(ValueError):
