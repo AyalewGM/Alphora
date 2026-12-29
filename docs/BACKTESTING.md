@@ -13,6 +13,8 @@ Signals use **observed closes up to t-1**, orders fill at next open t. Cash-only
 
 The research reporter also fails closed with `NONFINITE_RESEARCH_REPORT` if otherwise finite Decimal equity values produce infinite float session returns, overflowed sample variance, or non-finite Sharpe. In such synthetic extreme-value cases a finite Decimal balance is not proof that float-based performance metrics are representable. This is not a calibrated market-data price range or a claim of audited performance.
 
+Return calculations in the backtest and aligned SPY metrics subtract the two equity values before dividing by the earlier value: `(after - before) / before`. This avoids rounding a small, representable equity change to zero merely because `after / before` rounded to one. The 28-digit reporting context and approximate float Sharpe remain; this is not an audited performance or market-calibration claim. Research replay input receipts use schema v3 for the changed reporting contract; revalidate older receipts and output artifacts, and pin the code/environment independently.
+
 ## Deliberate limitations
 Single instrument; no data downloader, splits/dividends, delisting payouts, session/calendar validation, slippage or spread model beyond simplified bps, stop handling, multi-asset allocation, portfolio daily halt, partial fills, walk-forward runner or real brokerage. In particular the PR #1 0.5% planned trade stop risk and 2% daily shutdown are **not** enforced by this research-only simulator: integrating these controls is required before paper orders. The 10%-exposure buy-hold reference is not equivalent to fully invested SPY.
 
