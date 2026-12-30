@@ -688,3 +688,89 @@ class _StagedCommitFence:
             _store(self._registry, row, self._store_path)
             # Closing releases the read-only transaction. An error here
             # after financial COMMIT means uncertainty, never a blind retry.
+
+def _commit_fresh_pinned_v2_observation(
+        registry, *, original_row, expected_catalog, candidate, expected,
+        expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
+        equity, mark_receipt, reconciled, marks_verified):
+    """Restricted same-invocation observation writer, not an OMS entry point.
+
+    Original enrollment, catalog, mark, full successor and freshness pins
+    must be independently authenticated for THIS invocation. The caller
+    must not reuse a monotonic deadline from an earlier boot. No resumed
+    PENDING, automatic retry, LOSS handling or physical capacity guarantee.
+    Never enable this helper in the runtime before those gates are accepted.
+    The only DML is the existing positive checkpoint/receipt stage and
+    one exact registry consumption; finalization is separate reconciliation.
+    """
+    from time import monotonic_ns
+    from ._financial_connection_policy import _open_enrolled_financial_connection
+    from ._financial_preflight import _financial_state_commitment_locked
+    from ._receipt_persistence_v2 import _stage_v2_positive_observation_locked
+
+    def fresh():
+        if type(deadline_ns) is not int or monotonic_ns() >= deadline_ns:
+            raise ValueError(_ERROR)
+
+    fresh()
+    expected = _digest(expected)
+    if (type(original_row) is not tuple or len(original_row) != 14
+            or expected == original_row[10]):
+        raise ValueError(_ERROR)
+    # No separate resume path: this exact prearm must succeed in this call.
+    pending = _prearm_pinned_v2_observation(
+        registry, expected_row=original_row, expected_catalog=expected_catalog,
+        candidate=candidate, expected_checkpoint_revision=expected_checkpoint_revision,
+        expected_policy_receipt=expected_policy_receipt, deadline_ns=deadline_ns)
+    registry = Path(registry).absolute()
+    store = _path(original_row[6])
+    identity = (original_row[1], original_row[2], original_row[4])
+    enrollment = original_row[:5] + original_row[6:9]
+    consumed = pending[:12] + (expected, 1)
+
+    def consume(row):
+        fresh()
+        if row != pending:
+            raise ValueError(_ERROR)
+        return ("UPDATE main.veto_registry_v3 SET expected=?, commit_started=1 "
+                "WHERE id=1 AND operation=? AND expected IS NULL "
+                "AND commit_started=0 AND veto IS NULL",
+                (expected, pending[11]), consumed)
+
+    with _open_enrolled_financial_connection(
+            str(store), device=original_row[7], inode=original_row[8]) as db:
+        db.execute("BEGIN IMMEDIATE")
+        # No mutable handle escapes. Serialize cooperating LOSS writers
+        # across provisional staging, durable consumption and COMMIT.
+        with _pinned_authority_clear(registry, enrollment):
+            with closing(_open(registry)) as check:
+                check.execute("BEGIN IMMEDIATE")
+                if _read(check, identity) != pending:
+                    raise ValueError(_ERROR)
+                _store(registry, pending, store)
+            fresh()
+            _stage_v2_positive_observation_locked(
+                db, expected_catalog, candidate=candidate,
+                pinned_full_prior=original_row[10], pinned_full_expected=expected,
+                equity=equity, mark_receipt=mark_receipt,
+                expected_checkpoint_revision=expected_checkpoint_revision,
+                reconciled=reconciled, marks_verified=marks_verified)
+            fresh()
+            # Burn the one-shot marker before financial COMMIT. Any failure
+            # from here leaves durable containment; never reset or replay.
+            if _transition(registry, identity, consume, store) != consumed:
+                raise ValueError(_ERROR)
+            with closing(_open(registry)) as check:
+                check.execute("BEGIN IMMEDIATE")
+                if _read(check, identity) != consumed:
+                    raise ValueError(_ERROR)
+                _store(registry, consumed, store)
+                if (_financial_state_commitment_locked(db, expected_catalog)
+                        != expected):
+                    raise ValueError(_ERROR)
+                fresh()
+                db.commit()
+                if db.in_transaction or _read(check, identity) != consumed:
+                    raise ValueError(_ERROR)
+    # Consumed-attempt evidence only; finalizer must cold-verify it.
+    return consumed

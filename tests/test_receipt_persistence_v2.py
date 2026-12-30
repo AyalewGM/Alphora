@@ -376,6 +376,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
         from time import monotonic_ns
         from alphora._financial_operation_registry import (
             _OPERATION_DDL, _prearm_pinned_v2_observation, _v2_pending_token,
+            _commit_fresh_pinned_v2_observation, _transition,
         )
         from alphora._independent_veto_prepare import _REGISTERED_DDL
         from alphora._financial_operation_finalization import (
@@ -384,7 +385,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
 
         session = "2026-12-16"
         for journal in ("DELETE", "WAL"):
-            for scenario in ("success", "unconsumed", "predecessor", "authority-loss"):
+            for scenario in ("success", "unconsumed", "predecessor", "authority-loss",
+                             "fenced-success", "fenced-consumed-fault"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -434,31 +436,63 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                    original)
                         db.commit()
                     deadline = monotonic_ns() + 30_000_000_000
-                    _prearm_pinned_v2_observation(
-                        registry, expected_row=original, expected_catalog=catalog,
-                        candidate=row, expected_checkpoint_revision=0,
-                        expected_policy_receipt=state.policy_receipt, deadline_ns=deadline)
                     token = _v2_pending_token(
                         original, catalog, row, 0, state.policy_receipt, deadline)
-                    # Synthetic consumed-attempt fixture, not an operational
-                    # commit fence. Exercise the new finalizer independently.
-                    consumed = int(scenario != "unconsumed")
-                    with closing(sqlite3.connect(registry)) as db:
-                        db.execute("UPDATE veto_registry_v3 SET expected=?,commit_started=?",
-                                   (expected, consumed))
-                        db.commit()
-                    if scenario != "predecessor":
-                        with closing(sqlite3.connect(store, isolation_level=None)) as db:
-                            db.execute("PRAGMA foreign_keys=ON")
-                            db.execute("PRAGMA recursive_triggers=ON")
-                            db.execute("PRAGMA synchronous=FULL")
-                            db.execute("BEGIN IMMEDIATE")
-                            _stage_v2_positive_observation_locked(
-                                db, catalog, candidate=row, pinned_full_prior=prior,
-                                pinned_full_expected=expected, equity=D("99999"),
-                                mark_receipt="b" * 64, expected_checkpoint_revision=0,
-                                reconciled=True, marks_verified=True)
+                    if scenario.startswith("fenced-"):
+                        consumed = 1
+                        args = dict(original_row=original, expected_catalog=catalog,
+                                    candidate=row, expected=expected,
+                                    expected_checkpoint_revision=0,
+                                    expected_policy_receipt=state.policy_receipt,
+                                    deadline_ns=deadline, equity=D("99999"),
+                                    mark_receipt="b" * 64, reconciled=True,
+                                    marks_verified=True)
+                        def commit():
+                            return _commit_fresh_pinned_v2_observation(registry, **args)
+                        if scenario == "fenced-consumed-fault":
+                            def lose_ack(*a, **kw):
+                                result = _transition(*a, **kw)
+                                if result[13] == 1:
+                                    raise RuntimeError("lost consumption acknowledgement")
+                                return result
+                            with patch("alphora._financial_operation_registry._transition",
+                                       side_effect=lose_ack):
+                                with self.assertRaisesRegex(RuntimeError, "lost consumption"):
+                                    commit()
+                            with closing(sqlite3.connect(store)) as cold:
+                                cold.execute("BEGIN IMMEDIATE")
+                                self.assertEqual(_financial_state_commitment_locked(cold, catalog),
+                                                 prior)
+                                self.assertEqual(_v2_history_locked(cold, catalog), ())
+                                cold.rollback()
+                        else:
+                            self.assertEqual(commit(), original[:11] + (token, expected, 1))
+                        with self.assertRaises(ValueError):
+                            commit()
+                    else:
+                        _prearm_pinned_v2_observation(
+                            registry, expected_row=original, expected_catalog=catalog,
+                            candidate=row, expected_checkpoint_revision=0,
+                            expected_policy_receipt=state.policy_receipt, deadline_ns=deadline)
+                        # Synthetic consumed-attempt fixture, not an operational
+                        # commit fence. Exercise the new finalizer independently.
+                        consumed = int(scenario != "unconsumed")
+                        with closing(sqlite3.connect(registry)) as db:
+                            db.execute("UPDATE veto_registry_v3 SET expected=?,commit_started=?",
+                                       (expected, consumed))
                             db.commit()
+                        if scenario != "predecessor":
+                            with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                                db.execute("PRAGMA foreign_keys=ON")
+                                db.execute("PRAGMA recursive_triggers=ON")
+                                db.execute("PRAGMA synchronous=FULL")
+                                db.execute("BEGIN IMMEDIATE")
+                                _stage_v2_positive_observation_locked(
+                                    db, catalog, candidate=row, pinned_full_prior=prior,
+                                    pinned_full_expected=expected, equity=D("99999"),
+                                    mark_receipt="b" * 64, expected_checkpoint_revision=0,
+                                    reconciled=True, marks_verified=True)
+                                db.commit()
                     if scenario == "authority-loss":
                         # Independent veto persisted; registry publication absent.
                         with closing(sqlite3.connect(authority)) as db:
@@ -477,7 +511,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     with closing(sqlite3.connect(registry)) as db:
                         self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                          pending)
-                    if scenario == "success":
+                    if scenario in ("success", "fenced-success"):
                         finalized = original[:9] + (1, expected, None, None, 0)
                         self.assertEqual(_finalize_committed_v2_observation(registry, **args),
                                          finalized)
