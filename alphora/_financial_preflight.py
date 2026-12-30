@@ -392,12 +392,15 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
                 or commit_fence._expected_catalog is None
                 or commit_fence._trusted_request_digest is None):
             raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
-        # The reserved first-settlement token requires a typed owner in
-        # every receipt-bearing composition, not only when the caller
-        # supplies capacity pins. A receipt-only successor cannot establish
-        # settlement economics or opt out by selecting a different catalog.
-        if commit_fence._state[2] == "settle":
+        # Reserved settlement and SELL-admission tokens belong exclusively
+        # to their typed owners, even if capacity pins are omitted. A generic
+        # receipt-only successor cannot establish economics or prove a share
+        # reservation. Keep the first BUY admission composition unchanged.
+        operation = commit_fence._state[2]
+        if operation in ("settle", "settle-sell"):
             raise ValueError("FINANCIAL_TYPED_SETTLEMENT_REQUIRED")
+        if operation == "admit-sell":
+            raise ValueError("FINANCIAL_TYPED_SELL_ADMISSION_REQUIRED")
     if (type(settled_policy_revision) is not str
             or not settled_policy_revision.strip()):
         raise ValueError("FINANCIAL_SETTLED_POLICY_REQUIRED")
