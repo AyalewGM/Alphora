@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from alphora._receipt_transition_v2 import (
-    _ReceiptV2, _classify_receipt_v2, _wire_size,
+    _ReceiptV2, _classify_receipt_v2, _wire_size, _settlement_wire_bound,
 )
 
 
@@ -15,7 +15,7 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
     def setUp(self):
         self.history = ()
         self.scope = ("portfolio", "authority", "epoch", "session")
-        self.headroom = (10, 10000, 4, 1000)
+        self.headroom = (10, 20000, 4, 5000)
 
     def make(self, kind, instance, order=None, admission=None):
         n = len(self.history) + 1
@@ -110,6 +110,51 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
         self.history = (replace(first, expected=digest(999)), self.history[1])
         with self.assertRaises(ValueError):
             self.classify(row)
+
+ 
+    def test_admission_cannot_strand_linked_settlement_at_history_ceiling(self):
+        buy = self.make("admit-buy", "buy-a", "order-buy")
+        bound = _settlement_wire_bound(buy)
+        size = _wire_size(buy)
+        with patch("alphora._receipt_transition_v2._MAX_HISTORY", 1):
+            with self.assertRaises(ValueError):
+                self.classify(buy, mark_headroom=(1, size + bound, 0, 0))
+        with patch("alphora._receipt_transition_v2._MAX_HISTORY", 2):
+            for budget in ((1, size + bound, 0, 0),
+                           (2, size + bound - 1, 0, 0)):
+                with self.subTest(budget=budget), self.assertRaises(ValueError):
+                    self.classify(buy, mark_headroom=budget)
+            self.assertEqual(self.classify(buy, mark_headroom=(2, size + bound, 0, 0)),
+                             ("FRESH_CANDIDATE", buy))
+            self.history = (buy,)
+            fill = self.make("settle-buy", "X" * 128, "order-buy", "buy-a")
+            mark = self.make("observe-mark", "mark-a")
+            sell = self.make("admit-sell", "sell-a", "order-sell")
+            for row in (mark, sell):
+                with self.assertRaises(ValueError):
+                    self.classify(row, mark_headroom=(1, bound, 1, bound))
+            for budget in ((1, bound, 0, 0), (1, bound, 1, bound - 1)):
+                with self.assertRaises(ValueError):
+                    self.classify(fill, mark_headroom=budget)
+            self.assertEqual(self.classify(fill, mark_headroom=(1, bound, 1, bound)),
+                             ("FRESH_CANDIDATE", fill))
+            self.history += (fill,)
+            self.assertEqual(self.classify(fill, mark_headroom=None),
+                             ("HISTORICAL_READ_ONLY", fill))
+
+    def test_competing_admissions_preserve_existing_obligation(self):
+        buy = self.make("admit-buy", "buy-a", "order-buy")
+        self.history = (buy,)
+        bound = _settlement_wire_bound(buy)
+        sell = self.make("admit-sell", "sell-a", "order-sell")
+        required = _wire_size(sell) + _settlement_wire_bound(sell)
+        with patch("alphora._receipt_transition_v2._MAX_HISTORY", 4):
+            for budget in ((2, bound + required, 1, bound),
+                           (3, bound + required - 1, 1, bound)):
+                with self.assertRaises(ValueError):
+                    self.classify(sell, mark_headroom=budget)
+            self.assertEqual(self.classify(sell, mark_headroom=(3, bound + required, 1, bound)),
+                             ("FRESH_CANDIDATE", sell))
 
 
 if __name__ == "__main__":

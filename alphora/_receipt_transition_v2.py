@@ -7,7 +7,7 @@ Only an independently authenticated, serialized owner can make those decisions.
 This contract deliberately supports a single scope/session/policy and full
 settlements only. It is not a migration or a SQLite capacity calculation.
 """
-from dataclasses import dataclass, astuple
+from dataclasses import dataclass, astuple, replace
 import json
 import re
 
@@ -95,6 +95,14 @@ def _wire_size(row):
     return 8 + len(json.dumps(("receipt-v2", astuple(row)), ensure_ascii=True,
                               separators=(",", ":"), allow_nan=False).encode("ascii"))
 
+ 
+def _settlement_wire_bound(admission):
+    """Upper bound for one linked full-settlement receipt, not SQLite bytes."""
+    return _wire_size(replace(
+        admission, kind=admission.kind.replace("admit-", "settle-"),
+        instance="X" * 128, successor=_MAX_REVISION,
+        admission=admission.instance))
+
 
 def _classify_receipt_v2(history, candidate, *, owner, genesis, economic_genesis,
                          pinned_scope, pinned_session_revision, pinned_policy_revision,
@@ -110,8 +118,10 @@ def _classify_receipt_v2(history, candidate, *, owner, genesis, economic_genesis
 
     mark_headroom = (available_rows, available_wire_bytes, reserved_rows,
     reserved_wire_bytes) in the proposed wire domain. The caller must derive
-    the bounds independently; this only rejects a mark that would consume
-    reserved headroom. No reservation, capacity credit or actual DB write.
+    the bounds independently; all fresh transitions preserve outstanding
+    full-settlement headroom. A settlement may consume only its linked
+    reservation. An admission must have space for itself and its linked
+    settlement. No actual reservation, capacity credit or DB write.
     """
     _validate(candidate)
     for value in (genesis, economic_genesis, pinned_head, pinned_economic_head):
@@ -165,15 +175,33 @@ def _classify_receipt_v2(history, candidate, *, owner, genesis, economic_genesis
     if (type(now) is not int or type(deadline) is not int
             or not 0 <= now < deadline <= _MAX_REVISION):
         _reject()
+    # Derive outstanding obligations from the validated immutable predecessor,
+    # not from the caller's claimed reservation counts alone.
+    pending = [row for order, row in admitted.items() if order not in settled]
+    required_bytes = sum(_settlement_wire_bound(row) for row in pending)
+    if (type(mark_headroom) is not tuple or len(mark_headroom) != 4
+            or any(type(n) is not int or not 0 <= n <= _MAX_REVISION
+                   for n in mark_headroom)):
+        _reject()
+    rows, wire_bytes, reserved_rows, reserved_bytes = mark_headroom
+    if (reserved_rows < len(pending) or reserved_bytes < required_bytes
+            or rows < reserved_rows or wire_bytes < reserved_bytes
+            or _MAX_HISTORY - len(history) < reserved_rows):
+        _reject()
+
+    # Validate the operation/link before allocating its structural budget.
     check_next(candidate, pinned_revision + 1)
-    if candidate.kind == "observe-mark":
-        if (type(mark_headroom) is not tuple or len(mark_headroom) != 4
-                or any(type(n) is not int or not 0 <= n <= _MAX_REVISION
-                       for n in mark_headroom)):
-            _reject()
-        rows, wire_bytes, reserved_rows, reserved_bytes = mark_headroom
-        if (rows - reserved_rows < 1
-                or _MAX_HISTORY - len(history) - reserved_rows < 1
-                or wire_bytes - reserved_bytes < _wire_size(candidate)):
-            _reject()
+    extra_rows = 0
+    extra_bytes = 0
+    if candidate.kind.startswith("admit-"):
+        extra_rows = 1
+        extra_bytes = _settlement_wire_bound(candidate)
+    elif candidate.kind.startswith("settle-"):
+        extra_rows = -1
+        extra_bytes = -_settlement_wire_bound(admitted[candidate.order])
+
+    if (rows - reserved_rows < 1 + extra_rows
+            or _MAX_HISTORY - len(history) - reserved_rows < 1 + extra_rows
+            or wire_bytes - reserved_bytes < _wire_size(candidate) + extra_bytes):
+        _reject()
     return "FRESH_CANDIDATE", candidate
