@@ -386,7 +386,9 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
         session = "2026-12-16"
         for journal in ("DELETE", "WAL"):
             for scenario in ("success", "unconsumed", "predecessor", "authority-loss",
-                             "fenced-success", "fenced-consumed-fault"):
+                             "fenced-success", "fenced-consumed-fault",
+                             "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
+                             "fenced-loss-after-commit"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -438,6 +440,28 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     deadline = monotonic_ns() + 30_000_000_000
                     token = _v2_pending_token(
                         original, catalog, row, 0, state.policy_receipt, deadline)
+                    def lose_commit_ack(path, action):
+                        # Run the actual SQLite COMMIT before losing its acknowledgement.
+                        # Restrict the injected connection to the exact enrolled file;
+                        # authority and unrelated registry/financial reads remain real.
+                        real_connect = sqlite3.connect
+                        commits = []
+                        class LostAck(sqlite3.Connection):
+                            def commit(self):
+                                super().commit()
+                                commits.append(self.in_transaction)
+                                raise RuntimeError("lost durable commit acknowledgement")
+
+                        def connect(database, *a, **kw):
+                            if database == path.as_uri() + "?mode=rw":
+                                kw["factory"] = LostAck
+                            return real_connect(database, *a, **kw)
+
+                        with patch("sqlite3.connect", side_effect=connect):
+                            with self.assertRaisesRegex(RuntimeError, "lost durable commit"):
+                                action()
+                        self.assertEqual(commits, [False])
+
                     if scenario.startswith("fenced-"):
                         consumed = 1
                         args = dict(original_row=original, expected_catalog=catalog,
@@ -465,8 +489,21 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                                  prior)
                                 self.assertEqual(_v2_history_locked(cold, catalog), ())
                                 cold.rollback()
+                        elif scenario == "fenced-financial-ack-fault":
+                            lose_commit_ack(store, commit)
                         else:
                             self.assertEqual(commit(), original[:11] + (token, expected, 1))
+                        # All actual commits (even an unacknowledged one) must be
+                        # visible exactly once from a fresh connection.
+                        if scenario != "fenced-consumed-fault":
+                            with closing(sqlite3.connect(store)) as cold:
+                                cold.execute("BEGIN IMMEDIATE")
+                                self.assertEqual(_financial_state_commitment_locked(cold, catalog),
+                                                 expected)
+                                self.assertEqual(_v2_history_locked(cold, catalog), (row,))
+                                self.assertEqual(SessionEquityCheckpoint(cold)
+                                                 ._snapshot_in_transaction().revision, 1)
+                                cold.rollback()
                         with self.assertRaises(ValueError):
                             commit()
                     else:
@@ -493,7 +530,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                     mark_receipt="b" * 64, expected_checkpoint_revision=0,
                                     reconciled=True, marks_verified=True)
                                 db.commit()
-                    if scenario == "authority-loss":
+                    if scenario in ("authority-loss", "fenced-loss-after-commit"):
                         # Independent veto persisted; registry publication absent.
                         with closing(sqlite3.connect(authority)) as db:
                             db.execute("UPDATE veto_prepare_v2 SET generation=1,state='PENDING',token='loss'")
@@ -511,10 +548,20 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     with closing(sqlite3.connect(registry)) as db:
                         self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                          pending)
-                    if scenario in ("success", "fenced-success"):
+                    if scenario in ("success", "fenced-success",
+                                    "fenced-financial-ack-fault", "fenced-finalizer-ack-fault"):
                         finalized = original[:9] + (1, expected, None, None, 0)
-                        self.assertEqual(_finalize_committed_v2_observation(registry, **args),
-                                         finalized)
+                        if scenario == "fenced-finalizer-ack-fault":
+                            lose_commit_ack(registry, lambda:
+                                _finalize_committed_v2_observation(registry, **args))
+                            # Terminal replay is deliberately not implemented: prove
+                            # the actual finalization survived despite the exception.
+                            with closing(sqlite3.connect(registry)) as cold:
+                                self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
+                                                 .fetchone(), finalized)
+                        else:
+                            self.assertEqual(_finalize_committed_v2_observation(registry, **args),
+                                             finalized)
                         # Original typed token is not retained after finalization;
                         # do not reinterpret a fresh request as exact replay.
                         with self.assertRaises(ValueError):
@@ -530,3 +577,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     with closing(sqlite3.connect(store)) as cold:
                         self.assertEqual(tuple(cold.iterdump()), before)
                         self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    if scenario in ("authority-loss", "fenced-loss-after-commit"):
+                        with closing(sqlite3.connect(authority)) as cold:
+                            self.assertEqual(cold.execute(
+                                "SELECT generation,state,token FROM veto_prepare_v2"
+                            ).fetchone(), (1, "PENDING", "loss"))
