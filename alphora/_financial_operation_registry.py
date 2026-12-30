@@ -226,6 +226,42 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
     order, consistent with the V3 fence. A missing, stale or invalid store
     intentionally leaves PENDING; never clear or blindly retry after failure.
     """
+    return _prearm_pinned_operation_impl(
+        registry, expected_row=expected_row, expected_catalog=expected_catalog,
+        operation=operation)
+
+
+def _prearm_pinned_v2_observation(registry, *, expected_row, expected_catalog,
+                                  candidate, expected_checkpoint_revision,
+                                  expected_policy_receipt, deadline_ns):
+    """Typed observation prearm only; no mark, financial DML or commit authority.
+
+    The trusted caller must independently authenticate the enrollment, full
+    predecessor and catalog, candidate scope/session/policy revisions,
+    checkpoint revision/policy receipt and deadline. Do not reconstruct
+    these pins from the target. This reuses the V3 PENDING transition and
+    opens the pinned store itself under BEGIN IMMEDIATE. On any failure
+    after PENDING, preserve it for reconciliation. Legacy prearm and all
+    existing financial commit fences still reject V2.
+    """
+    from time import monotonic_ns
+    from ._receipt_persistence_v2 import _values, _require_v2_catalog
+    _values(candidate)
+    if expected_catalog is None:
+        raise ValueError(_ERROR)
+    _require_v2_catalog(expected_catalog)
+    _revision(expected_checkpoint_revision)
+    _digest(expected_policy_receipt)
+    if type(deadline_ns) is not int or monotonic_ns() >= deadline_ns:
+        raise ValueError(_ERROR)
+    return _prearm_pinned_operation_impl(
+        registry, expected_row=expected_row, expected_catalog=expected_catalog,
+        operation=candidate.instance, v2=(candidate, expected_checkpoint_revision,
+                                         expected_policy_receipt, deadline_ns))
+
+
+def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
+                                  operation, v2=None):
     from ._financial_connection_policy import _open_enrolled_financial_connection
     from ._financial_preflight import _financial_state_commitment_locked
 
@@ -235,7 +271,8 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
             or expected_row[11:] != (None, None, 0)):
         raise ValueError(_ERROR)
     from ._receipt_persistence_v2 import _reject_unsupported_receipt_catalog
-    _reject_unsupported_receipt_catalog(expected_catalog)
+    if v2 is None:
+        _reject_unsupported_receipt_catalog(expected_catalog)
     portfolio, authority, epoch = tuple(map(
         _identity, (expected_row[1], expected_row[2], expected_row[4])))
     if portfolio == authority:
@@ -244,6 +281,11 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
     _identity(operation)
     store = _path(expected_row[6])
     identity = (portfolio, authority, epoch)
+    if v2 is not None:
+        candidate, checkpoint_revision, policy_receipt, deadline_ns = v2
+        if (candidate.scope[:3] != identity or candidate.successor != revision + 1
+                or candidate.instance != operation):
+            raise ValueError(_ERROR)
     pending = expected_row[:11] + (operation, None, 0)
 
     def prepare(row):
@@ -266,10 +308,39 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
         db.execute("BEGIN IMMEDIATE")
         if _financial_state_commitment_locked(db, expected_catalog) != prior:
             raise ValueError(_ERROR)
+        if v2 is not None:
+            from time import monotonic_ns
+            from ._receipt_persistence_v2 import (
+                _v2_history_locked, _v2_content_and_economics_locked,
+            )
+            from .session_equity import SessionEquityCheckpoint
+            history = _v2_history_locked(db, expected_catalog)
+            state = SessionEquityCheckpoint(db)._snapshot_in_transaction()
+            if (len(history) != revision
+                    or any(row.instance == operation or
+                           (row.scope, row.session_revision, row.policy_revision)
+                           != (candidate.scope, candidate.session_revision,
+                               candidate.policy_revision) for row in history)
+                    or (history and
+                        (history[-1].expected, history[-1].economic_expected)
+                        != (candidate.prior, candidate.economic_prior))
+                    or _v2_content_and_economics_locked(db, expected_catalog)
+                        != (candidate.prior, candidate.economic_prior)
+                    or state.session_id != candidate.scope[3]
+                    or state.revision != checkpoint_revision
+                    or state.policy_receipt != policy_receipt
+                    or state.halted or state.permanent_veto_reason is not None
+                    or monotonic_ns() >= deadline_ns):
+                raise ValueError(_ERROR)
         registry = Path(registry).absolute()
-        with closing(_open(registry)) as registry_db:
+        # Preserve legacy behavior; V2 also rechecks the independent LOSS
+        # authority under financial -> authority -> registry lock order.
+        authority_lock = (nullcontext() if v2 is None else
+                          _pinned_authority_clear(registry, enrollment))
+        with authority_lock, closing(_open(registry)) as registry_db:
             registry_db.execute("BEGIN IMMEDIATE")
-            if _read(registry_db, identity) != pending:
+            if (_read(registry_db, identity) != pending
+                    or (v2 is not None and monotonic_ns() >= deadline_ns)):
                 raise ValueError(_ERROR)
             _store(registry, pending, store)
     return pending

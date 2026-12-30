@@ -200,3 +200,115 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     self.assertEqual(_v2_history_locked(db, catalog), (row,))
                     db.rollback()  # A provisional stage has no commit authority.
                     self.assertEqual(tuple(db.iterdump()), before_dump)
+
+
+    def test_v2_pinned_prearm_binds_actual_checkpoint_and_history(self):
+        from time import monotonic_ns
+        from alphora._financial_operation_registry import (
+            _OPERATION_DDL, _prearm_pinned_operation, _prearm_pinned_v2_observation,
+        )
+        from alphora._independent_veto_prepare import _REGISTERED_DDL
+
+        session = "2026-12-16"
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("current", "next", "stale-content", "stale-checkpoint",
+                             "stale-policy", "wrong-scope", "stale-store",
+                             "expired", "authority-loss"):
+                with (self.subTest(journal=journal, scenario=scenario),
+                      tempfile.TemporaryDirectory() as tmp):
+                    root = Path(tmp).resolve()
+                    registry, authority, store = (root / n for n in
+                        ("registry.db", "authority.db", "financial.db"))
+                    _create_financial_store(
+                        store, session_id=session,
+                        venue_config=_LocalVenueConfig("fixture-venue", D(100000), D(0), D(1)),
+                        checkpoint_opening_receipt="a" * 64)
+                    revision = int(scenario == "next")
+                    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute("PRAGMA foreign_keys=ON")
+                        db.execute("PRAGMA recursive_triggers=ON")
+                        db.execute("PRAGMA synchronous=FULL")
+                        db.execute(_RECEIPT_V2_DDL)
+                        db.execute("BEGIN IMMEDIATE")
+                        catalog = _catalog(db)
+                        checkpoint = SessionEquityCheckpoint(db)
+                        scope = ("portfolio", "authority", "epoch", session)
+                        if revision:
+                            content, economics = _v2_content_and_economics_locked(db, catalog)
+                            checkpoint._observe_in_transaction(
+                                session_id=session, equity=D("99999"), receipt="b" * 64,
+                                expected_revision=0, reconciled=True, marks_verified=True)
+                            after, economic_after = _v2_content_and_economics_locked(db, catalog)
+                            first = _ReceiptV2(scope, 0, 0, 1, "observe-mark", "mark-1",
+                                "0" * 64, content, after, economics, economic_after)
+                            first = replace(first, request_digest=_request_digest_v2(first))
+                            _append_v2_observation_locked(
+                                db, catalog, candidate=first, pinned_history=(),
+                                pinned_content=content, pinned_economics=economics)
+                            db.commit()
+                            db.execute("BEGIN IMMEDIATE")
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        content, economics = _v2_content_and_economics_locked(db, catalog)
+                        state = checkpoint._snapshot_in_transaction()
+                        checkpoint._observe_in_transaction(
+                            session_id=session, equity=D("99997"), receipt="d" * 64,
+                            expected_revision=revision, reconciled=True, marks_verified=True)
+                        after, economic_after = _v2_content_and_economics_locked(db, catalog)
+                        self.assertEqual(economics, economic_after)
+                        candidate = _ReceiptV2(scope, 0, 0, revision + 1,
+                            "observe-mark", "mark-" + str(revision + 1), "0" * 64,
+                            content, after, economics, economic_after)
+                        db.rollback()
+                        if scenario == "stale-store":
+                            db.execute("BEGIN IMMEDIATE")
+                            checkpoint._observe_in_transaction(
+                                session_id=session, equity=D("99998"), receipt="c" * 64,
+                                expected_revision=0, reconciled=True, marks_verified=True)
+                            db.commit()
+                        before_dump = tuple(db.iterdump())
+                    if scenario == "wrong-scope":
+                        candidate = replace(candidate, scope=("other", "authority", "epoch", session))
+                    if scenario == "stale-content":
+                        candidate = replace(candidate, prior="f" * 64)
+                    candidate = replace(candidate, request_digest=_request_digest_v2(candidate))
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                        if scenario == "authority-loss":
+                            db.execute("UPDATE veto_prepare_v2 SET generation=1, state='PENDING', token='loss'")
+                        db.commit()
+                    info = store.stat()
+                    expected = (1, "portfolio", "authority", str(authority), "epoch",
+                                None, str(store), info.st_dev, info.st_ino, revision,
+                                prior, None, None, 0)
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   expected)
+                        db.commit()
+                    with self.assertRaisesRegex(ValueError, "FINANCIAL_RECEIPT_VERSION_UNSUPPORTED"):
+                        _prearm_pinned_operation(
+                            registry, expected_row=expected, expected_catalog=catalog,
+                            operation=candidate.instance)
+                    args = dict(expected_row=expected, expected_catalog=catalog,
+                                candidate=candidate,
+                                expected_checkpoint_revision=revision + int(scenario == "stale-checkpoint"),
+                                expected_policy_receipt="f" * 64 if scenario == "stale-policy" else state.policy_receipt,
+                                deadline_ns=monotonic_ns() + (-1 if scenario == "expired" else 30_000_000_000))
+                    pending = expected[:11] + (candidate.instance, None, 0)
+                    if scenario in ("current", "next"):
+                        self.assertEqual(_prearm_pinned_v2_observation(registry, **args), pending)
+                    else:
+                        with self.assertRaises(ValueError):
+                            _prearm_pinned_v2_observation(registry, **args)
+                    # Neither failure nor success clears pending or mutates the store.
+                    with self.assertRaises(ValueError):
+                        _prearm_pinned_v2_observation(registry, **args)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                            expected if scenario in ("wrong-scope", "expired", "authority-loss") else pending)
+                    with closing(sqlite3.connect(store)) as db:
+                        self.assertEqual(tuple(db.iterdump()), before_dump)
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
