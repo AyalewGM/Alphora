@@ -11,6 +11,16 @@ from ._receipt_transition_v2 import _ReceiptV2, _validate, _MAX_HISTORY
 _NAME = "financial_operation_receipts_v2"
 _PREFIX = "financial_operation_receipts_"
 _ERROR = "V2_RECEIPT_PERSISTENCE_UNVERIFIED"
+
+
+class _V2ObservedLoss(ValueError):
+    """Fresh caller-verified mark crossed the checkpoint loss floor.
+
+    Not a durable halt receipt: the enclosing financial transaction rolls
+    back. Only the protected owner may publish the independent veto.
+    """
+
+
 _RECEIPT_V2_DDL = """CREATE TABLE financial_operation_receipts_v2 (
     successor INTEGER PRIMARY KEY CHECK (successor>0),
     portfolio TEXT NOT NULL,
@@ -180,6 +190,8 @@ def _stage_v2_positive_observation_locked(
             session_id=candidate.scope[3], equity=equity, receipt=mark_receipt,
             expected_revision=expected_checkpoint_revision,
             reconciled=reconciled, marks_verified=marks_verified)
+        if state.halted and state.permanent_veto_reason is None:
+            raise _V2ObservedLoss(_ERROR)
         if state.halted or state.permanent_veto_reason is not None:
             raise ValueError(_ERROR)
         _append_v2_observation_locked(

@@ -500,6 +500,58 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             legacy_payload, ensure_ascii=True, separators=(",", ":"),
                             allow_nan=False).encode("ascii")).hexdigest()
                         self.assertNotEqual(legacy_token, token)
+                        if scenario in ("fenced-terminal-observed-loss",
+                                        "fenced-terminal-loss-registry-fault",
+                                        "fenced-terminal-unverified-loss"):
+                            args["equity"] = D("98000")
+                            invalid = scenario.endswith("unverified-loss")
+                            interrupted = scenario.endswith("registry-fault")
+                            if invalid:
+                                args["marks_verified"] = False
+                            loss_payload = ("alphora-v2-observed-loss-v1", token,
+                                            args["mark_receipt"], str(args["equity"]))
+                            loss_token = "v2-loss-" + hashlib.sha256(json.dumps(
+                                loss_payload, ensure_ascii=True, separators=(",", ":"),
+                                allow_nan=False).encode("ascii")).hexdigest()
+                            calls = []
+                            def fail_registry_publication(*a, **kw):
+                                calls.append(True)
+                                if len(calls) == 2:
+                                    raise OSError("interrupted LOSS registry publication")
+                                return _transition(*a, **kw)
+                            if interrupted:
+                                with patch("alphora._financial_operation_registry._transition",
+                                           side_effect=fail_registry_publication):
+                                    with self.assertRaisesRegex(OSError, "interrupted LOSS"):
+                                        commit()
+                                self.assertEqual(len(calls), 2)
+                            else:
+                                with self.assertRaises(ValueError):
+                                    commit()
+                            wanted = original[:11] + (token, None, 0)
+                            if not invalid and not interrupted:
+                                wanted = wanted[:5] + (loss_token,) + wanted[6:]
+                            with closing(sqlite3.connect(registry)) as cold:
+                                self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
+                                                 .fetchone(), wanted)
+                                self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3_terminal")
+                                                 .fetchall(), [])
+                            with closing(sqlite3.connect(authority)) as cold:
+                                self.assertEqual(cold.execute(
+                                    "SELECT generation,state,token FROM veto_prepare_v2"
+                                ).fetchone(), (0, "CLEAR", None) if invalid else
+                                                 (1, "PENDING", loss_token))
+                            with closing(sqlite3.connect(store)) as cold:
+                                cold.execute("BEGIN IMMEDIATE")
+                                self.assertEqual(_financial_state_commitment_locked(cold, catalog), prior)
+                                self.assertEqual(_v2_history_locked(cold, catalog), ())
+                                self.assertEqual(SessionEquityCheckpoint(cold)._snapshot_in_transaction(), state)
+                                cold.rollback()
+                            args["equity"] = D("99999")
+                            args["marks_verified"] = True
+                            with self.assertRaises(ValueError):
+                                commit()
+                            continue
                         if scenario in ("fenced-terminal-old-pending",
                                         "fenced-terminal-old-consumed"):
                             started = int(scenario.endswith("-consumed"))
@@ -644,7 +696,10 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                     "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
                                     "fenced-terminal-success", "fenced-terminal-ack-fault",
                                     "fenced-terminal-insert-fault", "fenced-terminal-later",
-                                    "fenced-terminal-old-terminal"):
+                                    "fenced-terminal-old-terminal",
+                              "fenced-terminal-observed-loss",
+                              "fenced-terminal-loss-registry-fault",
+                              "fenced-terminal-unverified-loss"):
                         finalized = original[:9] + (1, expected, None, None, 0)
                         if scenario == "fenced-terminal-insert-fault":
                             def fail_insert(db, terminal):

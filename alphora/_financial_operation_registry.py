@@ -761,7 +761,9 @@ def _commit_fresh_pinned_v2_observation(
     Original enrollment, catalog, mark, full successor and freshness pins
     must be independently authenticated for THIS invocation. The caller
     must not reuse a monotonic deadline from an earlier boot. No resumed
-    PENDING, automatic retry, LOSS handling or physical capacity guarantee.
+    PENDING, automatic retry or physical capacity guarantee. An observed
+    fresh LOSS rolls back provisional financial writes and latches the
+    independent veto; interrupted publication remains quarantined.
     Never enable this helper in the runtime before those gates are accepted.
     The only DML is the existing positive checkpoint/receipt stage and
     one exact registry consumption; finalization is separate reconciliation.
@@ -769,7 +771,9 @@ def _commit_fresh_pinned_v2_observation(
     from time import monotonic_ns
     from ._financial_connection_policy import _open_enrolled_financial_connection
     from ._financial_preflight import _financial_state_commitment_locked
-    from ._receipt_persistence_v2 import _stage_v2_positive_observation_locked
+    from ._receipt_persistence_v2 import (
+        _stage_v2_positive_observation_locked, _V2ObservedLoss,
+    )
 
     def fresh():
         if type(deadline_ns) is not int or monotonic_ns() >= deadline_ns:
@@ -801,40 +805,54 @@ def _commit_fresh_pinned_v2_observation(
                 "AND commit_started=0 AND veto IS NULL",
                 (expected, pending[11]), consumed)
 
-    with _open_enrolled_financial_connection(
-            str(store), device=original_row[7], inode=original_row[8]) as db:
-        db.execute("BEGIN IMMEDIATE")
-        # No mutable handle escapes. Serialize cooperating LOSS writers
-        # across provisional staging, durable consumption and COMMIT.
-        with _pinned_authority_clear(registry, enrollment):
-            with closing(_open(registry)) as check:
-                check.execute("BEGIN IMMEDIATE")
-                if _read(check, identity, require_terminal=require_terminal) != pending:
-                    raise ValueError(_ERROR)
-                _store(registry, pending, store)
-            fresh()
-            _stage_v2_positive_observation_locked(
-                db, expected_catalog, candidate=candidate,
-                pinned_full_prior=original_row[10], pinned_full_expected=expected,
-                equity=equity, mark_receipt=mark_receipt,
-                expected_checkpoint_revision=expected_checkpoint_revision,
-                reconciled=reconciled, marks_verified=marks_verified)
-            fresh()
-            # Burn the one-shot marker before financial COMMIT. Any failure
-            # from here leaves durable containment; never reset or replay.
-            if _transition(registry, identity, consume, store, require_terminal=require_terminal) != consumed:
-                raise ValueError(_ERROR)
-            with closing(_open(registry)) as check:
-                check.execute("BEGIN IMMEDIATE")
-                if _read(check, identity, require_terminal=require_terminal) != consumed:
-                    raise ValueError(_ERROR)
-                _store(registry, consumed, store)
-                if (_financial_state_commitment_locked(db, expected_catalog)
-                        != expected):
-                    raise ValueError(_ERROR)
+    try:
+        with _open_enrolled_financial_connection(
+                str(store), device=original_row[7], inode=original_row[8]) as db:
+            db.execute("BEGIN IMMEDIATE")
+            # No mutable handle escapes. Serialize cooperating LOSS writers
+            # across provisional staging, durable consumption and COMMIT.
+            with _pinned_authority_clear(registry, enrollment):
+                with closing(_open(registry)) as check:
+                    check.execute("BEGIN IMMEDIATE")
+                    if _read(check, identity, require_terminal=require_terminal) != pending:
+                        raise ValueError(_ERROR)
+                    _store(registry, pending, store)
                 fresh()
-                db.commit()
-                if db.in_transaction or _read(check, identity, require_terminal=require_terminal) != consumed:
+                _stage_v2_positive_observation_locked(
+                    db, expected_catalog, candidate=candidate,
+                    pinned_full_prior=original_row[10], pinned_full_expected=expected,
+                    equity=equity, mark_receipt=mark_receipt,
+                    expected_checkpoint_revision=expected_checkpoint_revision,
+                    reconciled=reconciled, marks_verified=marks_verified)
+                fresh()
+                # Burn the one-shot marker before financial COMMIT. Any failure
+                # from here leaves durable containment; never reset or replay.
+                if _transition(registry, identity, consume, store, require_terminal=require_terminal) != consumed:
                     raise ValueError(_ERROR)
+                with closing(_open(registry)) as check:
+                    check.execute("BEGIN IMMEDIATE")
+                    if _read(check, identity, require_terminal=require_terminal) != consumed:
+                        raise ValueError(_ERROR)
+                    _store(registry, consumed, store)
+                    if (_financial_state_commitment_locked(db, expected_catalog)
+                            != expected):
+                        raise ValueError(_ERROR)
+                    fresh()
+                    db.commit()
+                    if db.in_transaction or _read(check, identity, require_terminal=require_terminal) != consumed:
+                        raise ValueError(_ERROR)
+    except _V2ObservedLoss:
+        # Financial and CLEAR-authority locks have unwound. The stage
+        # rolled back its provisional checkpoint and receipt. PENDING
+        # already blocks new work if independent publication is interrupted.
+        import hashlib
+        import json
+        payload = ("alphora-v2-observed-loss-v1", pending[11],
+                   mark_receipt, str(equity))
+        loss_token = "v2-loss-" + hashlib.sha256(json.dumps(
+            payload, ensure_ascii=True, separators=(",", ":"),
+            allow_nan=False).encode("ascii")).hexdigest()
+        _publish_pinned_loss(registry, expected_row=pending, token=loss_token)
+        raise
     # Consumed-attempt evidence only; finalizer must cold-verify it.
     return consumed
