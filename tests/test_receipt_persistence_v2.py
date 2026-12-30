@@ -375,12 +375,14 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
     def test_typed_finalizer_requires_consumed_exact_committed_successor(self):
         from time import monotonic_ns
         from alphora._financial_operation_registry import (
-            _OPERATION_DDL, _prearm_pinned_v2_observation, _v2_pending_token,
-            _commit_fresh_pinned_v2_observation, _transition,
+            _OPERATION_DDL, _TERMINAL_DDL, _prearm_pinned_v2_observation,
+            _v2_pending_token, _commit_fresh_pinned_v2_observation, _transition,
+            _publish_pinned_loss,
         )
         from alphora._independent_veto_prepare import _REGISTERED_DDL
         from alphora._financial_operation_finalization import (
-            _finalize_committed_v2_observation,
+            _finalize_committed_v2_observation, _confirm_v2_terminal_observation,
+            _record_terminal,
         )
 
         session = "2026-12-16"
@@ -388,7 +390,9 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
             for scenario in ("success", "unconsumed", "predecessor", "authority-loss",
                              "fenced-success", "fenced-consumed-fault",
                              "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
-                             "fenced-loss-after-commit"):
+                             "fenced-loss-after-commit", "fenced-terminal-success",
+                             "fenced-terminal-ack-fault", "fenced-terminal-insert-fault",
+                             "fenced-terminal-later"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -436,6 +440,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                         db.execute(_OPERATION_DDL)
                         db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                    original)
+                        if scenario.startswith("fenced-terminal-"):
+                            db.execute(_TERMINAL_DDL)
                         db.commit()
                     deadline = monotonic_ns() + 30_000_000_000
                     token = _v2_pending_token(
@@ -541,7 +547,12 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     args = dict(original_row=original, expected_catalog=catalog,
                                 candidate=row, expected=expected,
                                 expected_checkpoint_revision=0,
-                                expected_policy_receipt=state.policy_receipt, deadline_ns=deadline)
+                                expected_policy_receipt=state.policy_receipt, deadline_ns=deadline,
+                                require_terminal=scenario.startswith("fenced-terminal-"))
+                    if args["require_terminal"]:
+                        with self.assertRaises(ValueError):
+                            _finalize_committed_v2_observation(
+                                registry, **dict(args, require_terminal=False))
                     with self.assertRaises(ValueError):
                         _finalize_committed_v2_observation(
                             registry, **dict(args, deadline_ns=deadline + 1))
@@ -549,23 +560,58 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                         self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
                                          pending)
                     if scenario in ("success", "fenced-success",
-                                    "fenced-financial-ack-fault", "fenced-finalizer-ack-fault"):
+                                    "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
+                                    "fenced-terminal-success", "fenced-terminal-ack-fault",
+                                    "fenced-terminal-insert-fault", "fenced-terminal-later"):
                         finalized = original[:9] + (1, expected, None, None, 0)
-                        if scenario == "fenced-finalizer-ack-fault":
+                        if scenario == "fenced-terminal-insert-fault":
+                            def fail_insert(db, terminal):
+                                _record_terminal(db, terminal)
+                                raise sqlite3.OperationalError("terminal storage fault")
+                            with patch("alphora._financial_operation_finalization._record_terminal",
+                                       side_effect=fail_insert):
+                                with self.assertRaisesRegex(sqlite3.OperationalError,
+                                                            "terminal storage fault"):
+                                    _finalize_committed_v2_observation(registry, **args)
+                            with closing(sqlite3.connect(registry)) as cold:
+                                self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
+                                                 .fetchone(), pending)
+                                self.assertEqual(cold.execute(
+                                    "SELECT * FROM veto_registry_v3_terminal").fetchall(), [])
+                            self.assertEqual(_finalize_committed_v2_observation(registry, **args),
+                                             finalized)
+                        elif scenario in ("fenced-finalizer-ack-fault", "fenced-terminal-ack-fault"):
                             lose_commit_ack(registry, lambda:
                                 _finalize_committed_v2_observation(registry, **args))
-                            # Terminal replay is deliberately not implemented: prove
-                            # the actual finalization survived despite the exception.
+                            # The actual finalization survived the exception;
+                            # terminal-enabled replay is a distinct read-only path.
                             with closing(sqlite3.connect(registry)) as cold:
                                 self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
                                                  .fetchone(), finalized)
                         else:
                             self.assertEqual(_finalize_committed_v2_observation(registry, **args),
                                              finalized)
-                        # Original typed token is not retained after finalization;
-                        # do not reinterpret a fresh request as exact replay.
+                        # Never repeat finalization; historical confirmation has
+                        # its own evidence-only entry point.
                         with self.assertRaises(ValueError):
                             _finalize_committed_v2_observation(registry, **args)
+                        if scenario.startswith("fenced-terminal-"):
+                            terminal = (1, token, prior, expected)
+                            with closing(sqlite3.connect(registry)) as cold:
+                                self.assertEqual(cold.execute(
+                                    "SELECT * FROM veto_registry_v3_terminal").fetchall(), [terminal])
+                                registry_dump = tuple(cold.iterdump())
+                            replay = dict(args, current_row=finalized)
+                            del replay["require_terminal"]
+                            self.assertEqual(_confirm_v2_terminal_observation(registry, **replay),
+                                             terminal)
+                            for change in (dict(deadline_ns=deadline + 1),
+                                           dict(expected="f" * 64),
+                                           dict(current_row=original)):
+                                with self.assertRaises(ValueError):
+                                    _confirm_v2_terminal_observation(registry, **dict(replay, **change))
+                            with closing(sqlite3.connect(registry)) as cold:
+                                self.assertEqual(tuple(cold.iterdump()), registry_dump)
                     else:
                         finalized = pending
                         with self.assertRaises(ValueError):
@@ -577,6 +623,57 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     with closing(sqlite3.connect(store)) as cold:
                         self.assertEqual(tuple(cold.iterdump()), before)
                         self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    if scenario == "fenced-terminal-later":
+                        # Form a second exact observation through the actual
+                        # protected owner, not a synthetic registry revision.
+                        with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                            db.execute("PRAGMA foreign_keys=ON")
+                            db.execute("PRAGMA recursive_triggers=ON")
+                            db.execute("PRAGMA synchronous=FULL")
+                            db.execute("BEGIN IMMEDIATE")
+                            cp = SessionEquityCheckpoint(db)
+                            cp._observe_in_transaction(
+                                session_id=session, equity=D("99998"), receipt="c" * 64,
+                                expected_revision=1, reconciled=True, marks_verified=True)
+                            after2, economic2 = _v2_content_and_economics_locked(db, catalog)
+                            row2 = _ReceiptV2(row.scope, 0, 0, 2, "observe-mark", "mark-2",
+                                "0" * 64, row.expected, after2, row.economic_expected, economic2)
+                            row2 = replace(row2, request_digest=_request_digest_v2(row2))
+                            _append_v2_observation_locked(
+                                db, catalog, candidate=row2, pinned_history=(row,),
+                                pinned_content=row.expected, pinned_economics=row.economic_expected)
+                            expected2 = _financial_state_commitment_locked(db, catalog)
+                            db.rollback()
+                        args2 = dict(original_row=finalized, expected_catalog=catalog,
+                                     candidate=row2, expected=expected2,
+                                     expected_checkpoint_revision=1,
+                                     expected_policy_receipt=state.policy_receipt,
+                                     deadline_ns=monotonic_ns() + 30_000_000_000)
+                        _commit_fresh_pinned_v2_observation(
+                            registry, **args2, equity=D("99998"), mark_receipt="c" * 64,
+                            reconciled=True, marks_verified=True)
+                        later = _finalize_committed_v2_observation(
+                            registry, **args2, require_terminal=True)
+                        self.assertEqual(later[9:11], (2, expected2))
+                        # Actual independent LOSS publication is sticky; a
+                        # historical result is not permission to admit again.
+                        halted = _publish_pinned_loss(registry, expected_row=later, token="loss")
+                        with closing(sqlite3.connect(registry)) as db:
+                            reg_dump = tuple(db.iterdump())
+                        with closing(sqlite3.connect(store)) as db:
+                            fin_dump = tuple(db.iterdump())
+                        self.assertEqual(_confirm_v2_terminal_observation(
+                            registry, **dict(replay, current_row=halted)), terminal)
+                        with self.assertRaises(ValueError):
+                            _confirm_v2_terminal_observation(registry, **dict(replay, current_row=finalized))
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(tuple(db.iterdump()), reg_dump)
+                        with closing(sqlite3.connect(store)) as db:
+                            self.assertEqual(tuple(db.iterdump()), fin_dump)
+                        with closing(sqlite3.connect(authority)) as db:
+                            self.assertEqual(db.execute(
+                                "SELECT generation,state,token FROM veto_prepare_v2"
+                            ).fetchone(), (1, "PENDING", "loss"))
                     if scenario in ("authority-loss", "fenced-loss-after-commit"):
                         with closing(sqlite3.connect(authority)) as cold:
                             self.assertEqual(cold.execute(

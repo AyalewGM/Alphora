@@ -37,6 +37,49 @@ _OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
 )"""
 
 
+# Explicitly provisioned at empty V2 registry genesis only. No runtime
+# schema creation, migration or inference of missing terminal evidence.
+_TERMINAL_DDL = """CREATE TABLE veto_registry_v3_terminal (
+    revision INTEGER PRIMARY KEY CHECK (revision>0),
+    operation TEXT NOT NULL,
+    predecessor TEXT NOT NULL,
+    commitment TEXT NOT NULL,
+    CHECK (predecessor<>commitment)
+)"""
+
+
+def _terminal_enabled(db):
+    if not db.in_transaction:
+        raise ValueError(_ERROR)
+    catalog = db.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY name"
+    ).fetchall()
+    base = [("table", "veto_registry_v3", "veto_registry_v3", _OPERATION_DDL)]
+    if catalog == base:
+        return False
+    if catalog == base + [("table", "veto_registry_v3_terminal",
+                           "veto_registry_v3_terminal", _TERMINAL_DDL)]:
+        return True
+    raise ValueError(_ERROR)
+
+
+def _terminal_record(db, revision):
+    _revision(revision)
+    if not _terminal_enabled(db) or revision == 0:
+        raise ValueError(_ERROR)
+    row = db.execute(
+        "SELECT revision,operation,predecessor,commitment "
+        "FROM main.veto_registry_v3_terminal WHERE revision=?", (revision,)
+    ).fetchone()
+    if (row is None or row[0] != revision
+            or type(row[1]) is not str or not row[1].startswith(_V2_PENDING_PREFIX)):
+        raise ValueError(_ERROR)
+    _digest(row[1][len(_V2_PENDING_PREFIX):])
+    if _digest(row[2]) == _digest(row[3]):
+        raise ValueError(_ERROR)
+    return row
+
+
 def _digest(value):
     if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
         raise ValueError(_ERROR)
@@ -97,10 +140,7 @@ def _path(raw):
 
 
 def _read(db, identity):
-    if not db.in_transaction or db.execute(
-            "SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY name"
-            ).fetchall() != [("table", "veto_registry_v3", "veto_registry_v3", _OPERATION_DDL)]:
-        raise ValueError(_ERROR)
+    terminal = _terminal_enabled(db)
     rows = db.execute("SELECT * FROM main.veto_registry_v3 LIMIT 2").fetchall()
     if len(rows) != 1:
         raise ValueError(_ERROR)
@@ -122,6 +162,24 @@ def _read(db, identity):
             raise ValueError(_ERROR)
     if type(row[13]) is not int or row[13] not in (0, 1) or (row[13] and row[12] is None):
         raise ValueError(_ERROR)
+    if terminal:
+        # A terminal-enabled registry has a complete prefix from empty
+        # genesis. Legacy mutations cannot produce a new revision or a
+        # legacy PENDING token in this format.
+        from ._receipt_transition_v2 import _MAX_HISTORY
+        count, low, high = db.execute(
+            "SELECT count(*),min(revision),max(revision) "
+            "FROM main.veto_registry_v3_terminal"
+        ).fetchone()
+        if (row[9] > _MAX_HISTORY or count != row[9]
+                or (low, high) != ((1, row[9]) if row[9] else (None, None))
+                or (row[11] is not None and
+                    not row[11].startswith(_V2_PENDING_PREFIX))):
+            raise ValueError(_ERROR)
+        if row[11] is not None:
+            _digest(row[11][len(_V2_PENDING_PREFIX):])
+        if row[9] and _terminal_record(db, row[9])[3] != row[10]:
+            raise ValueError(_ERROR)
     return row
 
 
