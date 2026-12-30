@@ -329,6 +329,35 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             _stage_expected(registry, **legacy)
                         with self.assertRaises(ValueError):
                             _StagedCommitFence(registry, **legacy)
+                        # The legacy finalizer must not reinterpret typed
+                        # PENDING evidence, even without a catalog pin.
+                        from alphora._financial_operation_finalization import (
+                            _finalize_committed_operation,
+                        )
+                        final = dict(legacy, request_digest=candidate.request_digest)
+                        with self.assertRaisesRegex(
+                                ValueError, "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"):
+                            _finalize_committed_operation(
+                                registry, expected_catalog=None, **final)
+                        # Nor may a V2 catalog be passed to the legacy
+                        # finalizer with either a typed or a legacy operation.
+                        for operation in (token, candidate.instance):
+                            with self.assertRaisesRegex(
+                                    ValueError, "FINANCIAL_RECEIPT_VERSION_UNSUPPORTED"):
+                                _finalize_committed_operation(
+                                    registry, expected_catalog=catalog,
+                                    **dict(final, operation=operation))
+                        # Check cold persistence immediately after the
+                        # refused finalization, not just after a fresh prearm.
+                        with closing(sqlite3.connect(registry)) as cold:
+                            self.assertEqual(cold.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                            self.assertEqual(cold.execute(
+                                "PRAGMA integrity_check").fetchall(), [("ok",)])
+                        with closing(sqlite3.connect(store)) as cold:
+                            self.assertEqual(tuple(cold.iterdump()), before_dump)
+                            self.assertEqual(cold.execute(
+                                "PRAGMA integrity_check").fetchall(), [("ok",)])
                     else:
                         with self.assertRaises(ValueError):
                             _prearm_pinned_v2_observation(registry, **args)
