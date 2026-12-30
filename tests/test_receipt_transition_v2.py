@@ -82,7 +82,7 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
                     replace(row, economic_expected=digest(999)),
                     replace(row, order="order")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                self.classify(bad)
+                self.classify(replace(bad, request_digest=_request_digest_v2(bad)))
         self.assertEqual(self.history, ())
 
     def test_mark_cannot_consume_reserved_wire_headroom(self):
@@ -107,9 +107,11 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
                     replace(row, session_revision=3), replace(row, policy_revision=4),
                     replace(row, scope=("portfolio", "authority", "epoch", "next"))):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                self.classify(bad)
+                self.classify(replace(bad, request_digest=_request_digest_v2(bad)))
         self.assertEqual(self.classify(row), ("FRESH_CANDIDATE", row))
-        self.history = (replace(first, expected=digest(999)), self.history[1])
+        altered = replace(first, expected=digest(999))
+        self.history = (replace(altered, request_digest=_request_digest_v2(altered)),
+                        self.history[1])
         with self.assertRaises(ValueError):
             self.classify(row)
 
