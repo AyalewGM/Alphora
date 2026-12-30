@@ -11,7 +11,9 @@ from contextlib import closing
 from pathlib import Path
 
 from ._financial_connection_policy import _open_enrolled_financial_connection
-from ._financial_operation_registry import _digest, _read, _store, _require_enrollment
+from ._financial_operation_registry import (
+    _digest, _read, _store, _require_enrollment, _legacy_operation,
+)
 from ._financial_operation_receipt import _receipt_row, _receipt_history_locked
 from ._financial_preflight import _financial_state_commitment_locked
 from ._independent_veto_prepare import _identity, _open
@@ -40,6 +42,7 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
         _reject_unsupported_receipt_catalog(expected_catalog)
     receipt = _receipt_row(**operation_identity)
     successor, portfolio, authority, epoch, operation, prior, _ = receipt
+    _legacy_operation(operation)
     expected = _digest(expected)
     if required_loss is not None:
         required_loss = _identity(required_loss)

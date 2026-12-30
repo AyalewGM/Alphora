@@ -206,6 +206,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
         from time import monotonic_ns
         from alphora._financial_operation_registry import (
             _OPERATION_DDL, _prearm_pinned_operation, _prearm_pinned_v2_observation,
+            _v2_pending_token, _stage_expected, _StagedCommitFence,
         )
         from alphora._independent_veto_prepare import _REGISTERED_DDL
 
@@ -297,9 +298,37 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                 expected_checkpoint_revision=revision + int(scenario == "stale-checkpoint"),
                                 expected_policy_receipt="f" * 64 if scenario == "stale-policy" else state.policy_receipt,
                                 deadline_ns=monotonic_ns() + (-1 if scenario == "expired" else 30_000_000_000))
-                    pending = expected[:11] + (candidate.instance, None, 0)
+                    token = _v2_pending_token(
+                        expected, catalog, candidate, args["expected_checkpoint_revision"],
+                        args["expected_policy_receipt"], max(0, args["deadline_ns"]))
+                    pending = expected[:11] + (token, None, 0)
+                    if scenario == "current":
+                        from unittest.mock import patch
+                        with patch("alphora._receipt_transition_v2._MAX_HISTORY", 0):
+                            with self.assertRaises(ValueError):
+                                _prearm_pinned_v2_observation(registry, **args)
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), expected)
                     if scenario in ("current", "next"):
                         self.assertEqual(_prearm_pinned_v2_observation(registry, **args), pending)
+                        altered = replace(candidate, expected="e" * 64)
+                        altered = replace(altered, request_digest=_request_digest_v2(altered))
+                        for replacement, cp, policy, deadline in (
+                            (altered, revision, state.policy_receipt, args["deadline_ns"]),
+                            (candidate, revision + 1, state.policy_receipt, args["deadline_ns"]),
+                            (candidate, revision, "f" * 64, args["deadline_ns"]),
+                            (candidate, revision, state.policy_receipt, args["deadline_ns"] + 1),
+                        ):
+                            self.assertNotEqual(token, _v2_pending_token(
+                                expected, catalog, replacement, cp, policy, deadline))
+                        legacy = dict(portfolio="portfolio", authority="authority",
+                            epoch="epoch", store=store, revision=revision, prior=prior,
+                            operation=token, expected="f" * 64)
+                        with self.assertRaises(ValueError):
+                            _stage_expected(registry, **legacy)
+                        with self.assertRaises(ValueError):
+                            _StagedCommitFence(registry, **legacy)
                     else:
                         with self.assertRaises(ValueError):
                             _prearm_pinned_v2_observation(registry, **args)

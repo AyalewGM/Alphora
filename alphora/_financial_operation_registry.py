@@ -16,6 +16,7 @@ from ._independent_veto_prepare import (
 )
 
 _ERROR = "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"
+_V2_PENDING_PREFIX = "v2-observation-"
 _OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
     id INTEGER PRIMARY KEY CHECK (id=1),
     portfolio TEXT NOT NULL,
@@ -40,6 +41,37 @@ def _digest(value):
     if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
         raise ValueError(_ERROR)
     return value
+
+
+def _legacy_operation(value):
+    """Reserve the typed PENDING namespace from legacy mutation."""
+    _identity(value)
+    if value.startswith(_V2_PENDING_PREFIX):
+        raise ValueError(_ERROR)
+    return value
+
+
+def _v2_pending_token(expected_row, expected_catalog, candidate,
+                      checkpoint_revision, policy_receipt, deadline_ns):
+    """Bind exact typed pins to the durable operation field, not authority.
+
+    Reconstruct only from independently trusted original inputs. This public
+    hash is not authentication. A monotonic deadline does not establish
+    freshness after reboot; no restart authorization is supplied here.
+    """
+    import hashlib
+    import json
+    from ._receipt_persistence_v2 import _values
+
+    _revision(checkpoint_revision)
+    _digest(policy_receipt)
+    _revision(deadline_ns)
+    payload = ("alphora-v2-observation-pending-v1", expected_row,
+               expected_catalog, _values(candidate), checkpoint_revision,
+               policy_receipt, deadline_ns)
+    return _V2_PENDING_PREFIX + hashlib.sha256(json.dumps(
+        payload, ensure_ascii=True, separators=(",", ":"),
+        allow_nan=False).encode("ascii")).hexdigest()
 
 
 def _revision(value):
@@ -157,7 +189,7 @@ def _prearm_operation(registry, *, portfolio, authority, epoch, store,
     """Durable PENDING before financial mutation; does not authorize a write."""
     _advanceable_revision(revision)
     _digest(prior)
-    _identity(operation)
+    _legacy_operation(operation)
     if store is None:
         raise ValueError(_ERROR)
 
@@ -228,7 +260,7 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
     """
     return _prearm_pinned_operation_impl(
         registry, expected_row=expected_row, expected_catalog=expected_catalog,
-        operation=operation)
+        operation=_legacy_operation(operation))
 
 
 def _prearm_pinned_v2_observation(registry, *, expected_row, expected_catalog,
@@ -246,7 +278,11 @@ def _prearm_pinned_v2_observation(registry, *, expected_row, expected_catalog,
     """
     from time import monotonic_ns
     from ._receipt_persistence_v2 import _values, _require_v2_catalog
+    from ._receipt_transition_v2 import _MAX_HISTORY
     _values(candidate)
+    # Logical capacity only; physical and safety headroom remain separate gates.
+    if candidate.successor > _MAX_HISTORY:
+        raise ValueError(_ERROR)
     if expected_catalog is None:
         raise ValueError(_ERROR)
     _require_v2_catalog(expected_catalog)
@@ -254,10 +290,13 @@ def _prearm_pinned_v2_observation(registry, *, expected_row, expected_catalog,
     _digest(expected_policy_receipt)
     if type(deadline_ns) is not int or monotonic_ns() >= deadline_ns:
         raise ValueError(_ERROR)
+    token = _v2_pending_token(expected_row, expected_catalog, candidate,
+                              expected_checkpoint_revision, expected_policy_receipt,
+                              deadline_ns)
     return _prearm_pinned_operation_impl(
         registry, expected_row=expected_row, expected_catalog=expected_catalog,
-        operation=candidate.instance, v2=(candidate, expected_checkpoint_revision,
-                                         expected_policy_receipt, deadline_ns))
+        operation=token, v2=(candidate, expected_checkpoint_revision,
+                             expected_policy_receipt, deadline_ns))
 
 
 def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
@@ -284,7 +323,9 @@ def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
     if v2 is not None:
         candidate, checkpoint_revision, policy_receipt, deadline_ns = v2
         if (candidate.scope[:3] != identity or candidate.successor != revision + 1
-                or candidate.instance != operation):
+                or operation != _v2_pending_token(
+                    expected_row, expected_catalog, candidate, checkpoint_revision,
+                    policy_receipt, deadline_ns)):
             raise ValueError(_ERROR)
     pending = expected_row[:11] + (operation, None, 0)
 
@@ -317,7 +358,7 @@ def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
             history = _v2_history_locked(db, expected_catalog)
             state = SessionEquityCheckpoint(db)._snapshot_in_transaction()
             if (len(history) != revision
-                    or any(row.instance == operation or
+                    or any(row.instance == candidate.instance or
                            (row.scope, row.session_revision, row.policy_revision)
                            != (candidate.scope, candidate.session_revision,
                                candidate.policy_revision) for row in history)
@@ -351,7 +392,7 @@ def _stage_expected(registry, *, portfolio, authority, epoch, store,
     """One-time staging before financial COMMIT; no-op digest is ambiguous."""
     _advanceable_revision(revision)
     _digest(prior)
-    _identity(operation)
+    _legacy_operation(operation)
     _digest(expected)
     if store is None or expected == prior:
         raise ValueError(_ERROR)
@@ -515,7 +556,7 @@ class _StagedCommitFence:
             raise ValueError(_ERROR)
         self._store_path = Path(store).absolute()
         self._state = (_advanceable_revision(revision), _digest(prior),
-                       _identity(operation), _digest(expected))
+                       _legacy_operation(operation), _digest(expected))
         if self._state[1] == self._state[3]:
             raise ValueError(_ERROR)
         self._used = False
