@@ -798,20 +798,30 @@ class SessionEquityCheckpoint:
         Missing/stale marks are a veto, not a fabricated zero-loss observation.
         """
         with self._atomic():
-            return self._observe_in_transaction(
+            return self._observe_mark_in_transaction(
                 session_id=session_id, equity=equity, receipt=receipt,
                 expected_revision=expected_revision, reconciled=reconciled,
-                marks_verified=marks_verified)
+                marks_verified=marks_verified, allow_replay=True)
 
     def _observe_in_transaction(self, *, session_id, equity, receipt,
                                 expected_revision, reconciled=False,
                                 marks_verified=False):
-        """Internal primitive: invoke only via the owning financial tx.apply.
+        """Fresh-only owner mutation; invoke via the owning financial tx.apply.
 
-        No savepoint or commit. The owner MUST poison/rollback on failure;
-        a caller's transaction alone is not proof of financial authority.
-        All returned state is provisional until the owner commits.
+        A matching historical receipt is not a fresh CAS and must not permit
+        another owner operation to commit alongside it. Recover committed
+        operations through their own exact-receipt protocol instead.
+        No savepoint or commit; returned state is provisional. This primitive
+        does not authenticate marks or establish financial authority.
         """
+        return self._observe_mark_in_transaction(
+            session_id=session_id, equity=equity, receipt=receipt,
+            expected_revision=expected_revision, reconciled=reconciled,
+            marks_verified=marks_verified, allow_replay=False)
+
+    def _observe_mark_in_transaction(self, *, session_id, equity, receipt,
+                                     expected_revision, reconciled,
+                                     marks_verified, allow_replay):
         self._require_owner_transaction()
         _session(session_id)
         _amount(equity)
@@ -829,6 +839,8 @@ class SessionEquityCheckpoint:
         if prior is not None:
             if _amount(D(prior[0])) != equity:
                 raise ValueError("CONFLICTING_SESSION_MARK_REPLAY")
+            if not allow_replay:
+                raise ValueError("SESSION_MARK_REPLAY_NOT_FRESH")
             return old
         if type(expected_revision) is not int or expected_revision != old.revision:
             raise ValueError("STALE_SESSION_REVISION")

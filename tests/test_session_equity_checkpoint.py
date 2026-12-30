@@ -1042,6 +1042,71 @@ class SessionEquityCheckpointTests(unittest.TestCase):
 
 
 
+    def test_owner_mark_replay_cannot_commit_adjacent_mutation_after_loss(self):
+        self.initial()
+        original = self.store.snapshot()
+        self.mark("100000", B)
+        halted = self.mark("98000", C)
+        self.assertTrue(halted.halted)
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": lambda: (self.store._snapshot_in_transaction(),
+                                   self.store._immutable_history()),
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_marks",
+                           "session_equity_halt_events"),
+            "book": ("fixture_book",),
+        }
+        history = self.store._immutable_history()
+        args = dict(session_id=halted.session_id, equity=D("100000"),
+                    receipt=B, reconciled=True, marks_verified=True)
+        attempts = (
+            (dict(args, expected_revision=original.revision),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=halted.revision),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=halted.revision - 1),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=True),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=halted.revision, equity=D("100001")),
+             "CONFLICTING_SESSION_MARK_REPLAY"),
+            (dict(args, expected_revision=original.revision, receipt="d" * 64),
+             "STALE_SESSION_REVISION"),
+        )
+        for params, reason in attempts:
+            with self.subTest(params=params):
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                        tx.apply("book", self.conn.execute,
+                                 "UPDATE fixture_book SET value=1")
+                        with self.assertRaisesRegex(ValueError, reason):
+                            tx.apply("checkpoint", self.store._observe_in_transaction,
+                                     **params)
+                self.assertEqual(self.store.snapshot(), halted)
+                self.assertEqual(self.store._immutable_history(), history)
+                self.assertEqual(snapshots["book"](), ((0,),))
+        # The standalone idempotent checkpoint API is unchanged. Its
+        # recovery result must not be used as a fresh owner mutation.
+        self.assertEqual(self.store.observe(
+            **dict(args, expected_revision=original.revision)), halted)
+        # A genuinely new observation still advances the checkpoint, but a
+        # rebound cannot clear the original durable session LOSS.
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            rebound = tx.apply("checkpoint", self.store._observe_in_transaction,
+                               **dict(args, expected_revision=halted.revision,
+                                      receipt="e" * 64))
+            self.assertTrue(rebound.halted)
+            self.assertEqual(rebound.revision, halted.revision + 1)
+        self.assertEqual(self.store.snapshot(), rebound)
+        self.assertEqual(snapshots["book"](), ((0,),))
+
     def test_scoped_owner_rollover_and_halt_atomicity(self):
         self.initial()
         before = self.mark("105000")
