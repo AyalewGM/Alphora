@@ -135,3 +135,93 @@ raise AssertionError("prearm did not reach crash boundary")
                                          (journal.lower(),))
                         self.assertEqual(db.execute("SELECT value FROM evidence").fetchall(),
                                          [("restored" if scenario == "stale_store" else "prior",)])
+
+    def test_observation_readback_requires_both_authorities_and_preserves_unknown(self):
+        from time import monotonic_ns
+        from alphora._financial_operation_registry import _observe_after_pinned_prearm
+        from alphora._independent_veto_prepare import _prepare_registered_veto
+
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("clear", "authority-only-loss", "financial-full"):
+                with (self.subTest(journal=journal, scenario=scenario),
+                      tempfile.TemporaryDirectory() as tmp):
+                    root = Path(tmp).resolve()
+                    registry, authority, store = (root / name for name in
+                                                  ("registry.db", "authority.db", "financial.db"))
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES "
+                                   "(1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                        db.commit()
+                    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute("CREATE TABLE evidence(value TEXT)")
+                        db.execute("INSERT INTO evidence VALUES ('prior')")
+                        db.execute("BEGIN IMMEDIATE")
+                        catalog = _catalog(db)
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        db.execute("ROLLBACK")
+                    info = store.stat()
+                    expected = (1, "portfolio", "authority", str(authority), "epoch",
+                                None, str(store), info.st_dev, info.st_ino, 0,
+                                prior, None, None, 0)
+                    pending = expected[:11] + ("observe", None, 0)
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   expected)
+                        db.commit()
+
+                    def observe():
+                        # PENDING is durable before observation or failure.
+                        with closing(sqlite3.connect(registry)) as db:
+                            self.assertEqual(db.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        if scenario == "authority-only-loss":
+                            # Simulate the durable first half of a competing
+                            # LOSS publication; its registry half has not run.
+                            _prepare_registered_veto(
+                                authority, portfolio="portfolio", authority="authority",
+                                minimum_generation=0, token="competing-loss")
+                        elif scenario == "financial-full":
+                            # Real per-database SQLite page exhaustion, not
+                            # an asserted negative mark or disk-wide failure.
+                            with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                                pages = db.execute("PRAGMA page_count").fetchone()[0]
+                                self.assertEqual(db.execute(
+                                    f"PRAGMA max_page_count={pages}").fetchone(), (pages,))
+                                db.execute("INSERT INTO evidence VALUES (zeroblob(1048576))")
+                            self.fail("expected SQLITE_FULL")
+                        return True
+
+                    args = dict(expected_row=expected, expected_catalog=catalog,
+                                operation="observe", loss_token="own-loss",
+                                observe=observe, deadline_ns=monotonic_ns() + 30_000_000_000)
+                    if scenario == "clear":
+                        self.assertEqual(_observe_after_pinned_prearm(registry, **args), pending)
+                    elif scenario == "authority-only-loss":
+                        with self.assertRaises(ValueError):
+                            _observe_after_pinned_prearm(registry, **args)
+                    else:
+                        with self.assertRaises(sqlite3.OperationalError) as caught:
+                            _observe_after_pinned_prearm(registry, **args)
+                        self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                    # No fresh operation or automatic retry; unknown capacity
+                    # failure must not be converted into a fabricated LOSS.
+                    with self.assertRaises(ValueError):
+                        _prearm_pinned_operation(registry, expected_row=expected,
+                                                 expected_catalog=catalog, operation="retry")
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         pending)
+                    with closing(sqlite3.connect(authority)) as db:
+                        state = db.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone()
+                        self.assertEqual(state, (1, "PENDING", "competing-loss")
+                                         if scenario == "authority-only-loss" else
+                                         (0, "CLEAR", None))
+                    with closing(sqlite3.connect(store)) as db:
+                        self.assertEqual(db.execute("SELECT value FROM evidence").fetchall(),
+                                         [("prior",)])
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])

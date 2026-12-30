@@ -393,7 +393,13 @@ def _observe_after_pinned_prearm(registry, *, expected_row, expected_catalog,
     if result is not True or monotonic_ns() >= deadline_ns:
         raise ValueError(_ERROR)
     identity = (pending[1], pending[2], pending[4])
-    with closing(_open(registry)) as db:
+    # LOSS publication writes the independent authority before the registry.
+    # A registry-only readback could therefore accept a positive observation
+    # during that gap (or after failed registry publication). Recheck both
+    # stores under their established authority -> registry lock order. The
+    # result is still provisional; the final financial fence must recheck.
+    enrollment = pending[:5] + pending[6:9]
+    with _pinned_authority_clear(registry, enrollment), closing(_open(registry)) as db:
         db.execute("BEGIN IMMEDIATE")
         if (_read(db, identity) != pending
                 or monotonic_ns() >= deadline_ns):
