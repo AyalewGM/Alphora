@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from alphora._receipt_transition_v2 import (
     _ReceiptV2, _classify_receipt_v2, _wire_size, _settlement_wire_bound,
+    _request_digest_v2,
 )
 
 
@@ -21,11 +22,12 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
         n = len(self.history) + 1
         last = self.history[-1] if self.history else None
         economic = last.economic_expected if last else digest(100)
-        return _ReceiptV2(
+        row = _ReceiptV2(
             self.scope, 2, 3, n, kind, instance, digest(200 + n),
             last.expected if last else digest(0), digest(n),
             economic, economic if kind == "observe-mark" else digest(100 + n),
             order, admission)
+        return replace(row, request_digest=_request_digest_v2(row))
 
     def classify(self, row, **overrides):
         last = self.history[-1] if self.history else None
@@ -155,6 +157,43 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
                     self.classify(sell, mark_headroom=budget)
             self.assertEqual(self.classify(sell, mark_headroom=(3, bound + required, 1, bound)),
                              ("FRESH_CANDIDATE", sell))
+
+    def test_request_digest_binds_instance_and_economic_evidence(self):
+        first = self.append("observe-mark", "mark-a")
+        second = self.make("observe-mark", "mark-b")
+        self.assertNotEqual(first.request_digest, second.request_digest)
+        with self.assertRaises(ValueError):
+            self.classify(replace(second, request_digest=first.request_digest))
+        for changed in (
+            replace(second, instance="other"),
+            replace(second, expected=digest(999)),
+            replace(second, session_revision=4),
+            replace(second, policy_revision=4),
+            replace(second, scope=("other", *self.scope[1:])),
+        ):
+            self.assertNotEqual(_request_digest_v2(changed), second.request_digest)
+            with self.assertRaises(ValueError):
+                self.classify(changed)
+        self.assertEqual(self.classify(second), ("FRESH_CANDIDATE", second))
+        conflict = replace(first, expected=digest(999))
+        conflict = replace(conflict, request_digest=_request_digest_v2(conflict))
+        with self.assertRaises(ValueError):
+            self.classify(conflict)
+        self.assertEqual(self.classify(first), ("HISTORICAL_READ_ONLY", first))
+
+    def test_request_digest_binds_settlement_order_and_admission(self):
+        self.append("admit-buy", "buy-a", "order-buy")
+        fill = self.make("settle-buy", "fill-a", "order-buy", "buy-a")
+        for changed in (
+            replace(fill, order="different"),
+            replace(fill, admission="different"),
+            replace(fill, economic_expected=digest(999)),
+            replace(fill, successor=3),
+        ):
+            self.assertNotEqual(_request_digest_v2(changed), fill.request_digest)
+            with self.assertRaises(ValueError):
+                self.classify(changed)
+        self.assertEqual(self.classify(fill), ("FRESH_CANDIDATE", fill))
 
 
 if __name__ == "__main__":

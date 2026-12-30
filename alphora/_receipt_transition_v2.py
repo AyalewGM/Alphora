@@ -8,6 +8,7 @@ This contract deliberately supports a single scope/session/policy and full
 settlements only. It is not a migration or a SQLite capacity calculation.
 """
 from dataclasses import dataclass, astuple, replace
+import hashlib
 import json
 import re
 
@@ -59,6 +60,21 @@ class _ReceiptV2:
     admission: str | None = None
 
 
+def _request_digest_v2(row):
+    """Canonical structural commitment, NOT an authentication mechanism.
+
+    Bind operation instance, scope, revisions, order/admission link and both
+    state commitments. Exclude only the digest itself. The serialized owner
+    must independently authenticate the underlying request and evidence.
+    Anyone can calculate this digest.
+    """
+    fields = astuple(row)
+    payload = ("alphora-receipt-v2-request", fields[:6], fields[7:])
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=True, separators=(",", ":"),
+        allow_nan=False).encode("ascii")).hexdigest()
+
+
 def _validate(row):
     if type(row) is not _ReceiptV2 or type(row.scope) is not tuple or len(row.scope) != 4:
         _reject()
@@ -86,6 +102,8 @@ def _validate(row):
                 _reject()
         else:
             _identifier(row.admission)
+    if row.request_digest != _request_digest_v2(row):
+        _reject()
 
 
 def _wire_size(row):
@@ -98,10 +116,11 @@ def _wire_size(row):
  
 def _settlement_wire_bound(admission):
     """Upper bound for one linked full-settlement receipt, not SQLite bytes."""
-    return _wire_size(replace(
+    bound = replace(
         admission, kind=admission.kind.replace("admit-", "settle-"),
         instance="X" * 128, successor=_MAX_REVISION,
-        admission=admission.instance))
+        admission=admission.instance)
+    return _wire_size(replace(bound, request_digest=_request_digest_v2(bound)))
 
 
 def _classify_receipt_v2(history, candidate, *, owner, genesis, economic_genesis,
