@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from alphora._receipt_transition_v2 import (
     _ReceiptV2, _classify_receipt_v2, _wire_size,
@@ -33,6 +34,7 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
             "admit-sell": "sell-admission", "settle-sell": "sell-settlement",
             "observe-mark": "checkpoint-observer",
         }[row.kind], genesis=digest(0), economic_genesis=digest(100),
+            pinned_scope=self.scope, pinned_session_revision=2, pinned_policy_revision=3,
             pinned_revision=len(self.history),
             pinned_head=last.expected if last else digest(0),
             pinned_economic_head=last.economic_expected if last else digest(100),
@@ -69,7 +71,9 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
         for overrides in (dict(owner="buy-admission"), dict(deadline=None),
                           dict(deadline=10), dict(pinned_revision=1),
                           dict(pinned_head=digest(999)),
-                          dict(pinned_economic_head=digest(999))):
+                          dict(pinned_economic_head=digest(999)),
+                          dict(pinned_scope=("portfolio", "authority", "epoch", "other")),
+                          dict(pinned_session_revision=1), dict(pinned_policy_revision=1)):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.classify(row, **overrides)
         for bad in (replace(row, successor=2), replace(row, prior=digest(999)),
@@ -88,6 +92,10 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
                        (True, size+1000, 0, 1000)):
             with self.subTest(budget=budget), self.assertRaises(ValueError):
                 self.classify(row, mark_headroom=budget)
+
+        with patch("alphora._receipt_transition_v2._MAX_HISTORY", 4):
+            with self.assertRaises(ValueError):
+                self.classify(row, mark_headroom=(5, size+1000, 4, 1000))
 
     def test_order_links_scope_and_history_are_not_global_ordinals(self):
         first = self.append("admit-buy", "buy-a", "order-buy")

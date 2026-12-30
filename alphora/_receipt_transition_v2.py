@@ -97,6 +97,7 @@ def _wire_size(row):
 
 
 def _classify_receipt_v2(history, candidate, *, owner, genesis, economic_genesis,
+                         pinned_scope, pinned_session_revision, pinned_policy_revision,
                          pinned_revision, pinned_head, pinned_economic_head,
                          now, deadline, mark_headroom=None):
     """Return ("HISTORICAL_READ_ONLY", original) or ("FRESH_CANDIDATE", row).
@@ -116,6 +117,12 @@ def _classify_receipt_v2(history, candidate, *, owner, genesis, economic_genesis
     for value in (genesis, economic_genesis, pinned_head, pinned_economic_head):
         _digest(value)
     _revision(pinned_revision)
+    _revision(pinned_session_revision)
+    _revision(pinned_policy_revision)
+    if (type(pinned_scope) is not tuple or pinned_scope != candidate.scope
+            or pinned_session_revision != candidate.session_revision
+            or pinned_policy_revision != candidate.policy_revision):
+        _reject()
     if (type(history) is not tuple or len(history) > _MAX_HISTORY
             or pinned_revision != len(history)
             or type(owner) is not str or owner != _OWNERS[candidate.kind]):
@@ -165,6 +172,8 @@ def _classify_receipt_v2(history, candidate, *, owner, genesis, economic_genesis
                        for n in mark_headroom)):
             _reject()
         rows, wire_bytes, reserved_rows, reserved_bytes = mark_headroom
-        if rows - reserved_rows < 1 or wire_bytes - reserved_bytes < _wire_size(candidate):
+        if (rows - reserved_rows < 1
+                or _MAX_HISTORY - len(history) - reserved_rows < 1
+                or wire_bytes - reserved_bytes < _wire_size(candidate)):
             _reject()
     return "FRESH_CANDIDATE", candidate
