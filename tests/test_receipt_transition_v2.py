@@ -1,0 +1,108 @@
+import unittest
+from dataclasses import replace
+
+from alphora._receipt_transition_v2 import (
+    _ReceiptV2, _classify_receipt_v2, _wire_size,
+)
+
+
+def digest(n):
+    return format(n, "064x")
+
+
+class ReceiptTransitionV2Tests(unittest.TestCase):
+    def setUp(self):
+        self.history = ()
+        self.scope = ("portfolio", "authority", "epoch", "session")
+        self.headroom = (10, 10000, 4, 1000)
+
+    def make(self, kind, instance, order=None, admission=None):
+        n = len(self.history) + 1
+        last = self.history[-1] if self.history else None
+        economic = last.economic_expected if last else digest(100)
+        return _ReceiptV2(
+            self.scope, 2, 3, n, kind, instance, digest(200 + n),
+            last.expected if last else digest(0), digest(n),
+            economic, economic if kind == "observe-mark" else digest(100 + n),
+            order, admission)
+
+    def classify(self, row, **overrides):
+        last = self.history[-1] if self.history else None
+        args = dict(owner={
+            "admit-buy": "buy-admission", "settle-buy": "buy-settlement",
+            "admit-sell": "sell-admission", "settle-sell": "sell-settlement",
+            "observe-mark": "checkpoint-observer",
+        }[row.kind], genesis=digest(0), economic_genesis=digest(100),
+            pinned_revision=len(self.history),
+            pinned_head=last.expected if last else digest(0),
+            pinned_economic_head=last.economic_expected if last else digest(100),
+            now=10, deadline=11, mark_headroom=self.headroom)
+        args.update(overrides)
+        return _classify_receipt_v2(self.history, row, **args)
+
+    def append(self, kind, instance, order=None, admission=None):
+        row = self.make(kind, instance, order, admission)
+        self.assertEqual(self.classify(row), ("FRESH_CANDIDATE", row))
+        self.history += (row,)
+        return row
+
+    def test_interleaved_observations_preserve_linked_economic_receipts(self):
+        self.append("admit-buy", "buy-a", "order-buy")
+        mark_a = self.append("observe-mark", "mark-a")
+        self.append("settle-buy", "fill-a", "order-buy", "buy-a")
+        self.append("admit-sell", "sell-a", "order-sell")
+        mark_b = self.append("observe-mark", "mark-b")
+        self.append("settle-sell", "fill-b", "order-sell", "sell-a")
+        self.assertEqual([r.successor for r in self.history], list(range(1, 7)))
+        for mark in (mark_a, mark_b):
+            self.assertEqual(mark.economic_prior, mark.economic_expected)
+            self.assertEqual(self.classify(mark, now=20, deadline=11),
+                             ("HISTORICAL_READ_ONLY", mark))
+        with self.assertRaises(ValueError):
+            self.classify(replace(mark_a, request_digest=digest(999)))
+        with self.assertRaises(ValueError):
+            self.classify(self.make("settle-sell", "another-fill", "order-sell", "sell-a"))
+        self.assertEqual(len(self.history), 6)
+
+    def test_fresh_requires_current_cas_typed_owner_and_deadline(self):
+        row = self.make("observe-mark", "mark-a")
+        for overrides in (dict(owner="buy-admission"), dict(deadline=None),
+                          dict(deadline=10), dict(pinned_revision=1),
+                          dict(pinned_head=digest(999)),
+                          dict(pinned_economic_head=digest(999))):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.classify(row, **overrides)
+        for bad in (replace(row, successor=2), replace(row, prior=digest(999)),
+                    replace(row, economic_expected=digest(999)),
+                    replace(row, order="order")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.classify(bad)
+        self.assertEqual(self.history, ())
+
+    def test_mark_cannot_consume_reserved_wire_headroom(self):
+        row = self.make("observe-mark", "mark-a")
+        size = _wire_size(row)
+        self.assertEqual(self.classify(row, mark_headroom=(5, size+1000, 4, 1000)),
+                         ("FRESH_CANDIDATE", row))
+        for budget in (None, (4, size+1000, 4, 1000), (5, size+999, 4, 1000),
+                       (True, size+1000, 0, 1000)):
+            with self.subTest(budget=budget), self.assertRaises(ValueError):
+                self.classify(row, mark_headroom=budget)
+
+    def test_order_links_scope_and_history_are_not_global_ordinals(self):
+        first = self.append("admit-buy", "buy-a", "order-buy")
+        self.append("observe-mark", "mark-a")
+        row = self.make("settle-buy", "fill-a", "order-buy", "buy-a")
+        for bad in (replace(row, admission="mark-a"), replace(row, order="other"),
+                    replace(row, session_revision=3), replace(row, policy_revision=4),
+                    replace(row, scope=("portfolio", "authority", "epoch", "next"))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.classify(bad)
+        self.assertEqual(self.classify(row), ("FRESH_CANDIDATE", row))
+        self.history = (replace(first, expected=digest(999)), self.history[1])
+        with self.assertRaises(ValueError):
+            self.classify(row)
+
+
+if __name__ == "__main__":
+    unittest.main()
