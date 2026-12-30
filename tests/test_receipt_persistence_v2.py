@@ -370,3 +370,129 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     with closing(sqlite3.connect(store)) as db:
                         self.assertEqual(tuple(db.iterdump()), before_dump)
                         self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+
+    def test_typed_finalizer_requires_consumed_exact_committed_successor(self):
+        from time import monotonic_ns
+        from alphora._financial_operation_registry import (
+            _OPERATION_DDL, _prearm_pinned_v2_observation, _v2_pending_token,
+        )
+        from alphora._independent_veto_prepare import _REGISTERED_DDL
+        from alphora._financial_operation_finalization import (
+            _finalize_committed_v2_observation,
+        )
+
+        session = "2026-12-16"
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("success", "unconsumed", "predecessor", "authority-loss"):
+                with (self.subTest(journal=journal, scenario=scenario),
+                      tempfile.TemporaryDirectory() as tmp):
+                    root = Path(tmp).resolve()
+                    registry, authority, store = (root / n for n in
+                        ("registry.db", "authority.db", "financial.db"))
+                    _create_financial_store(
+                        store, session_id=session,
+                        venue_config=_LocalVenueConfig("fixture-venue", D(100000), D(0), D(1)),
+                        checkpoint_opening_receipt="a" * 64)
+                    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute("PRAGMA foreign_keys=ON")
+                        db.execute("PRAGMA recursive_triggers=ON")
+                        db.execute("PRAGMA synchronous=FULL")
+                        db.execute(_RECEIPT_V2_DDL)
+                        db.execute("BEGIN IMMEDIATE")
+                        catalog = _catalog(db)
+                        checkpoint = SessionEquityCheckpoint(db)
+                        state = checkpoint._snapshot_in_transaction()
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        content, economics = _v2_content_and_economics_locked(db, catalog)
+                        checkpoint._observe_in_transaction(
+                            session_id=session, equity=D("99999"), receipt="b" * 64,
+                            expected_revision=0, reconciled=True, marks_verified=True)
+                        after, economic_after = _v2_content_and_economics_locked(db, catalog)
+                        row = _ReceiptV2(("portfolio", "authority", "epoch", session),
+                            0, 0, 1, "observe-mark", "mark-1", "0" * 64,
+                            content, after, economics, economic_after)
+                        row = replace(row, request_digest=_request_digest_v2(row))
+                        _append_v2_observation_locked(
+                            db, catalog, candidate=row, pinned_history=(),
+                            pinned_content=content, pinned_economics=economics)
+                        expected = _financial_state_commitment_locked(db, catalog)
+                        db.rollback()
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                        db.commit()
+                    info = store.stat()
+                    original = (1, "portfolio", "authority", str(authority), "epoch",
+                                None, str(store), info.st_dev, info.st_ino, 0,
+                                prior, None, None, 0)
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   original)
+                        db.commit()
+                    deadline = monotonic_ns() + 30_000_000_000
+                    _prearm_pinned_v2_observation(
+                        registry, expected_row=original, expected_catalog=catalog,
+                        candidate=row, expected_checkpoint_revision=0,
+                        expected_policy_receipt=state.policy_receipt, deadline_ns=deadline)
+                    token = _v2_pending_token(
+                        original, catalog, row, 0, state.policy_receipt, deadline)
+                    # Synthetic consumed-attempt fixture, not an operational
+                    # commit fence. Exercise the new finalizer independently.
+                    consumed = int(scenario != "unconsumed")
+                    with closing(sqlite3.connect(registry)) as db:
+                        db.execute("UPDATE veto_registry_v3 SET expected=?,commit_started=?",
+                                   (expected, consumed))
+                        db.commit()
+                    if scenario != "predecessor":
+                        with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                            db.execute("PRAGMA foreign_keys=ON")
+                            db.execute("PRAGMA recursive_triggers=ON")
+                            db.execute("PRAGMA synchronous=FULL")
+                            db.execute("BEGIN IMMEDIATE")
+                            _stage_v2_positive_observation_locked(
+                                db, catalog, candidate=row, pinned_full_prior=prior,
+                                pinned_full_expected=expected, equity=D("99999"),
+                                mark_receipt="b" * 64, expected_checkpoint_revision=0,
+                                reconciled=True, marks_verified=True)
+                            db.commit()
+                    if scenario == "authority-loss":
+                        # Independent veto persisted; registry publication absent.
+                        with closing(sqlite3.connect(authority)) as db:
+                            db.execute("UPDATE veto_prepare_v2 SET generation=1,state='PENDING',token='loss'")
+                            db.commit()
+                    with closing(sqlite3.connect(store)) as db:
+                        before = tuple(db.iterdump())
+                    pending = original[:11] + (token, expected, consumed)
+                    args = dict(original_row=original, expected_catalog=catalog,
+                                candidate=row, expected=expected,
+                                expected_checkpoint_revision=0,
+                                expected_policy_receipt=state.policy_receipt, deadline_ns=deadline)
+                    with self.assertRaises(ValueError):
+                        _finalize_committed_v2_observation(
+                            registry, **dict(args, deadline_ns=deadline + 1))
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         pending)
+                    if scenario == "success":
+                        finalized = original[:9] + (1, expected, None, None, 0)
+                        self.assertEqual(_finalize_committed_v2_observation(registry, **args),
+                                         finalized)
+                        # Original typed token is not retained after finalization;
+                        # do not reinterpret a fresh request as exact replay.
+                        with self.assertRaises(ValueError):
+                            _finalize_committed_v2_observation(registry, **args)
+                    else:
+                        finalized = pending
+                        with self.assertRaises(ValueError):
+                            _finalize_committed_v2_observation(registry, **args)
+                    with closing(sqlite3.connect(registry)) as cold:
+                        self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         finalized)
+                        self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    with closing(sqlite3.connect(store)) as cold:
+                        self.assertEqual(tuple(cold.iterdump()), before)
+                        self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
