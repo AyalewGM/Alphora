@@ -95,7 +95,7 @@ def _legacy_operation(value):
 
 
 def _v2_pending_token(expected_row, expected_catalog, candidate,
-                      checkpoint_revision, policy_receipt, deadline_ns):
+                      checkpoint_revision, policy_receipt, deadline_ns, *, require_terminal):
     """Bind exact typed pins to the durable operation field, not authority.
 
     Reconstruct only from independently trusted original inputs. This public
@@ -109,7 +109,9 @@ def _v2_pending_token(expected_row, expected_catalog, candidate,
     _revision(checkpoint_revision)
     _digest(policy_receipt)
     _revision(deadline_ns)
-    payload = ("alphora-v2-observation-pending-v1", expected_row,
+    if type(require_terminal) is not bool:
+        raise ValueError(_ERROR)
+    payload = ("alphora-v2-observation-pending-v2", require_terminal, expected_row,
                expected_catalog, _values(candidate), checkpoint_revision,
                policy_receipt, deadline_ns)
     return _V2_PENDING_PREFIX + hashlib.sha256(json.dumps(
@@ -139,8 +141,10 @@ def _path(raw):
     return Path(raw)
 
 
-def _read(db, identity):
+def _read(db, identity, *, require_terminal=None):
     terminal = _terminal_enabled(db)
+    if require_terminal is not None and terminal is not require_terminal:
+        raise ValueError(_ERROR)
     rows = db.execute("SELECT * FROM main.veto_registry_v3 LIMIT 2").fetchall()
     if len(rows) != 1:
         raise ValueError(_ERROR)
@@ -211,7 +215,7 @@ def _store(registry, row, store):
         raise ValueError(_ERROR)
 
 
-def _transition(registry, identity, transform, store=None):
+def _transition(registry, identity, transform, store=None, *, require_terminal=None):
     """Exact pre/post verification and cold readback; failure means uncertainty."""
     identity = tuple(map(_identity, identity))
     if identity[0] == identity[1]:
@@ -221,21 +225,21 @@ def _transition(registry, identity, transform, store=None):
         raise ValueError(_ERROR)
     with closing(_open(registry)) as db:
         db.execute("BEGIN IMMEDIATE")
-        old = _read(db, identity)
+        old = _read(db, identity, require_terminal=require_terminal)
         if store is not None:
             _store(registry, old, store)
         sql, args, new = transform(old)
         before = db.total_changes
         cursor = db.execute(sql, args)
         if (cursor.rowcount != 1 or db.total_changes - before != 1
-                or _read(db, identity) != new):
+                or _read(db, identity, require_terminal=require_terminal) != new):
             raise ValueError(_ERROR)
         if store is not None:
             _store(registry, new, store)
         db.commit()
     with closing(_open(registry)) as db:
         db.execute("BEGIN IMMEDIATE")
-        if _read(db, identity) != new:
+        if _read(db, identity, require_terminal=require_terminal) != new:
             raise ValueError(_ERROR)
         if store is not None:
             _store(registry, new, store)
@@ -323,7 +327,7 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
 
 def _prearm_pinned_v2_observation(registry, *, expected_row, expected_catalog,
                                   candidate, expected_checkpoint_revision,
-                                  expected_policy_receipt, deadline_ns):
+                                  expected_policy_receipt, deadline_ns, require_terminal):
     """Typed observation prearm only; no mark, financial DML or commit authority.
 
     The trusted caller must independently authenticate the enrollment, full
@@ -350,15 +354,16 @@ def _prearm_pinned_v2_observation(registry, *, expected_row, expected_catalog,
         raise ValueError(_ERROR)
     token = _v2_pending_token(expected_row, expected_catalog, candidate,
                               expected_checkpoint_revision, expected_policy_receipt,
-                              deadline_ns)
+                              deadline_ns, require_terminal=require_terminal)
     return _prearm_pinned_operation_impl(
         registry, expected_row=expected_row, expected_catalog=expected_catalog,
         operation=token, v2=(candidate, expected_checkpoint_revision,
-                             expected_policy_receipt, deadline_ns))
+                             expected_policy_receipt, deadline_ns),
+        require_terminal=require_terminal)
 
 
 def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
-                                  operation, v2=None):
+                                  operation, v2=None, require_terminal=None):
     from ._financial_connection_policy import _open_enrolled_financial_connection
     from ._financial_preflight import _financial_state_commitment_locked
 
@@ -383,7 +388,7 @@ def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
         if (candidate.scope[:3] != identity or candidate.successor != revision + 1
                 or operation != _v2_pending_token(
                     expected_row, expected_catalog, candidate, checkpoint_revision,
-                    policy_receipt, deadline_ns)):
+                    policy_receipt, deadline_ns, require_terminal=require_terminal)):
             raise ValueError(_ERROR)
     pending = expected_row[:11] + (operation, None, 0)
 
@@ -400,7 +405,7 @@ def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
     # _transition commits and cold-reads the new row before returning.
     enrollment = expected_row[:5] + expected_row[6:9]
     with _pinned_authority_clear(registry, enrollment):
-        _transition(registry, identity, prepare)
+        _transition(registry, identity, prepare, require_terminal=require_terminal)
     # The independent pin, not candidate file metadata, selects the store.
     with _open_enrolled_financial_connection(
             str(store), device=expected_row[7], inode=expected_row[8]) as db:
@@ -438,7 +443,7 @@ def _prearm_pinned_operation_impl(registry, *, expected_row, expected_catalog,
                           _pinned_authority_clear(registry, enrollment))
         with authority_lock, closing(_open(registry)) as registry_db:
             registry_db.execute("BEGIN IMMEDIATE")
-            if (_read(registry_db, identity) != pending
+            if (_read(registry_db, identity, require_terminal=require_terminal) != pending
                     or (v2 is not None and monotonic_ns() >= deadline_ns)):
                 raise ValueError(_ERROR)
             _store(registry, pending, store)
@@ -750,7 +755,7 @@ class _StagedCommitFence:
 def _commit_fresh_pinned_v2_observation(
         registry, *, original_row, expected_catalog, candidate, expected,
         expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
-        equity, mark_receipt, reconciled, marks_verified):
+        equity, mark_receipt, reconciled, marks_verified, require_terminal):
     """Restricted same-invocation observation writer, not an OMS entry point.
 
     Original enrollment, catalog, mark, full successor and freshness pins
@@ -779,7 +784,8 @@ def _commit_fresh_pinned_v2_observation(
     pending = _prearm_pinned_v2_observation(
         registry, expected_row=original_row, expected_catalog=expected_catalog,
         candidate=candidate, expected_checkpoint_revision=expected_checkpoint_revision,
-        expected_policy_receipt=expected_policy_receipt, deadline_ns=deadline_ns)
+        expected_policy_receipt=expected_policy_receipt, deadline_ns=deadline_ns,
+        require_terminal=require_terminal)
     registry = Path(registry).absolute()
     store = _path(original_row[6])
     identity = (original_row[1], original_row[2], original_row[4])
@@ -803,7 +809,7 @@ def _commit_fresh_pinned_v2_observation(
         with _pinned_authority_clear(registry, enrollment):
             with closing(_open(registry)) as check:
                 check.execute("BEGIN IMMEDIATE")
-                if _read(check, identity) != pending:
+                if _read(check, identity, require_terminal=require_terminal) != pending:
                     raise ValueError(_ERROR)
                 _store(registry, pending, store)
             fresh()
@@ -816,11 +822,11 @@ def _commit_fresh_pinned_v2_observation(
             fresh()
             # Burn the one-shot marker before financial COMMIT. Any failure
             # from here leaves durable containment; never reset or replay.
-            if _transition(registry, identity, consume, store) != consumed:
+            if _transition(registry, identity, consume, store, require_terminal=require_terminal) != consumed:
                 raise ValueError(_ERROR)
             with closing(_open(registry)) as check:
                 check.execute("BEGIN IMMEDIATE")
-                if _read(check, identity) != consumed:
+                if _read(check, identity, require_terminal=require_terminal) != consumed:
                     raise ValueError(_ERROR)
                 _store(registry, consumed, store)
                 if (_financial_state_commitment_locked(db, expected_catalog)
@@ -828,7 +834,7 @@ def _commit_fresh_pinned_v2_observation(
                     raise ValueError(_ERROR)
                 fresh()
                 db.commit()
-                if db.in_transaction or _read(check, identity) != consumed:
+                if db.in_transaction or _read(check, identity, require_terminal=require_terminal) != consumed:
                     raise ValueError(_ERROR)
     # Consumed-attempt evidence only; finalizer must cold-verify it.
     return consumed

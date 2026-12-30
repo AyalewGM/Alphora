@@ -297,10 +297,11 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                 candidate=candidate,
                                 expected_checkpoint_revision=revision + int(scenario == "stale-checkpoint"),
                                 expected_policy_receipt="f" * 64 if scenario == "stale-policy" else state.policy_receipt,
-                                deadline_ns=monotonic_ns() + (-1 if scenario == "expired" else 30_000_000_000))
+                                deadline_ns=monotonic_ns() + (-1 if scenario == "expired" else 30_000_000_000),
+                                require_terminal=False)
                     token = _v2_pending_token(
                         expected, catalog, candidate, args["expected_checkpoint_revision"],
-                        args["expected_policy_receipt"], max(0, args["deadline_ns"]))
+                        args["expected_policy_receipt"], max(0, args["deadline_ns"]), require_terminal=False)
                     pending = expected[:11] + (token, None, 0)
                     if scenario == "current":
                         from unittest.mock import patch
@@ -321,7 +322,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             (candidate, revision, state.policy_receipt, args["deadline_ns"] + 1),
                         ):
                             self.assertNotEqual(token, _v2_pending_token(
-                                expected, catalog, replacement, cp, policy, deadline))
+                                expected, catalog, replacement, cp, policy, deadline, require_terminal=False))
                         legacy = dict(portfolio="portfolio", authority="authority",
                             epoch="epoch", store=store, revision=revision, prior=prior,
                             operation=token, expected="f" * 64)
@@ -392,7 +393,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                              "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
                              "fenced-loss-after-commit", "fenced-terminal-success",
                              "fenced-terminal-ack-fault", "fenced-terminal-insert-fault",
-                             "fenced-terminal-later"):
+                             "fenced-terminal-later", "fenced-terminal-genesis-downgrade",
+                             "fenced-terminal-stage-downgrade"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -444,8 +446,13 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             db.execute(_TERMINAL_DDL)
                         db.commit()
                     deadline = monotonic_ns() + 30_000_000_000
+                    terminal_mode = scenario.startswith("fenced-terminal-")
                     token = _v2_pending_token(
-                        original, catalog, row, 0, state.policy_receipt, deadline)
+                        original, catalog, row, 0, state.policy_receipt, deadline,
+                        require_terminal=terminal_mode)
+                    self.assertNotEqual(token, _v2_pending_token(
+                        original, catalog, row, 0, state.policy_receipt, deadline,
+                        require_terminal=not terminal_mode))
                     def lose_commit_ack(path, action):
                         # Run the actual SQLite COMMIT before losing its acknowledgement.
                         # Restrict the injected connection to the exact enrolled file;
@@ -476,9 +483,38 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                     expected_policy_receipt=state.policy_receipt,
                                     deadline_ns=deadline, equity=D("99999"),
                                     mark_receipt="b" * 64, reconciled=True,
-                                    marks_verified=True)
+                                    marks_verified=True, require_terminal=terminal_mode)
                         def commit():
                             return _commit_fresh_pinned_v2_observation(registry, **args)
+                        if scenario in ("fenced-terminal-genesis-downgrade",
+                                        "fenced-terminal-stage-downgrade"):
+                            def drop_terminal():
+                                with closing(sqlite3.connect(registry)) as db:
+                                    db.execute("DROP TABLE veto_registry_v3_terminal")
+                                    db.commit()
+                            if scenario == "fenced-terminal-genesis-downgrade":
+                                drop_terminal()
+                                with self.assertRaises(ValueError):
+                                    commit()
+                                wanted = original
+                            else:
+                                def downgrade_after_prearm(*a, **kw):
+                                    result = _transition(*a, **kw)
+                                    drop_terminal()
+                                    return result
+                                with patch("alphora._financial_operation_registry._transition",
+                                           side_effect=downgrade_after_prearm):
+                                    with self.assertRaises(ValueError):
+                                        commit()
+                                wanted = original[:11] + (token, None, 0)
+                            with closing(sqlite3.connect(registry)) as cold:
+                                self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3").fetchone(), wanted)
+                            with closing(sqlite3.connect(store)) as cold:
+                                cold.execute("BEGIN IMMEDIATE")
+                                self.assertEqual(_financial_state_commitment_locked(cold, catalog), prior)
+                                self.assertEqual(_v2_history_locked(cold, catalog), ())
+                                cold.rollback()
+                            continue
                         if scenario == "fenced-consumed-fault":
                             def lose_ack(*a, **kw):
                                 result = _transition(*a, **kw)
@@ -516,7 +552,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                         _prearm_pinned_v2_observation(
                             registry, expected_row=original, expected_catalog=catalog,
                             candidate=row, expected_checkpoint_revision=0,
-                            expected_policy_receipt=state.policy_receipt, deadline_ns=deadline)
+                            expected_policy_receipt=state.policy_receipt, deadline_ns=deadline,
+                            require_terminal=False)
                         # Synthetic consumed-attempt fixture, not an operational
                         # commit fence. Exercise the new finalizer independently.
                         consumed = int(scenario != "unconsumed")
@@ -651,7 +688,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                      deadline_ns=monotonic_ns() + 30_000_000_000)
                         _commit_fresh_pinned_v2_observation(
                             registry, **args2, equity=D("99998"), mark_receipt="c" * 64,
-                            reconciled=True, marks_verified=True)
+                            reconciled=True, marks_verified=True, require_terminal=True)
                         later = _finalize_committed_v2_observation(
                             registry, **args2, require_terminal=True)
                         self.assertEqual(later[9:11], (2, expected2))

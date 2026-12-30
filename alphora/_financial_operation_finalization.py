@@ -63,7 +63,7 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
 def _finalize_committed_v2_observation(
         registry, *, original_row, expected_catalog, candidate, expected,
         expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
-        require_terminal=False):
+        require_terminal):
     """Restricted reconciliation of an already consumed, committed observation.
 
     Every original pin must come from independently authenticated evidence.
@@ -81,7 +81,8 @@ def _finalize_committed_v2_observation(
         raise ValueError(_ERROR)
     prior, expected, operation = _v2_finalization_identity(
         original_row, expected_catalog, candidate, expected,
-        expected_checkpoint_revision, expected_policy_receipt, deadline_ns)
+        expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
+        require_terminal=require_terminal)
     return _finalize_verified_successor(
         registry, store=original_row[6], expected_catalog=expected_catalog,
         expected=expected, required_loss=None,
@@ -93,7 +94,7 @@ def _finalize_committed_v2_observation(
 
 
 def _v2_finalization_identity(original_row, expected_catalog, candidate, expected,
-                              checkpoint_revision, policy_receipt, deadline_ns):
+                              checkpoint_revision, policy_receipt, deadline_ns, *, require_terminal):
     from ._receipt_persistence_v2 import _require_v2_catalog, _values
     _values(candidate)
     _require_v2_catalog(expected_catalog)
@@ -110,7 +111,7 @@ def _v2_finalization_identity(original_row, expected_catalog, candidate, expecte
         raise ValueError(_ERROR)
     operation = _v2_pending_token(
         original_row, expected_catalog, candidate,
-        checkpoint_revision, policy_receipt, deadline_ns)
+        checkpoint_revision, policy_receipt, deadline_ns, require_terminal=require_terminal)
     return prior, expected, operation
 
 
@@ -136,7 +137,8 @@ def _confirm_v2_terminal_observation(
     from ._receipt_persistence_v2 import _v2_history_locked
     prior, expected, operation = _v2_finalization_identity(
         original_row, expected_catalog, candidate, expected,
-        expected_checkpoint_revision, expected_policy_receipt, deadline_ns)
+        expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
+        require_terminal=True)
     enrollment = original_row[:5] + original_row[6:9]
     if (type(current_row) is not tuple or len(current_row) != 14
             or current_row[11:] != (None, None, 0)
@@ -161,7 +163,7 @@ def _confirm_v2_terminal_observation(
             raise ValueError(_ERROR)
         with closing(_open(registry)) as db:
             db.execute("BEGIN IMMEDIATE")
-            observed = _read(db, candidate.scope[:3])
+            observed = _read(db, candidate.scope[:3], require_terminal=True)
             _store(registry, observed, store)
             if (observed != current_row
                     or _terminal_record(db, candidate.successor) != terminal
