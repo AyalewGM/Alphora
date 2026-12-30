@@ -394,7 +394,10 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                              "fenced-loss-after-commit", "fenced-terminal-success",
                              "fenced-terminal-ack-fault", "fenced-terminal-insert-fault",
                              "fenced-terminal-later", "fenced-terminal-genesis-downgrade",
-                             "fenced-terminal-stage-downgrade"):
+                             "fenced-terminal-stage-downgrade",
+                             "fenced-terminal-consumed-downgrade",
+                             "fenced-terminal-old-pending", "fenced-terminal-old-consumed",
+                             "fenced-terminal-old-terminal"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -486,8 +489,45 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                     marks_verified=True, require_terminal=terminal_mode)
                         def commit():
                             return _commit_fresh_pinned_v2_observation(registry, **args)
+                        # Reproduce the pre-mode-binding token encoding.
+                        import hashlib
+                        import json
+                        from alphora._receipt_persistence_v2 import _values
+                        legacy_payload = ("alphora-v2-observation-pending-v1",
+                                          original, catalog, _values(row), 0,
+                                          state.policy_receipt, deadline)
+                        legacy_token = "v2-observation-" + hashlib.sha256(json.dumps(
+                            legacy_payload, ensure_ascii=True, separators=(",", ":"),
+                            allow_nan=False).encode("ascii")).hexdigest()
+                        self.assertNotEqual(legacy_token, token)
+                        if scenario in ("fenced-terminal-old-pending",
+                                        "fenced-terminal-old-consumed"):
+                            started = int(scenario.endswith("-consumed"))
+                            wanted = original[:11] + (legacy_token,
+                                                      expected if started else None, started)
+                            with closing(sqlite3.connect(registry)) as db:
+                                db.execute("UPDATE veto_registry_v3 SET operation=?, "
+                                           "expected=?, commit_started=?", wanted[11:])
+                                db.commit()
+                                reg_before = tuple(db.iterdump())
+                            with closing(sqlite3.connect(store)) as db:
+                                fin_before = tuple(db.iterdump())
+                            with self.assertRaises(ValueError):
+                                commit()
+                            finalize_args = {k: v for k, v in args.items() if k not in
+                                             ("equity", "mark_receipt", "reconciled", "marks_verified")}
+                            with self.assertRaises(ValueError):
+                                _finalize_committed_v2_observation(registry, **finalize_args)
+                            with closing(sqlite3.connect(registry)) as cold:
+                                self.assertEqual(tuple(cold.iterdump()), reg_before)
+                                self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
+                                                 .fetchone(), wanted)
+                            with closing(sqlite3.connect(store)) as cold:
+                                self.assertEqual(tuple(cold.iterdump()), fin_before)
+                            continue
                         if scenario in ("fenced-terminal-genesis-downgrade",
-                                        "fenced-terminal-stage-downgrade"):
+                                        "fenced-terminal-stage-downgrade",
+                                        "fenced-terminal-consumed-downgrade"):
                             def drop_terminal():
                                 with closing(sqlite3.connect(registry)) as db:
                                     db.execute("DROP TABLE veto_registry_v3_terminal")
@@ -500,13 +540,17 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             else:
                                 def downgrade_after_prearm(*a, **kw):
                                     result = _transition(*a, **kw)
-                                    drop_terminal()
+                                    after_consumption = scenario.endswith("-consumed-downgrade")
+                                    if result[13] == int(after_consumption):
+                                        drop_terminal()
                                     return result
                                 with patch("alphora._financial_operation_registry._transition",
                                            side_effect=downgrade_after_prearm):
                                     with self.assertRaises(ValueError):
                                         commit()
-                                wanted = original[:11] + (token, None, 0)
+                                wanted = (original[:11] + (token, expected, 1)
+                                          if scenario.endswith("-consumed-downgrade") else
+                                          original[:11] + (token, None, 0))
                             with closing(sqlite3.connect(registry)) as cold:
                                 self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3").fetchone(), wanted)
                             with closing(sqlite3.connect(store)) as cold:
@@ -599,7 +643,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     if scenario in ("success", "fenced-success",
                                     "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
                                     "fenced-terminal-success", "fenced-terminal-ack-fault",
-                                    "fenced-terminal-insert-fault", "fenced-terminal-later"):
+                                    "fenced-terminal-insert-fault", "fenced-terminal-later",
+                                    "fenced-terminal-old-terminal"):
                         finalized = original[:9] + (1, expected, None, None, 0)
                         if scenario == "fenced-terminal-insert-fault":
                             def fail_insert(db, terminal):
@@ -642,6 +687,27 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             del replay["require_terminal"]
                             self.assertEqual(_confirm_v2_terminal_observation(registry, **replay),
                                              terminal)
+                            if scenario == "fenced-terminal-old-terminal":
+                                # Model a previous-version terminal token with identical
+                                # financial evidence. It is not a current-mode receipt.
+                                with closing(sqlite3.connect(registry)) as db:
+                                    db.execute("UPDATE veto_registry_v3_terminal SET operation=?",
+                                               (legacy_token,))
+                                    db.commit()
+                                    old_dump = tuple(db.iterdump())
+                                with self.assertRaises(ValueError):
+                                    _confirm_v2_terminal_observation(registry, **replay)
+                                with self.assertRaises(ValueError):
+                                    _finalize_committed_v2_observation(registry, **args)
+                                with self.assertRaises(ValueError):
+                                    _commit_fresh_pinned_v2_observation(
+                                        registry, **args, equity=D("99999"),
+                                        mark_receipt="b" * 64, reconciled=True, marks_verified=True)
+                                with closing(sqlite3.connect(registry)) as cold:
+                                    self.assertEqual(tuple(cold.iterdump()), old_dump)
+                                with closing(sqlite3.connect(store)) as cold:
+                                    self.assertEqual(tuple(cold.iterdump()), before)
+                                continue
                             for change in (dict(deadline_ns=deadline + 1),
                                            dict(expected="f" * 64),
                                            dict(current_row=original)):
