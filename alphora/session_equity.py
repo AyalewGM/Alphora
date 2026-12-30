@@ -172,7 +172,7 @@ class SessionEquityCheckpoint:
         self._db = db
 
     @contextmanager
-    def _atomic(self):
+    def _atomic(self, *, read_only=False):
         # A checkpoint may share the owning book's transaction. Roll back
         # *this operation's* partial writes even if its caller catches an
         # exception and later commits unrelated book work.
@@ -189,6 +189,9 @@ class SessionEquityCheckpoint:
                 # Generated internally, never user-controlled SQL.
                 self._db.execute(f"SAVEPOINT {savepoint}")
             entry_acknowledged = True
+            if not read_only:
+                from ._financial_transaction import _reject_unsupported_receipt_store
+                _reject_unsupported_receipt_store(self._db)
             yield
             if own:
                 self._db.execute("COMMIT")
@@ -778,7 +781,7 @@ class SessionEquityCheckpoint:
         return actual
 
     def snapshot(self):
-        with self._atomic():
+        with self._atomic(read_only=True):
             return self._read()
 
     def _require_owner_transaction(self):
@@ -945,7 +948,8 @@ class SessionEquityCheckpoint:
                    "financial_operation_receipts_v1",
                    "financial_capacity_reservations_v1")
         placeholders = ",".join("?" for _ in markers)
-        if self._db.execute(
+        from ._financial_transaction import _receipt_namespace_entries
+        if _receipt_namespace_entries(self._db) or self._db.execute(
                 f"SELECT 1 FROM main.sqlite_master WHERE lower(name) IN "
                 f"({placeholders}) OR lower(tbl_name) IN ({placeholders}) LIMIT 1",
                 markers + markers).fetchone():

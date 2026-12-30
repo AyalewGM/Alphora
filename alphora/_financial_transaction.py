@@ -107,6 +107,22 @@ def _recover_failed_write(db, original):
             raise original from disposal
 
 
+def _receipt_namespace_entries(db):
+    """Reserve the complete namespace; SQL LIKE underscores are wildcards."""
+    prefix = "financial_operation_receipts_"
+    return tuple(db.execute(
+        "SELECT name,tbl_name FROM main.sqlite_master WHERE "
+        "substr(lower(name),1,?)=? OR substr(lower(tbl_name),1,?)=?",
+        (len(prefix), prefix, len(prefix), prefix)))
+
+
+def _reject_unsupported_receipt_store(db):
+    # Preserve V1 behavior. Do not mistake V2/unknown catalogs for fixtures.
+    if any(table != "financial_operation_receipts_v1"
+           for name, table in _receipt_namespace_entries(db)):
+        raise ValueError("FINANCIAL_RECEIPT_VERSION_UNSUPPORTED")
+
+
 def _reject_receipt_store(db):
     """Reject the protected namespace, even if empty or malformed.
 
@@ -114,10 +130,7 @@ def _reject_receipt_store(db):
     This observation is not enrollment evidence or a cross-connection lock;
     the writer must repeat it inside BEGIN IMMEDIATE.
     """
-    if db.execute(
-            "SELECT 1 FROM main.sqlite_master "
-            "WHERE lower(name)='financial_operation_receipts_v1' LIMIT 1"
-    ).fetchone() is not None:
+    if _receipt_namespace_entries(db):
         raise ValueError("PROTECTED_FINANCIAL_OWNER_REQUIRED")
 
 
@@ -162,6 +175,7 @@ def _financial_write(db, snapshots, *, commit_fence=None):
     tx = None
     try:
         db.execute("BEGIN IMMEDIATE")
+        _reject_unsupported_receipt_store(db)
         if commit_fence is not None:
             commit_fence._require_unconsumed(db)
         tx = _FinancialWrite(db, snapshots)

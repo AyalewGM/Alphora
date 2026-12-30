@@ -234,6 +234,8 @@ def _prearm_pinned_operation(registry, *, expected_row, expected_catalog,
             or expected_catalog is None or expected_row[5] is not None
             or expected_row[11:] != (None, None, 0)):
         raise ValueError(_ERROR)
+    from ._receipt_persistence_v2 import _reject_unsupported_receipt_catalog
+    _reject_unsupported_receipt_catalog(expected_catalog)
     portfolio, authority, epoch = tuple(map(
         _identity, (expected_row[1], expected_row[2], expected_row[4])))
     if portfolio == authority:
@@ -446,6 +448,9 @@ class _StagedCommitFence:
         if self._state[1] == self._state[3]:
             raise ValueError(_ERROR)
         self._used = False
+        from ._receipt_persistence_v2 import _reject_unsupported_receipt_catalog
+        if expected_catalog is not None:
+            _reject_unsupported_receipt_catalog(expected_catalog)
         self._expected_catalog = expected_catalog
         self._bound_db = None
         self._prior_receipts = None

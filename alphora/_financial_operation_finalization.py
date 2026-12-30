@@ -35,6 +35,9 @@ def _finalize_committed_operation(registry, *, store, expected_catalog,
     enrollment pin must be the original independently authenticated immutable
     registry fields, not a new pin derived from the finalization candidate.
     """
+    from ._receipt_persistence_v2 import _reject_unsupported_receipt_catalog
+    if expected_catalog is not None:
+        _reject_unsupported_receipt_catalog(expected_catalog)
     receipt = _receipt_row(**operation_identity)
     successor, portfolio, authority, epoch, operation, prior, _ = receipt
     expected = _digest(expected)

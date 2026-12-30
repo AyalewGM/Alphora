@@ -128,7 +128,7 @@ def _commitment_row(row):
                       separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
-def _financial_state_evidence_locked(db, expected_catalog):
+def _financial_state_evidence_locked(db, expected_catalog, *, domain="full"):
     """Hash all catalog entries and table row multisets on one transaction.
 
     The catalog must come from trusted reference code. The caller owns the
@@ -149,6 +149,21 @@ def _financial_state_evidence_locked(db, expected_catalog):
     actual = _catalog(db)
     if actual != expected_catalog:
         raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
+    # The registry commitment remains full-state. V2 receipt content uses
+    # a separate domain so the receipt never contains its own full-state hash.
+    omitted = ()
+    version = _FINANCIAL_COMMITMENT_VERSION
+    if domain != "full":
+        from ._receipt_persistence_v2 import _require_v2_catalog
+        _require_v2_catalog(actual)
+        omitted = ("financial_operation_receipts_v2",)
+        if domain == "receipt-content-v2":
+            version = b"alphora-financial-receipt-content-v2"
+        elif domain == "receipt-economics-v2":
+            version = b"alphora-financial-receipt-economics-v2"
+            omitted += _CHECKPOINT_WRITE_TABLES
+        else:
+            raise ValueError("FINANCIAL_COMMITMENT_DOMAIN_UNSUPPORTED")
     digest = hashlib.sha256()
     encoded_bytes = 0
     total_rows = 0
@@ -165,14 +180,14 @@ def _financial_state_evidence_locked(db, expected_catalog):
         digest.update(len(payload).to_bytes(8, "big"))
         digest.update(payload)
 
-    frame(_FINANCIAL_COMMITMENT_VERSION)
+    frame(version)
     frame(_commitment_row(actual[0]))
     frame(_commitment_row(actual[1]))
     frame(str(len(actual[2])).encode("ascii"))
     for entry in actual[2]:
         frame(_commitment_row(entry))
     for kind, name, _, _ in actual[2]:
-        if kind != "table":
+        if kind != "table" or name in omitted:
             continue
         frame(_commitment_row((name,)))
         rows = []
