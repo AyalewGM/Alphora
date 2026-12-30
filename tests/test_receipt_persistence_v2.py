@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from alphora._financial_genesis import _create_financial_store
 from alphora._financial_preflight import _catalog, _financial_state_commitment_locked
@@ -14,7 +15,7 @@ from alphora._financial_operation_registry import _StagedCommitFence
 from alphora._receipt_persistence_v2 import (
     _RECEIPT_V2_DDL, _append_v2_observation_locked,
     _v2_history_locked, _v2_content_and_economics_locked,
-    _reject_unsupported_receipt_catalog,
+    _reject_unsupported_receipt_catalog, _stage_v2_positive_observation_locked,
 )
 from alphora._receipt_transition_v2 import _ReceiptV2, _request_digest_v2
 from alphora.broker._local_venue_config import _LocalVenueConfig
@@ -112,3 +113,90 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                     _reject_receipt_store(db)
                 with self.assertRaisesRegex(ValueError, "FINANCIAL_RECEIPT_VERSION_UNSUPPORTED"):
                     _reject_unsupported_receipt_catalog(_catalog(db))
+
+
+    def test_stage_aborts_whole_owner_on_caught_failure(self):
+        session = "2026-12-16"
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "financial.db"
+                _create_financial_store(
+                    path, session_id=session,
+                    venue_config=_LocalVenueConfig("fixture-venue", D(100000), D(0), D(1)),
+                    checkpoint_opening_receipt="a" * 64)
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode=" + journal)
+                    db.execute("PRAGMA foreign_keys=ON")
+                    db.execute("PRAGMA recursive_triggers=ON")
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute(_RECEIPT_V2_DDL)
+                    checkpoint = SessionEquityCheckpoint(db)
+                    # Construct expected pins in a rolled-back fixture transaction.
+                    db.execute("BEGIN IMMEDIATE")
+                    catalog = _catalog(db)
+                    original = _financial_state_commitment_locked(db, catalog)
+                    initial = checkpoint._snapshot_in_transaction()
+                    content, economics = _v2_content_and_economics_locked(db, catalog)
+                    mark = dict(session_id=session, equity=D("99999"), receipt="b" * 64,
+                                expected_revision=0, reconciled=True, marks_verified=True)
+                    expected_state = checkpoint._observe_in_transaction(**mark)
+                    successor, after_economics = _v2_content_and_economics_locked(db, catalog)
+                    row = _ReceiptV2(("portfolio", "authority", "epoch", session),
+                                     0, 0, 1, "observe-mark", "mark-1", "0" * 64,
+                                     content, successor, economics, after_economics)
+                    row = replace(row, request_digest=_request_digest_v2(row))
+                    _append_v2_observation_locked(
+                        db, catalog, candidate=row, pinned_history=(),
+                        pinned_content=content, pinned_economics=economics)
+                    expected = _financial_state_commitment_locked(db, catalog)
+                    db.rollback()
+                    before_dump = tuple(db.iterdump())
+
+                    def stage(**overrides):
+                        args = dict(candidate=row, pinned_full_prior=original,
+                                    pinned_full_expected=expected, equity=mark["equity"],
+                                    mark_receipt=mark["receipt"], expected_checkpoint_revision=0,
+                                    reconciled=True, marks_verified=True)
+                        args.update(overrides)
+                        return _stage_v2_positive_observation_locked(db, catalog, **args)
+
+                    def after_insert(*args, **kwargs):
+                        _append_v2_observation_locked(*args, **kwargs)
+                        raise RuntimeError("after insert")
+
+                    target = "alphora._receipt_persistence_v2._append_v2_observation_locked"
+                    for fault in ("before-insert", "after-insert", "wrong-full-pin", "loss"):
+                        with self.subTest(fault=fault):
+                            db.execute("BEGIN IMMEDIATE")
+                            with self.assertRaises((RuntimeError, ValueError)):
+                                if fault == "before-insert":
+                                    with patch(target, side_effect=RuntimeError("before insert")):
+                                        stage()
+                                elif fault == "after-insert":
+                                    with patch(target, side_effect=after_insert):
+                                        stage()
+                                elif fault == "wrong-full-pin":
+                                    stage(pinned_full_expected="f" * 64)
+                                else:
+                                    stage(equity=D("98000"))
+                            # A caught error cannot commit the checkpoint-only change.
+                            self.assertFalse(db.in_transaction)
+                            db.commit()
+                            self.assertEqual(tuple(db.iterdump()), before_dump)
+                            with closing(sqlite3.connect(path, isolation_level=None)) as cold:
+                                cold.execute("BEGIN IMMEDIATE")
+                                self.assertEqual(_v2_history_locked(cold, catalog), ())
+                                self.assertEqual(_financial_state_commitment_locked(cold, catalog),
+                                                 original)
+                                self.assertEqual(SessionEquityCheckpoint(cold)._snapshot_in_transaction(),
+                                                 initial)
+                                self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(),
+                                                 [("ok",)])
+                                cold.rollback()
+                    db.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(stage(), expected_state)
+                    self.assertTrue(db.in_transaction)
+                    self.assertEqual(_financial_state_commitment_locked(db, catalog), expected)
+                    self.assertEqual(_v2_history_locked(db, catalog), (row,))
+                    db.rollback()  # A provisional stage has no commit authority.
+                    self.assertEqual(tuple(db.iterdump()), before_dump)

@@ -141,3 +141,53 @@ def _append_v2_observation_locked(db, expected_catalog, *, candidate,
         raise ValueError(_ERROR)
     _financial_state_commitment_locked(db, expected_catalog)
     return candidate
+
+
+def _stage_v2_positive_observation_locked(
+        db, expected_catalog, *, candidate, pinned_full_prior,
+        pinned_full_expected, equity, mark_receipt, expected_checkpoint_revision,
+        reconciled, marks_verified):
+    """Stage checkpoint + receipt as one provisional financial owner effect.
+
+    Only for a future authenticated, serialized owner holding BEGIN IMMEDIATE.
+    The full pins and mark must be independently authenticated by that owner;
+    this prototype neither establishes authority nor commits. Never route a
+    LOSS observation here: independent durable veto publication and its
+    recovery protocol are required first. Existing V1 owners still reject V2.
+    Any failed stage aborts the *entire* transaction, not just the receipt
+    insertion, even if the caller catches the exception.
+    """
+    from ._financial_preflight import _financial_state_commitment_locked
+    from ._financial_transaction import _recover_failed_write
+    from .session_equity import SessionEquityCheckpoint
+
+    if not db.in_transaction:
+        raise ValueError(_ERROR)
+    try:
+        _values(candidate)
+        history = _v2_history_locked(db, expected_catalog)
+        prior, economics = _v2_content_and_economics_locked(db, expected_catalog)
+        if (_financial_state_commitment_locked(db, expected_catalog) != pinned_full_prior
+                or candidate.prior != prior or candidate.economic_prior != economics
+                or candidate.successor != len(history) + 1
+                or any(row.instance == candidate.instance for row in history)):
+            raise ValueError(_ERROR)
+        checkpoint = SessionEquityCheckpoint(db)
+        before = checkpoint._snapshot_in_transaction()
+        if before.halted or before.permanent_veto_reason is not None:
+            raise ValueError(_ERROR)
+        state = checkpoint._observe_in_transaction(
+            session_id=candidate.scope[3], equity=equity, receipt=mark_receipt,
+            expected_revision=expected_checkpoint_revision,
+            reconciled=reconciled, marks_verified=marks_verified)
+        if state.halted or state.permanent_veto_reason is not None:
+            raise ValueError(_ERROR)
+        _append_v2_observation_locked(
+            db, expected_catalog, candidate=candidate, pinned_history=history,
+            pinned_content=prior, pinned_economics=economics)
+        if _financial_state_commitment_locked(db, expected_catalog) != pinned_full_expected:
+            raise ValueError(_ERROR)
+        return state
+    except BaseException as original:
+        _recover_failed_write(db, original)
+        raise
