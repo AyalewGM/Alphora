@@ -172,14 +172,77 @@ class SessionEquityCheckpointTests(unittest.TestCase):
                                 db.execute('CREATE TABLE "' + marker.upper() + '" (x)')
                             before = tuple(db.iterdump())
                             old = checkpoint.snapshot()
-                            with self.assertRaisesRegex(
-                                    ValueError, "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"):
+                            # The uppercase malformed V1 marker is now rejected
+                            # at the earlier unsupported-catalog fence. All other
+                            # legacy fragments retain the rollover-specific error.
+                            error = ("FINANCIAL_RECEIPT_VERSION_UNSUPPORTED"
+                                     if marker == "financial_operation_receipts_v1"
+                                     else "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER")
+                            with self.assertRaisesRegex(ValueError, "^" + error + "$"):
                                 checkpoint.rollover(previous_session=old.session_id,
                                     next_session="2026-11-03", opening_equity=D("105000"),
                                     opening_receipt=C, expected_revision=old.revision,
                                     reconciled=True, zero_pending=True, verified_calendar=True)
                             self.assertEqual(checkpoint.snapshot(), old)
                             self.assertEqual(tuple(db.iterdump()), before)
+                        db.close()
+
+    def test_receipt_namespace_rollover_rejections_preserve_exact_state(self):
+        from alphora._financial_operation_receipt import _RECEIPT_DDL
+
+        unsupported = "FINANCIAL_RECEIPT_VERSION_UNSUPPORTED"
+        common_owner = "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"
+        cases = (
+            ("lowercase malformed V1",
+             ("CREATE TABLE financial_operation_receipts_v1 (x)",), common_owner),
+            ("canonical V1", (_RECEIPT_DDL,), common_owner),
+            ("mixed case V1",
+             ("CREATE TABLE Financial_Operation_Receipts_V1 (x)",), unsupported),
+            ("unknown version",
+             ("CREATE TABLE financial_operation_receipts_v9 (x)",), unsupported),
+            ("named index on unrelated table",
+             ("CREATE TABLE unrelated (x)",
+              "CREATE INDEX financial_operation_receipts_v9 ON unrelated(x)"),
+             unsupported),
+            ("named trigger on unrelated table",
+             ("CREATE TABLE unrelated (x)",
+              "CREATE TRIGGER financial_operation_receipts_v9 AFTER INSERT ON unrelated "
+              "BEGIN SELECT 1; END"), unsupported),
+        )
+        for label, statements, error in cases:
+            for journal in ("DELETE", "WAL"):
+                with self.subTest(case=label, journal=journal), tempfile.TemporaryDirectory() as root:
+                    path = str(Path(root) / "namespace.sqlite")
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        self.assertEqual(db.execute(
+                            "PRAGMA journal_mode=" + journal).fetchone()[0].upper(), journal)
+                        checkpoint = SessionEquityCheckpoint(db)
+                        checkpoint.bootstrap("2026-11-02", D("100000"), A,
+                                             proven_new_book=True)
+                        checkpoint.observe(session_id="2026-11-02",
+                            equity=D("105000"), receipt=B, expected_revision=0,
+                            reconciled=True, marks_verified=True)
+                        for statement in statements:
+                            db.execute(statement)
+                        before = tuple(db.iterdump())
+                        old = checkpoint.snapshot()
+                        with self.assertRaisesRegex(ValueError, "^" + error + "$"):
+                            checkpoint.rollover(previous_session=old.session_id,
+                                next_session="2026-11-03", opening_equity=D("105000"),
+                                opening_receipt=C, expected_revision=old.revision,
+                                reconciled=True, zero_pending=True, verified_calendar=True)
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(checkpoint.snapshot(), old)
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    finally:
+                        db.close()
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        self.assertEqual(SessionEquityCheckpoint(db).snapshot(), old)
+                        self.assertEqual(tuple(db.iterdump()), before)
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    finally:
                         db.close()
 
     def test_stale_revision_replay_and_bad_provenance_fail_closed(self):
