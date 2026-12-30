@@ -485,7 +485,7 @@ def _publish_loss(registry, *, portfolio, authority, epoch, token):
     return _transition(registry, (portfolio, authority, epoch), transform)
 
 
-def _publish_pinned_loss(registry, *, expected_row, token):
+def _publish_pinned_loss(registry, *, expected_row, token, require_terminal=None):
     """Publish or confirm a sticky LOSS using independent enrollment evidence.
 
     The caller must authenticate the registry path, enrollment pin, observed
@@ -533,7 +533,11 @@ def _publish_pinned_loss(registry, *, expected_row, token):
                                  minimum_generation=0, token=token)
     except ValueError as error:
         raise ValueError(_ERROR) from error
-    return _transition(registry, (portfolio, authority, epoch), transform)
+    # Check the pinned mode only after the independent latch. Schema damage
+    # must not prevent that one-way safety write, but must prevent claiming
+    # successful registry publication or cold confirmation.
+    return _transition(registry, (portfolio, authority, epoch), transform,
+                       require_terminal=require_terminal)
 
 
 def _observe_after_pinned_prearm(registry, *, expected_row, expected_catalog,
@@ -852,7 +856,8 @@ def _commit_fresh_pinned_v2_observation(
         loss_token = "v2-loss-" + hashlib.sha256(json.dumps(
             payload, ensure_ascii=True, separators=(",", ":"),
             allow_nan=False).encode("ascii")).hexdigest()
-        _publish_pinned_loss(registry, expected_row=pending, token=loss_token)
+        _publish_pinned_loss(registry, expected_row=pending, token=loss_token,
+                             require_terminal=require_terminal)
         raise
     # Consumed-attempt evidence only; finalizer must cold-verify it.
     return consumed

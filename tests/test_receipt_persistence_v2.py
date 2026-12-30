@@ -397,7 +397,11 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                              "fenced-terminal-stage-downgrade",
                              "fenced-terminal-consumed-downgrade",
                              "fenced-terminal-old-pending", "fenced-terminal-old-consumed",
-                             "fenced-terminal-old-terminal"):
+                             "fenced-terminal-old-terminal",
+                             "fenced-terminal-observed-loss",
+                             "fenced-terminal-loss-registry-fault",
+                             "fenced-terminal-unverified-loss",
+                             "fenced-terminal-loss-mode-downgrade"):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -502,10 +506,12 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                         self.assertNotEqual(legacy_token, token)
                         if scenario in ("fenced-terminal-observed-loss",
                                         "fenced-terminal-loss-registry-fault",
-                                        "fenced-terminal-unverified-loss"):
+                                        "fenced-terminal-unverified-loss",
+                                        "fenced-terminal-loss-mode-downgrade"):
                             args["equity"] = D("98000")
                             invalid = scenario.endswith("unverified-loss")
                             interrupted = scenario.endswith("registry-fault")
+                            downgraded = scenario.endswith("mode-downgrade")
                             if invalid:
                                 args["marks_verified"] = False
                             loss_payload = ("alphora-v2-observed-loss-v1", token,
@@ -517,7 +523,14 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             def fail_registry_publication(*a, **kw):
                                 calls.append(True)
                                 if len(calls) == 2:
-                                    raise OSError("interrupted LOSS registry publication")
+                                    if interrupted:
+                                        raise OSError("interrupted LOSS registry publication")
+                                    # At this cut the financial rollback and independent
+                                    # latch are complete, but registry publication has
+                                    # not begun. Do not certify a legacy-mode registry.
+                                    with closing(sqlite3.connect(registry)) as db:
+                                        db.execute("DROP TABLE veto_registry_v3_terminal")
+                                        db.commit()
                                 return _transition(*a, **kw)
                             if interrupted:
                                 with patch("alphora._financial_operation_registry._transition",
@@ -525,17 +538,28 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                     with self.assertRaisesRegex(OSError, "interrupted LOSS"):
                                         commit()
                                 self.assertEqual(len(calls), 2)
+                            elif downgraded:
+                                with patch("alphora._financial_operation_registry._transition",
+                                           side_effect=fail_registry_publication):
+                                    with self.assertRaises(ValueError):
+                                        commit()
+                                self.assertEqual(len(calls), 2)
                             else:
                                 with self.assertRaises(ValueError):
                                     commit()
                             wanted = original[:11] + (token, None, 0)
-                            if not invalid and not interrupted:
+                            if not invalid and not interrupted and not downgraded:
                                 wanted = wanted[:5] + (loss_token,) + wanted[6:]
                             with closing(sqlite3.connect(registry)) as cold:
                                 self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
                                                  .fetchone(), wanted)
-                                self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3_terminal")
-                                                 .fetchall(), [])
+                                if downgraded:
+                                    self.assertIsNone(cold.execute(
+                                        "SELECT name FROM sqlite_master WHERE name=?",
+                                        ("veto_registry_v3_terminal",)).fetchone())
+                                else:
+                                    self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3_terminal")
+                                                     .fetchall(), [])
                             with closing(sqlite3.connect(authority)) as cold:
                                 self.assertEqual(cold.execute(
                                     "SELECT generation,state,token FROM veto_prepare_v2"
@@ -696,10 +720,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                     "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
                                     "fenced-terminal-success", "fenced-terminal-ack-fault",
                                     "fenced-terminal-insert-fault", "fenced-terminal-later",
-                                    "fenced-terminal-old-terminal",
-                              "fenced-terminal-observed-loss",
-                              "fenced-terminal-loss-registry-fault",
-                              "fenced-terminal-unverified-loss"):
+                                    "fenced-terminal-old-terminal"):
                         finalized = original[:9] + (1, expected, None, None, 0)
                         if scenario == "fenced-terminal-insert-fault":
                             def fail_insert(db, terminal):
@@ -815,7 +836,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                         self.assertEqual(later[9:11], (2, expected2))
                         # Actual independent LOSS publication is sticky; a
                         # historical result is not permission to admit again.
-                        halted = _publish_pinned_loss(registry, expected_row=later, token="loss")
+                        halted = _publish_pinned_loss(registry, expected_row=later, token="loss",
+                                                      require_terminal=True)
                         with closing(sqlite3.connect(registry)) as db:
                             reg_dump = tuple(db.iterdump())
                         with closing(sqlite3.connect(store)) as db:
