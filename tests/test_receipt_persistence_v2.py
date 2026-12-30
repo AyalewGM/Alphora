@@ -374,6 +374,15 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
 
 
     def test_typed_finalizer_requires_consumed_exact_committed_successor(self):
+        self._check_typed_finalizer()
+
+    def test_loss_process_killed_before_independent_latch(self):
+        self._check_typed_finalizer(("fenced-terminal-loss-kill-before-latch",))
+
+    def test_loss_process_killed_after_registry_publication(self):
+        self._check_typed_finalizer(("fenced-terminal-loss-kill-after-registry",))
+
+    def _check_typed_finalizer(self, scenarios=None):
         from time import monotonic_ns
         from alphora._financial_operation_registry import (
             _OPERATION_DDL, _TERMINAL_DDL, _prearm_pinned_v2_observation,
@@ -388,7 +397,8 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
 
         session = "2026-12-16"
         for journal in ("DELETE", "WAL"):
-            for scenario in ("success", "unconsumed", "predecessor", "authority-loss",
+            for scenario in (scenarios if scenarios is not None else (
+                             "success", "unconsumed", "predecessor", "authority-loss",
                              "fenced-success", "fenced-consumed-fault",
                              "fenced-financial-ack-fault", "fenced-finalizer-ack-fault",
                              "fenced-loss-after-commit", "fenced-terminal-success",
@@ -401,7 +411,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                              "fenced-terminal-observed-loss",
                              "fenced-terminal-loss-registry-fault",
                              "fenced-terminal-unverified-loss",
-                             "fenced-terminal-loss-mode-downgrade"):
+                             "fenced-terminal-loss-mode-downgrade")):
                 with (self.subTest(journal=journal, scenario=scenario),
                       tempfile.TemporaryDirectory() as tmp):
                     root = Path(tmp).resolve()
@@ -507,11 +517,15 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                         if scenario in ("fenced-terminal-observed-loss",
                                         "fenced-terminal-loss-registry-fault",
                                         "fenced-terminal-unverified-loss",
-                                        "fenced-terminal-loss-mode-downgrade"):
+                                        "fenced-terminal-loss-mode-downgrade",
+                                        "fenced-terminal-loss-kill-before-latch",
+                                        "fenced-terminal-loss-kill-after-registry"):
                             args["equity"] = D("98000")
                             invalid = scenario.endswith("unverified-loss")
                             interrupted = scenario.endswith("registry-fault")
                             downgraded = scenario.endswith("mode-downgrade")
+                            killed_before = scenario.endswith("kill-before-latch")
+                            killed_after = scenario.endswith("kill-after-registry")
                             if invalid:
                                 args["marks_verified"] = False
                             loss_payload = ("alphora-v2-observed-loss-v1", token,
@@ -532,7 +546,48 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                         db.execute("DROP TABLE veto_registry_v3_terminal")
                                         db.commit()
                                 return _transition(*a, **kw)
-                            if interrupted:
+                            if killed_before or killed_after:
+                                # Child opens its own SQLite connections; no cleanup on SIGKILL.
+                                import multiprocessing
+                                import os
+                                import signal
+                                if "fork" not in multiprocessing.get_all_start_methods():
+                                    self.skipTest("requires POSIX fork and SIGKILL")
+
+                                def terminate_here(*a, **kw):
+                                    os.kill(os.getpid(), signal.SIGKILL)
+
+                                def transition_then_kill(*a, **kw):
+                                    result = _transition(*a, **kw)
+                                    if result[5] == loss_token:
+                                        terminate_here()
+                                    return result
+
+                                def child():
+                                    if killed_before:
+                                        target = "_prepare_registered_veto"
+                                        replacement = terminate_here
+                                    else:
+                                        target = "_transition"
+                                        replacement = transition_then_kill
+                                    with patch("alphora._financial_operation_registry." + target,
+                                               side_effect=replacement):
+                                        commit()
+
+                                proc = multiprocessing.get_context("fork").Process(target=child)
+                                proc.start()
+                                try:
+                                    proc.join(10)
+                                    self.assertFalse(proc.is_alive(), "publication cut not reached")
+                                    self.assertEqual(proc.exitcode, -signal.SIGKILL)
+                                finally:
+                                    if proc.is_alive():
+                                        proc.kill()
+                                        proc.join()
+                                    proc.close()
+                                # Expiration must not explain the retry refusal.
+                                self.assertLess(monotonic_ns(), deadline)
+                            elif interrupted:
                                 with patch("alphora._financial_operation_registry._transition",
                                            side_effect=fail_registry_publication):
                                     with self.assertRaisesRegex(OSError, "interrupted LOSS"):
@@ -548,7 +603,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                 with self.assertRaises(ValueError):
                                     commit()
                             wanted = original[:11] + (token, None, 0)
-                            if not invalid and not interrupted and not downgraded:
+                            if not invalid and not interrupted and not downgraded and not killed_before:
                                 wanted = wanted[:5] + (loss_token,) + wanted[6:]
                             with closing(sqlite3.connect(registry)) as cold:
                                 self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
@@ -563,7 +618,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             with closing(sqlite3.connect(authority)) as cold:
                                 self.assertEqual(cold.execute(
                                     "SELECT generation,state,token FROM veto_prepare_v2"
-                                ).fetchone(), (0, "CLEAR", None) if invalid else
+                                ).fetchone(), (0, "CLEAR", None) if (invalid or killed_before) else
                                                  (1, "PENDING", loss_token))
                             with closing(sqlite3.connect(store)) as cold:
                                 cold.execute("BEGIN IMMEDIATE")
@@ -571,8 +626,11 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                 self.assertEqual(_v2_history_locked(cold, catalog), ())
                                 self.assertEqual(SessionEquityCheckpoint(cold)._snapshot_in_transaction(), state)
                                 cold.rollback()
+                                self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
                             args["equity"] = D("99999")
                             args["marks_verified"] = True
+                            if killed_before or killed_after:
+                                self.assertLess(monotonic_ns(), deadline)
                             with self.assertRaises(ValueError):
                                 commit()
                             continue
