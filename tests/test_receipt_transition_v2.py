@@ -198,5 +198,124 @@ class ReceiptTransitionV2Tests(unittest.TestCase):
         self.assertEqual(self.classify(fill), ("FRESH_CANDIDATE", fill))
 
 
+    def test_existing_pinned_prearm_with_receipt_history_and_logical_ceiling(self):
+        """Synthetic catalog; real existing registry guard, NOT a V2 migration."""
+        from contextlib import closing
+        from dataclasses import astuple
+        import json
+        from pathlib import Path
+        import sqlite3
+        import tempfile
+
+        from alphora._financial_operation_registry import (
+            _OPERATION_DDL, _prearm_pinned_operation, _publish_pinned_loss,
+        )
+        from alphora._financial_preflight import (
+            _catalog, _financial_state_commitment_locked,
+        )
+        from alphora._independent_veto_prepare import _REGISTERED_DDL
+
+        def payload(row):
+            return json.dumps(astuple(row), ensure_ascii=True, separators=(",", ":"))
+
+        for journal in ("DELETE", "WAL"):
+            for scenario in ("original", "resealed", "logical-exhaustion"):
+                with (self.subTest(journal=journal, scenario=scenario),
+                      tempfile.TemporaryDirectory() as tmp):
+                    self.history = ()
+                    self.append("admit-buy", "buy-a", "order-buy")
+                    mark = self.append("observe-mark", "mark-a")
+                    self.append("settle-buy", "fill-a", "order-buy", "buy-a")
+                    candidate = self.make("observe-mark", "mark-next")
+                    original = self.history
+                    altered = replace(mark, instance="substituted")
+                    altered = replace(altered, request_digest=_request_digest_v2(altered))
+                    root = Path(tmp).resolve()
+                    registry, authority, store = (
+                        root / n for n in ("registry.db", "authority.db", "financial.db"))
+                    with closing(sqlite3.connect(authority)) as db:
+                        db.execute(_REGISTERED_DDL)
+                        db.execute("INSERT INTO veto_prepare_v2 VALUES "
+                                   "(1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                        db.commit()
+                    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                         (journal.lower(),))
+                        db.execute("CREATE TABLE receipt_fixture("
+                                   "revision INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+                        db.execute("CREATE TABLE economic_fixture(value TEXT NOT NULL)")
+                        db.execute("INSERT INTO economic_fixture VALUES (?)",
+                                   (original[-1].economic_expected,))
+                        db.executemany("INSERT INTO receipt_fixture VALUES (?,?)",
+                                       [(row.successor, payload(row)) for row in original])
+                        db.execute("BEGIN IMMEDIATE")
+                        catalog = _catalog(db)
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        db.execute("ROLLBACK")
+                    info = store.stat()
+                    expected = (1, "portfolio", "authority", str(authority), "epoch",
+                                None, str(store), info.st_dev, info.st_ino, len(original),
+                                prior, None, None, 0)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(),
+                                         (journal.lower(),))
+                        db.execute(_OPERATION_DDL)
+                        db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   expected)
+                        db.commit()
+                    if scenario == "resealed":
+                        # Replace only history on a cold connection. Never
+                        # reconstruct the original independent pin from it.
+                        with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                            db.execute("UPDATE receipt_fixture SET payload=? WHERE revision=?",
+                                       (payload(altered), mark.successor))
+                        self.history = (original[0], altered, original[2])
+                    self.assertEqual(self.classify(candidate), ("FRESH_CANDIDATE", candidate))
+                    args = dict(expected_row=expected, expected_catalog=catalog,
+                                operation="mark-next")
+                    if scenario == "logical-exhaustion":
+                        # Structural exhaustion only, NOT SQLITE_FULL or
+                        # proof of disk capacity or actual observed LOSS.
+                        with patch("alphora._receipt_transition_v2._MAX_HISTORY", len(original)):
+                            with self.assertRaises(ValueError):
+                                self.classify(candidate)
+                            _publish_pinned_loss(registry, expected_row=expected, token="loss")
+                        expected_after = expected[:5] + ("loss",) + expected[6:]
+                    else:
+                        expected_after = expected[:11] + ("mark-next", None, 0)
+                        if scenario == "resealed":
+                            with self.assertRaises(ValueError):
+                                _prearm_pinned_operation(registry, **args)
+                        else:
+                            self.assertEqual(_prearm_pinned_operation(registry, **args),
+                                             expected_after)
+                    # No retry clears PENDING or LOSS.
+                    with self.assertRaises(ValueError):
+                        _prearm_pinned_operation(registry, **args)
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                         expected_after)
+                    with closing(sqlite3.connect(authority)) as db:
+                        state = db.execute("SELECT * FROM veto_prepare_v2").fetchone()
+                        if scenario == "logical-exhaustion":
+                            self.assertIn("loss", state)
+                            self.assertNotIn("CLEAR", state)
+                        else:
+                            self.assertIn("CLEAR", state)
+                    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                        self.assertEqual(db.execute("SELECT value FROM economic_fixture").fetchall(),
+                                         [(original[-1].economic_expected,)])
+                        self.assertEqual(db.execute(
+                            "SELECT revision, payload FROM receipt_fixture ORDER BY revision").fetchall(),
+                            [(row.successor, payload(row)) for row in self.history])
+                        db.execute("BEGIN IMMEDIATE")
+                        after = _financial_state_commitment_locked(db, catalog)
+                        db.execute("ROLLBACK")
+                        if scenario == "resealed":
+                            self.assertNotEqual(after, prior)
+                        else:
+                            self.assertEqual(after, prior)
+
+
 if __name__ == "__main__":
     unittest.main()
