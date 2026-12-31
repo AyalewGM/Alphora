@@ -97,8 +97,21 @@ class RunnerTests(unittest.TestCase):
         from datetime import timedelta
         from unittest.mock import Mock, patch
         import alphora.runner as runner_mod
+        from alphora.reconcile import Diff
 
+        fatal = Diff("FATAL", "CASH_MISMATCH", "synthetic")
+        warn = Diff("WARN", "CASH_DRIFT", "synthetic")
         for stage, changes in (
+                (1, {"diffs": (fatal,)}),
+                (1, {"status": "WARN", "diffs": (fatal,)}),
+                (1, {"diffs": (warn,)}),
+                (1, {"venue_cash": D("NaN")}),
+                (1, {"open_order_count": -1}),
+                (2, {"diffs": (fatal,)}),
+                (2, {"status": "WARN", "diffs": (fatal,)}),
+                (2, {"diffs": (warn,)}),
+                (2, {"book_cash": D("Infinity")}),
+                (2, {"open_order_count": True}),
                 (1, {"status": "UNKNOWN"}),
                 (1, {"session_id": "2026-11-03"}),
                 (2, {"checked_at": mt(2) - timedelta(seconds=1)}),

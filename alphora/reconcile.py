@@ -73,7 +73,26 @@ def _require_reconciliation_verdict(result, *, session_id, at):
     if (type(result) is not Reconciliation
             or type(result.status) is not str
             or result.status not in (CLEAN, WARN, FATAL)
-            or result.session_id != session_id or result.checked_at != at):
+            or type(result.session_id) is not str
+            or result.session_id != session_id
+            or not _aware(result.checked_at) or result.checked_at != at
+            or type(result.book_cash) is not D or not result.book_cash.is_finite()
+            or type(result.venue_cash) is not D or not result.venue_cash.is_finite()
+            or type(result.open_order_count) is not int
+            or result.open_order_count < 0
+            or type(result.diffs) is not tuple
+            or any(type(diff) is not Diff
+                   or type(diff.severity) is not str
+                   or diff.severity not in (WARN, FATAL)
+                   or type(diff.kind) is not str
+                   or type(diff.detail) is not str
+                   for diff in result.diffs)):
+        raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
+    # A recognized status is not sufficient: it must agree with the
+    # evidence that the producer uses to derive that status.
+    expected = (FATAL if any(diff.severity == FATAL for diff in result.diffs)
+                else WARN if result.diffs else CLEAN)
+    if result.status != expected:
         raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
     return result
 

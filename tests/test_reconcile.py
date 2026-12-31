@@ -102,6 +102,58 @@ class ReconcileTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_direct_inconsistent_verdict_retains_guard_on_reopen(self):
+        from dataclasses import replace
+        from alphora.reconcile import Diff
+
+        fatal = Diff("FATAL", "CASH_MISMATCH", "synthetic")
+        warn = Diff("WARN", "CASH_DRIFT", "synthetic")
+        cases = (
+            {"diffs": (fatal,)},
+            {"status": "WARN", "diffs": (fatal,)},
+            {"diffs": (warn,)},
+            {"status": "FATAL", "diffs": (warn,)},
+            {"status": "WARN"},
+            {"diffs": (Diff("UNKNOWN", "synthetic", "synthetic"),)},
+            {"diffs": [warn]},
+            {"diffs": (object(),)},
+            {"book_cash": D("Infinity")},
+            {"venue_cash": D("NaN")},
+            {"venue_cash": 100000},
+            {"open_order_count": -1},
+            {"open_order_count": True},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                book = OfflineReservations(root / "book.sqlite", session_id="2026-11-02")
+                ledger = OrderLedger(root / "orders.sqlite", session_id="2026-11-02")
+                try:
+                    venue = PaperBrokerAdapter()
+                    valid = reconcile(book, ledger, venue, at=at())
+                    before = book.snapshot()
+                    with patch("alphora.reconcile._observe_reconciliation",
+                               return_value=replace(valid, **changes)), \
+                            patch.object(book, "finish_reconciliation",
+                                         wraps=book.finish_reconciliation) as finish:
+                        with self.assertRaisesRegex(ValueError, "RECONCILIATION_VERDICT_UNVERIFIED"):
+                            reconcile(book, ledger, venue, at=at())
+                        finish.assert_not_called()
+                    reopened = OfflineReservations(root / "book.sqlite",
+                                                   session_id=before.session_id,
+                                                   storage_mode="reopen")
+                    try:
+                        self.assertTrue(reopened.reconciliation_guarded())
+                        self.assertTrue(reopened.snapshot().halted)
+                        self.assertEqual(reopened.snapshot().cash, before.cash)
+                        self.assertEqual(reopened.snapshot().pending, before.pending)
+                        self.assertEqual(ledger.orders(), ())
+                    finally:
+                        reopened.close()
+                finally:
+                    ledger.close()
+                    book.close()
+
     def test_direct_interrupted_inspection_retains_guard_on_reopen(self):
         before = self.book.snapshot()
         with patch.object(self.venue, "account_snapshot",
