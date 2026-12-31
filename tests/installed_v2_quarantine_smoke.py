@@ -1,7 +1,7 @@
 """Hosted, non-editable installed V2 status smoke. Synthetic data only.
 
-This deliberately demonstrates that a marker observation is NOT a financial
-integrity check. No operational admission or recovery is exercised.
+A marker-free observation must match the independently retained predecessor.
+No operational admission or recovery is exercised.
 """
 from contextlib import closing
 import json
@@ -23,12 +23,9 @@ class InstalledV2FixedRootSmoke(InstalledV2QuarantineStatusTests):
     def test_installed_cli_root_and_corrupt_predecessor(self):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
-                _root, registry, authority, doc = self._fixture(Path(tmp).resolve(), journal)
+                _root, registry, authority, doc, previous = self._fixture(Path(tmp).resolve(), journal)
                 financial = Path(doc["financial"][0])
-                with closing(sqlite3.connect(financial)) as db:
-                    db.execute("CREATE TABLE synthetic_marker (id INTEGER PRIMARY KEY)")
-                    db.execute("INSERT INTO synthetic_marker VALUES (1)")
-                    db.commit()
+                current = financial.read_bytes()
 
                 def snapshot():
                     result = []
@@ -71,15 +68,23 @@ class InstalledV2FixedRootSmoke(InstalledV2QuarantineStatusTests):
                     observe("UNVERIFIED")
                     self._write_pin(ROOT, doc)
                     before_pin = financial.stat()
+                    financial.write_bytes(previous)
+                    self.assertEqual((financial.stat().st_dev, financial.stat().st_ino),
+                                     (before_pin.st_dev, before_pin.st_ino))
+                    with closing(sqlite3.connect(financial)) as db:
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    observe("UNVERIFIED")
+                    financial.write_bytes(current)
+                    observe("NO_UNRESOLVED_MARKER_OBSERVED")
                     financial.write_bytes(b"not a SQLite database" * 128)
                     self.assertEqual((financial.stat().st_dev, financial.stat().st_ino),
                                      (before_pin.st_dev, before_pin.st_ino))
                     with closing(sqlite3.connect(financial)) as db:
                         with self.assertRaises(sqlite3.DatabaseError):
                             db.execute("SELECT name FROM sqlite_master").fetchall()
-                    # Same inode does not authenticate content. Even a clean
-                    # marker result must deny every authorization flag.
-                    observe("NO_UNRESOLVED_MARKER_OBSERVED")
+                    # Same inode does not authenticate content. Positive
+                    # PENDING/LOSS markers remain visible after this failure.
+                    observe("UNVERIFIED")
                     self._sql(registry, "UPDATE veto_registry_v3 SET operation=?",
                               ("v2-observation-" + "b" * 64,))
                     observe("REGISTRY_PENDING_QUARANTINE")

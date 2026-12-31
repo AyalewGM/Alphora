@@ -1,12 +1,13 @@
 """Installed cold-start V2 quarantine observation, never execution authority.
 
 The OS service owner provisions a separate private canonical trust root and
-independently retains the enrollment and exact registry revision/commitment
-pin there. Never derive those pins from the stores being inspected. A clean
+independently retains the enrollment, trusted catalog digest and exact registry
+revision/full financial commitment there. Never derive those pins from the stores being inspected. A clean
 observation does not authenticate market marks, resolve an interrupted
 operation, or authorize an order. No mutation, deadline reset or recovery
-retry is exposed. Same-revision external rollback and hostile OS owners
-are outside this observation contract.
+retry is exposed. A clean marker now requires exact predecessor content in read-only snapshots.
+Coordinated rollback of the independent trust root and hostile OS owners
+remain outside this observation contract.
 """
 from contextlib import closing
 from hashlib import sha256
@@ -20,6 +21,8 @@ import sys
 
 from ._enrolled_synthetic_fixture import _file_pin, _DIGEST
 from ._financial_operation_registry import _read, _require_enrollment, _revision, _digest
+from ._financial_preflight import _catalog, _financial_state_commitment_locked
+from ._receipt_persistence_v2 import _v2_history_locked
 from ._independent_veto_prepare import _identity, _read_locked
 from ._owner_loss_settlement_recovery import _read_owner_file
 
@@ -50,6 +53,9 @@ def _observe(path, reader):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro",
                                  uri=True, timeout=1, isolation_level=None)) as db:
         db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        if db.execute("PRAGMA trusted_schema").fetchone() != (0,):
+            raise ValueError(_ERROR)
         if db.execute("PRAGMA journal_mode").fetchone()[0] not in ("delete", "wal"):
             raise ValueError(_ERROR)
         db.execute("BEGIN")
@@ -77,8 +83,8 @@ def _read_status(root):
                 doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                 allow_nan=False).encode("ascii")
                 or set(doc) != {"domain", "identity", "registry", "authority",
-                                "financial", "revision", "commitment"}
-                or doc["domain"] != "offline-v2-cold-quarantine-v1"
+                                "financial", "revision", "commitment", "catalog"}
+                or doc["domain"] != "offline-v2-cold-quarantine-v2"
                 or type(doc["identity"]) is not list or len(doc["identity"]) != 3):
             raise ValueError(_ERROR)
         identity = tuple(map(_identity, doc["identity"]))
@@ -86,6 +92,7 @@ def _read_status(root):
             raise ValueError(_ERROR)
         revision = _revision(doc["revision"])
         commitment = _digest(doc["commitment"])
+        catalog_pin = _digest(doc["catalog"])
 
         def paths():
             result = tuple(_file_pin(doc[key]) for key in ("registry", "authority", "financial"))
@@ -110,10 +117,31 @@ def _read_status(root):
         def read_authority(db):
             return _read_locked(db, identity[0], identity[1], 0)
 
+        def read_financial(db):
+            # Authenticate the catalog against the independently retained
+            # pin BEFORE querying any financial table. Never accept a catalog
+            # or digest supplied by a request or regenerated from this store.
+            catalog = _catalog(db)
+            encoded = json.dumps(catalog, ensure_ascii=True, separators=(",", ":"),
+                                 allow_nan=False).encode("ascii")
+            if not compare_digest(sha256(encoded).hexdigest(), catalog_pin):
+                raise ValueError(_ERROR)
+            history = _v2_history_locked(db, catalog)
+            if (len(history) != revision or any(row.scope[:3] != identity for row in history)
+                    or not compare_digest(_financial_state_commitment_locked(db, catalog),
+                                          commitment)):
+                raise ValueError(_ERROR)
+            return commitment
+
         # Separate read transactions, repeated to reject observed changes.
         # They are NOT a cross-store atomic snapshot; no status permits work.
+        # Do not erase observed PENDING/LOSS because financial content is
+        # unavailable or ambiguous; only a marker-free predecessor is checked.
         a = _observe(authority, read_authority)
         r = _observe(registry, read_registry)
+        clean = a[1] == "CLEAR" and r[5] is None and r[11] is None
+        if clean:
+            _observe(financial, read_financial)
         if (a != _observe(authority, read_authority)
                 or r != _observe(registry, read_registry)
                 or paths() != (registry, authority, financial)):
@@ -126,6 +154,9 @@ def _read_status(root):
             return _report("AUTHORITY_PENDING_QUARANTINE")
         if r[11] is not None:
             return _report("REGISTRY_PENDING_QUARANTINE")
+        _observe(financial, read_financial)
+        if paths() != (registry, authority, financial):
+            raise ValueError(_ERROR)
         return _report("NO_UNRESOLVED_MARKER_OBSERVED")
     finally:
         os.close(fd)
