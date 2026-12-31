@@ -87,6 +87,40 @@ def _die_after_consumption(registry, call, post=_settle_pinned_first_buy):
     raise AssertionError("settlement did not reach consumed fence")
 
 
+def _die_at_sell_admission_cut(registry, call, cut):
+    """A fresh process dies at the real SELL admission durability boundary."""
+    from time import monotonic_ns
+    from unittest.mock import patch
+    from alphora._pinned_full_sell_admission import _admit_pinned_full_sell
+
+    call = dict(call, observe=lambda scope: (scope, True),
+                observation_deadline_ns=monotonic_ns() + 120_000_000_000)
+    if cut == "sell_precommit":
+        _die_after_consumption(registry, call, post=_admit_pinned_full_sell)
+    elif cut == "sell_postcommit":
+        with patch("alphora._pinned_full_sell_admission._finalize_committed_operation",
+                   side_effect=lambda *a, **kw: os._exit(79)):
+            _admit_pinned_full_sell(registry, **call)
+    raise AssertionError("SELL admission did not reach intended process-death cut")
+
+
+def _die_at_full_sell_settlement_cut(registry, call, cut):
+    """Kill a fresh interpreter at the second economic posting boundary."""
+    from time import monotonic_ns
+    from unittest.mock import patch
+    from alphora._pinned_full_sell_settlement import _settle_pinned_full_sell
+
+    call = dict(call, observe=lambda scope: (scope, True),
+                observation_deadline_ns=monotonic_ns() + 120_000_000_000)
+    if cut == "settlement_precommit":
+        _die_after_consumption(registry, call, post=_settle_pinned_full_sell)
+    elif cut == "settlement_postcommit":
+        with patch("alphora._pinned_full_sell_settlement._finalize_committed_operation",
+                   side_effect=lambda *a, **kw: os._exit(79)):
+            _settle_pinned_full_sell(registry, **call)
+    raise AssertionError("second settlement did not reach intended process-death cut")
+
+
 def _pause_at_fence(registry, call, ready, release, expect_loss,
                     post=_settle_pinned_first_buy):
     """A separate writer pauses after all provisional writes, before consume."""
@@ -336,6 +370,36 @@ class PinnedFirstSettlementTests(unittest.TestCase):
 
     def test_positive_commit_and_readonly_recovery(self):
         self._exercise_settlement("normal")
+
+    def test_sell_admission_unknown_observation_quarantines(self):
+        self._exercise_settlement("sell_unknown")
+
+    def test_sell_admission_negative_observation_latches_loss(self):
+        self._exercise_settlement("sell_loss")
+
+    def test_sell_admission_expiry_at_commit_quarantines(self):
+        self._exercise_settlement("sell_expiry")
+
+    def test_sell_admission_process_death_before_commit(self):
+        self._exercise_settlement("sell_precommit")
+
+    def test_sell_admission_process_death_after_commit(self):
+        self._exercise_settlement("sell_postcommit")
+
+    def test_full_sell_settlement_unknown_observation_quarantines(self):
+        self._exercise_settlement("settlement_unknown")
+
+    def test_full_sell_settlement_negative_observation_latches_loss(self):
+        self._exercise_settlement("settlement_loss")
+
+    def test_full_sell_settlement_expiry_at_commit_quarantines(self):
+        self._exercise_settlement("settlement_expiry")
+
+    def test_full_sell_settlement_process_death_before_commit(self):
+        self._exercise_settlement("settlement_precommit")
+
+    def test_full_sell_settlement_process_death_after_commit(self):
+        self._exercise_settlement("settlement_postcommit")
 
     def test_process_death_before_financial_commit(self):
         self._exercise_settlement("precommit")
@@ -1451,7 +1515,11 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), prior_dump)
                     continue
-                if mode in ("normal", "opening_valuation", "legacy_upgrade"):
+                if mode in ("normal", "opening_valuation", "legacy_upgrade",
+                            "sell_unknown", "sell_loss", "sell_expiry",
+                            "sell_precommit", "sell_postcommit",
+                            "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
                     result, state, final = _settle_pinned_first_buy(registry, **call)
                     self.assertEqual((result.status, result.filled), ("FILLED", 100))
                 elif mode in ("competing", "busy_loss"):
@@ -1677,6 +1745,490 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(sqlite3.connect(registry)) as reg:
                         self.assertEqual(reg.execute(
                             "SELECT * FROM veto_registry_v3").fetchone(), final)
+                if mode in ("normal", "sell_unknown", "sell_loss", "sell_expiry",
+                            "sell_precommit", "sell_postcommit",
+                            "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
+                    # Actual protected first settlement, cold reopened. This
+                    # is only a read-only gate, not a second posting.
+                    from alphora._full_sell_admission_predecessor import (
+                        _full_sell_admission_digest,
+                        _require_full_sell_predecessor_locked,
+                    )
+                    args = dict(scope=scope, prior=expected, buy_order=fixture.OID,
+                                sell_order="d"*64, attempt="sell-attempt",
+                                operation="admit-sell", symbol="SPY", shares=100,
+                                basis_cents=500100, admission_request=admission,
+                                settlement_request=request, source=source,
+                                limit_cents=5500, fee_cents=100)
+                    with closing(fixture.connect(store, journal)) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        unchanged = tuple(db.iterdump())
+                        try:
+                            def check(fields, pin):
+                                return _require_full_sell_predecessor_locked(
+                                    db, catalog, venue_config=fixture.CONFIG,
+                                    trusted_request_digest=pin, **fields)
+                            pin = _full_sell_admission_digest(**args)
+                            self.assertEqual(check(args, pin), ("SPY", 100, D("5001")))
+                            for change in (dict(symbol="QQQ"), dict(basis_cents=500000),
+                                           dict(shares=60), dict(shares=101),
+                                           dict(prior="0"*64), dict(attempt="attempt"),
+                                           dict(operation="settle"),
+                                           dict(settlement_request="0"*64)):
+                                invalid = dict(args, **change)
+                                with self.subTest(change=change), self.assertRaises(ValueError):
+                                    check(invalid, _full_sell_admission_digest(**invalid))
+                                self.assertEqual(tuple(db.iterdump()), unchanged)
+                            # A stale authentic pin cannot be reused with changed
+                            # executable terms, including a one-cent difference.
+                            for change in (dict(limit_cents=5501), dict(fee_cents=101),
+                                           dict(sell_order="e"*64)):
+                                invalid = dict(args, **change)
+                                self.assertNotEqual(_full_sell_admission_digest(**invalid), pin)
+                                with self.subTest(change=change), self.assertRaises(ValueError):
+                                    check(invalid, pin)
+                            # Even re-pinning cannot override the verified fixed fee.
+                            for amount in (0, 99, 101):
+                                invalid = dict(args, fee_cents=amount)
+                                with self.subTest(fee=amount), self.assertRaises(ValueError):
+                                    check(invalid, _full_sell_admission_digest(**invalid))
+                            for change in (dict(sell_order="sell-next"), dict(limit_cents=True),
+                                           dict(limit_cents=0), dict(limit_cents=5500.5),
+                                           dict(fee_cents=-1), dict(fee_cents=True),
+                                           dict(limit_cents=1, fee_cents=101)):
+                                with self.subTest(change=change), self.assertRaises(ValueError):
+                                    _full_sell_admission_digest(**dict(args, **change))
+                            with self.assertRaises(ValueError):
+                                check(args, "0"*64)
+                            self.assertEqual(tuple(db.iterdump()), unchanged)
+                        finally:
+                            db.execute("ROLLBACK")
+                if mode in ("normal", "sell_unknown", "sell_loss", "sell_expiry",
+                            "sell_precommit", "sell_postcommit",
+                            "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
+                    # Independently assemble the exact revision-3 successor
+                    # in a separate fixture copy, not from the candidate write.
+                    from time import monotonic_ns
+                    from alphora._pinned_full_sell_admission import (
+                        _admit_pinned_full_sell, _recover_pinned_full_sell_admission,
+                    )
+                    sell_reservation = dict(reservation, revision=2, order=args["sell_order"],
+                                            attempt=args["attempt"], admission_digest=pin)
+                    sell_request = _capacity_request_digest(
+                        **IDENTITY, prior=expected, operation="admit-sell",
+                        **sell_reservation)
+                    sell_reference = root / "sell-reference.db"
+                    sell_now = now + timedelta(seconds=1)
+                    with closing(fixture.connect(store, journal)) as db:
+                        with closing(sqlite3.connect(sell_reference)) as ref:
+                            db.backup(ref)
+                    with closing(fixture.connect(sell_reference, journal)) as db:
+                        _, ledger, _ = fixture.components(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        _append_receipt_locked(
+                            db, catalog, **IDENTITY, revision=2, prior=expected,
+                            operation="admit-sell", request_digest=sell_request)
+                        _append_capacity_reservation_locked(
+                            db, catalog, trusted_request_digest=sell_request,
+                            **sell_reservation)
+                        expected_order = ledger._create_locked(
+                            args["sell_order"], symbol="SPY", side="SELL", qty=100,
+                            limit_price=D(55), now=sell_now)
+                        sell_expected = _financial_state_commitment_locked(db, catalog)
+                        db.commit()
+                    with closing(fixture.connect(store, journal)) as db:
+                        checkpoint_pin = fixture.pin(db)
+                    call = dict(expected_row=final, expected_catalog=catalog,
+                                expected=sell_expected, trusted_request_digest=sell_request,
+                                trusted_sell_digest=pin, checkpoint_pin=checkpoint_pin,
+                                venue_config=fixture.CONFIG, request=args,
+                                reservation=sell_reservation, now=sell_now,
+                                observe=lambda scope: (scope, True),
+                                observation_deadline_ns=monotonic_ns() + 120_000_000_000,
+                                loss_token="sell-admission-loss")
+                    # A stale pin must fail before any financial or registry write.
+                    with self.assertRaises(ValueError):
+                        _admit_pinned_full_sell(
+                            registry, **dict(call, request=dict(args, limit_cents=5501)))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    # Already expired evidence must not prearm or call the observer.
+                    from unittest.mock import Mock
+                    expired_observer = Mock(side_effect=AssertionError("expired observer called"))
+                    with self.assertRaises(ValueError):
+                        _admit_pinned_full_sell(registry, **dict(
+                            call, observe=expired_observer,
+                            observation_deadline_ns=monotonic_ns() - 1))
+                    expired_observer.assert_not_called()
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute(
+                            "SELECT * FROM veto_registry_v3").fetchone(), final)
+                    if mode in ("sell_unknown", "sell_loss"):
+                        # Observe only after the durable pending transition, on
+                        # independent fixtures so a negative result cannot be reset.
+                        pending = final[:11] + ("admit-sell", None, 0)
+                        observed = []
+                        def reject(scope):
+                            with closing(sqlite3.connect(registry)) as reg:
+                                self.assertEqual(reg.execute(
+                                    "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                            observed.append(scope)
+                            if mode == "sell_loss":
+                                return scope, False
+                            return scope[:-1], True  # mismatched evidence is unknown
+                        with self.assertRaises(ValueError):
+                            _admit_pinned_full_sell(registry, **dict(call, observe=reject))
+                        self.assertEqual(len(observed), 1)
+                        if mode == "sell_loss":
+                            pending = pending[:5] + (call["loss_token"],) + pending[6:]
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        with closing(sqlite3.connect(authority)) as auth:
+                            authority_row = auth.execute(
+                                "SELECT * FROM veto_prepare_v2").fetchone()
+                            self.assertEqual(authority_row[-3:],
+                                (1, "PENDING", call["loss_token"]) if mode == "sell_loss"
+                                else (0, "CLEAR", None))
+                        # Cold reopen and exact original request replay must not
+                        # mutate the financial store or erase quarantine/LOSS.
+                        with self.assertRaises(ValueError):
+                            _admit_pinned_full_sell(registry, **call)
+                        with self.assertRaises(ValueError):
+                            _recover_pinned_full_sell_admission(
+                                registry, expected_row=final, expected_catalog=catalog,
+                                expected=sell_expected, trusted_request_digest=sell_request,
+                                required_loss=call["loss_token"] if mode == "sell_loss" else None)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), before)
+                            self.assertEqual(commitment(db, catalog), expected)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        continue
+                    if mode in ("sell_expiry", "sell_precommit", "sell_postcommit"):
+                        recovery = {k: call[k] for k in (
+                            "expected_row", "expected_catalog", "expected",
+                            "trusted_request_digest")}
+                        if mode == "sell_expiry":
+                            from unittest.mock import patch
+                            original_hold = _StagedCommitFence.hold
+                            cuts = []
+
+                            @contextmanager
+                            def expire_at_commit(fence, db):
+                                with original_hold(fence, db):
+                                    cuts.append(True)
+                                    # Real fence has consumed the attempt; only
+                                    # the clock changes at the final COMMIT check.
+                                    with patch("time.monotonic_ns",
+                                               return_value=call["observation_deadline_ns"]):
+                                        yield
+
+                            with patch.object(_StagedCommitFence, "hold", expire_at_commit):
+                                with self.assertRaises(ValueError):
+                                    _admit_pinned_full_sell(registry, **call)
+                            self.assertEqual(cuts, [True])
+                        else:
+                            # Spawn cannot pickle the synthetic lambda. The
+                            # child creates its own bounded observer and clock.
+                            child_call = {k: v for k, v in call.items() if k != "observe"}
+                            self._spawn(_die_at_sell_admission_cut,
+                                        (registry, child_call, mode), 79)
+                        pending = final[:11] + ("admit-sell", sell_expected, 1)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        with closing(fixture.connect(store, journal)) as db:
+                            if mode == "sell_postcommit":
+                                self.assertEqual(commitment(db, catalog), sell_expected)
+                                self.assertEqual(fixture.components(db)[1]._order_row(
+                                    args["sell_order"]), expected_order)
+                            else:
+                                self.assertEqual(commitment(db, catalog), expected)
+                                self.assertEqual(tuple(db.iterdump()), before)
+                            cut_dump = tuple(db.iterdump())
+                        with self.assertRaises(ValueError):
+                            _admit_pinned_full_sell(registry, **call)
+                        if mode == "sell_postcommit":
+                            recovered = _recover_pinned_full_sell_admission(
+                                registry, **recovery, required_loss=None)
+                            self.assertEqual(recovered[9:],
+                                             (3, sell_expected, None, None, 0))
+                            self.assertEqual(_recover_pinned_full_sell_admission(
+                                registry, **recovery, required_loss=None), recovered)
+                            expected_registry = recovered
+                        else:
+                            with self.assertRaises(ValueError):
+                                _recover_pinned_full_sell_admission(
+                                    registry, **recovery, required_loss=None)
+                            expected_registry = pending
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), cut_dump)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), expected_registry)
+                        continue
+                    created, sell_final = _admit_pinned_full_sell(registry, **call)
+                    self.assertEqual(created, expected_order)
+                    self.assertEqual(sell_final[9:], (3, sell_expected, None, None, 0))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), sell_expected)
+                        book, ledger, venue = fixture.components(db)
+                        self.assertEqual(book._snapshot(), state)
+                        self.assertEqual(ledger._order_row(args["sell_order"]), created)
+                        self.assertEqual(len(venue.snapshot()[0]), 1)
+                        self.assertEqual(db.execute(
+                            "SELECT COUNT(*) FROM financial_capacity_reservations_v1"
+                        ).fetchone(), (2,))
+                        sell_dump = tuple(db.iterdump())
+                    # Same original authorization cannot append another obligation.
+                    with self.assertRaises(ValueError):
+                        _admit_pinned_full_sell(registry, **call)
+                    recovery = {k: call[k] for k in ("expected_row", "expected_catalog",
+                                                   "expected", "trusted_request_digest")}
+                    self.assertEqual(_recover_pinned_full_sell_admission(
+                        registry, **recovery, required_loss=None), sell_final)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), sell_dump)
+                if mode in ("normal", "settlement_precommit", "settlement_postcommit",
+                            "settlement_unknown", "settlement_loss", "settlement_expiry"):
+                    # Independent reference copy, not a successor read from target.
+                    from alphora._financial_capacity_reservation import (
+                        _reserved_settlement_successor_digest,
+                    )
+                    from alphora._pinned_full_sell_settlement import (
+                        _settle_pinned_full_sell, _recover_pinned_full_sell_settlement,
+                    )
+                    at = sell_now + timedelta(seconds=1)
+                    sold = FillView("fill-2", args["sell_order"], 100, D(55), D(1), at)
+                    with closing(fixture.connect(sell_reference, journal)) as db:
+                        book, ledger, venue = fixture.components(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        ledger._mark_sent_locked(args["sell_order"], now=at,
+                                                 require_dispatch_slot=True)
+                        binding = venue.accept(event_id="accept-sell",
+                                               client_order_id=args["sell_order"],
+                                               session_id=fixture.SESSION,
+                                               policy_revision="r1", symbol="SPY",
+                                               side="SELL", quantity=100,
+                                               limit_price=D(55), at=at)
+                        view = ledger._order_row(args["sell_order"])
+                        ledger._transition(view, "ACKED", at, kind="ACKED",
+                                           detail={"broker_order_id": binding.broker_order_id},
+                                           broker_order_id=binding.broker_order_id, set_broker=True)
+                        venue.terminate(binding, event_id="filled-sell", kind="FILLED", at=at,
+                                        fill=FillEvent("fill-2", binding.broker_order_id,
+                                                       args["sell_order"], "SPY", "SELL",
+                                                       100, D(55), D(1), at))
+                        orders, fills, events = venue.snapshot()
+                        successor_source = source + (
+                            (3, "accept-sell", args["sell_order"], args["attempt"],
+                             "ACCEPTED", None,
+                             _hash(b"alphora-first-buy-acceptance-v1",
+                                   (orders[1], events[2]))),
+                            (4, "filled-sell", args["sell_order"], args["attempt"],
+                             "FILLED", "fill-2",
+                             _hash(b"alphora-first-buy-fill-v1",
+                                   (orders[1], events[2], fills[1], events[3]))),
+                        )
+                        def witness(rows, quantities, prospective):
+                            source_pin, _ = _project_source(scope=scope, source=rows)
+                            capacity_pin, _ = _quantity_capacity_evidence(
+                                scope=scope, revision=3, prior=sell_expected, source=rows,
+                                trusted_source_digest=source_pin, quantities=quantities,
+                                prospective=prospective)
+                            return (rows, quantities, prospective, source_pin, capacity_pin)
+                        sell_evidence = dict(
+                            scope=scope, revision=3, prior=sell_expected,
+                            admission_pins=((1, admission), (3, sell_request)),
+                            predecessor=witness(source, (100, 100),
+                                                ((args["sell_order"], args["attempt"], 100),)),
+                            successor=witness(successor_source, (100,) * 4, ()))
+                        settlement_request = _reserved_settlement_successor_digest(**sell_evidence)
+                        _append_receipt_locked(
+                            db, catalog, **IDENTITY, revision=3, prior=sell_expected,
+                            operation="settle-sell", request_digest=settlement_request)
+                        ledger._record_fill_locked(args["sell_order"], "fill-2", 100, D(55),
+                                                   fee=D(1), occurred_at=at, now=at)
+                        book._record_checked_sell_fill_locked("fill-2", "SPY", 100, D(55),
+                                                             fee=D(1))
+                        cursor = _SettlementCursor(db)
+                        cursor._append_locked(_observed_rows(venue, fixture.SESSION, "r1")[1])
+                        previous = cursor._journal_snapshot()[-1][-1]
+                        for event, settlement in zip(events[2:], ((None, None, None),
+                                                     (fixture.SESSION, "r1", "fill-2"))):
+                            fields = (event[0], event[1], event[3], fixture.SESSION, "r1",
+                                      *settlement, previous)
+                            payload = json.dumps((fields, orders[1], event), ensure_ascii=True,
+                                                 separators=(",", ":")).encode("ascii")
+                            digest = hashlib.sha256(
+                                b"alphora-settlement-journal-v1" + bytes((0,)) + payload
+                            ).hexdigest()
+                            db.execute("INSERT INTO local_settlement_journal_v1 VALUES "
+                                       "(?,?,?,?,?,?,?,?,?,?)", fields + (digest,))
+                            previous = digest
+                        successor_commitment = _financial_state_commitment_locked(db, catalog)
+                        db.commit()
+                    sell_call = dict(
+                        expected_row=sell_final, expected_catalog=catalog,
+                        expected=successor_commitment, trusted_request_digest=settlement_request,
+                        checkpoint_pin=checkpoint_pin, venue_config=fixture.CONFIG,
+                        evidence=sell_evidence, fill=sold, buy_fill=fill, now=at,
+                        observe=lambda scope: (scope, True),
+                        observation_deadline_ns=monotonic_ns() + 120_000_000_000,
+                        loss_token="sell-settlement-loss")
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_full_sell(registry, **dict(
+                            sell_call, trusted_request_digest="0" * 64))
+                    # Wrong request pin must not prearm the registry.
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute(
+                            "SELECT * FROM veto_registry_v3").fetchone(), sell_final)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), sell_dump)
+                    if mode in ("settlement_unknown", "settlement_loss", "settlement_expiry"):
+                        recovery = {k: sell_call[k] for k in (
+                            "expected_row", "expected_catalog", "expected",
+                            "trusted_request_digest")}
+                        if mode == "settlement_expiry":
+                            from unittest.mock import patch
+                            original_hold = _StagedCommitFence.hold
+                            cuts = []
+
+                            @contextmanager
+                            def expire_at_commit(fence, db):
+                                with original_hold(fence, db):
+                                    cuts.append(True)
+                                    with patch("time.monotonic_ns",
+                                               return_value=sell_call["observation_deadline_ns"]):
+                                        yield
+
+                            with patch.object(_StagedCommitFence, "hold", expire_at_commit):
+                                with self.assertRaises(ValueError):
+                                    _settle_pinned_full_sell(registry, **sell_call)
+                            self.assertEqual(cuts, [True])
+                            pending = sell_final[:11] + ("settle-sell", successor_commitment, 1)
+                        else:
+                            pending = sell_final[:11] + ("settle-sell", None, 0)
+                            observed = []
+
+                            def reject(observation_scope):
+                                with closing(sqlite3.connect(registry)) as reg:
+                                    self.assertEqual(reg.execute(
+                                        "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                                observed.append(observation_scope)
+                                if mode == "settlement_loss":
+                                    return observation_scope, False
+                                return observation_scope[:-1], True
+
+                            with self.assertRaises(ValueError):
+                                _settle_pinned_full_sell(registry, **dict(sell_call, observe=reject))
+                            self.assertEqual(len(observed), 1)
+                            if mode == "settlement_loss":
+                                pending = pending[:5] + (sell_call["loss_token"],) + pending[6:]
+                        with closing(sqlite3.connect(authority)) as auth:
+                            self.assertEqual(auth.execute(
+                                "SELECT * FROM veto_prepare_v2").fetchone()[-3:],
+                                (1, "PENDING", sell_call["loss_token"]) if mode == "settlement_loss"
+                                else (0, "CLEAR", None))
+                        with self.assertRaises(ValueError):
+                            _settle_pinned_full_sell(registry, **sell_call)
+                        with self.assertRaises(ValueError):
+                            _recover_pinned_full_sell_settlement(
+                                registry, **recovery,
+                                required_loss=sell_call["loss_token"] if mode == "settlement_loss" else None)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), sell_dump)
+                            self.assertEqual(commitment(db, catalog), sell_expected)
+                            book, ledger, _ = fixture.components(db)
+                            self.assertEqual(book._snapshot().cash, D(94999))
+                            self.assertEqual(book._snapshot().realized_pnl, D(0))
+                            self.assertEqual(ledger._order_row(args["sell_order"]).status, "CREATED")
+                            self.assertEqual(len(_SettlementCursor(db).snapshot()), 1)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        continue
+                    if mode in ("settlement_precommit", "settlement_postcommit"):
+                        recovery = {k: sell_call[k] for k in (
+                            "expected_row", "expected_catalog", "expected",
+                            "trusted_request_digest")}
+                        child_call = {k: v for k, v in sell_call.items() if k != "observe"}
+                        self._spawn(_die_at_full_sell_settlement_cut,
+                                    (registry, child_call, mode), 79)
+                        pending = sell_final[:11] + ("settle-sell", successor_commitment, 1)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        committed = mode == "settlement_postcommit"
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(commitment(db, catalog),
+                                             successor_commitment if committed else sell_expected)
+                            book, ledger, _ = fixture.components(db)
+                            self.assertEqual(book._snapshot().cash, D(100498) if committed else D(94999))
+                            self.assertEqual(book._snapshot().realized_pnl, D(498) if committed else D(0))
+                            self.assertEqual(ledger._order_row(args["sell_order"]).status,
+                                             "FILLED" if committed else "CREATED")
+                            self.assertEqual(len(_SettlementCursor(db).snapshot()),
+                                             2 if committed else 1)
+                            self.assertEqual(len(_SettlementCursor(db)._journal_snapshot()),
+                                             4 if committed else 2)
+                            self.assertEqual(db.execute(
+                                "SELECT COUNT(*) FROM order_fills").fetchone(),
+                                (2 if committed else 1,))
+                            cut_dump = tuple(db.iterdump())
+                            if not committed:
+                                self.assertEqual(cut_dump, sell_dump)
+                        with self.assertRaises(ValueError):
+                            _settle_pinned_full_sell(registry, **sell_call)
+                        if committed:
+                            recovered = _recover_pinned_full_sell_settlement(
+                                registry, **recovery, required_loss=None)
+                            self.assertEqual(recovered[9:],
+                                             (4, successor_commitment, None, None, 0))
+                            self.assertEqual(_recover_pinned_full_sell_settlement(
+                                registry, **recovery, required_loss=None), recovered)
+                        else:
+                            with self.assertRaises(ValueError):
+                                _recover_pinned_full_sell_settlement(
+                                    registry, **recovery, required_loss=None)
+                            recovered = pending
+                        with closing(sqlite3.connect(registry)) as reg:
+                            self.assertEqual(reg.execute(
+                                "SELECT * FROM veto_registry_v3").fetchone(), recovered)
+                        with closing(fixture.connect(store, journal)) as db:
+                            self.assertEqual(tuple(db.iterdump()), cut_dump)
+                        continue
+                    result, snapshot, settled = _settle_pinned_full_sell(registry, **sell_call)
+                    self.assertEqual(result.status, "FILLED")
+                    self.assertEqual(snapshot.cash, D(100498))
+                    self.assertEqual(snapshot.realized_pnl, D(498))
+                    self.assertEqual(snapshot.positions, ())
+                    self.assertEqual(settled[9:], (4, successor_commitment, None, None, 0))
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(commitment(db, catalog), successor_commitment)
+                        self.assertEqual(fixture.components(db)[0]._snapshot().realized_pnl, D(498))
+                        fills = db.execute("SELECT fill_id,qty,price,fee FROM order_fills "
+                                           "ORDER BY fill_id").fetchall()
+                        self.assertEqual([(fid, qty, D(price), D(fee))
+                                          for fid, qty, price, fee in fills],
+                                         [("fill-1", 100, D(50), D(1)),
+                                          ("fill-2", 100, D(55), D(1))])
+                        self.assertEqual(len(_SettlementCursor(db).snapshot()), 2)
+                        self.assertEqual(len(_SettlementCursor(db)._journal_snapshot()), 4)
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM financial_capacity_reservations_v1").fetchone(), (2,))
+                        settled_dump = tuple(db.iterdump())
+                    with self.assertRaises(ValueError):
+                        _settle_pinned_full_sell(registry, **sell_call)
+                    recovery = {k: sell_call[k] for k in ("expected_row", "expected_catalog",
+                                                        "expected", "trusted_request_digest")}
+                    self.assertEqual(_recover_pinned_full_sell_settlement(
+                        registry, **recovery, required_loss=None), settled)
+                    with closing(fixture.connect(store, journal)) as db:
+                        self.assertEqual(tuple(db.iterdump()), settled_dump)
                 if mode == "opening_valuation":
                     with closing(fixture.connect(store, journal)) as original:
                         with closing(sqlite3.connect(root / "opening-copy.db", isolation_level=None)) as copy:

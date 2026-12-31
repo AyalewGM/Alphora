@@ -1118,6 +1118,92 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.ledger.get(KEY).status, "ACKED")
 
+    def _exercise_direct_bulk_namespace_quarantine(self, operation):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        clean = self.recon(at(1))
+        self.assertEqual(clean.status, "CLEAN")
+        self.book._db.execute(
+            "CREATE TRIGGER unsupported_book_trigger AFTER UPDATE ON book_meta "
+            "BEGIN SELECT 1; END")
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        with patch.object(self.venue, "advance", wraps=self.venue.advance) as advance, \
+                patch.object(self.venue, "expire_session",
+                             wraps=self.venue.expire_session) as expiry:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                if operation == "advance":
+                    self.mgr.advance({"SPY": D("49")}, at=at(1))
+                else:
+                    self.mgr.expire_session(at=at(100))
+            self.assertEqual(self.book._guard_state(), ("FATAL", None))
+            # The offending schema disappears, but the verified local guard
+            # must survive a cold reopen and reject different fresh requests.
+            self.book._db.execute("DROP TRIGGER unsupported_book_trigger")
+            self.reopen()
+            self.assertEqual(self.book._guard_state(), ("FATAL", None))
+            self.assertIsNone(self.book.begin_reconciliation())
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(2))
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.expire_session(at=at(101))
+            key = "e" * 64
+            with patch.object(self.venue, "dispatch") as dispatch:
+                with self.assertRaisesRegex(ValueError, "^PAPER_BOOK_HALTED$"):
+                    self.mgr.execute_entry(self.entry(key=key), self.account(),
+                                           recon=clean, now=at(2), reconciled=True)
+                dispatch.assert_not_called()
+            self.assertIsNone(self.ledger.get(key))
+            advance.assert_not_called()
+            expiry.assert_not_called()
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         (replace(before[0], halted=True), *before[1:]))
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+
+    def test_bulk_venue_fence_rejects_unverified_namespace_before_effects(self):
+        self._exercise_direct_bulk_namespace_quarantine("advance")
+
+    def test_bulk_expiry_namespace_refusal_persists_local_fatal(self):
+        self._exercise_direct_bulk_namespace_quarantine("expire")
+
+    def test_bulk_venue_fence_preserves_startup_guard_on_namespace_refusal(self):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        token = self.book.begin_reconciliation()
+        self.assertIsNotNone(token)
+        self.book._db.execute(
+            "CREATE TRIGGER unsupported_book_trigger AFTER UPDATE ON book_meta "
+            "BEGIN SELECT 1; END")
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        with patch.object(self.venue, "advance", wraps=self.venue.advance) as advance:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(2),
+                                 _reconciliation_token=token)
+            advance.assert_not_called()
+        self.reopen()
+        self.assertEqual(self.book._guard_state(), ("CHECKING", token))
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         before)
+
+    def test_bulk_venue_fence_never_writes_through_unverified_guard_trigger(self):
+        from unittest.mock import patch
+        self.book._db.execute(
+            "CREATE TRIGGER unsupported_guard_trigger AFTER UPDATE ON reconciliation_guard "
+            "BEGIN SELECT 1; END")
+        before = self.book._db.total_changes
+        with patch.object(self.venue, "advance", wraps=self.venue.advance) as advance:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED") as refused:
+                self.mgr.advance({}, at=at(1))
+            advance.assert_not_called()
+        self.assertIn("Local FATAL containment not verified", refused.exception.__notes__)
+        self.assertEqual(self.book._db.total_changes, before)
+        self.assertEqual(self.book._guard_state(), ("CLEAR", None))
+
     def test_bulk_venue_fence_requires_exact_startup_owner(self):
         from unittest.mock import patch
         token = self.book.begin_reconciliation()

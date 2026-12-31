@@ -172,14 +172,77 @@ class SessionEquityCheckpointTests(unittest.TestCase):
                                 db.execute('CREATE TABLE "' + marker.upper() + '" (x)')
                             before = tuple(db.iterdump())
                             old = checkpoint.snapshot()
-                            with self.assertRaisesRegex(
-                                    ValueError, "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"):
+                            # The uppercase malformed V1 marker is now rejected
+                            # at the earlier unsupported-catalog fence. All other
+                            # legacy fragments retain the rollover-specific error.
+                            error = ("FINANCIAL_RECEIPT_VERSION_UNSUPPORTED"
+                                     if marker == "financial_operation_receipts_v1"
+                                     else "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER")
+                            with self.assertRaisesRegex(ValueError, "^" + error + "$"):
                                 checkpoint.rollover(previous_session=old.session_id,
                                     next_session="2026-11-03", opening_equity=D("105000"),
                                     opening_receipt=C, expected_revision=old.revision,
                                     reconciled=True, zero_pending=True, verified_calendar=True)
                             self.assertEqual(checkpoint.snapshot(), old)
                             self.assertEqual(tuple(db.iterdump()), before)
+                        db.close()
+
+    def test_receipt_namespace_rollover_rejections_preserve_exact_state(self):
+        from alphora._financial_operation_receipt import _RECEIPT_DDL
+
+        unsupported = "FINANCIAL_RECEIPT_VERSION_UNSUPPORTED"
+        common_owner = "BOOK_ROLLOVER_REQUIRES_COMMON_OWNER"
+        cases = (
+            ("lowercase malformed V1",
+             ("CREATE TABLE financial_operation_receipts_v1 (x)",), common_owner),
+            ("canonical V1", (_RECEIPT_DDL,), common_owner),
+            ("mixed case V1",
+             ("CREATE TABLE Financial_Operation_Receipts_V1 (x)",), unsupported),
+            ("unknown version",
+             ("CREATE TABLE financial_operation_receipts_v9 (x)",), unsupported),
+            ("named index on unrelated table",
+             ("CREATE TABLE unrelated (x)",
+              "CREATE INDEX financial_operation_receipts_v9 ON unrelated(x)"),
+             unsupported),
+            ("named trigger on unrelated table",
+             ("CREATE TABLE unrelated (x)",
+              "CREATE TRIGGER financial_operation_receipts_v9 AFTER INSERT ON unrelated "
+              "BEGIN SELECT 1; END"), unsupported),
+        )
+        for label, statements, error in cases:
+            for journal in ("DELETE", "WAL"):
+                with self.subTest(case=label, journal=journal), tempfile.TemporaryDirectory() as root:
+                    path = str(Path(root) / "namespace.sqlite")
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        self.assertEqual(db.execute(
+                            "PRAGMA journal_mode=" + journal).fetchone()[0].upper(), journal)
+                        checkpoint = SessionEquityCheckpoint(db)
+                        checkpoint.bootstrap("2026-11-02", D("100000"), A,
+                                             proven_new_book=True)
+                        checkpoint.observe(session_id="2026-11-02",
+                            equity=D("105000"), receipt=B, expected_revision=0,
+                            reconciled=True, marks_verified=True)
+                        for statement in statements:
+                            db.execute(statement)
+                        before = tuple(db.iterdump())
+                        old = checkpoint.snapshot()
+                        with self.assertRaisesRegex(ValueError, "^" + error + "$"):
+                            checkpoint.rollover(previous_session=old.session_id,
+                                next_session="2026-11-03", opening_equity=D("105000"),
+                                opening_receipt=C, expected_revision=old.revision,
+                                reconciled=True, zero_pending=True, verified_calendar=True)
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(checkpoint.snapshot(), old)
+                        self.assertEqual(tuple(db.iterdump()), before)
+                    finally:
+                        db.close()
+                    db = sqlite3.connect(path, isolation_level=None)
+                    try:
+                        self.assertEqual(SessionEquityCheckpoint(db).snapshot(), old)
+                        self.assertEqual(tuple(db.iterdump()), before)
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    finally:
                         db.close()
 
     def test_stale_revision_replay_and_bad_provenance_fail_closed(self):
@@ -1041,6 +1104,71 @@ class SessionEquityCheckpointTests(unittest.TestCase):
         self.assertTrue(result.halted)
 
 
+
+    def test_owner_mark_replay_cannot_commit_adjacent_mutation_after_loss(self):
+        self.initial()
+        original = self.store.snapshot()
+        self.mark("100000", B)
+        halted = self.mark("98000", C)
+        self.assertTrue(halted.halted)
+        self.conn.close()
+        self.conn = sqlite3.connect(self.file, isolation_level=None)
+        self.store = SessionEquityCheckpoint(self.conn)
+        self.conn.execute("CREATE TABLE fixture_book (value INTEGER)")
+        self.conn.execute("INSERT INTO fixture_book VALUES (0)")
+        snapshots = {
+            "checkpoint": lambda: (self.store._snapshot_in_transaction(),
+                                   self.store._immutable_history()),
+            "book": lambda: tuple(self.conn.execute("SELECT * FROM fixture_book")),
+        }
+        tables = {
+            "checkpoint": ("session_equity_checkpoint", "session_equity_marks",
+                           "session_equity_halt_events"),
+            "book": ("fixture_book",),
+        }
+        history = self.store._immutable_history()
+        args = dict(session_id=halted.session_id, equity=D("100000"),
+                    receipt=B, reconciled=True, marks_verified=True)
+        attempts = (
+            (dict(args, expected_revision=original.revision),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=halted.revision),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=halted.revision - 1),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=True),
+             "SESSION_MARK_REPLAY_NOT_FRESH"),
+            (dict(args, expected_revision=halted.revision, equity=D("100001")),
+             "CONFLICTING_SESSION_MARK_REPLAY"),
+            (dict(args, expected_revision=original.revision, receipt="d" * 64),
+             "STALE_SESSION_REVISION"),
+        )
+        for params, reason in attempts:
+            with self.subTest(params=params):
+                with self.assertRaises(FinancialTransactionError):
+                    with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+                        tx.apply("book", self.conn.execute,
+                                 "UPDATE fixture_book SET value=1")
+                        with self.assertRaisesRegex(ValueError, reason):
+                            tx.apply("checkpoint", self.store._observe_in_transaction,
+                                     **params)
+                self.assertEqual(self.store.snapshot(), halted)
+                self.assertEqual(self.store._immutable_history(), history)
+                self.assertEqual(snapshots["book"](), ((0,),))
+        # The standalone idempotent checkpoint API is unchanged. Its
+        # recovery result must not be used as a fresh owner mutation.
+        self.assertEqual(self.store.observe(
+            **dict(args, expected_revision=original.revision)), halted)
+        # A genuinely new observation still advances the checkpoint, but a
+        # rebound cannot clear the original durable session LOSS.
+        with _scoped_financial_write(self.conn, snapshots, tables) as tx:
+            rebound = tx.apply("checkpoint", self.store._observe_in_transaction,
+                               **dict(args, expected_revision=halted.revision,
+                                      receipt="e" * 64))
+            self.assertTrue(rebound.halted)
+            self.assertEqual(rebound.revision, halted.revision + 1)
+        self.assertEqual(self.store.snapshot(), rebound)
+        self.assertEqual(snapshots["book"](), ((0,),))
 
     def test_scoped_owner_rollover_and_halt_atomicity(self):
         self.initial()
