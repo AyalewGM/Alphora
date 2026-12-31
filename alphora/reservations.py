@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from ._exact_valuation import UNIT, cash_scaled, quote_scaled
 from .risk import (BuyProposal, PaperAccount, RiskPolicy, DEFAULT_RISK_POLICY,
-                   INITIAL_EQUITY, validate_buy)
+                   INITIAL_EQUITY, validate_buy, _validated_policy_snapshot)
 
 from ._financial_transaction import _legacy_financial_write, _reject_receipt_store
 
@@ -183,7 +183,11 @@ class OfflineReservations:
                 or type(starting_cash) is not D or starting_cash != INITIAL_EQUITY
                 or not isinstance(policy, RiskPolicy)):
             raise ValueError("INVALID_PAPER_BOOK")
+        # Own a validated copy, not a caller-owned policy object. A later
+        # mutation must not loosen the persisted loss limit.
+        policy = _validated_policy_snapshot(policy)
         self._policy = policy
+        self._policy_fingerprint = policy.fingerprint()
         self._dispatch_fence_active = False
         # Policy identity is pinned to a session; it cannot be loosened during
         # a running/reopened book without creating a new reviewed session.
@@ -312,6 +316,23 @@ class OfflineReservations:
         if item is None:
             raise ValueError("BOOK_STATE_CORRUPT")
         return item[0]
+
+    def _effective_policy_locked(self):
+        """Check the session-pinned policy before risk or admission work.
+
+        Book-local consistency only, not authenticated configuration
+        activation, rollback protection, or a new session owner.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        try:
+            policy = _validated_policy_snapshot(self._policy)
+            if (policy.fingerprint() != self._policy_fingerprint
+                    or self._meta("risk_policy") != self._policy_fingerprint):
+                raise ValueError("BOOK_POLICY_UNVERIFIED")
+        except (ValueError, DecimalException) as exc:
+            raise ValueError("BOOK_POLICY_UNVERIFIED") from exc
+        return policy
 
     def _guard_state(self):
         rows = self._db.execute(
@@ -676,6 +697,7 @@ class OfflineReservations:
                 self._persist_legacy_schema_refusal(exc)
                 refusal = exc
             else:
+                self._effective_policy_locked()
                 snapshot = self._snapshot()
                 if snapshot.halted and not reduce_only:
                     raise ValueError("PAPER_BOOK_HALTED")
@@ -779,6 +801,7 @@ class OfflineReservations:
                     or type(account.day_pnl) is not D or not account.day_pnl.is_finite()
                     or type(account.halted) is not bool):
                 raise ValueError("INVALID_ACCOUNT_STATE")
+            policy = self._effective_policy_locked()
             # Use the book's pinned effective daily-loss policy, not the
             # global 2% default. Observation must durably stop a stricter
             # session at its own inclusive boundary even with no new BUY.
@@ -788,7 +811,7 @@ class OfflineReservations:
                 with localcontext() as context:
                     context.prec = 80
                     context.traps[Inexact] = True
-                    loss_floor = -(INITIAL_EQUITY * self._policy.daily_loss_fraction)
+                    loss_floor = -(INITIAL_EQUITY * policy.daily_loss_fraction)
                     equity_floor = INITIAL_EQUITY + loss_floor
             except DecimalException as exc:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
@@ -873,6 +896,7 @@ class OfflineReservations:
             raise ValueError("PAPER_BOOK_HALTED")
         if expected_snapshot is not None and snapshot != expected_snapshot:
             raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+        policy = self._effective_policy_locked()
         if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
             raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
         if (account.session_id != snapshot.session_id or
@@ -984,7 +1008,7 @@ class OfflineReservations:
             # would otherwise be omitted from the 10% limit.
             replace(proposal, existing_instrument_value=exposure_with_fees),
             expected_session_id=snapshot.session_id, mode="paper",
-            policy=self._policy,
+            policy=policy,
         )
         if not guard.permitted:
             if guard.reason != "DAILY_LOSS_HALT":
@@ -1006,7 +1030,7 @@ class OfflineReservations:
                     context.traps[Inexact] = True
                     loss_with_fees = ((proposal.price - proposal.stop_price) *
                                       proposal.quantity + fee_budget)
-                    maximum_loss = account.equity * self._policy.risk_per_trade_fraction
+                    maximum_loss = account.equity * policy.risk_per_trade_fraction
                     reserve = proposal.quantity * proposal.price + fee_budget
             except DecimalException as exc:
                 raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc

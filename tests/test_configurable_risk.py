@@ -3,6 +3,8 @@
 No broker credentials, live orders, or automated trading.
 """
 import tempfile
+import sqlite3
+from contextlib import closing
 import unittest
 from dataclasses import replace
 from decimal import Decimal as D
@@ -97,6 +99,66 @@ class ConfigurableRiskTests(unittest.TestCase):
                                           policy=RiskPolicy(D("0.002500"), D("0.0500")))
             self.assertEqual(reopened.snapshot(), reserved)
             reopened.close()
+
+    def test_caller_policy_mutation_cannot_loosen_persisted_loss_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "book.sqlite"
+            policy = RiskPolicy(daily_loss_fraction=D("0.01"))
+            book = OfflineReservations(path, session_id=SESSION, policy=policy)
+            try:
+                proposal = BuyProposal("SPY", D("1"), D("50"), D("48"))
+                before = book.reserve_buy("pending", account(), proposal,
+                                          reconciled=True)
+                object.__setattr__(policy, "daily_loss_fraction", D("0.02"))
+                loss = replace(account(), equity=D("99000"), day_pnl=D("-1000"))
+                observed = book.observe_daily_loss(loss, reconciled=True)
+                self.assertEqual(observed, replace(before, halted=True))
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT value FROM book_meta WHERE key='halted'"
+                    ).fetchone(), ("1",))
+            finally:
+                book.close()
+            cold = OfflineReservations(
+                path, session_id=SESSION, storage_mode="reopen",
+                policy=RiskPolicy(daily_loss_fraction=D("0.01")))
+            try:
+                self.assertEqual(cold.snapshot(), replace(before, halted=True))
+                with self.assertRaisesRegex(ValueError, "PAPER_BOOK_HALTED"):
+                    cold.reserve_buy("new", account(), proposal, reconciled=True)
+            finally:
+                cold.close()
+
+    def test_warm_policy_pin_drift_refuses_observation_and_new_admission(self):
+        for drift in ("persisted", "runtime"):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "book.sqlite"
+                book = OfflineReservations(
+                    path, session_id=SESSION,
+                    policy=RiskPolicy(daily_loss_fraction=D("0.01")))
+                try:
+                    proposal = BuyProposal("SPY", D("1"), D("50"), D("48"))
+                    before = book.reserve_buy("pending", account(), proposal,
+                                              reconciled=True)
+                    if drift == "persisted":
+                        with closing(sqlite3.connect(path)) as db:
+                            db.execute("UPDATE book_meta SET value=? WHERE key='risk_policy'",
+                                       (RiskPolicy().fingerprint(),))
+                            db.commit()
+                    else:
+                        object.__setattr__(book._policy, "daily_loss_fraction", D("0.02"))
+                    with self.assertRaisesRegex(ValueError, "^BOOK_POLICY_UNVERIFIED$"):
+                        book.observe_daily_loss(account(), reconciled=True)
+                    with self.assertRaisesRegex(ValueError, "^BOOK_POLICY_UNVERIFIED$"):
+                        book.reserve_buy("new", account(), proposal, reconciled=True)
+                    for fence in (book.local_dispatch_fence, book.local_new_sell_intent_fence):
+                        with self.assertRaisesRegex(ValueError, "^BOOK_POLICY_UNVERIFIED$"):
+                            with fence():
+                                self.fail("unverified policy entered admission fence")
+                        self.assertFalse(book._db.in_transaction)
+                    self.assertEqual(book.snapshot(), before)
+                finally:
+                    book.close()
 
     def test_default_book_still_rejects_above_approved_cap(self):
         with tempfile.TemporaryDirectory() as folder:
