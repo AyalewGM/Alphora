@@ -340,3 +340,61 @@ class OpeningValuationTests(unittest.TestCase):
                                                   positions=[], predecessor=changed))
                                 _inspect_common_owner_opening_locked(db, owner=owner, **pinned)
                         self.assertEqual(tuple(db.iterdump()), before)
+
+                    # QA: use actual persisted, self-consistent checkpoint
+                    # mismatches, not a mocked snapshot. Each copy is an
+                    # isolated synthetic database; restore exact schema before
+                    # reopening so a schema mismatch cannot explain refusal.
+                    from alphora.session_equity import _policy_record
+                    for label, proposed in (
+                        ("policy", replace(prior.policy, daily_loss_fraction=D("0.01"))),
+                        ("baseline", replace(prior.policy, starting_equity_usd=D("95000"))),
+                    ):
+                        with self.subTest(persisted_mismatch=label):
+                            corrupt_path = Path(root) / (label + ".db")
+                            with closing(fixture.connect(corrupt_path, journal)) as altered:
+                                db.backup(altered)
+                                literal, receipt, _ = _policy_record(proposed)
+                                altered.execute("BEGIN IMMEDIATE")
+                                names = ["session_equity_policy_no_update"]
+                                if label == "baseline":
+                                    names.append("session_equity_genesis_no_update")
+                                definitions = []
+                                for name in names:
+                                    definitions.append(altered.execute(
+                                        "SELECT sql FROM main.sqlite_master WHERE name=?",
+                                        (name,)).fetchone()[0])
+                                    altered.execute("DROP TRIGGER " + name)
+                                altered.execute(
+                                    "UPDATE session_equity_checkpoint "
+                                    "SET policy_json=?,policy_receipt=?,opening_equity=? WHERE id=1",
+                                    (literal, receipt, str(proposed.starting_equity_usd)))
+                                if label == "baseline":
+                                    altered.execute(
+                                        "UPDATE session_equity_genesis SET opening_equity=? WHERE id=1",
+                                        (str(proposed.starting_equity_usd),))
+                                for definition in definitions:
+                                    altered.execute(definition)
+                                altered.execute("COMMIT")
+                            with closing(fixture.connect(corrupt_path, journal)) as reopened:
+                                actual = SessionEquityCheckpoint(reopened).snapshot()
+                                self.assertEqual(actual.policy, proposed)
+                                self.assertEqual(actual.opening_equity, proposed.starting_equity_usd)
+                                self.assertFalse(actual.halted)
+                                altered_before = tuple(reopened.iterdump())
+                                reads = {"financial": lambda: tuple(reopened.iterdump())}
+                                with self.assertRaisesRegex(
+                                        FinancialTransactionError, "FINANCIAL_TRANSACTION_UNUSABLE"):
+                                    with _financial_write(reopened, reads) as owner:
+                                        changed = _financial_state_commitment_locked(reopened, catalog)
+                                        pinned = dict(args, predecessor_financial_receipt=changed)
+                                        # The consistency fence must fire
+                                        # before checking the prospective
+                                        # valuation/evidence digest.
+                                        with self.assertRaisesRegex(ValueError,
+                                                "OPENING_BOOK_CHECKPOINT_POLICY_OR_BASELINE_MISMATCH"):
+                                            _inspect_common_owner_opening_locked(
+                                                reopened, owner=owner, **pinned)
+                                self.assertEqual(tuple(reopened.iterdump()), altered_before)
+                                self.assertEqual(reopened.execute(
+                                    "PRAGMA integrity_check").fetchall(), [("ok",)])
