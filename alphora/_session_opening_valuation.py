@@ -215,7 +215,8 @@ def _inspect_opening_snapshot_locked(
     )
     from .orders import OrderLedger
     from .reservations import OfflineReservations
-    from .risk import DEFAULT_RISK_POLICY
+    from .paper_config import PaperRiskConfig
+    from .risk import DEFAULT_RISK_POLICY, INITIAL_EQUITY
     from .session_equity import SessionEquityCheckpoint
 
     _receipt(predecessor_financial_receipt)
@@ -242,6 +243,13 @@ def _inspect_opening_snapshot_locked(
     prior = SessionEquityCheckpoint(db)._snapshot_in_transaction()
     if prior.session_id != previous_session or snapshot.session_id != previous_session:
         raise ValueError("SESSION_MISMATCH")
+    # The current common financial owner is still default-policy and
+    # single-session only. A structurally valid checkpoint (even one
+    # covered by a matching store digest) cannot establish a different
+    # opening baseline or effective policy for this book. Do not let a
+    # prospective rollover plan bridge two inconsistent authorities.
+    if prior.policy != PaperRiskConfig() or prior.opening_equity != INITIAL_EQUITY:
+        raise ValueError("OPENING_BOOK_CHECKPOINT_POLICY_OR_BASELINE_MISMATCH")
     if (book._guard_state() != ("CLEAR", None)
             or snapshot.halted or snapshot.pending or snapshot.reserved_cash != Decimal(0)
             or db.execute("SELECT 1 FROM main.orders WHERE status != 'FILLED' LIMIT 1").fetchone()

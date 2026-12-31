@@ -220,6 +220,28 @@ class OpeningValuationTests(unittest.TestCase):
                             with self.assertRaises(sqlite3.OperationalError):
                                 competitor.execute("BEGIN IMMEDIATE")
                     self.assertEqual(tuple(db.iterdump()), before)
+                    # Fault-inject an internally valid but incompatible
+                    # checkpoint snapshot. The common book still uses the
+                    # default policy and initial opening baseline. The
+                    # read-only owner must reject before issuing a plan,
+                    # including when the exception is caught by its caller.
+                    from unittest.mock import patch
+                    prior = checkpoint.snapshot()
+                    tighter = replace(prior.policy, daily_loss_fraction=D("0.01"))
+                    for inconsistent in (
+                        replace(prior, policy=tighter, policy_receipt=tighter.receipt()),
+                        replace(prior, opening_equity=D("95000")),
+                    ):
+                        with self.subTest(inconsistent=inconsistent), self.assertRaisesRegex(
+                                FinancialTransactionError, "FINANCIAL_TRANSACTION_UNUSABLE"):
+                            with _financial_write(db, snapshots) as owner:
+                                with patch.object(SessionEquityCheckpoint,
+                                                  "_snapshot_in_transaction",
+                                                  return_value=inconsistent):
+                                    with self.assertRaisesRegex(ValueError,
+                                            "OPENING_BOOK_CHECKPOINT_POLICY_OR_BASELINE_MISMATCH"):
+                                        _inspect_common_owner_opening_locked(db, owner=owner, **args)
+                        self.assertEqual(tuple(db.iterdump()), before)
                     # Independently serialize the prospective protected CAS
                     # request. A hypothetical successor pin here is not proof
                     # of any real successor or authenticated registry.
