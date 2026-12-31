@@ -580,6 +580,11 @@ class OfflineReservations:
         with self._write():
             if self._guard_state() != required:
                 raise ValueError("RECONCILIATION_GUARDED")
+            # Matching and expiry can incur new financial effects too. Apply
+            # the same legacy namespace fence as admission while still holding
+            # the book writer, before calling the simulated venue. An exact
+            # startup token does not attest the book schema.
+            self._require_legacy_dispatch_namespace()
             self._dispatch_fence_active = True
             try:
                 yield

@@ -1118,6 +1118,41 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
         self.assertEqual(self.ledger.get(KEY).status, "ACKED")
 
+    def test_bulk_venue_fence_rejects_unverified_namespace_before_effects(self):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        # A harmless trigger models an unsupported financial namespace.
+        # No venue fill or expiry may be incurred on that namespace.
+        self.book._db.execute(
+            "CREATE TRIGGER unsupported_book_trigger AFTER UPDATE ON book_meta "
+            "BEGIN SELECT 1; END")
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        with patch.object(self.venue, "advance", wraps=self.venue.advance) as advance, \
+                patch.object(self.venue, "expire_session",
+                             wraps=self.venue.expire_session) as expiry:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                self.mgr.expire_session(at=at(100))
+            self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                              self.venue.open_orders(),
+                              self.venue.account_snapshot()), before)
+            token = self.book.begin_reconciliation()
+            self.assertIsNotNone(token)
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(2),
+                                 _reconciliation_token=token)
+            advance.assert_not_called()
+            expiry.assert_not_called()
+        self.reopen()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book.snapshot().reserved_cash, D("5000"))
+        self.assertEqual(self.ledger.orders(), before[1])
+        self.assertEqual(self.venue.open_orders(), before[2])
+        self.assertEqual(self.venue.account_snapshot(), before[3])
+
     def test_bulk_venue_fence_requires_exact_startup_owner(self):
         from unittest.mock import patch
         token = self.book.begin_reconciliation()

@@ -460,6 +460,30 @@ class RunnerTests(unittest.TestCase):
             other_ledger.close()
             other.close()
 
+    def test_startup_unverified_book_namespace_retains_guard_without_advance(self):
+        from unittest.mock import patch
+        self.book._db.execute(
+            "CREATE TRIGGER unsupported_book_trigger AFTER UPDATE ON book_meta "
+            "BEGIN SELECT 1; END")
+        before = (self.ledger.orders(), self.venue.account_snapshot())
+        with patch.object(self.venue, "advance",
+                          wraps=self.venue.advance) as advance:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                self.runner.run((day(2, "50", {"SPY": WATCH}),))
+            advance.assert_not_called()
+        self.assertTrue(self.runner._fatal_recon_seen)
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        try:
+            self.assertTrue(other.reconciliation_guarded())
+            self.assertIsNone(other.begin_reconciliation())
+            self.assertEqual(other.snapshot().cash, D("100000"))
+            self.assertEqual(other.snapshot().reserved_cash, D(0))
+            self.assertEqual((self.ledger.orders(),
+                              self.venue.account_snapshot()), before)
+        finally:
+            other.close()
+
     def test_startup_advance_exception_retains_guard(self):
         from unittest.mock import patch
         with patch.object(self.runner._mgr, "advance",
