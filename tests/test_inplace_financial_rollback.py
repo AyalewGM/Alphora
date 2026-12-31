@@ -92,13 +92,13 @@ class InPlaceFinancialRollbackDiagnostic(unittest.TestCase):
                             self.assertEqual(db.execute(
                                 "SELECT COUNT(*) FROM main." + table).fetchone(), (0,))
                     with self.subTest(assertion="no new hold"):
-                        self.assertEqual(fixture.components(db)[0]._snapshot().reserved_cash,
+                        self.assertEqual(fixture.components(db)[0].snapshot().reserved_cash,
                                          D(0))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),
                                      [("ok",)])
                 with closing(fixture.connect(retained, journal)) as db:
                     self.assertEqual(tuple(db.iterdump()), committed)
-                    self.assertEqual(fixture.components(db)[0]._snapshot().reserved_cash,
+                    self.assertEqual(fixture.components(db)[0].snapshot().reserved_cash,
                                      D(5001))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),
                                      [("ok",)])
