@@ -604,16 +604,7 @@ class OfflineReservations:
                 # guard table itself is still the pinned trigger-free table,
                 # record FATAL under this same writer before reporting refusal.
                 # Do not execute DML through an unverified guard namespace.
-                if not self._legacy_bulk_guard_writable():
-                    exc.add_note("Local FATAL containment not verified")
-                    raise
-                try:
-                    self._persist_guard_in_transaction(
-                        previous_state="CLEAR", previous_token=None,
-                        state="FATAL", token=None)
-                except Exception as containment_error:
-                    exc.add_note("Local FATAL containment not verified")
-                    raise exc from containment_error
+                self._persist_legacy_schema_refusal(exc)
                 refusal = exc
             else:
                 self._dispatch_fence_active = True
@@ -625,6 +616,22 @@ class OfflineReservations:
             # Report only after COMMIT. This is local containment, not an
             # independently durable prearm against crash or store rollback.
             raise refusal
+
+    def _persist_legacy_schema_refusal(self, exc):
+        # Called only after a schema refusal under the serialized CLEAR
+        # writer. Never attempt DML through an unverified guard table.
+        try:
+            if not self._legacy_bulk_guard_writable():
+                exc.add_note("Local FATAL containment not verified")
+                raise exc
+            self._persist_guard_in_transaction(
+                previous_state="CLEAR", previous_token=None,
+                state="FATAL", token=None)
+        except Exception as containment_error:
+            if containment_error is exc:
+                raise
+            exc.add_note("Local FATAL containment not verified")
+            raise exc from containment_error
 
     def _legacy_bulk_guard_writable(self):
         if [row[1] for row in self._db.execute("PRAGMA database_list")] != ["main"]:
@@ -654,21 +661,33 @@ class OfflineReservations:
     def _local_admission_fence(self, *, reduce_only):
         if type(reduce_only) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
+        refusal = None
         with self._write():
             # Preserve the stronger persisted guard verdict, even if an
             # unexpected trigger is also present. Read the qualified guard
             # before any unqualified book snapshot or other financial work.
             if self._guard_state()[0] != "CLEAR":
                 raise ValueError("RECONCILIATION_GUARDED")
-            self._require_legacy_dispatch_namespace()
-            snapshot = self._snapshot()
-            if snapshot.halted and not reduce_only:
-                raise ValueError("PAPER_BOOK_HALTED")
-            self._dispatch_fence_active = True
             try:
-                yield
-            finally:
-                self._dispatch_fence_active = False
+                self._require_legacy_dispatch_namespace()
+            except ValueError as exc:
+                if str(exc) != "LEGACY_DISPATCH_SCHEMA_UNVERIFIED":
+                    raise
+                self._persist_legacy_schema_refusal(exc)
+                refusal = exc
+            else:
+                snapshot = self._snapshot()
+                if snapshot.halted and not reduce_only:
+                    raise ValueError("PAPER_BOOK_HALTED")
+                self._dispatch_fence_active = True
+                try:
+                    yield
+                finally:
+                    self._dispatch_fence_active = False
+        if refusal is not None:
+            # Publish the refusal only after the local FATAL commit. This is
+            # not an independent prearm or protection from database rollback.
+            raise refusal
 
     def snapshot(self):
         # A synchronous local callback may inspect the same locked book.
