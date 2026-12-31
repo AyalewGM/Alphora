@@ -128,9 +128,8 @@ def _admit_pinned_full_sell(registry, *, expected_row, expected_catalog, expecte
             op["store"], device=expected_row[7], inode=expected_row[8]) as db:
         db.execute("PRAGMA busy_timeout=0")
         _require(db.execute("PRAGMA busy_timeout").fetchone() == (0,))
-        book = OfflineReservations.__new__(OfflineReservations)
-        book._db, book._policy = db, DEFAULT_RISK_POLICY
-        book._dispatch_fence_active = False
+        book = OfflineReservations._from_bound_connection(
+            db, session_id=scope[3], policy=DEFAULT_RISK_POLICY)
         ledger = OrderLedger.__new__(OrderLedger)
         ledger._db, ledger._session = db, scope[3]
         venue = _LocalVenueLifecycle(db)

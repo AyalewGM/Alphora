@@ -118,10 +118,8 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
         if db.execute("PRAGMA busy_timeout").fetchone() != (0,):
             raise ValueError(_ERROR)
         # No legacy constructor, independent commit, or raw writer escapes.
-        book = OfflineReservations.__new__(OfflineReservations)
-        book._db = db
-        book._policy = DEFAULT_RISK_POLICY
-        book._dispatch_fence_active = False
+        book = OfflineReservations._from_bound_connection(
+            db, session_id=session, policy=DEFAULT_RISK_POLICY)
         ledger = OrderLedger.__new__(OrderLedger)
         ledger._db = db
         ledger._session = session

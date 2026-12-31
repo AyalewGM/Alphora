@@ -6,6 +6,7 @@ durable independent quarantine, full runtime admission or permission to
 dispatch.
 """
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -153,8 +154,12 @@ class ColdGuardAdmissionDiagnosticTests(unittest.TestCase):
                 path = Path(tmp) / "book.sqlite"
                 book = OfflineReservations(path, session_id=SESSION)
                 try:
-                    book._db.execute("PRAGMA journal_mode=" + journal)
+                    self.assertEqual(book._db.execute("PRAGMA journal_mode=" + journal).fetchone()[0],
+                                     journal.lower())
                     book._require_legacy_dispatch_namespace()
+                    before = book.snapshot()
+                    self.assertFalse(before.halted)
+                    self.assertEqual(book._guard_state(), ("CLEAR", None))
                     with closing(sqlite3.connect(path)) as other:
                         other.execute(
                             "CREATE TRIGGER unexpected AFTER UPDATE ON book_meta BEGIN SELECT 1; END")
@@ -163,9 +168,31 @@ class ColdGuardAdmissionDiagnosticTests(unittest.TestCase):
                         with book.local_dispatch_fence():
                             self.fail("unexpected schema entered dispatch fence")
                     self.assertFalse(book._db.in_transaction)
-                    self.assertFalse(book.snapshot().halted)
+                    self.assertEqual(book._guard_state(), ("FATAL", None))
+                    self.assertEqual(book.snapshot(), replace(before, halted=True))
+                    # Observe the committed refusal from a separate connection,
+                    # then remove only the offending trigger and reopen cold.
+                    with closing(sqlite3.connect(path)) as other:
+                        self.assertEqual(other.execute(
+                            "SELECT state, token FROM reconciliation_guard WHERE id=1"
+                        ).fetchone(), ("FATAL", None))
+                        other.execute("DROP TRIGGER unexpected")
+                        other.commit()
                 finally:
                     book.close()
+                cold = OfflineReservations(path, session_id=SESSION, storage_mode="reopen")
+                try:
+                    self.assertEqual(cold._guard_state(), ("FATAL", None))
+                    self.assertEqual(cold.snapshot(), replace(before, halted=True))
+                    for fence in (cold.local_dispatch_fence,
+                                  cold.local_new_sell_intent_fence):
+                        with self.assertRaisesRegex(ValueError, "^RECONCILIATION_GUARDED$"):
+                            with fence():
+                                self.fail("cold quarantine allowed admission")
+                        self.assertFalse(cold._db.in_transaction)
+                    self.assertEqual(cold.snapshot(), replace(before, halted=True))
+                finally:
+                    cold.close()
 
     def test_legacy_dispatch_refuses_temp_and_attached_namespace(self):
         for sql in ("CREATE TEMP TABLE shadow(value TEXT)",

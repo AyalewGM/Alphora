@@ -66,13 +66,13 @@ class EpochWrongStoreDiagnostic(unittest.TestCase):
                             "SELECT COUNT(*) FROM main.orders").fetchone(), (0,))
                         self.assertEqual(db.execute(
                             "SELECT COUNT(*) FROM main.buy_intents").fetchone(), (0,))
-                        self.assertEqual(fixture.components(db)[0]._snapshot().reserved_cash,
+                        self.assertEqual(fixture.components(db)[0].snapshot().reserved_cash,
                                          D(0))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),
                                      [("ok",)])
                 with closing(fixture.connect(intended, journal)) as db:
                     self.assertEqual(tuple(db.iterdump()), original)
-                    self.assertEqual(fixture.components(db)[0]._snapshot().reserved_cash,
+                    self.assertEqual(fixture.components(db)[0].snapshot().reserved_cash,
                                      D(5001))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),
                                      [("ok",)])

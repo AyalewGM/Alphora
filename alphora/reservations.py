@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from ._exact_valuation import UNIT, cash_scaled, quote_scaled
 from .risk import (BuyProposal, PaperAccount, RiskPolicy, DEFAULT_RISK_POLICY,
-                   INITIAL_EQUITY, validate_buy)
+                   INITIAL_EQUITY, validate_buy, _validated_policy_snapshot)
 
 from ._financial_transaction import _legacy_financial_write, _reject_receipt_store
 
@@ -183,12 +183,11 @@ class OfflineReservations:
                 or type(starting_cash) is not D or starting_cash != INITIAL_EQUITY
                 or not isinstance(policy, RiskPolicy)):
             raise ValueError("INVALID_PAPER_BOOK")
-        self._policy = policy
+        # Own a validated copy, not a caller-owned policy object. A later
+        # mutation must not loosen the persisted loss limit.
+        policy = self._bind_policy(policy)
+        self._bind_session(session_id)
         self._dispatch_fence_active = False
-        # Policy identity is pinned to a session; it cannot be loosened during
-        # a running/reopened book without creating a new reviewed session.
-        if not policy.fingerprint():
-            raise ValueError("INVALID_PAPER_BOOK")
         # Only an absent SQLite path can bootstrap a new CLEAR guard. Any
         # pre-existing unversioned database is ambiguous: even a flat book
         # may have seen FATAL before this guard schema was introduced.
@@ -225,6 +224,51 @@ class OfflineReservations:
         except BaseException:
             self._db.close()
             raise
+
+    def _bind_policy(self, policy):
+        """Pin explicit owner-supplied policy once, never from database metadata."""
+        if hasattr(self, "_policy_fingerprint"):
+            raise ValueError("BOOK_POLICY_ALREADY_BOUND")
+        snapshot = _validated_policy_snapshot(policy)
+        fingerprint = snapshot.fingerprint()
+        if not fingerprint:
+            raise ValueError("INVALID_PAPER_BOOK")
+        self._policy = snapshot
+        self._policy_fingerprint = fingerprint
+        return snapshot
+
+    def _bind_session(self, session_id):
+        # The legacy book is a single-session owner. Never learn its expected
+        # identity from a mutable database row or permit warm relabeling.
+        if (hasattr(self, "_session_pin") or type(session_id) is not str
+                or not _ID.fullmatch(session_id)):
+            raise ValueError("BOOK_SESSION_UNVERIFIED")
+        self._session_pin = session_id
+
+    def _require_session_locked(self):
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        expected = getattr(self, "_session_pin", None)
+        if (type(expected) is not str or not _ID.fullmatch(expected)
+                or self._db.execute(
+                    "SELECT value FROM main.book_meta WHERE key='session_id'"
+                ).fetchall() != [(expected,)]):
+            raise ValueError("BOOK_SESSION_UNVERIFIED")
+        return expected
+
+    @classmethod
+    def _from_bound_connection(cls, db, *, session_id, policy):
+        """Bind to a caller-owned financial connection without opening or committing.
+
+        The enclosing trusted owner still controls transaction scope, enrollment
+        and preflight. Session and policy are explicit; no store-derived fallback.
+        """
+        book = cls.__new__(cls)
+        book._db = db
+        book._bind_policy(policy)
+        book._bind_session(session_id)
+        book._dispatch_fence_active = False
+        return book
 
     def _initialize_locked(self, *, session_id, starting_cash, policy,
                            storage_mode, fresh_storage):
@@ -312,6 +356,26 @@ class OfflineReservations:
         if item is None:
             raise ValueError("BOOK_STATE_CORRUPT")
         return item[0]
+
+    def _effective_policy_locked(self):
+        """Check the session-pinned policy before risk or admission work.
+
+        Book-local consistency only, not authenticated configuration
+        activation, rollback protection, or a new session owner.
+        """
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        try:
+            expected = getattr(self, "_policy_fingerprint", None)
+            if type(expected) is not str or not expected:
+                raise ValueError("BOOK_POLICY_UNVERIFIED")
+            policy = _validated_policy_snapshot(getattr(self, "_policy", None))
+            if (policy.fingerprint() != expected
+                    or self._meta("risk_policy") != expected):
+                raise ValueError("BOOK_POLICY_UNVERIFIED")
+        except (ValueError, DecimalException) as exc:
+            raise ValueError("BOOK_POLICY_UNVERIFIED") from exc
+        return policy
 
     def _guard_state(self):
         rows = self._db.execute(
@@ -436,12 +500,15 @@ class OfflineReservations:
                 return state != "CLEAR"
             if state != "CHECKING" or existing != token:
                 raise ValueError("RECONCILIATION_GUARD_CONFLICT")
+            # Do not publish a clean result for a relabeled session.
+            self._require_session_locked()
             self._persist_guard_in_transaction(
                 previous_state=state, previous_token=existing,
                 state="CLEAR", token=None)
             return False
 
     def _snapshot(self):
+        session_id = self._require_session_locked()
         cash = _decimal(self._meta("cash"))
         halted = self._meta("halted")
         if not _money(cash) or halted not in ("0", "1"):
@@ -527,17 +594,18 @@ class OfflineReservations:
                                  tuple((sym, *economics.holdings[sym])
                                        for sym in sorted(economics.holdings)),
                                  tuple(active), (halted == "1" or self._guard_state()[0] != "CLEAR"),
-                                 self._meta("session_id"),
+                                 session_id,
                                  economics.realized)
 
     def _require_legacy_dispatch_namespace(self):
         """Narrow admission containment, not full schema/continuity proof.
 
-        The five legacy book tables have no supported triggers. Independent
-        checkpoint tables do have legitimate immutability triggers; this check
-        does not attest them. Reject attached/temp namespaces as well. This
-        does not establish durable quarantine if a failed publication leaves
-        no persistent schema evidence.
+        The five legacy book tables have no supported triggers and must
+        retain their pinned definitions, including after a warm open.
+        Independent checkpoint tables do have legitimate immutability
+        triggers; this check does not attest them. Reject attached/temp
+        namespaces as well. This does not establish durable quarantine if
+        a failed publication leaves no persistent schema evidence.
         """
         tables = tuple(_BOOK_TABLE_DDL)
         placeholders = ",".join("?" for _ in tables)
@@ -547,6 +615,16 @@ class OfflineReservations:
                     "AND lower(tbl_name) IN (" + placeholders + ") LIMIT 1",
                     tables,
                 ).fetchone() is not None):
+            raise ValueError("LEGACY_DISPATCH_SCHEMA_UNVERIFIED")
+        # Initialization pins these definitions, but another connection can
+        # change DDL after opening the book. Recheck while the admission
+        # writer excludes competing schema changes, before any venue effect.
+        actual = dict(self._db.execute(
+            "SELECT name,sql FROM main.sqlite_master WHERE type='table' "
+            "AND name IN (" + placeholders + ")", tables))
+        if any(actual.get(name) != ddl.replace(
+                "CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1)
+                for name, ddl in _BOOK_TABLE_DDL.items()):
             raise ValueError("LEGACY_DISPATCH_SCHEMA_UNVERIFIED")
 
     @contextmanager
@@ -593,18 +671,10 @@ class OfflineReservations:
                 # guard table itself is still the pinned trigger-free table,
                 # record FATAL under this same writer before reporting refusal.
                 # Do not execute DML through an unverified guard namespace.
-                if not self._legacy_bulk_guard_writable():
-                    exc.add_note("Local FATAL containment not verified")
-                    raise
-                try:
-                    self._persist_guard_in_transaction(
-                        previous_state="CLEAR", previous_token=None,
-                        state="FATAL", token=None)
-                except Exception as containment_error:
-                    exc.add_note("Local FATAL containment not verified")
-                    raise exc from containment_error
+                self._persist_legacy_schema_refusal(exc)
                 refusal = exc
             else:
+                self._require_session_locked()
                 self._dispatch_fence_active = True
                 try:
                     yield
@@ -614,6 +684,22 @@ class OfflineReservations:
             # Report only after COMMIT. This is local containment, not an
             # independently durable prearm against crash or store rollback.
             raise refusal
+
+    def _persist_legacy_schema_refusal(self, exc):
+        # Called only after a schema refusal under the serialized CLEAR
+        # writer. Never attempt DML through an unverified guard table.
+        try:
+            if not self._legacy_bulk_guard_writable():
+                exc.add_note("Local FATAL containment not verified")
+                raise exc
+            self._persist_guard_in_transaction(
+                previous_state="CLEAR", previous_token=None,
+                state="FATAL", token=None)
+        except Exception as containment_error:
+            if containment_error is exc:
+                raise
+            exc.add_note("Local FATAL containment not verified")
+            raise exc from containment_error
 
     def _legacy_bulk_guard_writable(self):
         if [row[1] for row in self._db.execute("PRAGMA database_list")] != ["main"]:
@@ -643,21 +729,34 @@ class OfflineReservations:
     def _local_admission_fence(self, *, reduce_only):
         if type(reduce_only) is not bool:
             raise ValueError("INVALID_CONFIRMATION")
+        refusal = None
         with self._write():
             # Preserve the stronger persisted guard verdict, even if an
             # unexpected trigger is also present. Read the qualified guard
             # before any unqualified book snapshot or other financial work.
             if self._guard_state()[0] != "CLEAR":
                 raise ValueError("RECONCILIATION_GUARDED")
-            self._require_legacy_dispatch_namespace()
-            snapshot = self._snapshot()
-            if snapshot.halted and not reduce_only:
-                raise ValueError("PAPER_BOOK_HALTED")
-            self._dispatch_fence_active = True
             try:
-                yield
-            finally:
-                self._dispatch_fence_active = False
+                self._require_legacy_dispatch_namespace()
+            except ValueError as exc:
+                if str(exc) != "LEGACY_DISPATCH_SCHEMA_UNVERIFIED":
+                    raise
+                self._persist_legacy_schema_refusal(exc)
+                refusal = exc
+            else:
+                self._effective_policy_locked()
+                snapshot = self._snapshot()
+                if snapshot.halted and not reduce_only:
+                    raise ValueError("PAPER_BOOK_HALTED")
+                self._dispatch_fence_active = True
+                try:
+                    yield
+                finally:
+                    self._dispatch_fence_active = False
+        if refusal is not None:
+            # Publish the refusal only after the local FATAL commit. This is
+            # not an independent prearm or protection from database rollback.
+            raise refusal
 
     def snapshot(self):
         # A synchronous local callback may inspect the same locked book.
@@ -749,6 +848,7 @@ class OfflineReservations:
                     or type(account.day_pnl) is not D or not account.day_pnl.is_finite()
                     or type(account.halted) is not bool):
                 raise ValueError("INVALID_ACCOUNT_STATE")
+            policy = self._effective_policy_locked()
             # Use the book's pinned effective daily-loss policy, not the
             # global 2% default. Observation must durably stop a stricter
             # session at its own inclusive boundary even with no new BUY.
@@ -758,7 +858,7 @@ class OfflineReservations:
                 with localcontext() as context:
                     context.prec = 80
                     context.traps[Inexact] = True
-                    loss_floor = -(INITIAL_EQUITY * self._policy.daily_loss_fraction)
+                    loss_floor = -(INITIAL_EQUITY * policy.daily_loss_fraction)
                     equity_floor = INITIAL_EQUITY + loss_floor
             except DecimalException as exc:
                 raise ValueError("UNREPRESENTABLE_ACCOUNT_MARK") from exc
@@ -843,6 +943,7 @@ class OfflineReservations:
             raise ValueError("PAPER_BOOK_HALTED")
         if expected_snapshot is not None and snapshot != expected_snapshot:
             raise ValueError("STALE_RECONCILED_BOOK_SNAPSHOT")
+        policy = self._effective_policy_locked()
         if self._db.execute("SELECT 1 FROM hypothetical_sells LIMIT 1").fetchone():
             raise ValueError("BUY_AFTER_SELL_UNSUPPORTED")
         if (account.session_id != snapshot.session_id or
@@ -954,7 +1055,7 @@ class OfflineReservations:
             # would otherwise be omitted from the 10% limit.
             replace(proposal, existing_instrument_value=exposure_with_fees),
             expected_session_id=snapshot.session_id, mode="paper",
-            policy=self._policy,
+            policy=policy,
         )
         if not guard.permitted:
             if guard.reason != "DAILY_LOSS_HALT":
@@ -976,7 +1077,7 @@ class OfflineReservations:
                     context.traps[Inexact] = True
                     loss_with_fees = ((proposal.price - proposal.stop_price) *
                                       proposal.quantity + fee_budget)
-                    maximum_loss = account.equity * self._policy.risk_per_trade_fraction
+                    maximum_loss = account.equity * policy.risk_per_trade_fraction
                     reserve = proposal.quantity * proposal.price + fee_budget
             except DecimalException as exc:
                 raise ValueError("RISK_VETO:UNREPRESENTABLE_LEDGER_ARITHMETIC") from exc

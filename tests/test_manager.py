@@ -1204,6 +1204,132 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.book._db.total_changes, before)
         self.assertEqual(self.book._guard_state(), ("CLEAR", None))
 
+    def test_warm_legacy_schema_drift_denies_bulk_effects(self):
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        # A compatible-looking schema can change after the versioned book
+        # has been validated. A trigger-only check would accept this DDL.
+        self.book._db.execute("ALTER TABLE book_meta ADD COLUMN extra TEXT")
+        with patch.object(self.venue, "advance", wraps=self.venue.advance) as advance, \
+                patch.object(self.venue, "expire_session",
+                             wraps=self.venue.expire_session) as expiry:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(1))
+            self.assertEqual(self.book._guard_state(), ("FATAL", None))
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.expire_session(at=at(100))
+            advance.assert_not_called()
+            expiry.assert_not_called()
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         (replace(before[0], halted=True), *before[1:]))
+
+    def _exercise_direct_admission_schema_quarantine(self, operation):
+        import subprocess
+        import sys
+        from unittest.mock import patch
+        self.mgr.execute_entry(self.entry(), self.account(),
+                               recon=self.recon(), now=at(), reconciled=True)
+        clean = self.recon(at(1))
+        before = (self.book.snapshot(), self.ledger.orders(),
+                  self.venue.open_orders(), self.venue.account_snapshot())
+        # A separate process detects drift through only the direct admission
+        # fence. Restore the original DDL, then terminate without cleanup.
+        # No bulk operation is allowed to create the FATAL evidence.
+        code = """
+import os
+import sys
+from pathlib import Path
+from alphora.reservations import OfflineReservations
+
+book = OfflineReservations(Path(sys.argv[1]), session_id="2026-11-02")
+original = book._db.execute(
+    "SELECT sql FROM main.sqlite_master WHERE name='book_meta'").fetchone()
+book._db.execute("ALTER TABLE book_meta ADD COLUMN extra TEXT")
+fence = (book.local_dispatch_fence if sys.argv[2] == "buy"
+         else book.local_new_sell_intent_fence)
+try:
+    with fence():
+        raise AssertionError("Unexpected admission")
+except ValueError as exc:
+    assert str(exc) == "LEGACY_DISPATCH_SCHEMA_UNVERIFIED", str(exc)
+else:
+    raise AssertionError("Missing refusal")
+assert book._guard_state() == ("FATAL", None)
+book._db.execute("ALTER TABLE book_meta DROP COLUMN extra")
+assert book._db.execute(
+    "SELECT sql FROM main.sqlite_master WHERE name='book_meta'").fetchone() == original
+os._exit(73)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code,
+             str(Path(self.tmp.name) / "book.sqlite"), operation],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+        self.reopen()
+        self.assertEqual(self.book._guard_state(), ("FATAL", None))
+        self.assertIsNone(self.book.begin_reconciliation())
+        for fence in (self.book.local_dispatch_fence,
+                      self.book.local_new_sell_intent_fence):
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                with fence():
+                    self.fail("Unexpected financial admission")
+        key = "e" * 64
+        with patch.object(self.venue, "dispatch") as dispatch, \
+                patch.object(self.venue, "advance") as advance, \
+                patch.object(self.venue, "expire_session") as expiry:
+            with self.assertRaisesRegex(ValueError, "^PAPER_BOOK_HALTED$"):
+                self.mgr.execute_entry(self.entry(key=key), self.account(),
+                                       recon=clean, now=at(2), reconciled=True)
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.advance({"SPY": D("49")}, at=at(2))
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                self.mgr.expire_session(at=at(100))
+            dispatch.assert_not_called()
+            advance.assert_not_called()
+            expiry.assert_not_called()
+        self.assertIsNone(self.ledger.get(key))
+        self.assertEqual((self.book.snapshot(), self.ledger.orders(),
+                          self.venue.open_orders(), self.venue.account_snapshot()),
+                         (replace(before[0], halted=True), *before[1:]))
+
+    def test_direct_buy_fence_schema_refusal_survives_abrupt_reopen(self):
+        self._exercise_direct_admission_schema_quarantine("buy")
+
+    def test_direct_sell_fence_schema_refusal_survives_abrupt_reopen(self):
+        self._exercise_direct_admission_schema_quarantine("sell")
+
+    def test_direct_admission_never_writes_unverified_guard(self):
+        self.book._db.execute(
+            "CREATE TRIGGER unsupported_guard_trigger AFTER UPDATE ON reconciliation_guard "
+            "BEGIN SELECT 1; END")
+        before = self.book._db.total_changes
+        for fence in (self.book.local_dispatch_fence,
+                      self.book.local_new_sell_intent_fence):
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED") as refused:
+                with fence():
+                    self.fail("Unexpected financial admission")
+            self.assertIn("Local FATAL containment not verified", refused.exception.__notes__)
+            self.assertEqual(self.book._db.total_changes, before)
+            self.assertEqual(self.book._guard_state(), ("CLEAR", None))
+
+    def test_warm_guard_schema_drift_never_writes_unverified_guard(self):
+        from unittest.mock import patch
+        self.book._db.execute(
+            "ALTER TABLE reconciliation_guard ADD COLUMN extra TEXT")
+        before = self.book._db.total_changes
+        with patch.object(self.venue, "expire_session",
+                          wraps=self.venue.expire_session) as expiry:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED") as refused:
+                self.mgr.expire_session(at=at(100))
+            expiry.assert_not_called()
+        self.assertIn("Local FATAL containment not verified", refused.exception.__notes__)
+        self.assertEqual(self.book._db.total_changes, before)
+        self.assertEqual(self.book._guard_state(), ("CLEAR", None))
+
     def test_bulk_venue_fence_requires_exact_startup_owner(self):
         from unittest.mock import patch
         token = self.book.begin_reconciliation()

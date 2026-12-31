@@ -1101,7 +1101,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                         self.assertEqual(dumps(), original)
                                     with closing(fixture.connect(store, journal)) as target:
                                         self.assertEqual(tuple(target.iterdump()), incurred_dump)
-                                        self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
+                                        self.assertEqual(fixture.components(target)[0].snapshot().reserved_cash, D(5001))
                                         self.assertEqual(_SettlementCursor(target).snapshot(), ())
                                     continue
                                 _publish_loss(registry, **IDENTITY, token=manifest["loss"])
@@ -1128,7 +1128,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 self.assertEqual(dumps(), original)
                                 with closing(fixture.connect(store, journal)) as target:
                                     self.assertEqual(tuple(target.iterdump()), incurred_dump)
-                                    self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
+                                    self.assertEqual(fixture.components(target)[0].snapshot().reserved_cash, D(5001))
                                     self.assertEqual(_SettlementCursor(target).snapshot(), ())
                                 if mode in ("incurred_dual_loss_post", "incurred_dual_loss_wrong_successor",
                                             "incurred_dual_loss_precommit", "incurred_dual_loss_postcommit",
@@ -1167,7 +1167,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                                          (expected_status, consumed))
                                         self.assertEqual(dumps(), after_cut)
                                         with closing(fixture.connect(store, journal)) as target:
-                                            state = fixture.components(target)[0]._snapshot()
+                                            state = fixture.components(target)[0].snapshot()
                                             self.assertEqual(state.halted, halted_book)
                                             self.assertEqual(target.execute(
                                                 "SELECT value FROM book_meta WHERE key='halted'").fetchone(),
@@ -1194,7 +1194,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                             after_final = dumps()
                                             self.assertEqual(after_final[:2], after_cut[:2])
                                             with closing(fixture.connect(store, journal)) as target:
-                                                self.assertEqual(fixture.components(target)[0]._snapshot().halted,
+                                                self.assertEqual(fixture.components(target)[0].snapshot().halted,
                                                                  halted_book)
                                                 self.assertEqual(target.execute(
                                                     "SELECT value FROM book_meta WHERE key='halted'").fetchone(),
@@ -1217,7 +1217,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                             post()  # never retry a consumed attempt
                                         with closing(fixture.connect(store, journal)) as target:
                                             self.assertEqual(tuple(target.iterdump()), incurred_dump)
-                                            self.assertEqual(fixture.components(target)[0]._snapshot().halted,
+                                            self.assertEqual(fixture.components(target)[0].snapshot().halted,
                                                              halted_book)
                                         with closing(sqlite3.connect(authority)) as auth:
                                             self.assertEqual(auth.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
@@ -1242,7 +1242,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                             self.assertEqual(auth.execute("SELECT generation,state,token FROM veto_prepare_v2").fetchone(),
                                                              (1, "PENDING", manifest["loss"]))
                                         with closing(fixture.connect(store, journal)) as target:
-                                            state = fixture.components(target)[0]._snapshot()
+                                            state = fixture.components(target)[0].snapshot()
                                             self.assertEqual(commitment(target, catalog), successor)
                                             self.assertEqual((state.cash, state.reserved_cash), (D(95099), D(0)))
                                             self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
@@ -1288,7 +1288,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 self.assertEqual(tuple(target.iterdump()), incurred_dump)
                                 self.assertEqual(commitment(target, catalog), existing["prior"])
                                 self.assertEqual(fixture.components(target)[2].snapshot(), venue_before)
-                                self.assertEqual(fixture.components(target)[0]._snapshot().reserved_cash, D(5001))
+                                self.assertEqual(fixture.components(target)[0].snapshot().reserved_cash, D(5001))
                                 self.assertEqual(len(_SettlementCursor(target).snapshot()), 0)
                             continue
                         if mode in ("incurred_precommit", "incurred_wrong_successor",
@@ -1370,7 +1370,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             result, settled, final = _post_pinned_incurred_first_buy(registry, **call)
                             self.assertEqual((result.status, result.filled), ("FILLED", 100))
                         with closing(fixture.connect(store, journal)) as target:
-                            settled = fixture.components(target)[0]._snapshot()
+                            settled = fixture.components(target)[0].snapshot()
                             self.assertEqual(target.execute(
                                 "SELECT COUNT(*) FROM order_fills").fetchone(), (1,))
                         with closing(sqlite3.connect(registry)) as reg:
@@ -1533,7 +1533,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             locked=True)
                     final = row[:9] + (2, expected, None, None, 0)
                     with closing(fixture.connect(store, journal)) as db:
-                        state = fixture.components(db)[0]._snapshot()
+                        state = fixture.components(db)[0].snapshot()
                 else:
                     # Actual process death after durable financial COMMIT, before
                     # the registry advances. No new financial mutation on recovery.
@@ -1576,7 +1576,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     self._spawn(_cold_settlement_recovery, (registry, recovery, final), 0)
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), committed_dump)
-                        state = fixture.components(db)[0]._snapshot()
+                        state = fixture.components(db)[0].snapshot()
                 self.assertEqual((state.cash, state.reserved_cash, state.available_cash),
                                  (D(94999), D(0), D(94999)))
                 self.assertEqual(state.positions, (("SPY", 100, D(5001)),))
@@ -1977,7 +1977,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(commitment(db, catalog), sell_expected)
                         book, ledger, venue = fixture.components(db)
-                        self.assertEqual(book._snapshot(), state)
+                        self.assertEqual(book.snapshot(), state)
                         self.assertEqual(ledger._order_row(args["sell_order"]), created)
                         self.assertEqual(len(venue.snapshot()[0]), 1)
                         self.assertEqual(db.execute(
@@ -2144,8 +2144,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             self.assertEqual(tuple(db.iterdump()), sell_dump)
                             self.assertEqual(commitment(db, catalog), sell_expected)
                             book, ledger, _ = fixture.components(db)
-                            self.assertEqual(book._snapshot().cash, D(94999))
-                            self.assertEqual(book._snapshot().realized_pnl, D(0))
+                            state = book.snapshot()
+                            self.assertEqual(state.cash, D(94999))
+                            self.assertEqual(state.realized_pnl, D(0))
                             self.assertEqual(ledger._order_row(args["sell_order"]).status, "CREATED")
                             self.assertEqual(len(_SettlementCursor(db).snapshot()), 1)
                         with closing(sqlite3.connect(registry)) as reg:
@@ -2168,8 +2169,9 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             self.assertEqual(commitment(db, catalog),
                                              successor_commitment if committed else sell_expected)
                             book, ledger, _ = fixture.components(db)
-                            self.assertEqual(book._snapshot().cash, D(100498) if committed else D(94999))
-                            self.assertEqual(book._snapshot().realized_pnl, D(498) if committed else D(0))
+                            state = book.snapshot()
+                            self.assertEqual(state.cash, D(100498) if committed else D(94999))
+                            self.assertEqual(state.realized_pnl, D(498) if committed else D(0))
                             self.assertEqual(ledger._order_row(args["sell_order"]).status,
                                              "FILLED" if committed else "CREATED")
                             self.assertEqual(len(_SettlementCursor(db).snapshot()),
@@ -2210,7 +2212,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                     self.assertEqual(settled[9:], (4, successor_commitment, None, None, 0))
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(commitment(db, catalog), successor_commitment)
-                        self.assertEqual(fixture.components(db)[0]._snapshot().realized_pnl, D(498))
+                        self.assertEqual(fixture.components(db)[0].snapshot().realized_pnl, D(498))
                         fills = db.execute("SELECT fill_id,qty,price,fee FROM order_fills "
                                            "ORDER BY fill_id").fetchall()
                         self.assertEqual([(fid, qty, D(price), D(fee))
