@@ -533,11 +533,12 @@ class OfflineReservations:
     def _require_legacy_dispatch_namespace(self):
         """Narrow admission containment, not full schema/continuity proof.
 
-        The five legacy book tables have no supported triggers. Independent
-        checkpoint tables do have legitimate immutability triggers; this check
-        does not attest them. Reject attached/temp namespaces as well. This
-        does not establish durable quarantine if a failed publication leaves
-        no persistent schema evidence.
+        The five legacy book tables have no supported triggers and must
+        retain their pinned definitions, including after a warm open.
+        Independent checkpoint tables do have legitimate immutability
+        triggers; this check does not attest them. Reject attached/temp
+        namespaces as well. This does not establish durable quarantine if
+        a failed publication leaves no persistent schema evidence.
         """
         tables = tuple(_BOOK_TABLE_DDL)
         placeholders = ",".join("?" for _ in tables)
@@ -547,6 +548,16 @@ class OfflineReservations:
                     "AND lower(tbl_name) IN (" + placeholders + ") LIMIT 1",
                     tables,
                 ).fetchone() is not None):
+            raise ValueError("LEGACY_DISPATCH_SCHEMA_UNVERIFIED")
+        # Initialization pins these definitions, but another connection can
+        # change DDL after opening the book. Recheck while the admission
+        # writer excludes competing schema changes, before any venue effect.
+        actual = dict(self._db.execute(
+            "SELECT name,sql FROM main.sqlite_master WHERE type='table' "
+            "AND name IN (" + placeholders + ")", tables))
+        if any(actual.get(name) != ddl.replace(
+                "CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1)
+                for name, ddl in _BOOK_TABLE_DDL.items()):
             raise ValueError("LEGACY_DISPATCH_SCHEMA_UNVERIFIED")
 
     @contextmanager
