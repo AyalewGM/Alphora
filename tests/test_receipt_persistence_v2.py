@@ -382,6 +382,9 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
     def test_loss_process_killed_after_registry_publication(self):
         self._check_typed_finalizer(("fenced-terminal-loss-kill-after-registry",))
 
+    def test_loss_authority_write_failure_quarantines_fresh_intents(self):
+        self._check_typed_finalizer(("fenced-terminal-loss-authority-fault",))
+
     def _check_typed_finalizer(self, scenarios=None):
         from time import monotonic_ns
         from alphora._financial_operation_registry import (
@@ -519,13 +522,15 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                         "fenced-terminal-unverified-loss",
                                         "fenced-terminal-loss-mode-downgrade",
                                         "fenced-terminal-loss-kill-before-latch",
-                                        "fenced-terminal-loss-kill-after-registry"):
+                                        "fenced-terminal-loss-kill-after-registry",
+                                        "fenced-terminal-loss-authority-fault"):
                             args["equity"] = D("98000")
                             invalid = scenario.endswith("unverified-loss")
                             interrupted = scenario.endswith("registry-fault")
                             downgraded = scenario.endswith("mode-downgrade")
                             killed_before = scenario.endswith("kill-before-latch")
                             killed_after = scenario.endswith("kill-after-registry")
+                            authority_fault = scenario.endswith("authority-fault")
                             if invalid:
                                 args["marks_verified"] = False
                             loss_payload = ("alphora-v2-observed-loss-v1", token,
@@ -587,6 +592,11 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                     proc.close()
                                 # Expiration must not explain the retry refusal.
                                 self.assertLess(monotonic_ns(), deadline)
+                            elif authority_fault:
+                                with patch("alphora._financial_operation_registry._prepare_registered_veto",
+                                           side_effect=sqlite3.OperationalError("authority storage full")):
+                                    with self.assertRaisesRegex(sqlite3.OperationalError, "storage full"):
+                                        commit()
                             elif interrupted:
                                 with patch("alphora._financial_operation_registry._transition",
                                            side_effect=fail_registry_publication):
@@ -603,7 +613,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                 with self.assertRaises(ValueError):
                                     commit()
                             wanted = original[:11] + (token, None, 0)
-                            if not invalid and not interrupted and not downgraded and not killed_before:
+                            if not (invalid or interrupted or downgraded or killed_before or authority_fault):
                                 wanted = wanted[:5] + (loss_token,) + wanted[6:]
                             with closing(sqlite3.connect(registry)) as cold:
                                 self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
@@ -618,7 +628,7 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                             with closing(sqlite3.connect(authority)) as cold:
                                 self.assertEqual(cold.execute(
                                     "SELECT generation,state,token FROM veto_prepare_v2"
-                                ).fetchone(), (0, "CLEAR", None) if (invalid or killed_before) else
+                                ).fetchone(), (0, "CLEAR", None) if (invalid or killed_before or authority_fault) else
                                                  (1, "PENDING", loss_token))
                             with closing(sqlite3.connect(store)) as cold:
                                 cold.execute("BEGIN IMMEDIATE")
@@ -633,6 +643,78 @@ class ReceiptPersistenceV2Tests(unittest.TestCase):
                                 self.assertLess(monotonic_ns(), deadline)
                             with self.assertRaises(ValueError):
                                 commit()
+                            if killed_before or killed_after or authority_fault:
+                                # Model a distinct valid positive request and exact
+                                # successor in a rolled-back fixture transaction.
+                                alternate = replace(row, instance="mark-2", request_digest="0" * 64)
+                                alternate = replace(alternate, request_digest=_request_digest_v2(alternate))
+                                with closing(sqlite3.connect(store, isolation_level=None)) as db:
+                                    db.execute("PRAGMA foreign_keys=ON")
+                                    db.execute("PRAGMA recursive_triggers=ON")
+                                    db.execute("BEGIN IMMEDIATE")
+                                    SessionEquityCheckpoint(db)._observe_in_transaction(
+                                        session_id=session, equity=D("99999"), receipt="b" * 64,
+                                        expected_revision=0, reconciled=True, marks_verified=True)
+                                    _append_v2_observation_locked(
+                                        db, catalog, candidate=alternate, pinned_history=(),
+                                        pinned_content=content, pinned_economics=economics)
+                                    alternate_expected = _financial_state_commitment_locked(db, catalog)
+                                    db.rollback()
+                                self.assertNotEqual(alternate_expected, expected)
+                                import multiprocessing
+                                fresh_args = dict(args, candidate=alternate,
+                                                  expected=alternate_expected,
+                                                  deadline_ns=monotonic_ns() + 30_000_000_000)
+                                self.assertNotEqual(token, _v2_pending_token(
+                                    original, catalog, alternate, 0, state.policy_receipt,
+                                    fresh_args["deadline_ns"], require_terminal=True))
+                                if "fork" not in multiprocessing.get_all_start_methods():
+                                    with self.assertRaises(ValueError):
+                                        _commit_fresh_pinned_v2_observation(registry, **fresh_args)
+                                else:
+                                    ctx = multiprocessing.get_context("fork")
+                                    start = ctx.Event()
+
+                                    def compete():
+                                        if not start.wait(5):
+                                            raise RuntimeError("competitor start timeout")
+                                        try:
+                                            _commit_fresh_pinned_v2_observation(registry, **fresh_args)
+                                        except ValueError:
+                                            return
+                                        raise AssertionError("quarantine admitted fresh observation")
+
+                                    children = [ctx.Process(target=compete) for _ in range(2)]
+                                    try:
+                                        for child in children:
+                                            child.start()
+                                        start.set()
+                                        for child in children:
+                                            child.join(10)
+                                            self.assertFalse(child.is_alive(), "competitor timeout")
+                                            self.assertEqual(child.exitcode, 0)
+                                    finally:
+                                        for child in children:
+                                            if child.pid is not None:
+                                                if child.is_alive():
+                                                    child.kill()
+                                                    child.join()
+                                                child.close()
+                                self.assertLess(monotonic_ns(), fresh_args["deadline_ns"])
+                                with closing(sqlite3.connect(registry)) as cold:
+                                    self.assertEqual(cold.execute("SELECT * FROM veto_registry_v3")
+                                                     .fetchone(), wanted)
+                                with closing(sqlite3.connect(authority)) as cold:
+                                    self.assertEqual(cold.execute(
+                                        "SELECT generation,state,token FROM veto_prepare_v2"
+                                    ).fetchone(), (0, "CLEAR", None) if
+                                        (killed_before or authority_fault) else (1, "PENDING", loss_token))
+                                with closing(sqlite3.connect(store)) as cold:
+                                    cold.execute("BEGIN IMMEDIATE")
+                                    self.assertEqual(_financial_state_commitment_locked(cold, catalog), prior)
+                                    self.assertEqual(_v2_history_locked(cold, catalog), ())
+                                    self.assertEqual(SessionEquityCheckpoint(cold)._snapshot_in_transaction(), state)
+                                    cold.rollback()
                             continue
                         if scenario in ("fenced-terminal-old-pending",
                                         "fenced-terminal-old-consumed"):
