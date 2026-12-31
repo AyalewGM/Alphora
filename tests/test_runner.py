@@ -608,6 +608,7 @@ class RunnerTests(unittest.TestCase):
         from dataclasses import replace
         from unittest.mock import patch
         import alphora.runner as runner_mod
+        from alphora.reconcile import Diff
 
         for status in ("WARN", "FATAL"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
@@ -633,7 +634,10 @@ class RunnerTests(unittest.TestCase):
                         result = real_reconcile(*args, **kwargs)
                         if len(advances) == 2:
                             self.assertEqual(result.status, "CLEAN")
-                            return replace(result, status=status)
+                            # A valid non-CLEAN verdict carries matching evidence.
+                            kind = "CASH_DRIFT" if status == "WARN" else "CASH_MISMATCH"
+                            return replace(result, status=status,
+                                           diffs=(Diff(status, kind, "synthetic"),))
                         return result
 
                     real_account = runner._account
