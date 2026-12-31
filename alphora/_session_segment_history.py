@@ -11,7 +11,7 @@ import hashlib
 import json
 
 from ._receipt_transition_v2 import (
-    _ReceiptV2, _validate, _digest, _identifier, _revision, _MAX_HISTORY,
+    _ReceiptV2, _validate, _digest, _identifier, _revision, _MAX_HISTORY, _wire_size, _settlement_wire_bound,
 )
 
 
@@ -137,3 +137,46 @@ def _verify_segment_history(
                 pinned_economic_head, pinned_chain)):
         _reject()
     return scope, revision, head, economics, chain
+
+
+def _verify_segment_append_capacity(
+        history, candidate, *, available_rows, available_wire_bytes,
+        emergency_rows, emergency_wire_bytes, **successor_pins):
+    """Verify proposed append preserves settlement and safety headroom.
+
+    Wire-domain bounds only, not SQL capacity. The protected writer must
+    independently authenticate both history pins and derive real capacity
+    under its serialized transaction. This grants no mutation authority.
+    """
+    if type(history) is not tuple or len(history) >= _MAX_HISTORY:
+        _reject()
+    for amount in (available_rows, available_wire_bytes,
+                   emergency_rows, emergency_wire_bytes):
+        _revision(amount)
+    if not emergency_rows or not emergency_wire_bytes:
+        _reject()
+    successor = history + (candidate,)
+    verified = _verify_segment_history(successor, **successor_pins)
+    pending = {}
+    for row in successor:
+        if type(row) is _ReceiptV2:
+            if row.kind.startswith("admit-"):
+                pending[row.order] = row
+            elif row.kind.startswith("settle-"):
+                del pending[row.order]
+    if type(candidate) is _SessionBoundaryV3:
+        wire = 8 + len(json.dumps(
+            ("session-boundary-v3", astuple(candidate)), ensure_ascii=True,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("ascii"))
+    else:
+        wire = _wire_size(candidate)
+    required_rows = 1 + len(pending) + emergency_rows
+    required_wire = (wire + sum(_settlement_wire_bound(row)
+                               for row in pending.values())
+                     + emergency_wire_bytes)
+    if (available_rows < required_rows
+            or _MAX_HISTORY - len(history) < required_rows
+            or available_wire_bytes < required_wire):
+        _reject()
+    return verified

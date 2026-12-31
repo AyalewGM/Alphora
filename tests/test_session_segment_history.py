@@ -4,9 +4,11 @@ import hashlib
 import json
 import unittest
 
-from alphora._receipt_transition_v2 import _ReceiptV2, _request_digest_v2
+from alphora._receipt_transition_v2 import (
+    _ReceiptV2, _request_digest_v2, _wire_size, _settlement_wire_bound,
+)
 from alphora._session_segment_history import (
-    _SessionBoundaryV3, _verify_segment_history,
+    _SessionBoundaryV3, _verify_segment_history, _verify_segment_append_capacity,
 )
 
 
@@ -107,3 +109,74 @@ class SegmentHistoryTests(unittest.TestCase):
         rows = (*self.history[:3], invalid)
         with self.assertRaises(ValueError):
             self.verify(rows, pinned_economic_head=digest(14), pinned_chain=self.chain(rows))
+
+
+    def test_successor_buy_sell_and_third_session(self):
+        buy = self.receipt(self.next_scope, 2, 5, "admit-buy", "buy-b",
+                           5, 6, 13, 14, order="order-b")
+        bought = self.receipt(self.next_scope, 2, 6, "settle-buy", "fill-b",
+                              6, 7, 14, 15, order="order-b", admission="buy-b")
+        sell = self.receipt(self.next_scope, 2, 7, "admit-sell", "sell-c",
+                            7, 8, 15, 16, order="order-c")
+        sold = self.receipt(self.next_scope, 2, 8, "settle-sell", "fill-c",
+                            8, 9, 16, 17, order="order-c", admission="sell-c")
+        third = (*self.scope[:3], "2026-12-31")
+        boundary = _SessionBoundaryV3(9, "roll-2", self.next_scope[3], third[3],
+                                      2, 3, 1, digest(9), digest(10),
+                                      digest(17), digest(18), digest(83),
+                                      digest(84), self.origin)
+        rows = (*self.history, buy, bought, sell, sold, boundary)
+        self.assertEqual(self.verify(rows, pinned_revision=9, pinned_scope=third,
+                         pinned_session_revision=3, pinned_head=digest(10),
+                         pinned_economic_head=digest(18), pinned_chain=self.chain(rows))[:4],
+                         (third, 3, digest(10), digest(18)))
+        reused = replace(buy, order="order-a")
+        reused = replace(reused, request_digest=_request_digest_v2(reused))
+        invalid = (*self.history, reused)
+        with self.assertRaises(ValueError):
+            self.verify(invalid, pinned_revision=5, pinned_head=digest(6),
+                        pinned_economic_head=digest(14), pinned_chain=self.chain(invalid))
+
+    def capacity(self, history, candidate, rows, wire, **overrides):
+        successor = (*history, candidate)
+        args = dict(genesis_scope=self.scope, genesis_session_revision=1,
+                    policy_revision=1, genesis=digest(1), economic_genesis=digest(10),
+                    origin_history_receipt=self.origin, pinned_revision=len(successor),
+                    pinned_scope=self.next_scope, pinned_session_revision=2,
+                    pinned_head=candidate.expected,
+                    pinned_economic_head=candidate.economic_expected,
+                    pinned_chain=self.chain(successor), available_rows=rows,
+                    available_wire_bytes=wire, emergency_rows=1, emergency_wire_bytes=100)
+        args.update(overrides)
+        return _verify_segment_append_capacity(history, candidate, **args)
+
+    def test_boundary_reserves_emergency_capacity(self):
+        wire = 8 + len(json.dumps(("session-boundary-v3", astuple(self.boundary)),
+                                  ensure_ascii=True, separators=(",", ":"),
+                                  allow_nan=False).encode("ascii"))
+        self.capacity(self.history[:2], self.boundary, 2, wire + 100)
+        for rows, size in ((1, wire + 100), (2, wire + 99)):
+            with self.assertRaises(ValueError):
+                self.capacity(self.history[:2], self.boundary, rows, size)
+        with self.assertRaises(ValueError):
+            self.capacity(self.history[:2], self.boundary, 2, wire + 100,
+                          emergency_rows=0)
+
+    def test_successor_admission_and_settlement_preserve_headroom(self):
+        buy = self.receipt(self.next_scope, 2, 5, "admit-buy", "buy-b",
+                           5, 6, 13, 14, order="order-b")
+        fill = self.receipt(self.next_scope, 2, 6, "settle-buy", "fill-b",
+                            6, 7, 14, 15, order="order-b", admission="buy-b")
+        wire = _wire_size(buy) + _settlement_wire_bound(buy) + 100
+        self.capacity(self.history, buy, 3, wire)
+        for rows, size in ((2, wire), (3, wire - 1)):
+            with self.assertRaises(ValueError):
+                self.capacity(self.history, buy, rows, size)
+        self.capacity((*self.history, buy), fill, 2, _wire_size(fill) + 100)
+        with self.assertRaises(ValueError):
+            self.capacity((*self.history, buy), fill, 1, _wire_size(fill) + 100)
+        observe = self.receipt(self.next_scope, 2, 6, "observe-mark", "obs",
+                               6, 8, 14, 14)
+        with self.assertRaises(ValueError):
+            self.capacity((*self.history, buy), observe, 2,
+                          _wire_size(observe) + _settlement_wire_bound(buy) + 100)
