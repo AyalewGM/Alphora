@@ -57,7 +57,7 @@ def pin(db):
 
 def components(db):
     book = OfflineReservations._from_bound_connection(
-        db, policy=DEFAULT_RISK_POLICY)
+        db, session_id=SESSION, policy=DEFAULT_RISK_POLICY)
     ledger = OrderLedger.__new__(OrderLedger)
     ledger._db = db
     ledger._session = SESSION

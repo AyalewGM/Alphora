@@ -119,7 +119,7 @@ def _admit_pinned_first_buy(registry, *, expected_row, expected_catalog,
             raise ValueError(_ERROR)
         # No legacy constructor, independent commit, or raw writer escapes.
         book = OfflineReservations._from_bound_connection(
-            db, policy=DEFAULT_RISK_POLICY)
+            db, session_id=session, policy=DEFAULT_RISK_POLICY)
         ledger = OrderLedger.__new__(OrderLedger)
         ledger._db = db
         ledger._session = session

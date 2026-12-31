@@ -186,6 +186,7 @@ class OfflineReservations:
         # Own a validated copy, not a caller-owned policy object. A later
         # mutation must not loosen the persisted loss limit.
         policy = self._bind_policy(policy)
+        self._bind_session(session_id)
         self._dispatch_fence_active = False
         # Only an absent SQLite path can bootstrap a new CLEAR guard. Any
         # pre-existing unversioned database is ambiguous: even a flat book
@@ -236,16 +237,36 @@ class OfflineReservations:
         self._policy_fingerprint = fingerprint
         return snapshot
 
+    def _bind_session(self, session_id):
+        # The legacy book is a single-session owner. Never learn its expected
+        # identity from a mutable database row or permit warm relabeling.
+        if (hasattr(self, "_session_pin") or type(session_id) is not str
+                or not _ID.fullmatch(session_id)):
+            raise ValueError("BOOK_SESSION_UNVERIFIED")
+        self._session_pin = session_id
+
+    def _require_session_locked(self):
+        if not self._db.in_transaction:
+            raise ValueError("BOOK_TRANSACTION_REQUIRED")
+        expected = getattr(self, "_session_pin", None)
+        if (type(expected) is not str or not _ID.fullmatch(expected)
+                or self._db.execute(
+                    "SELECT value FROM main.book_meta WHERE key='session_id'"
+                ).fetchall() != [(expected,)]):
+            raise ValueError("BOOK_SESSION_UNVERIFIED")
+        return expected
+
     @classmethod
-    def _from_bound_connection(cls, db, *, policy):
+    def _from_bound_connection(cls, db, *, session_id, policy):
         """Bind to a caller-owned financial connection without opening or committing.
 
         The enclosing trusted owner still controls transaction scope, enrollment
-        and preflight. Policy is explicit; no store-derived or default fallback.
+        and preflight. Session and policy are explicit; no store-derived fallback.
         """
         book = cls.__new__(cls)
         book._db = db
         book._bind_policy(policy)
+        book._bind_session(session_id)
         book._dispatch_fence_active = False
         return book
 
@@ -479,12 +500,15 @@ class OfflineReservations:
                 return state != "CLEAR"
             if state != "CHECKING" or existing != token:
                 raise ValueError("RECONCILIATION_GUARD_CONFLICT")
+            # Do not publish a clean result for a relabeled session.
+            self._require_session_locked()
             self._persist_guard_in_transaction(
                 previous_state=state, previous_token=existing,
                 state="CLEAR", token=None)
             return False
 
     def _snapshot(self):
+        session_id = self._require_session_locked()
         cash = _decimal(self._meta("cash"))
         halted = self._meta("halted")
         if not _money(cash) or halted not in ("0", "1"):
@@ -570,7 +594,7 @@ class OfflineReservations:
                                  tuple((sym, *economics.holdings[sym])
                                        for sym in sorted(economics.holdings)),
                                  tuple(active), (halted == "1" or self._guard_state()[0] != "CLEAR"),
-                                 self._meta("session_id"),
+                                 session_id,
                                  economics.realized)
 
     def _require_legacy_dispatch_namespace(self):
@@ -650,6 +674,7 @@ class OfflineReservations:
                 self._persist_legacy_schema_refusal(exc)
                 refusal = exc
             else:
+                self._require_session_locked()
                 self._dispatch_fence_active = True
                 try:
                     yield

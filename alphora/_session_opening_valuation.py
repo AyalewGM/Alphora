@@ -237,7 +237,7 @@ def _inspect_opening_snapshot_locked(
         expected_session=previous_session, legacy_prefix_count=origin_history_pin[0],
         expected_prefix_receipt=origin_history_pin[1])
     book = OfflineReservations._from_bound_connection(
-        db, policy=DEFAULT_RISK_POLICY)
+        db, session_id=previous_session, policy=DEFAULT_RISK_POLICY)
     snapshot = book._snapshot()
     prior = SessionEquityCheckpoint(db)._snapshot_in_transaction()
     if prior.session_id != previous_session or snapshot.session_id != previous_session:

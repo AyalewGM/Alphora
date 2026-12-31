@@ -75,7 +75,7 @@ def _create_financial_store(path, *, session_id, venue_config,
             # Use the very same initializers as the legacy constructors,
             # without invoking their independent connection/commit paths.
             book = OfflineReservations._from_bound_connection(
-                db, policy=DEFAULT_RISK_POLICY)
+                db, session_id=session_id, policy=DEFAULT_RISK_POLICY)
             book._initialize_locked(session_id=session_id,
                                     starting_cash=INITIAL_EQUITY,
                                     policy=book._policy,

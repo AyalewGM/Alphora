@@ -307,7 +307,7 @@ def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config
             or meta["risk_policy"] != DEFAULT_RISK_POLICY.fingerprint()):
         raise ValueError("FINANCIAL_STORE_BOOK_IDENTITY_MISMATCH")
     book = OfflineReservations._from_bound_connection(
-        db, policy=DEFAULT_RISK_POLICY)
+        db, session_id=session_id, policy=DEFAULT_RISK_POLICY)
     book._guard_state()
     book_snapshot = book._snapshot()
     ledger = OrderLedger.__new__(OrderLedger)

@@ -173,7 +173,7 @@ class ConfigurableRiskTests(unittest.TestCase):
                     before = owner.reserve_buy("pending", account(), proposal,
                                                reconciled=True)
                     bound = OfflineReservations._from_bound_connection(
-                        owner._db, policy=policy)
+                        owner._db, session_id=SESSION, policy=policy)
                     self.assertIsNot(bound._policy, policy)
                     self.assertFalse(owner._db.in_transaction)
                     with owner._write():
@@ -183,7 +183,7 @@ class ConfigurableRiskTests(unittest.TestCase):
                     # A new binding uses its explicit expected policy, not the
                     # persisted row, even when the persisted policy is tighter.
                     wrong = OfflineReservations._from_bound_connection(
-                        owner._db, policy=policy)
+                        owner._db, session_id=SESSION, policy=policy)
                     for pin in (None, 7, "not-a-policy"):
                         with self.subTest(pin=pin):
                             bound._policy_fingerprint = pin
@@ -200,6 +200,71 @@ class ConfigurableRiskTests(unittest.TestCase):
                     self.assertEqual(owner.snapshot(), before)
                 finally:
                     owner.close()
+
+    def test_warm_session_relabel_cannot_authorize_new_effects(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "book.sqlite"
+                book = OfflineReservations(path, session_id=SESSION)
+                try:
+                    self.assertEqual(book._db.execute(
+                        "PRAGMA journal_mode=" + journal).fetchone(), (journal.lower(),))
+                    proposal = BuyProposal("SPY", D("1"), D("50"), D("48"))
+                    before = book.reserve_buy("pending", account(), proposal,
+                                              reconciled=True)
+                    other_session = "2026-11-03"
+                    bound = OfflineReservations._from_bound_connection(
+                        book._db, session_id=SESSION, policy=DEFAULT_RISK_POLICY)
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute("UPDATE book_meta SET value=? WHERE key='session_id'",
+                                   (other_session,))
+                        db.commit()
+                    forged = replace(account(), session_id=other_session)
+                    for candidate in (book, bound):
+                        for action in (
+                            candidate.snapshot,
+                            candidate.begin_reconciliation,
+                            lambda: candidate.reserve_buy("new", forged, proposal,
+                                                          reconciled=True),
+                            lambda: candidate.observe_daily_loss(forged, reconciled=True),
+                        ):
+                            with self.assertRaisesRegex(ValueError,
+                                                        "^BOOK_SESSION_UNVERIFIED$"):
+                                action()
+                            self.assertFalse(book._db.in_transaction)
+                        for fence in (candidate.local_dispatch_fence,
+                                      candidate.local_new_sell_intent_fence,
+                                      candidate._local_bulk_venue_fence):
+                            with self.assertRaisesRegex(ValueError,
+                                                        "^BOOK_SESSION_UNVERIFIED$"):
+                                with fence():
+                                    self.fail("relabeled session entered venue fence")
+                            self.assertFalse(book._db.in_transaction)
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute("UPDATE book_meta SET value=? WHERE key='session_id'",
+                                   (SESSION,))
+                        db.commit()
+                    self.assertEqual(book.snapshot(), before)
+                    token = book.begin_reconciliation()
+                    self.assertIsNotNone(token)
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute("UPDATE book_meta SET value=? WHERE key='session_id'",
+                                   (other_session,))
+                        db.commit()
+                    with self.assertRaisesRegex(ValueError, "^BOOK_SESSION_UNVERIFIED$"):
+                        book.finish_reconciliation(token, fatal=False)
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute("UPDATE book_meta SET value=? WHERE key='session_id'",
+                                   (SESSION,))
+                        db.commit()
+                    self.assertEqual(book.snapshot(), replace(before, halted=True))
+                finally:
+                    book.close()
+                cold = OfflineReservations(path, session_id=SESSION, storage_mode="reopen")
+                try:
+                    self.assertEqual(cold.snapshot(), replace(before, halted=True))
+                finally:
+                    cold.close()
 
     def test_default_book_still_rejects_above_approved_cap(self):
         with tempfile.TemporaryDirectory() as folder:

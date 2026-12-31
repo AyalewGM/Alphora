@@ -218,7 +218,7 @@ def _settle_pinned_first_buy(registry, *, expected_row, expected_catalog,
     with _open_enrolled_financial_connection(
             op["store"], device=expected_row[7], inode=expected_row[8]) as db:
         book = OfflineReservations._from_bound_connection(
-            db, policy=DEFAULT_RISK_POLICY)
+            db, session_id=scope[3], policy=DEFAULT_RISK_POLICY)
         ledger = OrderLedger.__new__(OrderLedger)
         ledger._db, ledger._session = db, scope[3]
         venue, cursor = _LocalVenueLifecycle(db), _SettlementCursor(db)
@@ -473,7 +473,7 @@ def _post_pinned_incurred_first_buy(
     with _open_enrolled_financial_connection(
             op["store"], device=expected_row[7], inode=expected_row[8]) as db:
         book = OfflineReservations._from_bound_connection(
-            db, policy=DEFAULT_RISK_POLICY)
+            db, session_id=scope[3], policy=DEFAULT_RISK_POLICY)
         ledger = OrderLedger.__new__(OrderLedger)
         ledger._db, ledger._session = db, scope[3]
         venue, cursor = _LocalVenueLifecycle(db), _SettlementCursor(db)

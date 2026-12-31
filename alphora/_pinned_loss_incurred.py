@@ -68,7 +68,7 @@ def _verify_loss_incurred_predecessor(
                 _require_provisional_checkpoint_genesis(
                     db, session_id=session_id, opening_receipt=opening_receipt)
                 book = OfflineReservations._from_bound_connection(
-                    db, policy=DEFAULT_RISK_POLICY)
+                    db, session_id=session_id, policy=DEFAULT_RISK_POLICY)
                 ledger = OrderLedger.__new__(OrderLedger)
                 ledger._db, ledger._session = db, session_id
                 receipt, snapshot, _ = _require_incurred_first_buy_predecessor_locked(
@@ -165,7 +165,7 @@ class _LossIncurredCommitFence:
                 _require_provisional_checkpoint_genesis(db, session_id=self.session,
                                                         opening_receipt=self.opening)
                 book = OfflineReservations._from_bound_connection(
-                    db, policy=DEFAULT_RISK_POLICY)
+                    db, session_id=self.session, policy=DEFAULT_RISK_POLICY)
                 ledger = OrderLedger.__new__(OrderLedger)
                 ledger._db, ledger._session = db, self.session
                 receipt, snapshot, _ = _require_incurred_first_buy_predecessor_locked(
@@ -257,7 +257,7 @@ def _post_loss_incurred_first_buy(registry, authority, **pins):
     with _open_enrolled_financial_connection(
             op["store"], device=fence.row[7], inode=fence.row[8]) as db:
         book = OfflineReservations._from_bound_connection(
-            db, policy=DEFAULT_RISK_POLICY)
+            db, session_id=fence.session, policy=DEFAULT_RISK_POLICY)
         ledger = OrderLedger.__new__(OrderLedger)
         ledger._db, ledger._session = db, fence.session
         venue, cursor = _LocalVenueLifecycle(db), _SettlementCursor(db)
