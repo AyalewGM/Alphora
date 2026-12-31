@@ -160,6 +160,47 @@ class ConfigurableRiskTests(unittest.TestCase):
                 finally:
                     book.close()
 
+    def test_explicit_bound_policy_refuses_missing_or_untrusted_pin(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "book.sqlite"
+                policy = RiskPolicy(daily_loss_fraction=D("0.01"))
+                owner = OfflineReservations(path, session_id=SESSION, policy=policy)
+                try:
+                    self.assertEqual(owner._db.execute(
+                        "PRAGMA journal_mode=" + journal).fetchone(), (journal.lower(),))
+                    proposal = BuyProposal("SPY", D("1"), D("50"), D("48"))
+                    before = owner.reserve_buy("pending", account(), proposal,
+                                               reconciled=True)
+                    bound = OfflineReservations._from_bound_connection(
+                        owner._db, policy=policy)
+                    self.assertIsNot(bound._policy, policy)
+                    self.assertFalse(owner._db.in_transaction)
+                    with owner._write():
+                        self.assertEqual(bound._effective_policy_locked().fingerprint(),
+                                         owner._policy_fingerprint)
+                    object.__setattr__(policy, "daily_loss_fraction", D("0.02"))
+                    # A new binding uses its explicit expected policy, not the
+                    # persisted row, even when the persisted policy is tighter.
+                    wrong = OfflineReservations._from_bound_connection(
+                        owner._db, policy=policy)
+                    for pin in (None, 7, "not-a-policy"):
+                        with self.subTest(pin=pin):
+                            bound._policy_fingerprint = pin
+                            with owner._write():
+                                with self.assertRaisesRegex(ValueError,
+                                                            "^BOOK_POLICY_UNVERIFIED$"):
+                                    bound._effective_policy_locked()
+                    del bound._policy_fingerprint
+                    for candidate in (bound, wrong):
+                        with self.assertRaisesRegex(ValueError, "^BOOK_POLICY_UNVERIFIED$"):
+                            candidate.reserve_buy("new", account(), proposal,
+                                                  reconciled=True)
+                        self.assertFalse(owner._db.in_transaction)
+                    self.assertEqual(owner.snapshot(), before)
+                finally:
+                    owner.close()
+
     def test_default_book_still_rejects_above_approved_cap(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "book.sqlite"

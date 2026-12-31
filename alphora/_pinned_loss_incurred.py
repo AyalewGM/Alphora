@@ -67,9 +67,8 @@ def _verify_loss_incurred_predecessor(
                     venue_config=venue_config)
                 _require_provisional_checkpoint_genesis(
                     db, session_id=session_id, opening_receipt=opening_receipt)
-                book = OfflineReservations.__new__(OfflineReservations)
-                book._db, book._policy = db, DEFAULT_RISK_POLICY
-                book._dispatch_fence_active = False
+                book = OfflineReservations._from_bound_connection(
+                    db, policy=DEFAULT_RISK_POLICY)
                 ledger = OrderLedger.__new__(OrderLedger)
                 ledger._db, ledger._session = db, session_id
                 receipt, snapshot, _ = _require_incurred_first_buy_predecessor_locked(
@@ -165,9 +164,8 @@ class _LossIncurredCommitFence:
                                                    venue_config=self.config)
                 _require_provisional_checkpoint_genesis(db, session_id=self.session,
                                                         opening_receipt=self.opening)
-                book = OfflineReservations.__new__(OfflineReservations)
-                book._db, book._policy = db, DEFAULT_RISK_POLICY
-                book._dispatch_fence_active = False
+                book = OfflineReservations._from_bound_connection(
+                    db, policy=DEFAULT_RISK_POLICY)
                 ledger = OrderLedger.__new__(OrderLedger)
                 ledger._db, ledger._session = db, self.session
                 receipt, snapshot, _ = _require_incurred_first_buy_predecessor_locked(
@@ -258,9 +256,8 @@ def _post_loss_incurred_first_buy(registry, authority, **pins):
     admission = ((1, evidence["trusted_admission_request"]),)
     with _open_enrolled_financial_connection(
             op["store"], device=fence.row[7], inode=fence.row[8]) as db:
-        book = OfflineReservations.__new__(OfflineReservations)
-        book._db, book._policy = db, DEFAULT_RISK_POLICY
-        book._dispatch_fence_active = False
+        book = OfflineReservations._from_bound_connection(
+            db, policy=DEFAULT_RISK_POLICY)
         ledger = OrderLedger.__new__(OrderLedger)
         ledger._db, ledger._session = db, fence.session
         venue, cursor = _LocalVenueLifecycle(db), _SettlementCursor(db)

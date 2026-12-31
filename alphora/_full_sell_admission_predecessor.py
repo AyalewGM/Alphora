@@ -102,10 +102,8 @@ def _require_full_sell_predecessor_locked(db, catalog, *, venue_config,
         "SELECT client_order_id,symbol,side,status,qty,filled FROM main.orders LIMIT 2"))
     _require(orders == ((request["buy_order"], request["symbol"], "BUY",
                          "FILLED", request["shares"], request["shares"]),))
-    book = OfflineReservations.__new__(OfflineReservations)
-    book._db = db
-    book._policy = DEFAULT_RISK_POLICY
-    book._dispatch_fence_active = False
+    book = OfflineReservations._from_bound_connection(
+        db, policy=DEFAULT_RISK_POLICY)
     state = book._snapshot()
     checkpoint = SessionEquityCheckpoint(db)._snapshot_in_transaction()
     from decimal import localcontext

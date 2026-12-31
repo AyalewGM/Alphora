@@ -185,14 +185,8 @@ class OfflineReservations:
             raise ValueError("INVALID_PAPER_BOOK")
         # Own a validated copy, not a caller-owned policy object. A later
         # mutation must not loosen the persisted loss limit.
-        policy = _validated_policy_snapshot(policy)
-        self._policy = policy
-        self._policy_fingerprint = policy.fingerprint()
+        policy = self._bind_policy(policy)
         self._dispatch_fence_active = False
-        # Policy identity is pinned to a session; it cannot be loosened during
-        # a running/reopened book without creating a new reviewed session.
-        if not policy.fingerprint():
-            raise ValueError("INVALID_PAPER_BOOK")
         # Only an absent SQLite path can bootstrap a new CLEAR guard. Any
         # pre-existing unversioned database is ambiguous: even a flat book
         # may have seen FATAL before this guard schema was introduced.
@@ -229,6 +223,31 @@ class OfflineReservations:
         except BaseException:
             self._db.close()
             raise
+
+    def _bind_policy(self, policy):
+        """Pin explicit owner-supplied policy once, never from database metadata."""
+        if hasattr(self, "_policy_fingerprint"):
+            raise ValueError("BOOK_POLICY_ALREADY_BOUND")
+        snapshot = _validated_policy_snapshot(policy)
+        fingerprint = snapshot.fingerprint()
+        if not fingerprint:
+            raise ValueError("INVALID_PAPER_BOOK")
+        self._policy = snapshot
+        self._policy_fingerprint = fingerprint
+        return snapshot
+
+    @classmethod
+    def _from_bound_connection(cls, db, *, policy):
+        """Bind to a caller-owned financial connection without opening or committing.
+
+        The enclosing trusted owner still controls transaction scope, enrollment
+        and preflight. Policy is explicit; no store-derived or default fallback.
+        """
+        book = cls.__new__(cls)
+        book._db = db
+        book._bind_policy(policy)
+        book._dispatch_fence_active = False
+        return book
 
     def _initialize_locked(self, *, session_id, starting_cash, policy,
                            storage_mode, fresh_storage):
@@ -326,9 +345,12 @@ class OfflineReservations:
         if not self._db.in_transaction:
             raise ValueError("BOOK_TRANSACTION_REQUIRED")
         try:
-            policy = _validated_policy_snapshot(self._policy)
-            if (policy.fingerprint() != self._policy_fingerprint
-                    or self._meta("risk_policy") != self._policy_fingerprint):
+            expected = getattr(self, "_policy_fingerprint", None)
+            if type(expected) is not str or not expected:
+                raise ValueError("BOOK_POLICY_UNVERIFIED")
+            policy = _validated_policy_snapshot(getattr(self, "_policy", None))
+            if (policy.fingerprint() != expected
+                    or self._meta("risk_policy") != expected):
                 raise ValueError("BOOK_POLICY_UNVERIFIED")
         except (ValueError, DecimalException) as exc:
             raise ValueError("BOOK_POLICY_UNVERIFIED") from exc

@@ -74,13 +74,11 @@ def _create_financial_store(path, *, session_id, venue_config,
                 raise ValueError("FINANCIAL_GENESIS_NOT_EMPTY")
             # Use the very same initializers as the legacy constructors,
             # without invoking their independent connection/commit paths.
-            book = OfflineReservations.__new__(OfflineReservations)
-            book._db = db
-            book._policy = DEFAULT_RISK_POLICY
-            book._dispatch_fence_active = False
+            book = OfflineReservations._from_bound_connection(
+                db, policy=DEFAULT_RISK_POLICY)
             book._initialize_locked(session_id=session_id,
                                     starting_cash=INITIAL_EQUITY,
-                                    policy=DEFAULT_RISK_POLICY,
+                                    policy=book._policy,
                                     storage_mode="create", fresh_storage=True)
             ledger = OrderLedger.__new__(OrderLedger)
             ledger._db = db
