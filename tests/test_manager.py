@@ -1150,7 +1150,7 @@ class ManagerTests(unittest.TestCase):
                 self.mgr.expire_session(at=at(101))
             key = "e" * 64
             with patch.object(self.venue, "dispatch") as dispatch:
-                with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARDED"):
+                with self.assertRaisesRegex(ValueError, "^PAPER_BOOK_HALTED$"):
                     self.mgr.execute_entry(self.entry(key=key), self.account(),
                                            recon=clean, now=at(2), reconciled=True)
                 dispatch.assert_not_called()
