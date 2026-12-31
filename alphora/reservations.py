@@ -577,19 +577,56 @@ class OfflineReservations:
             raise ValueError("RECONCILIATION_GUARDED")
         required = (("CLEAR", None) if reconciliation_token is None
                     else ("CHECKING", reconciliation_token))
+        refusal = None
         with self._write():
             if self._guard_state() != required:
                 raise ValueError("RECONCILIATION_GUARDED")
-            # Matching and expiry can incur new financial effects too. Apply
-            # the same legacy namespace fence as admission while still holding
-            # the book writer, before calling the simulated venue. An exact
-            # startup token does not attest the book schema.
-            self._require_legacy_dispatch_namespace()
-            self._dispatch_fence_active = True
             try:
-                yield
-            finally:
-                self._dispatch_fence_active = False
+                self._require_legacy_dispatch_namespace()
+            except ValueError as exc:
+                if str(exc) != "LEGACY_DISPATCH_SCHEMA_UNVERIFIED":
+                    raise
+                if reconciliation_token is not None:
+                    # Startup already has a durable CHECKING guard.
+                    raise
+                # Direct CLEAR calls have no prearmed guard. If the local
+                # guard table itself is still the pinned trigger-free table,
+                # record FATAL under this same writer before reporting refusal.
+                # Do not execute DML through an unverified guard namespace.
+                if not self._legacy_bulk_guard_writable():
+                    exc.add_note("Local FATAL containment not verified")
+                    raise
+                try:
+                    self._persist_guard_in_transaction(
+                        previous_state="CLEAR", previous_token=None,
+                        state="FATAL", token=None)
+                except Exception as containment_error:
+                    exc.add_note("Local FATAL containment not verified")
+                    raise exc from containment_error
+                refusal = exc
+            else:
+                self._dispatch_fence_active = True
+                try:
+                    yield
+                finally:
+                    self._dispatch_fence_active = False
+        if refusal is not None:
+            # Report only after COMMIT. This is local containment, not an
+            # independently durable prearm against crash or store rollback.
+            raise refusal
+
+    def _legacy_bulk_guard_writable(self):
+        if [row[1] for row in self._db.execute("PRAGMA database_list")] != ["main"]:
+            return False
+        expected = _BOOK_TABLE_DDL["reconciliation_guard"].replace(
+            "CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1)
+        return (self._db.execute(
+            "SELECT sql FROM main.sqlite_master WHERE type='table' "
+            "AND name='reconciliation_guard'").fetchall() == [(expected,)]
+            and self._db.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='trigger' "
+                "AND lower(tbl_name)='reconciliation_guard' LIMIT 1"
+            ).fetchone() is None)
 
     @contextmanager
     def local_new_sell_intent_fence(self):
