@@ -92,6 +92,55 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.book.snapshot().reserved_cash, D(0))
         self.assertEqual(self.book.snapshot().cash, D("100000"))
 
+    def test_invalid_reconciliation_never_releases_startup_guard(self):
+        from dataclasses import replace
+        from datetime import timedelta
+        from unittest.mock import Mock, patch
+        import alphora.runner as runner_mod
+
+        for stage, changes in (
+                (1, {"status": "UNKNOWN"}),
+                (1, {"session_id": "2026-11-03"}),
+                (2, {"checked_at": mt(2) - timedelta(seconds=1)}),
+                (2, {"status": "UNKNOWN"})):
+            with self.subTest(stage=stage, changes=changes), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                book = OfflineReservations(root / "book.sqlite", session_id="2026-11-02")
+                ledger = OrderLedger(root / "orders.sqlite", session_id="2026-11-02")
+                try:
+                    venue = PaperBrokerAdapter()
+                    runner = PaperSessionRunner(book=book, ledger=ledger, adapter=venue)
+                    original = runner_mod.reconcile
+                    calls = []
+                    def observe(*args, **kwargs):
+                        result = original(*args, **kwargs)
+                        calls.append(result)
+                        return replace(result, **changes) if len(calls) == stage else result
+                    action = Mock()
+                    with patch.object(runner_mod, "reconcile", side_effect=observe), \
+                            patch.object(book, "finish_reconciliation",
+                                         wraps=book.finish_reconciliation) as finish:
+                        with self.assertRaisesRegex(ValueError, "RECONCILIATION_VERDICT_UNVERIFIED"):
+                            runner._reconcile_observed(at=mt(2), require_owner=True,
+                                                       startup_action=action)
+                        finish.assert_not_called()
+                    self.assertEqual(len(calls), stage)
+                    self.assertEqual(action.call_count, stage - 1)
+                    self.assertTrue(runner._fatal_recon_seen)
+                    reopened = OfflineReservations(root / "book.sqlite",
+                                                   session_id="2026-11-02", storage_mode="reopen")
+                    try:
+                        self.assertTrue(reopened.reconciliation_guarded())
+                        self.assertTrue(reopened.snapshot().halted)
+                        self.assertEqual(reopened.snapshot().cash, D("100000"))
+                        self.assertEqual(reopened.snapshot().pending, ())
+                        self.assertEqual(ledger.orders(), ())
+                    finally:
+                        reopened.close()
+                finally:
+                    ledger.close()
+                    book.close()
+
     def test_one_session_entry_then_cross_session_rejected_without_mutation(self):
         report = self.runner.run((day(2, "50", {"SPY": WATCH}),))
         d1, = report.days

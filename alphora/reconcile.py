@@ -64,6 +64,20 @@ def _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon):
     if ledger.session_id != book.snapshot().session_id:
         raise ValueError("SESSION_MISMATCH")
 
+def _require_reconciliation_verdict(result, *, session_id, at):
+    """Reject an unknown or misbound verdict before releasing local quarantine.
+
+    The caller owns the durable CHECKING token. This check does not establish
+    external authenticity or replace the independent protected owner.
+    """
+    if (type(result) is not Reconciliation
+            or type(result.status) is not str
+            or result.status not in (CLEAN, WARN, FATAL)
+            or result.session_id != session_id or result.checked_at != at):
+        raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
+    return result
+
+
 def reconcile(book: OfflineReservations, ledger: OrderLedger,
               adapter: BrokerAdapter, *, at,
               cash_epsilon: D = D("0.01")) -> Reconciliation:
@@ -83,6 +97,7 @@ def reconcile(book: OfflineReservations, ledger: OrderLedger,
     # outcome is precisely the reason to retain the admission veto.
     result = _observe_reconciliation(book, ledger, adapter, at=at,
                                      cash_epsilon=cash_epsilon)
+    _require_reconciliation_verdict(result, session_id=ledger.session_id, at=at)
     book.finish_reconciliation(token, fatal=(result.status == FATAL))
     return result
 

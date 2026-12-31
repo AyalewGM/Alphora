@@ -79,6 +79,29 @@ class ReconcileTests(unittest.TestCase):
         self.assertFalse(self.book.snapshot().halted)
         self.enter()  # healthy legacy positive control; not enrolled authority
 
+    def test_direct_unknown_verdict_retains_guard_on_reopen(self):
+        from dataclasses import replace
+        before = self.book.snapshot()
+        valid = self.recon()
+        with patch("alphora.reconcile._observe_reconciliation",
+                   return_value=replace(valid, status="UNKNOWN")), \
+                patch.object(self.book, "finish_reconciliation",
+                             wraps=self.book.finish_reconciliation) as finish:
+            with self.assertRaisesRegex(ValueError, "RECONCILIATION_VERDICT_UNVERIFIED"):
+                self.recon()
+            finish.assert_not_called()
+        reopened = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                       session_id=before.session_id,
+                                       storage_mode="reopen")
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertEqual(reopened.snapshot().cash, before.cash)
+            self.assertEqual(reopened.snapshot().pending, before.pending)
+            self.assertEqual(self.ledger.orders(), ())
+        finally:
+            reopened.close()
+
     def test_direct_interrupted_inspection_retains_guard_on_reopen(self):
         before = self.book.snapshot()
         with patch.object(self.venue, "account_snapshot",
