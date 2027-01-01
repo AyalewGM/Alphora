@@ -20,6 +20,8 @@ _DDL = """CREATE TABLE financial_operation_receipts_v3 (
     evidence TEXT NOT NULL
 )"""
 _MAX_EVIDENCE = 4096
+# Both V2 and V3 instances obey the canonical ASCII identifier contract.
+_MAX_INSTANCE = 128
 
 
 def _require_segment_catalog(catalog):
@@ -90,15 +92,21 @@ def _segment_history_locked(db, expected_catalog, *, pins):
         raise ValueError(_ERROR)
     _require_segment_catalog(expected_catalog)
     history = []
-    for n, instance, size in db.execute(
-            "SELECT successor,instance,length(evidence) "
+    # TEXT length stops at NUL in SQLite; never fetch either untrusted
+    # string before checking its storage class and complete byte length.
+    for n, itype, isize, etype, esize in db.execute(
+            "SELECT successor,typeof(instance),length(CAST(instance AS BLOB)),"
+            "typeof(evidence),length(CAST(evidence AS BLOB)) "
             "FROM main.financial_operation_receipts_v3 ORDER BY successor LIMIT ?",
             (_MAX_HISTORY + 1,)):
         if (len(history) >= _MAX_HISTORY or n != len(history) + 1
-                or type(size) is not int or not 0 < size <= _MAX_EVIDENCE):
+                or itype != "text" or etype != "text"
+                or type(isize) is not int or not 0 < isize <= _MAX_INSTANCE
+                or type(esize) is not int or not 0 < esize <= _MAX_EVIDENCE):
             raise ValueError(_ERROR)
-        raw, = db.execute("SELECT evidence FROM main.financial_operation_receipts_v3 "
-                          "WHERE successor=?", (n,)).fetchone()
+        instance, raw = db.execute(
+            "SELECT instance,evidence FROM main.financial_operation_receipts_v3 "
+            "WHERE successor=?", (n,)).fetchone()
         row = _decode(raw)
         if row.successor != n or row.instance != instance:
             raise ValueError(_ERROR)
