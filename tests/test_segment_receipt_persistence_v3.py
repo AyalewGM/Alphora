@@ -30,6 +30,8 @@ def _die_during_terminal(registry, inputs, after_commit):
     from alphora import _financial_operation_finalization as finalization
     from alphora import _segment_observation_owner_v3 as owner
 
+    finalize = (owner._finalize_next_pinned_v3_observation
+                if "prior_terminals" in inputs else owner._finalize_first_pinned_v3_observation)
     if after_commit:
         real_open = owner._open
         count = 0
@@ -42,7 +44,7 @@ def _die_during_terminal(registry, inputs, after_commit):
             return real_open(*args, **kwargs)
 
         with patch.object(owner, "_open", side_effect=crash_before_cold_read):
-            owner._finalize_first_pinned_v3_observation(registry, **inputs)
+            finalize(registry, **inputs)
     else:
         real_record = finalization._record_terminal
 
@@ -51,7 +53,7 @@ def _die_during_terminal(registry, inputs, after_commit):
             os._exit(77)
 
         with patch.object(finalization, "_record_terminal", side_effect=crash_after_record):
-            owner._finalize_first_pinned_v3_observation(registry, **inputs)
+            finalize(registry, **inputs)
     os._exit(78)  # the intended boundary was not reached
 
 
@@ -193,7 +195,9 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                               for m in ("stage", "owner-positive", "owner-loss",
                                         "owner-invalid", "owner-mutated", "owner-interrupted",
                                         "owner-crash-before", "owner-crash-after",
-                                        "owner-successive", "owner-successive-loss")):
+                                        "owner-successive", "owner-successive-loss",
+                                        "owner-successive-crash-before",
+                                        "owner-successive-crash-after")):
             with self.subTest(journal=journal, mode=mode), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "stage.db"
                 args = dict(session_id=SESSION, venue_config=CONFIG,
@@ -355,7 +359,8 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
             return _commit_first_pinned_v3_observation(registry, **inputs)
 
         positive = mode in ("owner-positive", "owner-crash-before", "owner-crash-after",
-                            "owner-successive", "owner-successive-loss")
+                            "owner-successive", "owner-successive-loss",
+                            "owner-successive-crash-before", "owner-successive-crash-after")
         if positive:
             result = invoke()
             self.assertEqual(result[12:], (expected, 1))
@@ -478,7 +483,7 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), result)
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal").fetchall(),
                                  [(1, pending[11], full, expected)])
-            if mode in ("owner-successive", "owner-successive-loss"):
+            if mode.startswith("owner-successive"):
                 self._exercise_next_owner(path, registry, authority, catalog, row,
                                           successor, result, (1, pending[11], full, expected),
                                           mode)
@@ -557,9 +562,84 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         else:
             consumed = _commit_next_pinned_v3_observation(registry, **inputs)
             self.assertEqual(consumed[9:], (1, original[10], consumed[11], expected, 1))
-            result = _finalize_next_pinned_v3_observation(registry, **inputs)
+            # A valid-looking change to a stored earlier witness must not
+            # be accepted merely because the current registry and financial
+            # commitments are intact. Retain the original independent pins.
+            altered_token = terminal[1][:-1] + ("0" if terminal[1][-1] != "0" else "1")
+            with closing(sqlite3.connect(registry)) as db:
+                db.execute("UPDATE veto_registry_v3_terminal SET operation=? WHERE revision=1",
+                           (altered_token,))
+                db.commit()
+            try:
+                with self.assertRaises(ValueError):
+                    _finalize_next_pinned_v3_observation(registry, **inputs)
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), consumed)
+                    self.assertEqual(db.execute("SELECT count(*) FROM veto_registry_v3_terminal").fetchone(), (1,))
+            finally:
+                # Restore the synthetic test fixture, not a recovery procedure.
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute("UPDATE veto_registry_v3_terminal SET operation=? WHERE revision=1",
+                               (terminal[1],))
+                    db.commit()
+
+            if mode.startswith("owner-successive-crash-"):
+                from multiprocessing import get_context
+                after_commit = mode.endswith("-after")
+                child = get_context("spawn").Process(
+                    target=_die_during_terminal, args=(registry, inputs, after_commit))
+                child.start()
+                try:
+                    child.join(30)
+                    self.assertEqual(child.exitcode, 77)
+                finally:
+                    if child.is_alive():
+                        child.kill()
+                        child.join(10)
+                    child.close()
+                if after_commit:
+                    with self.assertRaises(ValueError):
+                        _finalize_next_pinned_v3_observation(registry, **inputs)
+                    result = _confirm_next_pinned_v3_observation(registry, **inputs)
+                else:
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), consumed)
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal").fetchall(),
+                                         [terminal])
+                    with self.assertRaises(ValueError):
+                        _confirm_next_pinned_v3_observation(registry, **inputs)
+                    result = _finalize_next_pinned_v3_observation(registry, **inputs)
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+                from threading import Barrier
+                ready = Barrier(2)
+                def compete():
+                    ready.wait(timeout=10)
+                    try:
+                        return _finalize_next_pinned_v3_observation(registry, **inputs)
+                    except ValueError:
+                        return None
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    attempts = [pool.submit(compete) for _ in range(2)]
+                    outcomes = [attempt.result(timeout=30) for attempt in attempts]
+                self.assertEqual(sum(value is None for value in outcomes), 1)
+                result = next(value for value in outcomes if value is not None)
             self.assertEqual(result[9:], (2, expected, None, None, 0))
             self.assertEqual(_confirm_next_pinned_v3_observation(registry, **inputs), result)
+            with closing(sqlite3.connect(registry)) as db:
+                db.execute("UPDATE veto_registry_v3_terminal SET operation=? WHERE revision=1",
+                           (altered_token,))
+                db.commit()
+            try:
+                with self.assertRaises(ValueError):
+                    _confirm_next_pinned_v3_observation(registry, **inputs)
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), result)
+            finally:
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute("UPDATE veto_registry_v3_terminal SET operation=? WHERE revision=1",
+                               (terminal[1],))
+                    db.commit()
             with self.assertRaises(ValueError):
                 _finalize_next_pinned_v3_observation(registry, **inputs)
             with closing(sqlite3.connect(registry)) as db:
