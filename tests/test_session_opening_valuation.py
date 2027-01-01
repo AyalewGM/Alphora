@@ -398,3 +398,146 @@ class OpeningValuationTests(unittest.TestCase):
                                 self.assertEqual(tuple(reopened.iterdump()), altered_before)
                                 self.assertEqual(reopened.execute(
                                     "PRAGMA integrity_check").fetchall(), [("ok",)])
+
+    def test_owner_pinned_v3_opening_reads_real_finalized_predecessor(self):
+        from contextlib import closing
+        from dataclasses import astuple
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from time import monotonic_ns
+        import sqlite3
+        from alphora._financial_genesis import _create_financial_store
+        from alphora._financial_preflight import (
+            _financial_state_evidence_locked, _reference_financial_catalog)
+        from alphora._independent_veto_prepare import _REGISTERED_DDL
+        from alphora._financial_operation_registry import _OPERATION_DDL, _TERMINAL_DDL
+        from alphora._receipt_transition_v2 import _ReceiptV2, _request_digest_v2
+        from alphora._segment_receipt_persistence_v3 import _encode
+        from alphora._segment_observation_owner_v3 import (
+            _commit_first_pinned_v3_observation, _finalize_first_pinned_v3_observation)
+        from alphora._owner_opening_evidence import _inspect_at_root
+        from alphora.session_equity import SessionEquityCheckpoint
+        import test_checkpoint_admission_pin_regressions as fixture
+
+        def encoded(value, sort=True):
+            return json.dumps(value, sort_keys=sort, separators=(",", ":"),
+                              ensure_ascii=True).encode("ascii")
+
+        def digest(value, sort=True):
+            return hashlib.sha256(encoded(value, sort)).hexdigest()
+
+        session = self.prior.session_id
+        origin = digest({"domain": "alphora-order-origin-history-v1",
+                         "session_id": session, "event_count": 0, "tip": "0" * 64})
+        genesis = dict(session_id=session, venue_config=fixture.CONFIG,
+                       checkpoint_opening_receipt=A, segment_bearing=True)
+        catalog = _reference_financial_catalog(**genesis)
+        scope = ("portfolio", "authority", "epoch", session)
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), TemporaryDirectory() as store_dir, \
+                    TemporaryDirectory() as root_dir:
+                stores, root = Path(store_dir).resolve(), Path(root_dir).resolve()
+                path, registry, authority = (stores / name for name in
+                                             ("financial.db", "registry.db", "authority.db"))
+                _create_financial_store(path, **genesis)
+                with closing(fixture.connect(path, journal)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    def commitment(domain="full"):
+                        return _financial_state_evidence_locked(db, catalog, domain=domain)[0]
+                    full, prior, econ = (commitment(d) for d in
+                                         ("full", "receipt-content-v3", "receipt-economics-v3"))
+                    chain = digest(("alphora-segment-genesis-v3", scope, 0, 0,
+                                    prior, econ, origin), False)
+                    pins = dict(genesis_scope=scope, genesis_session_revision=0,
+                                policy_revision=0, genesis=prior, economic_genesis=econ,
+                                origin_history_receipt=origin, pinned_revision=0,
+                                pinned_scope=scope, pinned_session_revision=0,
+                                pinned_head=prior, pinned_economic_head=econ,
+                                pinned_chain=chain)
+                    checkpoint = SessionEquityCheckpoint(db)
+                    state = checkpoint._observe_in_transaction(
+                        session_id=session, equity=D("100000"), receipt=B,
+                        expected_revision=0, reconciled=True, marks_verified=True)
+                    after = commitment("receipt-content-v3")
+                    row = _ReceiptV2(scope, 0, 0, 1, "observe-mark", "mark-1",
+                                     "0" * 64, prior, after, econ, econ)
+                    row = replace(row, request_digest=_request_digest_v2(row))
+                    successor = pins | dict(pinned_revision=1, pinned_head=after,
+                        pinned_chain=digest(("alphora-segment-chain-v3", chain,
+                                            "observation-or-order-v2", astuple(row)), False))
+                    db.execute("INSERT INTO main.financial_operation_receipts_v3 VALUES (?,?,?)",
+                               (1, row.instance, _encode(row)))
+                    expected = commitment()
+                    db.rollback()
+                with closing(sqlite3.connect(authority)) as db:
+                    db.execute(_REGISTERED_DDL)
+                    db.execute("INSERT INTO veto_prepare_v2 VALUES "
+                               "(1,'portfolio','authority',0,'CLEAR',NULL)")
+                    db.commit()
+                def file_pin(p):
+                    info = p.stat()
+                    return [str(p), info.st_dev, info.st_ino]
+                original = (1, "portfolio", "authority", str(authority), "epoch", None,
+                            *file_pin(path), 0, full, None, None, 0)
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute("PRAGMA journal_mode=" + journal)
+                    db.execute(_OPERATION_DDL)
+                    db.execute(_TERMINAL_DDL)
+                    db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               original)
+                    db.commit()
+                inputs = dict(original_row=original, expected_catalog=catalog,
+                              candidate=row, predecessor_pins=pins, successor_pins=successor,
+                              expected=expected, equity=D("100000"), mark_receipt=B,
+                              expected_checkpoint_revision=0,
+                              expected_policy_receipt=state.policy_receipt,
+                              deadline_ns=monotonic_ns() + 60_000_000_000,
+                              reconciled=True, marks_verified=True)
+                _commit_first_pinned_v3_observation(registry, **inputs)
+                finalized = _finalize_first_pinned_v3_observation(registry, **inputs)
+                with closing(sqlite3.connect(registry)) as db:
+                    terminals = tuple(db.execute("SELECT * FROM veto_registry_v3_terminal ORDER BY revision"))
+                manifest = dict(domain="offline-v3-opening-evidence-v1",
+                    identity=list(scope[:3]), registry=file_pin(registry),
+                    authority=file_pin(authority), financial=file_pin(path),
+                    revision=1, commitment=expected, catalog=digest(catalog),
+                    terminals=digest(terminals), segment_pins=digest(successor),
+                    previous_session=session, next_session="2026-11-30",
+                    checkpoint_revision=1, calendar=self.calendar.sha256, venue="XNYS",
+                    origin_history=[0, origin], settled_policy_revision="r1",
+                    opening_evidence=self.pin("", "100000", cash="100000", positions=[],
+                                              predecessor=expected))
+                def provision(doc):
+                    raw = encoded(doc)
+                    (root / "opening.json").write_bytes(raw)
+                    (root / "opening.sha256").write_text(hashlib.sha256(raw).hexdigest() + "\n")
+                provision(manifest)
+                args = dict(expected_catalog=catalog, segment_pins=successor,
+                            venue_config=fixture.CONFIG, calendar=self.calendar,
+                            final_mark_at=self.close, final_mark_received_at=self.close,
+                            opening_at=self.open, decision_cutoff=self.open, marks=())
+                result = _inspect_at_root(root, **args)
+                self.assertEqual(result.opening_equity, D("100000"))
+                self.assertEqual(result.evidence_receipt, manifest["opening_evidence"])
+                self.assertEqual(_inspect_at_root(root, **args), result)
+                with self.assertRaises(ValueError):
+                    _inspect_at_root(root, **(args | dict(segment_pins=successor | dict(pinned_chain=M))))
+                for key, value in (("commitment", M), ("terminals", M),
+                                   ("opening_evidence", M), ("checkpoint_revision", 2)):
+                    provision(manifest | {key: value})
+                    with self.subTest(key=key), self.assertRaises(ValueError):
+                        _inspect_at_root(root, **args)
+                provision(manifest)
+                (root / "opening.sha256").write_text("0" * 64 + "\n")
+                with self.assertRaises(ValueError):
+                    _inspect_at_root(root, **args)
+                provision(manifest)
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                     finalized)
+                    self.assertEqual(tuple(db.execute(
+                        "SELECT * FROM veto_registry_v3_terminal ORDER BY revision")), terminals)
+                with closing(fixture.connect(path, journal)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(_financial_state_evidence_locked(db, catalog)[0], expected)
+                    db.rollback()
