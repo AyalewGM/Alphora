@@ -17,6 +17,7 @@ from ._independent_veto_prepare import (
 
 _ERROR = "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"
 _V2_PENDING_PREFIX = "v2-observation-"
+_V3_PENDING_PREFIX = "v3-observation-"
 _OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
     id INTEGER PRIMARY KEY CHECK (id=1),
     portfolio TEXT NOT NULL,
@@ -72,9 +73,12 @@ def _terminal_record(db, revision):
         "FROM main.veto_registry_v3_terminal WHERE revision=?", (revision,)
     ).fetchone()
     if (row is None or row[0] != revision
-            or type(row[1]) is not str or not row[1].startswith(_V2_PENDING_PREFIX)):
+            or type(row[1]) is not str
+            or not row[1].startswith((_V2_PENDING_PREFIX, _V3_PENDING_PREFIX))):
         raise ValueError(_ERROR)
-    _digest(row[1][len(_V2_PENDING_PREFIX):])
+    prefix = (_V3_PENDING_PREFIX if row[1].startswith(_V3_PENDING_PREFIX)
+              else _V2_PENDING_PREFIX)
+    _digest(row[1][len(prefix):])
     if _digest(row[2]) == _digest(row[3]):
         raise ValueError(_ERROR)
     return row
@@ -89,7 +93,7 @@ def _digest(value):
 def _legacy_operation(value):
     """Reserve the typed PENDING namespace from legacy mutation."""
     _identity(value)
-    if value.startswith(_V2_PENDING_PREFIX):
+    if value.startswith((_V2_PENDING_PREFIX, _V3_PENDING_PREFIX)):
         raise ValueError(_ERROR)
     return value
 
@@ -178,12 +182,23 @@ def _read(db, identity, *, require_terminal=None):
         if (row[9] > _MAX_HISTORY or count != row[9]
                 or (low, high) != ((1, row[9]) if row[9] else (None, None))
                 or (row[11] is not None and
-                    not row[11].startswith(_V2_PENDING_PREFIX))):
+                    not row[11].startswith((_V2_PENDING_PREFIX, _V3_PENDING_PREFIX)))):
             raise ValueError(_ERROR)
         if row[11] is not None:
-            _digest(row[11][len(_V2_PENDING_PREFIX):])
-        if row[9] and _terminal_record(db, row[9])[3] != row[10]:
-            raise ValueError(_ERROR)
+            prefix = (_V3_PENDING_PREFIX if row[11].startswith(_V3_PENDING_PREFIX)
+                      else _V2_PENDING_PREFIX)
+            _digest(row[11][len(prefix):])
+        if row[9]:
+            terminal_row = _terminal_record(db, row[9])
+            if terminal_row[3] != row[10]:
+                raise ValueError(_ERROR)
+            # A typed V3 chain cannot switch to/from the legacy V2 mode.
+            # The V3 owner separately checks its entire independently pinned
+            # terminal prefix at every transaction boundary.
+            if (row[11] is not None
+                    and terminal_row[1].startswith(_V3_PENDING_PREFIX)
+                    != row[11].startswith(_V3_PENDING_PREFIX)):
+                raise ValueError(_ERROR)
     return row
 
 

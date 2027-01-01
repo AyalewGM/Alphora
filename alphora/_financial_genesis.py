@@ -27,7 +27,7 @@ from .broker._local_venue_config import (
 
 def _create_financial_store(path, *, session_id, venue_config,
                             checkpoint_opening_receipt=None, receipt_bearing=False,
-                            capacity_bearing=False):
+                            capacity_bearing=False, segment_bearing=False):
     """Explicit genesis only; return no connection or execution capability.
 
     An explicit synthetic opening receipt selects the provisional checkpoint
@@ -37,6 +37,8 @@ def _create_financial_store(path, *, session_id, venue_config,
     genesis additionally requires receipt mode and provisions empty reservations.
     It does not authorize consumption or settlement. Legacy fixtures
     retain their original catalogs; existing stores are never migrated.
+    Explicit segment_bearing selects a distinct V3 receipt catalog at fresh
+    genesis only. Existing operational owners reject that namespace.
     """
     if (not isinstance(path, (str, Path)) or not str(path).strip()
             or str(path).lower().startswith("file:")
@@ -49,6 +51,9 @@ def _create_financial_store(path, *, session_id, venue_config,
         raise ValueError("INVALID_FINANCIAL_GENESIS_RECEIPT_MODE")
     if type(capacity_bearing) is not bool or (capacity_bearing and not receipt_bearing):
         raise ValueError("INVALID_FINANCIAL_GENESIS_CAPACITY_MODE")
+    if (type(segment_bearing) is not bool or (segment_bearing and
+            (checkpoint_opening_receipt is None or receipt_bearing or capacity_bearing))):
+        raise ValueError("INVALID_FINANCIAL_GENESIS_SEGMENT_MODE")
     if checkpoint_opening_receipt is not None:
         _receipt(checkpoint_opening_receipt)
     venue_config.row()
@@ -114,6 +119,9 @@ def _create_financial_store(path, *, session_id, venue_config,
                     raise ValueError("FINANCIAL_GENESIS_UNVERIFIED")
                 ledger._verify()
                 config.require(venue_config)
+            if segment_bearing:
+                from ._segment_receipt_persistence_v3 import _install_segment_receipts_locked
+                _install_segment_receipts_locked(db)
             if receipt_bearing:
                 _install_financial_receipts(db)
             if capacity_bearing:

@@ -19,7 +19,8 @@ the dataclass directly; the point is that honest callers must produce one.
 """
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal as D
+from decimal import (Context, Decimal as D, DivisionByZero, Inexact,
+                     InvalidOperation, Overflow, ROUND_HALF_EVEN, localcontext)
 
 from .broker.base import BrokerAdapter, VENUE_TERMINAL
 from .orders import OrderLedger
@@ -94,7 +95,28 @@ def _require_reconciliation_verdict(result, *, session_id, at):
                 else WARN if result.diffs else CLEAN)
     if result.status != expected:
         raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
+    # The producer always records a raw cash difference: either FATAL
+    # CASH_MISMATCH against fill-adjusted cash or WARN CASH_DRIFT while
+    # settlement is pending. A status consistent with unrelated diffs
+    # is still contradictory if the raw cash discrepancy is unreported.
+    # Equal raw cash does not rule out a mismatch against adjusted cash.
+    if (result.book_cash != result.venue_cash
+            and not any((diff.severity, diff.kind) in (
+                (WARN, "CASH_DRIFT"), (FATAL, "CASH_MISMATCH"))
+                        for diff in result.diffs)):
+        raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
     return result
+
+
+def _reconciliation_context():
+    # Financial differences and unsettled fill arithmetic must not depend on
+    # caller Decimal precision, rounding, exponent limits or mutable defaults.
+    # 160 digits covers the bounded paper valuation domain (scale 62 and
+    # aggregate magnitude below 10**79). Reject inexact arithmetic rather
+    # than classify a rounded cash/reserve discrepancy as CLEAN or WARN.
+    return Context(prec=160, rounding=ROUND_HALF_EVEN, Emin=-999999,
+                   Emax=999999, capitals=1, clamp=0, flags=[],
+                   traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
 
 
 def reconcile(book: OfflineReservations, ledger: OrderLedger,
@@ -108,6 +130,14 @@ def reconcile(book: OfflineReservations, ledger: OrderLedger,
     failed initial publication and book rollback still require independent
     durable prearm. No operational authority is conferred by this wrapper.
     """
+    # Preflight and publication may reconstruct the same financial book.
+    # Keep the direct guard lifecycle in the same deterministic context.
+    with localcontext(_reconciliation_context()):
+        return _reconcile_guarded(book, ledger, adapter, at=at,
+                                  cash_epsilon=cash_epsilon)
+
+
+def _reconcile_guarded(book, ledger, adapter, *, at, cash_epsilon):
     _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon)
     token = book.begin_reconciliation()
     if token is None:
@@ -125,6 +155,12 @@ def _observe_reconciliation(book: OfflineReservations, ledger: OrderLedger,
                             adapter: BrokerAdapter, *, at,
                             cash_epsilon: D = D("0.01")) -> Reconciliation:
     """Internal observation only; runner owns the surrounding guard lifecycle."""
+    with localcontext(_reconciliation_context()):
+        return _observe_reconciliation_exact(book, ledger, adapter, at=at,
+                                             cash_epsilon=cash_epsilon)
+
+
+def _observe_reconciliation_exact(book, ledger, adapter, *, at, cash_epsilon):
     _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon)
     diffs = []
     book_snap = book.snapshot()
