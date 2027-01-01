@@ -293,7 +293,47 @@ class OrderLedger:
     # ---- persistence verification -------------------------------------
 
     def _verify(self):
-        """Fail closed on any structurally invalid persisted state."""
+        """Legacy active-session verifier; never follows a segment boundary."""
+        return self._verify_rows()
+
+    def _verify_settled_segment_rows_locked(self, expected_catalog, *, pins):
+        """Replay actual settled ledger rows against retained V3 history.
+
+        Read-only prerequisite for a future common rollover owner. The owner
+        must independently authenticate pins, verify the complete financial
+        commitment, venue/cursor economics, policy and veto, and own the
+        transaction. No metadata advance or order admission is authorized.
+        Initially support zero legacy events and fully settled single fills.
+        """
+        from ._segment_receipt_persistence_v3 import _segment_history_locked
+        from ._receipt_transition_v2 import _ReceiptV2
+
+        history = _segment_history_locked(self._db, expected_catalog, pins=pins)
+        if pins["pinned_scope"][3] != self._session:
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+        payload = json.dumps({
+            "domain": "alphora-order-origin-history-v1",
+            "session_id": pins["genesis_scope"][3],
+            "event_count": 0,
+            "tip": _GENESIS,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if sha256(payload.encode("ascii")).hexdigest() != pins["origin_history_receipt"]:
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+        origins, settled = {}, set()
+        for receipt in history:
+            if type(receipt) is _ReceiptV2:
+                if receipt.kind.startswith("admit-"):
+                    origins[receipt.order] = (receipt.scope[3], receipt.kind[6:].upper())
+                elif receipt.kind.startswith("settle-"):
+                    settled.add(receipt.order)
+        # History verification already checks links, scope, unique identities
+        # and no pending at boundaries. Reject even current pending orders here.
+        if set(origins) != settled:
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+        return self._verify_rows(settled_origins=origins)
+
+    def _verify_rows(self, *, settled_origins=None):
+        """Common lifecycle replay; public callers retain the V1 restriction."""
         meta = dict(self._db.execute("SELECT key,value FROM ledger_meta"))
         if (set(meta) != {"session_id"} or not _session_date(meta["session_id"])
                 or meta["session_id"] != self._session):
@@ -324,7 +364,11 @@ class OrderLedger:
                 "EXPIRED": (view.filled < view.qty
                             and view.broker_order_id is not None),
             }[view.status]
-            if (not coherent or view.session_id != meta["session_id"]
+            valid_origin = (view.session_id == meta["session_id"]
+                            if settled_origins is None else
+                            settled_origins.get(view.client_order_id) ==
+                            (view.session_id, view.side) and view.status == "FILLED")
+            if (not coherent or not valid_origin
                     or view.created_at > view.updated_at
                     or (view.terminal_reason is not None
                         and view.status != "REJECTED")):
@@ -337,6 +381,8 @@ class OrderLedger:
                 "limit_price": row[5], "stop_price": row[6],
                 "time_in_force": view.time_in_force,
             }, row[14])
+        if settled_origins is not None and set(orders) != set(settled_origins):
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
         fill_totals = {}
         # Every materialized fill must correspond to exactly one canonical
         # FILL event. Retain its persisted textual amounts and occurrence
@@ -348,7 +394,9 @@ class OrderLedger:
         ):
             fill = self._fill_view(row)
             order = orders.get(fill.client_order_id)
-            if (order is None or order.session_id != meta["session_id"]
+            if (order is None
+                    or (settled_origins is None and order.session_id != meta["session_id"])
+                    or (settled_origins is not None and fill.client_order_id in fill_totals)
                     or (order.side == "BUY" and fill.price > order.limit_price)
                     or (order.side == "SELL" and fill.price < order.limit_price)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
@@ -371,6 +419,7 @@ class OrderLedger:
         if type(issued) is not int or issued != retained:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         previous = _GENESIS
+        last_origin = None
         for expected, (sequence, event_id, order_id, canonical, prev, digest) in enumerate(rows, 1):
             try:
                 obj = json.loads(canonical)
@@ -390,6 +439,11 @@ class OrderLedger:
             if (not valid or sequence != expected or prev != previous
                     or digest != _digest(previous, canonical)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            if settled_origins is not None:
+                origin = orders[order_id].session_id
+                if last_origin is not None and origin < last_origin:
+                    raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+                last_origin = origin
             if order_id in unmatched_created:
                 # The first event for every order must be its unique CREATED.
                 # V1 bytes retained; V2 also binds the originating session.
@@ -398,6 +452,9 @@ class OrderLedger:
                 if (obj["kind"] != "CREATED"
                         or type(obj["detail"].get("qty")) is not int
                         or obj["occurred_at"] != created_at
+                        or (settled_origins is not None and
+                            (type(obj["detail"].get("receipt_version")) is not int
+                             or obj["detail"]["receipt_version"] != 2))
                         or not _created_detail_matches(
                             obj["detail"], legacy, orders[order_id].session_id)):
                     raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
