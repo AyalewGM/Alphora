@@ -26,7 +26,9 @@ from ._independent_veto_prepare import _identity, _open
 from ._financial_preflight import _financial_state_evidence_locked
 from ._segment_receipt_persistence_v3 import _segment_history_locked
 from ._receipt_transition_v2 import _ReceiptV2
-from ._session_opening_valuation import _inspect_opening_snapshot_locked
+from ._session_opening_valuation import (
+    _inspect_opening_snapshot_locked, _bind_rollover_request,
+)
 
 _FIXED_ROOT = Path("/var/lib/alphora/opening-evidence-v1")
 _ERROR = "OWNER_OPENING_EVIDENCE_UNVERIFIED"
@@ -59,7 +61,7 @@ def _configured_root():
     return _FIXED_ROOT
 
 
-def _read_manifest(root):
+def _read_manifest(root, *, plan=False):
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise ValueError(_ERROR)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -74,8 +76,11 @@ def _read_manifest(root):
                 or not compare_digest(sha256(raw).hexdigest().encode("ascii"), pin[:-1])):
             raise ValueError(_ERROR)
         doc = json.loads(raw.decode("ascii"))
-        if (type(doc) is not dict or _canonical(doc) != raw or set(doc) != _FIELDS
-                or doc["domain"] != "offline-v3-opening-evidence-v1"
+        if (type(doc) is not dict or _canonical(doc) != raw
+                or set(doc) != (_FIELDS | {"successor_commitment", "rollover_request"}
+                                if plan else _FIELDS)
+                or doc["domain"] != ("offline-v3-rollover-plan-v1" if plan
+                                     else "offline-v3-opening-evidence-v1")
                 or type(doc["identity"]) is not list or len(doc["identity"]) != 3
                 or type(doc["origin_history"]) is not list
                 or len(doc["origin_history"]) != 2
@@ -88,6 +93,11 @@ def _read_manifest(root):
         for key in ("commitment", "catalog", "terminals", "segment_pins",
                     "calendar", "opening_evidence"):
             _digest(doc[key])
+        if plan:
+            _digest(doc["successor_commitment"])
+            _digest(doc["rollover_request"])
+            if doc["successor_commitment"] == doc["commitment"]:
+                raise ValueError(_ERROR)
         _digest(doc["origin_history"][1])
         for key in ("revision", "checkpoint_revision"):
             _revision(doc[key])
@@ -112,13 +122,24 @@ def inspect_owner_pinned_opening(**evidence):
     return _inspect_at_root(_configured_root(), **evidence)
 
 
-def _inspect_at_root(root, *, expected_catalog, segment_pins, venue_config,
+def inspect_owner_pinned_rollover_plan(**evidence):
+    """Authenticate an exact prospective V3 transition, without executing it.
+
+    The distinct owner manifest pins the successor and request digest; neither
+    is accepted from the caller. No write, admission, retry or session rollover
+    is authorized. The future writer must reverify and construct the exact
+    successor under its own durable prearm/commit fence.
+    """
+    return _inspect_at_root(_configured_root(), plan=True, **evidence)
+
+
+def _inspect_at_root(root, *, plan=False, expected_catalog, segment_pins, venue_config,
                      calendar, final_mark_at, final_mark_received_at, opening_at,
                      decision_cutoff, marks):
     # Read independent pins before locking. Unlike the legacy shared writer,
     # this dedicated V3 inspection path never invokes a financial mutation.
     # Stable owner-controlled directories are assumed, as in installed LOSS.
-    doc = _read_manifest(root)
+    doc = _read_manifest(root, plan=plan)
     identity = tuple(doc["identity"])
     if (type(segment_pins) is not dict
             or not compare_digest(_sha(expected_catalog), doc["catalog"])
@@ -187,11 +208,22 @@ def _inspect_at_root(root, *, expected_catalog, segment_pins, venue_config,
                     decision_cutoff=decision_cutoff, marks=marks,
                     expected_revision=doc["checkpoint_revision"],
                     expected_evidence_receipt=doc["opening_evidence"])
+                result = valuation
+                if plan:
+                    result = _bind_rollover_request(
+                        valuation, registry_identity=identity,
+                        registry_revision=doc["revision"],
+                        predecessor_financial_receipt=doc["commitment"],
+                        successor_financial_receipt=doc["successor_commitment"],
+                        origin_history_pin=tuple(doc["origin_history"]),
+                        settled_policy_revision=doc["settled_policy_revision"],
+                        expected_request_digest=doc["rollover_request"])
                 if (db.total_changes != changes or not db.in_transaction
                         or before != tuple(_financial_state_evidence_locked(
                             db, expected_catalog, domain=d)[0] for d in domains)
                         or paths() != (registry, authority, financial)
-                        or _read(reg, identity, require_terminal=True) != row):
+                        or _read(reg, identity, require_terminal=True) != row
+                        or _read_manifest(root, plan=plan) != doc):
                     raise ValueError(_ERROR)
                 db.rollback()
-                return valuation
+                return result

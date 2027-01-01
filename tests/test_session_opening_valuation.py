@@ -415,6 +415,8 @@ class OpeningValuationTests(unittest.TestCase):
         from alphora._segment_receipt_persistence_v3 import _encode
         from alphora._segment_observation_owner_v3 import (
             _commit_first_pinned_v3_observation, _finalize_first_pinned_v3_observation)
+        from unittest.mock import patch
+        from alphora import _owner_opening_evidence as owner_opening
         from alphora._owner_opening_evidence import _inspect_at_root
         from alphora.session_equity import SessionEquityCheckpoint
         import test_checkpoint_admission_pin_regressions as fixture
@@ -520,6 +522,47 @@ class OpeningValuationTests(unittest.TestCase):
                 self.assertEqual(result.opening_equity, D("100000"))
                 self.assertEqual(result.evidence_receipt, manifest["opening_evidence"])
                 self.assertEqual(_inspect_at_root(root, **args), result)
+                # A legacy observation-only pin cannot authorize even a plan.
+                # Patch only fixed-root resolution in this fixture; installed
+                # owner/path permissions require separate verification.
+                with patch.object(owner_opening, "_configured_root", return_value=root):
+                    with self.assertRaises(ValueError):
+                        owner_opening.inspect_owner_pinned_rollover_plan(**args)
+                    payload = dict(domain="alphora-paper-rollover-request-v1",
+                        registry_identity=list(scope[:3]), registry_revision=1,
+                        previous_session=session, next_session="2026-11-30",
+                        checkpoint_revision=1, predecessor_financial_receipt=expected,
+                        successor_financial_receipt=M,
+                        opening_evidence_receipt=result.evidence_receipt,
+                        origin_history_pin=[0, origin], settled_policy_revision="r1")
+                    planned = manifest | dict(domain="offline-v3-rollover-plan-v1",
+                        successor_commitment=M, rollover_request=digest(payload))
+                    provision(planned)
+                    plan = owner_opening.inspect_owner_pinned_rollover_plan(**args)
+                    self.assertEqual(plan.valuation, result)
+                    self.assertEqual(plan.successor_financial_receipt, M)
+                    self.assertEqual(plan.request_digest, digest(payload))
+                    self.assertEqual(owner_opening.inspect_owner_pinned_rollover_plan(**args), plan)
+                    with self.assertRaises(ValueError):
+                        owner_opening.inspect_owner_pinned_opening(**args)
+                    for key, value in (("successor_commitment", expected),
+                                       ("successor_commitment", A),
+                                       ("rollover_request", A)):
+                        provision(planned | {key: value})
+                        with self.subTest(plan_key=key), self.assertRaises(ValueError):
+                            owner_opening.inspect_owner_pinned_rollover_plan(**args)
+                    # Rotation while the financial locks are held must not
+                    # return a plan authenticated by a stale manifest.
+                    provision(planned)
+                    original_bind = owner_opening._bind_rollover_request
+                    def rotate(*p, **kw):
+                        bound = original_bind(*p, **kw)
+                        provision(manifest)
+                        return bound
+                    with patch.object(owner_opening, "_bind_rollover_request", side_effect=rotate):
+                        with self.assertRaises(ValueError):
+                            owner_opening.inspect_owner_pinned_rollover_plan(**args)
+                provision(manifest)
                 with self.assertRaises(ValueError):
                     _inspect_at_root(root, **(args | dict(segment_pins=successor | dict(pinned_chain=M))))
                 for key, value in (("commitment", M), ("terminals", M),
