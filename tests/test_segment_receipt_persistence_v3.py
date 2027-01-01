@@ -57,6 +57,59 @@ def _die_during_terminal(registry, inputs, after_commit):
     os._exit(78)  # the intended boundary was not reached
 
 
+def _die_during_successor_financial(registry, inputs, cut):
+    """Terminate a real owner process after consume, financial commit or LOSS."""
+    import os
+    from contextlib import contextmanager
+    from unittest.mock import patch
+    from alphora import _segment_observation_owner_v3 as owner
+
+    real_open = owner._open_enrolled_financial_connection
+    real_commitment = owner._financial_state_commitment_locked
+    real_read = owner._read
+    real_loss = owner._publish_pinned_loss
+    financial = None
+    fenced = False
+
+    @contextmanager
+    def capture(*args, **kwargs):
+        nonlocal financial
+        with real_open(*args, **kwargs) as db:
+            financial = db
+            yield db
+
+    def cut_at_fence(db, *args, **kwargs):
+        nonlocal fenced
+        result = real_commitment(db, *args, **kwargs)
+        # In this owner the full commitment is checked after durable consume,
+        # under the registry lock, immediately before the financial COMMIT.
+        if db is financial and db.in_transaction:
+            fenced = True
+            if cut == "before-financial":
+                os._exit(77)
+        return result
+
+    def cut_after_commit(*args, **kwargs):
+        if cut == "after-financial" and fenced and not financial.in_transaction:
+            os._exit(77)
+        return real_read(*args, **kwargs)
+
+    def cut_at_loss(*args, **kwargs):
+        if cut == "before-loss":
+            os._exit(77)
+        result = real_loss(*args, **kwargs)
+        if cut == "after-loss":
+            os._exit(77)
+        return result
+
+    with patch.object(owner, "_open_enrolled_financial_connection", capture), \
+            patch.object(owner, "_financial_state_commitment_locked", cut_at_fence), \
+            patch.object(owner, "_read", cut_after_commit), \
+            patch.object(owner, "_publish_pinned_loss", cut_at_loss):
+        owner._commit_next_pinned_v3_observation(registry, **inputs)
+    os._exit(78)
+
+
 class SegmentReceiptPersistenceTests(unittest.TestCase):
     def test_fresh_genesis_is_opt_in_and_legacy_owner_refuses(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -197,7 +250,11 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                                         "owner-crash-before", "owner-crash-after",
                                         "owner-successive", "owner-successive-loss",
                                         "owner-successive-crash-before",
-                                        "owner-successive-crash-after")):
+                                        "owner-successive-crash-after",
+                                        "owner-successive-financial-before",
+                                        "owner-successive-financial-after",
+                                        "owner-successive-loss-before",
+                                        "owner-successive-loss-after")):
             with self.subTest(journal=journal, mode=mode), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "stage.db"
                 args = dict(session_id=SESSION, venue_config=CONFIG,
@@ -546,6 +603,80 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                 _commit_next_pinned_v3_observation(registry, **(inputs | dict(prior_terminals=witnesses)))
             with closing(sqlite3.connect(registry)) as db:
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), original)
+
+        if mode in ("owner-successive-financial-before", "owner-successive-financial-after",
+                    "owner-successive-loss-before", "owner-successive-loss-after"):
+            from multiprocessing import get_context
+            is_loss = "-loss-" in mode
+            after_cut = mode.endswith("-after")
+            cut = ("after-" if after_cut else "before-") + ("loss" if is_loss else "financial")
+            if is_loss:
+                inputs = inputs | dict(equity=D("98000"))
+            child = get_context("spawn").Process(
+                target=_die_during_successor_financial, args=(registry, inputs, cut))
+            child.start()
+            try:
+                child.join(30)
+                self.assertEqual(child.exitcode, 77)
+            finally:
+                if child.is_alive():
+                    child.kill()
+                    child.join(10)
+                child.close()
+
+            # Durable quarantine must already exist even if financial DML
+            # rolled back, or the independent LOSS latch was not published.
+            with closing(sqlite3.connect(registry)) as db:
+                pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+                self.assertEqual(pending[9:11], (1, original[10]))
+                self.assertTrue(pending[11].startswith("v3-observation-"))
+                self.assertEqual(pending[12:], (None, 0) if is_loss else (expected, 1))
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal").fetchall(),
+                                 [terminal])
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            with closing(sqlite3.connect(authority)) as db:
+                veto = db.execute("SELECT state,token FROM veto_prepare_v2").fetchone()
+                if is_loss and after_cut:
+                    self.assertEqual(veto, ("PENDING", pending[5]))
+                    self.assertTrue(pending[5].startswith("v3-loss-"))
+                else:
+                    self.assertEqual(veto, ("CLEAR", None))
+                    self.assertIsNone(pending[5])
+            with self.assertRaises(ValueError):
+                _commit_next_pinned_v3_observation(registry, **inputs)
+            with self.assertRaises(ValueError):
+                _confirm_next_pinned_v3_observation(registry, **inputs)
+
+            committed = not is_loss and after_cut
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.assertEqual(_financial_state_evidence_locked(db, catalog)[0],
+                                 expected if committed else original[10])
+                self.assertEqual(SessionEquityCheckpoint(db)._snapshot_in_transaction(),
+                                 after if committed else before)
+                self.assertEqual(_segment_history_locked(db, catalog, pins=successor if committed else pins),
+                                 (first, second) if committed else (first,))
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                db.rollback()
+            if committed:
+                result = _finalize_next_pinned_v3_observation(registry, **inputs)
+                self.assertEqual(result[9:], (2, expected, None, None, 0))
+                self.assertEqual(_confirm_next_pinned_v3_observation(registry, **inputs), result)
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal ORDER BY revision").fetchall(),
+                                     [terminal, (2, pending[11], original[10], expected)])
+            else:
+                with self.assertRaises(ValueError):
+                    _finalize_next_pinned_v3_observation(registry, **inputs)
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), pending)
+            # Recovery must not mutate the financial successor or replay DML.
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.assertEqual(_financial_state_evidence_locked(db, catalog)[0],
+                                 expected if committed else original[10])
+                db.rollback()
+            return
 
         if mode == "owner-successive-loss":
             inputs = inputs | dict(equity=D("98000"))
