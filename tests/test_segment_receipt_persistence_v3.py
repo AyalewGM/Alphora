@@ -417,7 +417,9 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
 
         positive = mode in ("owner-positive", "owner-crash-before", "owner-crash-after",
                             "owner-successive", "owner-successive-loss",
-                            "owner-successive-crash-before", "owner-successive-crash-after")
+                            "owner-successive-crash-before", "owner-successive-crash-after",
+                            "owner-successive-financial-before", "owner-successive-financial-after",
+                            "owner-successive-loss-before", "owner-successive-loss-after")
         if positive:
             result = invoke()
             self.assertEqual(result[12:], (expected, 1))
