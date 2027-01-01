@@ -49,6 +49,95 @@ class RunnerTests(unittest.TestCase):
         self.ledger.close()
         self.tmp.cleanup()
 
+    def test_reconciliation_owner_isolates_prearm_and_post_startup_context(self):
+        from dataclasses import replace
+        from decimal import Overflow, ROUND_DOWN
+        from unittest.mock import patch
+        from alphora.risk import BuyProposal, PaperAccount
+
+        # Use actual book, ledger, observation and guard writes. A low
+        # caller precision or exponent limit must not defeat prearm.
+        for hostile_exponent in (False, True):
+            for expected, stage in (("CLEAN", 0), ("WARN", 0),
+                                    ("FATAL", 1), ("FATAL", 2)):
+                with self.subTest(exponent=hostile_exponent, status=expected,
+                                  stage=stage), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    book = OfflineReservations(root / "book.sqlite",
+                                               session_id="2026-11-02")
+                    ledger = OrderLedger(root / "orders.sqlite",
+                                         session_id="2026-11-02")
+                    try:
+                        venue = PaperBrokerAdapter()
+                        runner = PaperSessionRunner(book=book, ledger=ledger,
+                                                    adapter=venue)
+                        if expected != "CLEAN":
+                            book.reserve_buy("a" * 64, PaperAccount(
+                                D("100000"), D("100000"), D("100000"), D(0),
+                                "2026-11-02"), BuyProposal(
+                                    "SPY", D("10"), D("50"), D("48")),
+                                reconciled=True)
+                        before = book.snapshot()
+                        pristine = venue.account_snapshot()
+                        mismatch = replace(pristine, reserved_cash=D("0.02"),
+                                           available_cash=D("99999.98"))
+                        checks = []
+                        actions = []
+
+                        def observe():
+                            checks.append(book.reconciliation_guarded())
+                            if stage and len(checks) >= stage:
+                                return mismatch
+                            return pristine
+
+                        def startup(token):
+                            self.assertTrue(book.reconciliation_guarded())
+                            actions.append(token)
+                            # No new intents or venue mutation are needed
+                            # to exercise the post-startup observation.
+
+                        with patch.object(venue, "account_snapshot",
+                                          side_effect=observe), \
+                             patch.object(venue, "dispatch",
+                                          side_effect=AssertionError("dispatch")) as dispatch:
+                            with localcontext() as ctx:
+                                ctx.prec = 2
+                                ctx.rounding = ROUND_DOWN
+                                if hostile_exponent:
+                                    ctx.Emax = 2
+                                    ctx.traps[Overflow] = True
+                                settings = (ctx.prec, ctx.rounding, ctx.Emax,
+                                            dict(ctx.traps), dict(ctx.flags))
+                                result = runner._reconcile_observed(
+                                    at=mt(2), require_owner=True,
+                                    startup_action=startup)
+                                self.assertEqual(
+                                    (ctx.prec, ctx.rounding, ctx.Emax,
+                                     dict(ctx.traps), dict(ctx.flags)), settings)
+                            dispatch.assert_not_called()
+                        self.assertEqual(result.status, expected)
+                        self.assertEqual(checks, [True] if stage == 1 else [True, True])
+                        self.assertEqual(len(actions), 0 if stage == 1 else 1)
+                        self.assertEqual(ledger.orders(), ())
+                        reopened = OfflineReservations(root / "book.sqlite",
+                                                       session_id="2026-11-02",
+                                                       storage_mode="reopen")
+                        try:
+                            after = reopened.snapshot()
+                            self.assertEqual(after.cash, before.cash)
+                            self.assertEqual(after.pending, before.pending)
+                            self.assertEqual(after.positions, before.positions)
+                            self.assertEqual(after.halted, expected == "FATAL")
+                            self.assertEqual(reopened.reconciliation_guarded(),
+                                             expected == "FATAL")
+                            if expected == "FATAL":
+                                self.assertIsNone(reopened.begin_reconciliation())
+                        finally:
+                            reopened.close()
+                    finally:
+                        ledger.close()
+                        book.close()
+
     def test_failed_begin_publication_latches_warm_runner(self):
         from unittest.mock import patch
 

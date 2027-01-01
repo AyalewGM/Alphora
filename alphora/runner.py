@@ -27,7 +27,7 @@ from .decision import (EntryCandidate, ExitQuote, FilledPosition,
 from .killswitch import KillSwitch
 from .orders import OrderLedger
 from .reconcile import (_observe_reconciliation as reconcile,
-                        _require_reconciliation_verdict)
+                        _reconciliation_context, _require_reconciliation_verdict)
 from .reservations import OfflineReservations
 from .research.backtest import Bar
 from .risk import INITIAL_EQUITY, PaperAccount
@@ -181,6 +181,14 @@ class PaperSessionRunner:
         held; a post-action check must precede release. Other recovery paths
         still require the common financial owner.
         """
+        # The owner prearm reconstructs the book before publishing CHECKING.
+        # Isolate the entire lifecycle, not only the observation: ambient
+        # precision/exponent limits must not prevent a valid durable prearm.
+        with localcontext(_reconciliation_context()):
+            return self._reconcile_observed_exact(
+                at=at, require_owner=require_owner, startup_action=startup_action)
+
+    def _reconcile_observed_exact(self, *, at, require_owner, startup_action):
         if startup_action is not None and not require_owner:
             raise ValueError("STARTUP_ACTION_REQUIRES_OWNER")
         try:
