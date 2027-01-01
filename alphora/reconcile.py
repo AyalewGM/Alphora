@@ -94,6 +94,16 @@ def _require_reconciliation_verdict(result, *, session_id, at):
                 else WARN if result.diffs else CLEAN)
     if result.status != expected:
         raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
+    # The producer always records a raw cash difference: either FATAL
+    # CASH_MISMATCH against fill-adjusted cash or WARN CASH_DRIFT while
+    # settlement is pending. A status consistent with unrelated diffs
+    # is still contradictory if the raw cash discrepancy is unreported.
+    # Equal raw cash does not rule out a mismatch against adjusted cash.
+    if (result.book_cash != result.venue_cash
+            and not any((diff.severity, diff.kind) in (
+                (WARN, "CASH_DRIFT"), (FATAL, "CASH_MISMATCH"))
+                        for diff in result.diffs)):
+        raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
     return result
 
 
