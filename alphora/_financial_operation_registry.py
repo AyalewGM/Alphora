@@ -78,9 +78,6 @@ def _terminal_record(db, revision):
         raise ValueError(_ERROR)
     prefix = (_V3_PENDING_PREFIX if row[1].startswith(_V3_PENDING_PREFIX)
               else _V2_PENDING_PREFIX)
-    # Only the restricted first V3 observation can be finalized.
-    if prefix == _V3_PENDING_PREFIX and revision != 1:
-        raise ValueError(_ERROR)
     _digest(row[1][len(prefix):])
     if _digest(row[2]) == _digest(row[3]):
         raise ValueError(_ERROR)
@@ -190,16 +187,17 @@ def _read(db, identity, *, require_terminal=None):
         if row[11] is not None:
             prefix = (_V3_PENDING_PREFIX if row[11].startswith(_V3_PENDING_PREFIX)
                       else _V2_PENDING_PREFIX)
-            # V3 is restricted to its first observation until a typed
-            # terminal witness and subsequent-revision recovery exist.
-            if prefix == _V3_PENDING_PREFIX and row[9] != 0:
-                raise ValueError(_ERROR)
             _digest(row[11][len(prefix):])
         if row[9]:
             terminal_row = _terminal_record(db, row[9])
             if terminal_row[3] != row[10]:
                 raise ValueError(_ERROR)
-            if terminal_row[1].startswith(_V3_PENDING_PREFIX) and row[11] is not None:
+            # A typed V3 chain cannot switch to/from the legacy V2 mode.
+            # The V3 owner separately checks its entire independently pinned
+            # terminal prefix at every transaction boundary.
+            if (row[11] is not None
+                    and terminal_row[1].startswith(_V3_PENDING_PREFIX)
+                    != row[11].startswith(_V3_PENDING_PREFIX)):
                 raise ValueError(_ERROR)
     return row
 

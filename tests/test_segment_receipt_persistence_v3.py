@@ -192,7 +192,8 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         for journal, mode in ((j, m) for j in ("DELETE", "WAL")
                               for m in ("stage", "owner-positive", "owner-loss",
                                         "owner-invalid", "owner-mutated", "owner-interrupted",
-                                        "owner-crash-before", "owner-crash-after")):
+                                        "owner-crash-before", "owner-crash-after",
+                                        "owner-successive", "owner-successive-loss")):
             with self.subTest(journal=journal, mode=mode), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "stage.db"
                 args = dict(session_id=SESSION, venue_config=CONFIG,
@@ -353,7 +354,8 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         def invoke():
             return _commit_first_pinned_v3_observation(registry, **inputs)
 
-        positive = mode in ("owner-positive", "owner-crash-before", "owner-crash-after")
+        positive = mode in ("owner-positive", "owner-crash-before", "owner-crash-after",
+                            "owner-successive", "owner-successive-loss")
         if positive:
             result = invoke()
             self.assertEqual(result[12:], (expected, 1))
@@ -476,9 +478,100 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), result)
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal").fetchall(),
                                  [(1, pending[11], full, expected)])
+            if mode in ("owner-successive", "owner-successive-loss"):
+                self._exercise_next_owner(path, registry, authority, catalog, row,
+                                          successor, result, (1, pending[11], full, expected),
+                                          mode)
         else:
             with self.assertRaises(ValueError):
                 finalize()
             with closing(sqlite3.connect(registry)) as db:
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), pending)
                 self.assertEqual(db.execute("SELECT count(*) FROM veto_registry_v3_terminal").fetchone(), (0,))
+
+    def _exercise_next_owner(self, path, registry, authority, catalog, first,
+                             pins, original, terminal, mode):
+        from time import monotonic_ns
+        from alphora._segment_observation_owner_v3 import (
+            _commit_next_pinned_v3_observation, _finalize_next_pinned_v3_observation,
+            _confirm_next_pinned_v3_observation,
+        )
+        from alphora._segment_receipt_persistence_v3 import _V3ObservedLoss
+        from alphora._session_segment_history import _frame
+        from alphora.session_equity import SessionEquityCheckpoint
+
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            checkpoint = SessionEquityCheckpoint(db)
+            before = checkpoint._snapshot_in_transaction()
+            mark = dict(session_id=SESSION, equity=D("98000.01"),
+                        receipt="c" * 64, expected_revision=before.revision,
+                        reconciled=True, marks_verified=True)
+            after = checkpoint._observe_in_transaction(**mark)
+            content = _financial_state_evidence_locked(db, catalog, domain="receipt-content-v3")[0]
+            economics = _financial_state_evidence_locked(db, catalog, domain="receipt-economics-v3")[0]
+            second = replace(first, successor=2, instance="mark-2",
+                             prior=first.expected, expected=content,
+                             economic_prior=first.economic_expected,
+                             economic_expected=economics, request_digest="0" * 64)
+            second = replace(second, request_digest=_request_digest_v2(second))
+            successor = pins | dict(pinned_revision=2, pinned_head=content,
+                pinned_economic_head=economics,
+                pinned_chain=_frame(("alphora-segment-chain-v3", pins["pinned_chain"],
+                                     "observation-or-order-v2", astuple(second))))
+            db.execute("INSERT INTO main.financial_operation_receipts_v3 VALUES (?,?,?)",
+                       (2, second.instance, _encode(second)))
+            expected = _financial_state_evidence_locked(db, catalog)[0]
+            db.rollback()
+
+        inputs = dict(original_row=original, expected_catalog=catalog,
+                      prior_terminals=(terminal,), candidate=second,
+                      predecessor_pins=pins, successor_pins=successor, expected=expected,
+                      equity=mark["equity"], mark_receipt=mark["receipt"],
+                      expected_checkpoint_revision=before.revision,
+                      expected_policy_receipt=before.policy_receipt,
+                      deadline_ns=monotonic_ns() + 60_000_000_000,
+                      reconciled=True, marks_verified=True)
+
+        # A missing or altered prior witness cannot prearm a successor.
+        for witnesses in ((), ((1, terminal[1], "e" * 64, terminal[3]),)):
+            with self.assertRaises(ValueError):
+                _commit_next_pinned_v3_observation(registry, **(inputs | dict(prior_terminals=witnesses)))
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), original)
+
+        if mode == "owner-successive-loss":
+            inputs = inputs | dict(equity=D("98000"))
+            with self.assertRaises(_V3ObservedLoss):
+                _commit_next_pinned_v3_observation(registry, **inputs)
+            with self.assertRaises(ValueError):
+                _finalize_next_pinned_v3_observation(registry, **inputs)
+            with closing(sqlite3.connect(authority)) as db:
+                self.assertEqual(db.execute("SELECT state FROM veto_prepare_v2").fetchone(), ("PENDING",))
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertIsNotNone(db.execute("SELECT veto FROM veto_registry_v3").fetchone()[0])
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal").fetchall(), [terminal])
+            expected, successor, after = original[10], pins, before
+        else:
+            consumed = _commit_next_pinned_v3_observation(registry, **inputs)
+            self.assertEqual(consumed[9:], (1, original[10], consumed[11], expected, 1))
+            result = _finalize_next_pinned_v3_observation(registry, **inputs)
+            self.assertEqual(result[9:], (2, expected, None, None, 0))
+            self.assertEqual(_confirm_next_pinned_v3_observation(registry, **inputs), result)
+            with self.assertRaises(ValueError):
+                _finalize_next_pinned_v3_observation(registry, **inputs)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal ORDER BY revision").fetchall(),
+                                 [terminal, (2, consumed[11], original[10], expected)])
+        with self.assertRaises(ValueError):
+            _commit_next_pinned_v3_observation(registry, **inputs)
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(_financial_state_evidence_locked(db, catalog)[0], expected)
+            self.assertEqual(SessionEquityCheckpoint(db)._snapshot_in_transaction(), after)
+            self.assertEqual(_segment_history_locked(db, catalog, pins=successor),
+                             (first,) if mode == "owner-successive-loss" else (first, second))
+            db.rollback()
+
