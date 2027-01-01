@@ -23,6 +23,38 @@ SESSION = "2026-12-16"
 CONFIG = _LocalVenueConfig("fixture-venue", D(100000), D(0), D(1))
 
 
+def _die_during_terminal(registry, inputs, after_commit):
+    """Real child process exit at a terminal commit boundary (no cleanup)."""
+    import os
+    from unittest.mock import patch
+    from alphora import _financial_operation_finalization as finalization
+    from alphora import _segment_observation_owner_v3 as owner
+
+    if after_commit:
+        real_open = owner._open
+        count = 0
+
+        def crash_before_cold_read(*args, **kwargs):
+            nonlocal count
+            count += 1
+            if count == 2:
+                os._exit(77)
+            return real_open(*args, **kwargs)
+
+        with patch.object(owner, "_open", side_effect=crash_before_cold_read):
+            owner._finalize_first_pinned_v3_observation(registry, **inputs)
+    else:
+        real_record = finalization._record_terminal
+
+        def crash_after_record(*args, **kwargs):
+            real_record(*args, **kwargs)
+            os._exit(77)
+
+        with patch.object(finalization, "_record_terminal", side_effect=crash_after_record):
+            owner._finalize_first_pinned_v3_observation(registry, **inputs)
+    os._exit(78)  # the intended boundary was not reached
+
+
 class SegmentReceiptPersistenceTests(unittest.TestCase):
     def test_fresh_genesis_is_opt_in_and_legacy_owner_refuses(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -159,7 +191,8 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
 
         for journal, mode in ((j, m) for j in ("DELETE", "WAL")
                               for m in ("stage", "owner-positive", "owner-loss",
-                                        "owner-invalid", "owner-mutated", "owner-interrupted")):
+                                        "owner-invalid", "owner-mutated", "owner-interrupted",
+                                        "owner-crash-before", "owner-crash-after")):
             with self.subTest(journal=journal, mode=mode), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "stage.db"
                 args = dict(session_id=SESSION, venue_config=CONFIG,
@@ -286,6 +319,7 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         )
         from alphora._segment_observation_owner_v3 import (
             _commit_first_pinned_v3_observation, _finalize_first_pinned_v3_observation,
+            _confirm_first_pinned_v3_observation,
         )
         from alphora import _segment_receipt_persistence_v3 as stage_module
         from alphora.session_equity import SessionEquityCheckpoint
@@ -319,7 +353,8 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         def invoke():
             return _commit_first_pinned_v3_observation(registry, **inputs)
 
-        if mode == "owner-positive":
+        positive = mode in ("owner-positive", "owner-crash-before", "owner-crash-after")
+        if positive:
             result = invoke()
             self.assertEqual(result[12:], (expected, 1))
         elif mode == "owner-mutated":
@@ -347,8 +382,7 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
             pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
             self.assertEqual(pending[9:11], (0, full))
             self.assertTrue(pending[11].startswith("v3-observation-"))
-            self.assertEqual(pending[12:], (expected, 1) if mode in
-                             ("owner-positive", "owner-mutated") else (None, 0))
+            self.assertEqual(pending[12:], (expected, 1) if positive or mode == "owner-mutated" else (None, 0))
             self.assertEqual(db.execute("SELECT count(*) FROM veto_registry_v3_terminal").fetchone(), (0,))
         with self.assertRaises(ValueError):
             _legacy_operation(pending[11])
@@ -364,7 +398,6 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
             invoke()
         with closing(sqlite3.connect(path, isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
-            positive = mode == "owner-positive"
             self.assertEqual(_financial_state_evidence_locked(db, catalog)[0],
                              expected if positive else full)
             self.assertEqual(_segment_history_locked(db, catalog, pins=successor if positive else pins),
@@ -378,7 +411,12 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         # state unchanged, including an observed or interrupted LOSS.
         def finalize(**overrides):
             return _finalize_first_pinned_v3_observation(registry, **(inputs | overrides))
-        if mode == "owner-positive":
+        def confirm(**overrides):
+            return _confirm_first_pinned_v3_observation(registry, **(inputs | overrides))
+
+        with self.assertRaises(ValueError):
+            confirm()  # read-only recovery cannot finish a consumed PENDING
+        if positive:
             for overrides in (dict(mark_receipt="c" * 64),
                               dict(deadline_ns=inputs["deadline_ns"] + 1),
                               dict(successor_pins=successor | dict(pinned_chain="f" * 64))):
@@ -386,7 +424,33 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                     finalize(**overrides)
             with closing(sqlite3.connect(registry)) as db:
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), pending)
-            result = finalize()
+            if mode in ("owner-crash-before", "owner-crash-after"):
+                from multiprocessing import get_context
+                child = get_context("spawn").Process(
+                    target=_die_during_terminal,
+                    args=(registry, inputs, mode == "owner-crash-after"))
+                child.start()
+                try:
+                    child.join(30)
+                    self.assertEqual(child.exitcode, 77)
+                finally:
+                    if child.is_alive():
+                        child.kill()
+                        child.join(10)
+                    child.close()
+                if mode == "owner-crash-before":
+                    with closing(sqlite3.connect(registry)) as db:
+                        self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), pending)
+                        self.assertEqual(db.execute("SELECT count(*) FROM veto_registry_v3_terminal").fetchone(), (0,))
+                    with self.assertRaises(ValueError):
+                        confirm()
+                    result = finalize()
+                else:
+                    with self.assertRaises(ValueError):
+                        finalize()  # no replay after durable terminal commit
+                    result = confirm()
+            else:
+                result = finalize()
             self.assertEqual(result[9:], (1, expected, None, None, 0))
             with closing(sqlite3.connect(registry)) as db:
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), result)
@@ -396,6 +460,22 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                 finalize()
             with self.assertRaises(ValueError):
                 invoke()
+            self.assertEqual(confirm(), result)
+            for overrides in (dict(deadline_ns=inputs["deadline_ns"] + 1),
+                              dict(mark_receipt="c" * 64),
+                              dict(successor_pins=successor | dict(pinned_chain="f" * 64))):
+                with self.assertRaises(ValueError):
+                    confirm(**overrides)
+            # The cold ledger remains byte-for-byte equivalent by full commitment.
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.assertEqual(_financial_state_evidence_locked(db, catalog)[0], expected)
+                self.assertEqual(SessionEquityCheckpoint(db)._snapshot_in_transaction(), expected_state)
+                db.rollback()
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), result)
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal").fetchall(),
+                                 [(1, pending[11], full, expected)])
         else:
             with self.assertRaises(ValueError):
                 finalize()

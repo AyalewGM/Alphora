@@ -173,12 +173,27 @@ def _commit_first_pinned_v3_observation(
     return consumed
 
 
-def _finalize_first_pinned_v3_observation(
-        registry, *, original_row, expected_catalog, candidate,
+def _finalize_first_pinned_v3_observation(registry, **inputs):
+    """Publish a terminal witness exactly once; not runtime authorization."""
+    return _resolve_first_pinned_v3_observation(registry, confirm_only=False, **inputs)
+
+
+def _confirm_first_pinned_v3_observation(registry, **inputs):
+    """Read-only confirmation of an exact durable terminal after lost ACK.
+
+    Never finishes a pending operation, replays financial DML, clears LOSS,
+    or confers admission authority. Independently authenticated original
+    request and both pin sets remain mandatory.
+    """
+    return _resolve_first_pinned_v3_observation(registry, confirm_only=True, **inputs)
+
+
+def _resolve_first_pinned_v3_observation(
+        registry, *, confirm_only, original_row, expected_catalog, candidate,
         predecessor_pins, successor_pins, expected, equity, mark_receipt,
         expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
         reconciled, marks_verified):
-    """Finalize only an exact already-committed first positive observation.
+    """Resolve only an exact already-committed first positive observation.
 
     Original enrollment, request and both pin sets must be independently
     authenticated by the caller. Never replay financial DML or treat a
@@ -233,6 +248,11 @@ def _finalize_first_pinned_v3_observation(
                 db.execute("BEGIN IMMEDIATE")
                 old = _read(db, identity, require_terminal=True)
                 _store(registry, old, store)
+                if confirm_only:
+                    if (old != finalized or _terminal_record(db, 1) != terminal
+                            or db.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
+                        raise ValueError(_ERROR)
+                    return old
                 if old != consumed:
                     raise ValueError(_ERROR)
                 before = db.total_changes
