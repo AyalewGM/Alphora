@@ -153,7 +153,15 @@ def _financial_state_evidence_locked(db, expected_catalog, *, domain="full"):
     # a separate domain so the receipt never contains its own full-state hash.
     omitted = ()
     version = _FINANCIAL_COMMITMENT_VERSION
-    if domain != "full":
+    if domain in ("receipt-content-v3", "receipt-economics-v3"):
+        from ._segment_receipt_persistence_v3 import _require_segment_catalog
+        _require_segment_catalog(actual)
+        omitted = ("financial_operation_receipts_v3",)
+        version = (b"alphora-financial-receipt-content-v3" if domain == "receipt-content-v3"
+                   else b"alphora-financial-receipt-economics-v3")
+        if domain == "receipt-economics-v3":
+            omitted += _CHECKPOINT_WRITE_TABLES
+    elif domain != "full":
         from ._receipt_persistence_v2 import _require_v2_catalog
         _require_v2_catalog(actual)
         omitted = ("financial_operation_receipts_v2",)
@@ -252,18 +260,21 @@ def _require_pristine_genesis_rows(db, expected_rows):
 
 def _reference_financial_catalog(*, session_id, venue_config,
                                  checkpoint_opening_receipt=None,
-                                 receipt_bearing=False, capacity_bearing=False):
+                                 receipt_bearing=False, capacity_bearing=False,
+                                 segment_bearing=False):
     """Build the trusted catalog outside the target financial write lock."""
     catalog, _ = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
         checkpoint_opening_receipt=checkpoint_opening_receipt,
-        receipt_bearing=receipt_bearing, capacity_bearing=capacity_bearing)
+        receipt_bearing=receipt_bearing, capacity_bearing=capacity_bearing,
+        segment_bearing=segment_bearing)
     return catalog
 
 
 def _reference_financial_evidence(*, session_id, venue_config,
                                   checkpoint_opening_receipt=None,
-                                  receipt_bearing=False, capacity_bearing=False):
+                                  receipt_bearing=False, capacity_bearing=False,
+                                  segment_bearing=False):
     """Capture pristine rows only for the explicit provisional genesis path."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
@@ -271,7 +282,7 @@ def _reference_financial_evidence(*, session_id, venue_config,
                                 venue_config=venue_config,
                                 checkpoint_opening_receipt=checkpoint_opening_receipt,
                                 receipt_bearing=receipt_bearing,
-                                capacity_bearing=capacity_bearing)
+                                capacity_bearing=capacity_bearing, segment_bearing=segment_bearing)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
             catalog = _catalog(db)
