@@ -249,6 +249,7 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                                         "owner-invalid", "owner-mutated", "owner-interrupted",
                                         "owner-crash-before", "owner-crash-after",
                                         "owner-successive", "owner-successive-loss",
+                                        "owner-successive-competing",
                                         "owner-successive-crash-before",
                                         "owner-successive-crash-after",
                                         "owner-successive-financial-before",
@@ -417,6 +418,7 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
 
         positive = mode in ("owner-positive", "owner-crash-before", "owner-crash-after",
                             "owner-successive", "owner-successive-loss",
+                            "owner-successive-competing",
                             "owner-successive-crash-before", "owner-successive-crash-after",
                             "owner-successive-financial-before", "owner-successive-financial-after",
                             "owner-successive-loss-before", "owner-successive-loss-after")
@@ -605,6 +607,110 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                 _commit_next_pinned_v3_observation(registry, **(inputs | dict(prior_terminals=witnesses)))
             with closing(sqlite3.connect(registry)) as db:
                 self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), original)
+
+        if mode == "owner-successive-competing":
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+            from alphora._segment_receipt_persistence_v3 import (
+                _stage_v3_positive_observation_locked,
+            )
+
+            # Construct a distinct, valid successor from the same predecessor.
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+                other_mark = mark | dict(equity=D("99000.02"), receipt="e" * 64)
+                other_after = SessionEquityCheckpoint(db)._observe_in_transaction(**other_mark)
+                other_content = _financial_state_evidence_locked(
+                    db, catalog, domain="receipt-content-v3")[0]
+                other_economics = _financial_state_evidence_locked(
+                    db, catalog, domain="receipt-economics-v3")[0]
+                other = replace(second, instance="mark-2-competing",
+                                expected=other_content, economic_expected=other_economics,
+                                request_digest="0" * 64)
+                other = replace(other, request_digest=_request_digest_v2(other))
+                other_pins = pins | dict(pinned_revision=2, pinned_head=other_content,
+                    pinned_economic_head=other_economics,
+                    pinned_chain=_frame(("alphora-segment-chain-v3", pins["pinned_chain"],
+                                         "observation-or-order-v2", astuple(other))))
+                db.execute("INSERT INTO main.financial_operation_receipts_v3 VALUES (?,?,?)",
+                           (2, other.instance, _encode(other)))
+                other_expected = _financial_state_evidence_locked(db, catalog)[0]
+                db.rollback()
+
+            rival = inputs | dict(candidate=other, successor_pins=other_pins,
+                                  expected=other_expected, equity=other_mark["equity"],
+                                  mark_receipt=other_mark["receipt"])
+            self.assertNotEqual(expected, other_expected)
+            self.assertNotEqual(after, other_after)
+            # Verify both candidates stage independently before the race.
+            for request in (inputs, rival):
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA foreign_keys=ON")
+                    db.execute("PRAGMA recursive_triggers=ON")
+                    db.execute("BEGIN IMMEDIATE")
+                    _stage_v3_positive_observation_locked(
+                        db, catalog, candidate=request["candidate"],
+                        predecessor_pins=pins, successor_pins=request["successor_pins"],
+                        pinned_full_prior=original[10], pinned_full_expected=request["expected"],
+                        equity=request["equity"], mark_receipt=request["mark_receipt"],
+                        expected_checkpoint_revision=before.revision,
+                        expected_policy_receipt=before.policy_receipt,
+                        reconciled=True, marks_verified=True)
+                    self.assertEqual(_financial_state_evidence_locked(db, catalog)[0],
+                                     request["expected"])
+                    db.rollback()
+
+            ready = Barrier(2)
+            def admit(request):
+                ready.wait(timeout=10)
+                try:
+                    return _commit_next_pinned_v3_observation(registry, **request)
+                except ValueError:
+                    return None
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                attempts = [pool.submit(admit, request) for request in (inputs, rival)]
+                outcomes = [attempt.result(timeout=30) for attempt in attempts]
+            self.assertEqual(sum(value is not None for value in outcomes), 1)
+            index = next(i for i, value in enumerate(outcomes) if value is not None)
+            winner, loser = (inputs, rival) if index == 0 else (rival, inputs)
+            consumed = outcomes[index]
+            self.assertEqual(consumed[9:], (1, original[10], consumed[11],
+                                            winner["expected"], 1))
+            with self.assertRaises(ValueError):
+                _finalize_next_pinned_v3_observation(registry, **loser)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), consumed)
+            result = _finalize_next_pinned_v3_observation(registry, **winner)
+            self.assertEqual(result[9:], (2, winner["expected"], None, None, 0))
+            self.assertEqual(_confirm_next_pinned_v3_observation(registry, **winner), result)
+            with self.assertRaises(ValueError):
+                _confirm_next_pinned_v3_observation(registry, **loser)
+            for request in (winner, loser):
+                with self.assertRaises(ValueError):
+                    _commit_next_pinned_v3_observation(registry, **request)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), result)
+                self.assertEqual(db.execute(
+                    "SELECT * FROM veto_registry_v3_terminal ORDER BY revision").fetchall(),
+                    [terminal, (2, consumed[11], original[10], winner["expected"])])
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            with closing(sqlite3.connect(authority)) as db:
+                self.assertEqual(db.execute("SELECT state,token FROM veto_prepare_v2").fetchone(),
+                                 ("CLEAR", None))
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.assertEqual(_financial_state_evidence_locked(db, catalog)[0],
+                                 winner["expected"])
+                self.assertEqual(SessionEquityCheckpoint(db)._snapshot_in_transaction(),
+                                 after if index == 0 else other_after)
+                self.assertEqual(_segment_history_locked(db, catalog, pins=winner["successor_pins"]),
+                                 (first, winner["candidate"]))
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                db.rollback()
+            return
 
         if mode in ("owner-successive-financial-before", "owner-successive-financial-after",
                     "owner-successive-loss-before", "owner-successive-loss-after"):
