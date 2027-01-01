@@ -168,7 +168,9 @@ class TestRisk(unittest.TestCase):
         for opening, mark in (
             ("105000", "102000"),
             ("105000", "102900"),
+            ("105000", "102899.99"),
             ("95000", "93100"),
+            ("95000", "93099.99"),
         ):
             with self.subTest(opening=opening, mark=mark):
                 actual_pnl = D(mark) - D(opening)
@@ -195,6 +197,17 @@ class TestRisk(unittest.TestCase):
                     cash=D(mark), day_pnl=D(mark) - D(opening))
                 self.assertTrue(self.decide(account=account,
                     proposal=tiny_order).permitted)
+
+        # The direct guard must also honor the supplied one-way halt after
+        # an equity rebound. Durability of that flag belongs to the owner,
+        # and is not established by this stateless test.
+        for opening in ("105000", "95000"):
+            with self.subTest(opening=opening, recovered=True):
+                recovered = replace(self.account, equity=D(opening),
+                    session_open_equity=D(opening), cash=D(opening),
+                    day_pnl=D("0"), halted=True)
+                self.assertEqual(self.decide(account=recovered,
+                    proposal=tiny_order).reason, "DAILY_LOSS_HALT")
 
     def test_below_daily_loss_boundary(self):
         account=replace(self.account, equity=D("98001"), cash=D("98001"), day_pnl=D("-1999"))

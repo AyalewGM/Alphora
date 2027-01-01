@@ -49,6 +49,11 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
                                  order.symbol, order.side, order.qty,
                                  order.limit_price)
     orders, fills, events = venue.snapshot()
+    # A matching order-local receipt is not sufficient when the shared
+    # venue lifecycle has a missing or displaced sequence. This validates
+    # observed continuity only, not authenticity or a rolled-back suffix.
+    _require(all(type(row[0]) is int and row[0] == expected
+                 for expected, row in enumerate(events, 1)))
     _require([row for row in orders if row[0] == order.broker_order_id
               or row[1] == order_id] == [binding.row()])
     lifecycle = [row for row in events if row[2] == order.broker_order_id]
@@ -104,3 +109,91 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
     else:
         _require(not recorded)
     return FillView(fill_id, order_id, qty, price, fee, stamp)
+
+
+def _require_posted_full_fill_concordance_locked(
+        db, ledger, venue, *, expected_session, expected_policy_revision):
+    """Check all observed full-fill receipts in one common-store snapshot.
+
+    This is a read-only readiness prerequisite, not an admission or recovery
+    decision. Pending orders, partial fills, trusted history continuity and
+    protected operation finalization remain separate requirements. Never
+    repair a missing receipt or infer settlement from aggregate balances.
+    """
+    _require(type(ledger) is OrderLedger and ledger._db is db
+             and type(venue) is _LocalVenueLifecycle and venue._db is db
+             and db.in_transaction and all(name == "main" for _, name, _
+                                           in db.execute("PRAGMA database_list")))
+    _ident(expected_session)
+    _ident(expected_policy_revision)
+    ledger._verify()
+    _, fills, events = venue.snapshot()
+    _require(all(type(row[0]) is int and row[0] == expected
+                 for expected, row in enumerate(events, 1)))
+    terminal = {row[5]: row[1] for row in events if row[3] == "FILLED"}
+    _require(len(terminal) == sum(row[3] == "FILLED" for row in events)
+             and set(terminal) == {row[0] for row in fills})
+    ledger_ids = {row[0] for row in db.execute(
+        "SELECT fill_id FROM main.order_fills")}
+    _require(ledger_ids == set(terminal))
+    expected_buys, expected_sells, expected_buy_intents = {}, {}, {}
+    _require(db.execute("SELECT value FROM main.book_meta WHERE key='session_id'").fetchall()
+             == [(expected_session,)])
+    for row in fills:
+        receipt = _read_lifecycle_full_fill_locked(
+            db, ledger, venue, row[2], terminal_event_id=terminal[row[0]],
+            expected_session=expected_session,
+            expected_policy_revision=expected_policy_revision)
+        order = ledger._order_row(receipt.client_order_id)
+        _require(order.status == "FILLED")
+        economics = (receipt.qty, receipt.price, receipt.fee)
+        if order.side == "BUY":
+            expected_buys[receipt.fill_id] = (receipt.client_order_id,) + economics
+            expected_buy_intents[receipt.client_order_id] = (
+                order.symbol, order.qty, order.limit_price, order.stop_price,
+                order.filled, "FILLED")
+        else:
+            _require(order.side == "SELL")
+            # The legacy book's SELL receipt stores symbol, not order/time;
+            # those fields are checked by the canonical ledger/venue reader.
+            expected_sells[receipt.fill_id] = (order.symbol,) + economics
+    actual_buys = {ident: (intent, qty, D(price), D(fee))
+                   for ident, intent, qty, price, fee in db.execute(
+                       "SELECT id,intent_id,qty,price,fee FROM main.hypothetical_fills")}
+    actual_sells = {ident: (symbol, qty, D(price), D(fee))
+                    for ident, symbol, qty, price, fee in db.execute(
+                        "SELECT id,symbol,qty,price,fee FROM main.hypothetical_sells")}
+    _require(actual_buys == expected_buys and actual_sells == expected_sells)
+    # Receipts alone do not bind holdings to the correct instrument or
+    # reservation terms. Match every filled BUY intent to the canonical
+    # ledger/venue order; OPEN or CANCELLED intents require separate admission
+    # checks and cannot substitute for a filled intent.
+    actual_buy_intents = {
+        ident: (symbol, qty, D(limit), D(stop), filled, status)
+        for ident, symbol, qty, limit, stop, filled, status in db.execute(
+            "SELECT id,symbol,qty,limit_price,stop_price,filled,status "
+            "FROM main.buy_intents WHERE status='FILLED'")}
+    _require(actual_buy_intents == expected_buy_intents)
+    # The legacy book replays SELL cost basis in its local sequence. A
+    # matching receipt map alone does not establish this sequence: cent
+    # rounding can change realized P&L when valid receipts are reordered.
+    # Bind the local order to observed venue occurrence, not fill IDs,
+    # timestamps or receipt arrival order. The preflight separately checks
+    # book reconstruction; neither check authenticates historical continuity.
+    # The bounded book groups every BUY before the first SELL. Refuse
+    # observed venue histories it cannot faithfully reconstruct, even if
+    # receipt maps, cash and the SELL subsequence agree. Never broaden
+    # legacy posting or repair evidence here.
+    seen_sell = False
+    for event in events:
+        if event[3] != "FILLED":
+            continue
+        if event[5] in expected_sells:
+            seen_sell = True
+        else:
+            _require(event[5] in expected_buys and not seen_sell)
+    observed_sell_ids = tuple(row[5] for row in events
+                              if row[3] == "FILLED" and row[5] in expected_sells)
+    posted_sell_ids = tuple(row[0] for row in db.execute(
+        "SELECT id FROM main.hypothetical_sells ORDER BY sequence"))
+    _require(posted_sell_ids == observed_sell_ids)

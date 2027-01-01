@@ -436,9 +436,9 @@ class OfflineSnapshotReplayTests(unittest.TestCase):
                 self.assertEqual(
                     original, _input_fingerprint(cost_bps=equivalent, **common))
 
-    def test_v2_research_input_receipt_requires_repin_of_v1(self):
-        # Stable synthetic example: exact Decimal encoding changed the receipt
-        # schema, so even ordinary v1 fingerprint pins must be revalidated.
+    def test_v3_research_input_receipt_requires_repin_of_v1_v2(self):
+        # Stable synthetic example: revised return arithmetic changes the
+        # research contract; both older schema pins require revalidation.
         common = dict(
             kind="single_asset", strategy="buy_hold",
             candidate_sha256="a" * 64, spy_sha256=None,
@@ -448,6 +448,10 @@ class OfflineSnapshotReplayTests(unittest.TestCase):
         )
         digest = _input_fingerprint(**common)
         self.assertEqual(
+            digest,
+            "7bb3340e56fa922abd95f1a7ccbfcc9f268d2a4107e9c973f858c3c53f38e380",
+        )
+        self.assertNotEqual(
             digest,
             "d014aea94f4a8cd4f29d4d534fbb26e572b4e24f1b9790161c388854fd5b4e5a",
         )

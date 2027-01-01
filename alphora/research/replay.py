@@ -147,10 +147,11 @@ def _input_fingerprint(
     cost_literal = "0" if cost_bps.is_zero() else format(cost_bps, "f")
     if "." in cost_literal:
         cost_literal = cost_literal.rstrip("0").rstrip(".")
-    # Exact Decimal canonicalization is v2. Previously pinned v1 research
-    # fingerprints are intentionally incompatible and require a fresh review.
+    # V3 records the revised return arithmetic contract (subtract before
+    # dividing). V1/v2 fingerprints require fresh review; this is still
+    # not a complete code/environment or output attestation.
     canonical = {
-        "schema": 2,
+        "schema": 3,
         "kind": kind,
         "candidate_snapshot_sha256": candidate_sha256,
         "spy_snapshot_sha256": spy_sha256,

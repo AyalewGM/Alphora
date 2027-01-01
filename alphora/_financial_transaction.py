@@ -91,26 +91,112 @@ class _FinancialWrite:
             self._applying = False
 
 
+def _recover_failed_write(db, original):
+    """Preserve the initiating error; discard connection on uncertain cleanup."""
+    try:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+    except BaseException as rollback:
+        original.add_note(f"Financial rollback/state check failed: {rollback!r}")
+        try:
+            db.close()
+        except BaseException as disposal:
+            # Trusted caller must quarantine the entire owner; this
+            # local seam is not a protected operation registry.
+            original.add_note(f"Financial connection close failed: {disposal!r}")
+            raise original from disposal
+
+
+def _receipt_namespace_entries(db):
+    """Reserve the complete namespace; SQL LIKE underscores are wildcards."""
+    prefix = "financial_operation_receipts_"
+    return tuple(db.execute(
+        "SELECT name,tbl_name FROM main.sqlite_master WHERE "
+        "substr(lower(name),1,?)=? OR substr(lower(tbl_name),1,?)=?",
+        (len(prefix), prefix, len(prefix), prefix)))
+
+
+def _reject_unsupported_receipt_store(db):
+    # Preserve V1 behavior. Do not mistake V2/unknown catalogs for fixtures.
+    if any(table != "financial_operation_receipts_v1"
+           for name, table in _receipt_namespace_entries(db)):
+        raise ValueError("FINANCIAL_RECEIPT_VERSION_UNSUPPORTED")
+
+
+def _reject_receipt_store(db):
+    """Reject the protected namespace, even if empty or malformed.
+
+    Constructors also call this before persistent journal configuration.
+    This observation is not enrollment evidence or a cross-connection lock;
+    the writer must repeat it inside BEGIN IMMEDIATE.
+    """
+    if _receipt_namespace_entries(db):
+        raise ValueError("PROTECTED_FINANCIAL_OWNER_REQUIRED")
+
+
 @contextmanager
-def _financial_write(db, snapshots):
+def _legacy_financial_write(db, *, reject_receipt_store=False):
+    """Contain acknowledgements for standalone writers; not admission authority.
+
+    Legacy callers remain outside protected financial continuity. Never retry
+    an ambiguous commit here or roll back a pre-existing caller transaction.
+    """
+    if db.in_transaction:
+        raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if reject_receipt_store:
+            _reject_receipt_store(db)
+        yield
+        db.execute("COMMIT")
+    except BaseException as original:
+        _recover_failed_write(db, original)
+        raise
+
+
+@contextmanager
+def _financial_write(db, snapshots, *, commit_fence=None):
     """Own BEGIN IMMEDIATE, final component checks and the sole commit.
 
     Callbacks must not issue transaction-control SQL or bypass apply.
     All snapshots must be read-only, immutable and use the same connection.
-    No external I/O is permitted under the lock.
+    No external I/O is permitted under the lock except the explicitly
+    supplied restricted V3 registry eligibility check before callbacks and
+    fence around the sole COMMIT.
+    That fence is not a runtime authorization or recovery mechanism.
     """
+    if commit_fence is not None:
+        from ._financial_operation_registry import _StagedCommitFence
+        from ._pinned_loss_incurred import _LossIncurredCommitFence
+        if type(commit_fence) not in (_StagedCommitFence, _LossIncurredCommitFence):
+            raise FinancialTransactionError("INVALID_FINANCIAL_COMMIT_FENCE")
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
-    db.execute("BEGIN IMMEDIATE")
     tx = None
     try:
+        db.execute("BEGIN IMMEDIATE")
+        _reject_unsupported_receipt_store(db)
+        if commit_fence is not None:
+            commit_fence._require_unconsumed(db)
         tx = _FinancialWrite(db, snapshots)
         yield tx
         tx._verify()
-        db.execute("COMMIT")
-    except BaseException:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
+        if commit_fence is None:
+            db.execute("COMMIT")
+        else:
+            with commit_fence.hold(db):
+                # The locked final check immediately before submitting COMMIT
+                # is the observation authorization linearization point, not
+                # a claim that fsync/acknowledgement completes by the deadline.
+                # A later error cannot retroactively roll back a durable commit.
+                commit_fence._require_observation_fresh()
+                db.execute("COMMIT")
+    except BaseException as original:
+        if tx is not None:
+            tx._poisoned = True
+        # BEGIN or COMMIT may execute before its acknowledgement raises.
+        # An exception is not proof of no effect; require durable recovery.
+        _recover_failed_write(db, original)
         raise
     finally:
         if tx is not None:

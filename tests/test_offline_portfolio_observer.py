@@ -207,6 +207,68 @@ class OfflinePortfolioObserverTests(unittest.TestCase):
         finally:
             book.close()
 
+    def test_quote_observation_rejects_unverified_effective_policy(self):
+        for journal in ("DELETE", "WAL"):
+            for drift in ("runtime", "persisted"):
+                with self.subTest(journal=journal, drift=drift), tempfile.TemporaryDirectory() as folder:
+                    path = Path(folder) / "book.sqlite"
+                    policy = RiskPolicy(daily_loss_fraction=D("0.01"))
+                    book = OfflineReservations(path, session_id=SESSION, policy=policy)
+                    try:
+                        self.assertEqual(book._db.execute(
+                            "PRAGMA journal_mode=" + journal).fetchone(), (journal.lower(),))
+                        account = PaperAccount(INITIAL_EQUITY, INITIAL_EQUITY,
+                                               INITIAL_EQUITY, D("0"), SESSION)
+                        book.reserve_buy("buy", account,
+                            BuyProposal("SPY", D("100"), D("100"), D("99")),
+                            reconciled=True)
+                        book.record_hypothetical_fill("buy", "fill", 100, D("100"))
+                        before = book.snapshot()
+
+                        def observe(bid):
+                            return observe_offline_portfolio_mark(
+                                book, (q(bid=bid, ask="90.10"),), as_of=NOW,
+                                reconciled=True, session_verified=True)
+
+                        if drift == "runtime":
+                            object.__setattr__(book._policy, "daily_loss_fraction", D("0.02"))
+                        else:
+                            book._db.execute(
+                                "UPDATE book_meta SET value=? WHERE key='risk_policy'",
+                                (RiskPolicy().fingerprint(),))
+                        # Before the fix, the drifted runtime policy permits
+                        # a $99k mark and the persisted drift is ignored.
+                        with self.assertRaisesRegex(ValueError, "^BOOK_POLICY_UNVERIFIED$"):
+                            observe("90.00")
+                        self.assertFalse(book._db.in_transaction)
+                        self.assertEqual(book.snapshot(), before)
+                        self.assertEqual(book._meta("halted"), "0")
+                        if drift == "runtime":
+                            object.__setattr__(book._policy, "daily_loss_fraction", D("0.01"))
+                        else:
+                            book._db.execute(
+                                "UPDATE book_meta SET value=? WHERE key='risk_policy'",
+                                (policy.fingerprint(),))
+                        safe = observe("90.01")
+                        self.assertTrue(safe.valid)
+                        self.assertFalse(safe.book.halted)
+                        loss = observe("90.00")
+                        self.assertTrue(loss.valid)
+                        self.assertEqual(loss.mark.account.equity, D("99000"))
+                        self.assertTrue(loss.mark.halt_required)
+                        self.assertTrue(loss.book.halted)
+                        self.assertEqual(loss.book.cash, before.cash)
+                        self.assertEqual(loss.book.positions, before.positions)
+                    finally:
+                        book.close()
+                    cold = OfflineReservations(path, session_id=SESSION,
+                                               policy=policy, storage_mode="reopen")
+                    try:
+                        self.assertTrue(cold.snapshot().halted)
+                        self.assertEqual(cold.snapshot().positions, before.positions)
+                    finally:
+                        cold.close()
+
     def test_pending_orders_block_quote_observation(self):
         before = self.buy(fill=False)
         denied = self.observe((q(),))

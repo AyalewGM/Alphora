@@ -19,7 +19,8 @@ the dataclass directly; the point is that honest callers must produce one.
 """
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal as D
+from decimal import (Context, Decimal as D, DivisionByZero, Inexact,
+                     InvalidOperation, Overflow, ROUND_HALF_EVEN, localcontext)
 
 from .broker.base import BrokerAdapter, VENUE_TERMINAL
 from .orders import OrderLedger
@@ -53,10 +54,7 @@ def _aware(value):
             and value.utcoffset() is not None)
 
 
-def reconcile(book: OfflineReservations, ledger: OrderLedger,
-              adapter: BrokerAdapter, *, at,
-              cash_epsilon: D = D("0.01")) -> Reconciliation:
-    """Diff book/ledger vs venue truth into a Reconciliation certificate."""
+def _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon):
     if (not isinstance(book, OfflineReservations)
             or not isinstance(ledger, OrderLedger)
             or not hasattr(adapter, "open_orders")
@@ -67,6 +65,103 @@ def reconcile(book: OfflineReservations, ledger: OrderLedger,
     if ledger.session_id != book.snapshot().session_id:
         raise ValueError("SESSION_MISMATCH")
 
+def _require_reconciliation_verdict(result, *, session_id, at):
+    """Reject an unknown or misbound verdict before releasing local quarantine.
+
+    The caller owns the durable CHECKING token. This check does not establish
+    external authenticity or replace the independent protected owner.
+    """
+    if (type(result) is not Reconciliation
+            or type(result.status) is not str
+            or result.status not in (CLEAN, WARN, FATAL)
+            or type(result.session_id) is not str
+            or result.session_id != session_id
+            or not _aware(result.checked_at) or result.checked_at != at
+            or type(result.book_cash) is not D or not result.book_cash.is_finite()
+            or type(result.venue_cash) is not D or not result.venue_cash.is_finite()
+            or type(result.open_order_count) is not int
+            or result.open_order_count < 0
+            or type(result.diffs) is not tuple
+            or any(type(diff) is not Diff
+                   or type(diff.severity) is not str
+                   or diff.severity not in (WARN, FATAL)
+                   or type(diff.kind) is not str
+                   or type(diff.detail) is not str
+                   for diff in result.diffs)):
+        raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
+    # A recognized status is not sufficient: it must agree with the
+    # evidence that the producer uses to derive that status.
+    expected = (FATAL if any(diff.severity == FATAL for diff in result.diffs)
+                else WARN if result.diffs else CLEAN)
+    if result.status != expected:
+        raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
+    # The producer always records a raw cash difference: either FATAL
+    # CASH_MISMATCH against fill-adjusted cash or WARN CASH_DRIFT while
+    # settlement is pending. A status consistent with unrelated diffs
+    # is still contradictory if the raw cash discrepancy is unreported.
+    # Equal raw cash does not rule out a mismatch against adjusted cash.
+    if (result.book_cash != result.venue_cash
+            and not any((diff.severity, diff.kind) in (
+                (WARN, "CASH_DRIFT"), (FATAL, "CASH_MISMATCH"))
+                        for diff in result.diffs)):
+        raise ValueError("RECONCILIATION_VERDICT_UNVERIFIED")
+    return result
+
+
+def _reconciliation_context():
+    # Financial differences and unsettled fill arithmetic must not depend on
+    # caller Decimal precision, rounding, exponent limits or mutable defaults.
+    # 160 digits covers the bounded paper valuation domain (scale 62 and
+    # aggregate magnitude below 10**79). Reject inexact arithmetic rather
+    # than classify a rounded cash/reserve discrepancy as CLEAN or WARN.
+    return Context(prec=160, rounding=ROUND_HALF_EVEN, Emin=-999999,
+                   Emax=999999, capitals=1, clamp=0, flags=[],
+                   traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
+
+
+def reconcile(book: OfflineReservations, ledger: OrderLedger,
+              adapter: BrokerAdapter, *, at,
+              cash_epsilon: D = D("0.01")) -> Reconciliation:
+    """Guard direct legacy inspection before reading or returning a verdict.
+
+    A successfully committed CHECKING marker survives an interrupted read
+    or verdict publication. A caller cannot clear another check's token.
+    This is local single-session containment, NOT protected authority:
+    failed initial publication and book rollback still require independent
+    durable prearm. No operational authority is conferred by this wrapper.
+    """
+    # Preflight and publication may reconstruct the same financial book.
+    # Keep the direct guard lifecycle in the same deterministic context.
+    with localcontext(_reconciliation_context()):
+        return _reconcile_guarded(book, ledger, adapter, at=at,
+                                  cash_epsilon=cash_epsilon)
+
+
+def _reconcile_guarded(book, ledger, adapter, *, at, cash_epsilon):
+    _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon)
+    token = book.begin_reconciliation()
+    if token is None:
+        raise ValueError("RECONCILIATION_GUARDED")
+    # Do not clear CHECKING in finally: exception or unknown publication
+    # outcome is precisely the reason to retain the admission veto.
+    result = _observe_reconciliation(book, ledger, adapter, at=at,
+                                     cash_epsilon=cash_epsilon)
+    _require_reconciliation_verdict(result, session_id=ledger.session_id, at=at)
+    book.finish_reconciliation(token, fatal=(result.status == FATAL))
+    return result
+
+
+def _observe_reconciliation(book: OfflineReservations, ledger: OrderLedger,
+                            adapter: BrokerAdapter, *, at,
+                            cash_epsilon: D = D("0.01")) -> Reconciliation:
+    """Internal observation only; runner owns the surrounding guard lifecycle."""
+    with localcontext(_reconciliation_context()):
+        return _observe_reconciliation_exact(book, ledger, adapter, at=at,
+                                             cash_epsilon=cash_epsilon)
+
+
+def _observe_reconciliation_exact(book, ledger, adapter, *, at, cash_epsilon):
+    _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon)
     diffs = []
     book_snap = book.snapshot()
     venue_snap = adapter.account_snapshot()
