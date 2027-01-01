@@ -138,6 +138,132 @@ class RunnerTests(unittest.TestCase):
                         ledger.close()
                         book.close()
 
+    def test_startup_settlement_under_hostile_context_preserves_accepted_fill(self):
+        """Exercise real paper startup advance/sync, not an inert callback."""
+        from dataclasses import replace
+        from datetime import timedelta
+        from decimal import Overflow, ROUND_DOWN
+        from unittest.mock import patch
+        from alphora.decision import EntryPlan
+        from alphora.reconcile import reconcile
+        from alphora.risk import BuyProposal, PaperAccount
+
+        for outcome in ("CLEAN", "FATAL", "INTERRUPTED"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                book_path, ledger_path = root / "book.sqlite", root / "orders.sqlite"
+                book = OfflineReservations(book_path, session_id="2026-11-02")
+                ledger = OrderLedger(ledger_path, session_id="2026-11-02")
+                try:
+                    venue = PaperBrokerAdapter()
+                    runner = PaperSessionRunner(book=book, ledger=ledger,
+                                                adapter=venue)
+                    key = "a" * 64
+                    now = mt(2)
+                    earlier = now - timedelta(seconds=1)
+                    account = PaperAccount(D("100000"), D("100000"),
+                                           D("100000"), D(0), "2026-11-02")
+                    plan = EntryPlan(True, "PAPER_BUY_ALLOWED",
+                                     BuyProposal("SPY", D("100"), D("50"), D("48")),
+                                     key)
+                    accepted = runner._mgr.execute_entry(
+                        plan, account,
+                        recon=reconcile(book, ledger, venue, at=earlier),
+                        now=earlier, reconciled=True)
+                    self.assertEqual(accepted.status, "ACKED")
+                    self.assertEqual(book.snapshot().reserved_cash, D("5000"))
+                    self.assertEqual(ledger.fills(key), ())
+                    original_snapshot = venue.account_snapshot
+                    original_finish = book.finish_reconciliation
+                    settled = []
+                    verdicts = []
+
+                    def startup(token):
+                        self.assertTrue(book.reconciliation_guarded())
+                        events = runner._mgr.advance(
+                            {"SPY": D("49.51")}, at=now,
+                            _reconciliation_token=token)
+                        self.assertEqual(len(events), 1)
+                        runner._mgr.sync(now=now, _reconciliation_token=token)
+                        self.assertTrue(book.reconciliation_guarded())
+                        self.assertEqual(ledger.get(key).status, "FILLED")
+                        self.assertEqual(book.snapshot().cash, D("95049"))
+                        settled.append(True)
+
+                    def observe():
+                        actual = original_snapshot()
+                        if settled and outcome != "CLEAN":
+                            return replace(actual, reserved_cash=D("0.02"),
+                                           available_cash=D("95048.98"))
+                        return actual
+
+                    def finish(token, *, fatal):
+                        verdicts.append(fatal)
+                        if outcome == "INTERRUPTED" and fatal:
+                            raise OSError("injected final publication interruption")
+                        return original_finish(token, fatal=fatal)
+
+                    with patch.object(venue, "account_snapshot", side_effect=observe), \
+                         patch.object(book, "finish_reconciliation", side_effect=finish), \
+                         patch.object(venue, "dispatch",
+                                      side_effect=AssertionError("new dispatch")) as dispatch:
+                        with localcontext() as ctx:
+                            ctx.prec = 2
+                            ctx.rounding = ROUND_DOWN
+                            ctx.Emax = 2
+                            ctx.traps[Overflow] = True
+                            settings = (ctx.prec, ctx.rounding, ctx.Emax,
+                                        dict(ctx.traps), dict(ctx.flags))
+                            if outcome == "INTERRUPTED":
+                                with self.assertRaisesRegex(OSError, "publication interruption"):
+                                    runner._reconcile_observed(
+                                        at=now, require_owner=True, startup_action=startup)
+                            else:
+                                result = runner._reconcile_observed(
+                                    at=now, require_owner=True, startup_action=startup)
+                                self.assertEqual(result.status, outcome)
+                            self.assertEqual(
+                                (ctx.prec, ctx.rounding, ctx.Emax,
+                                 dict(ctx.traps), dict(ctx.flags)), settings)
+                        dispatch.assert_not_called()
+                    self.assertEqual(settled, [True])
+                    self.assertEqual(verdicts, [outcome != "CLEAN"])
+                    original_fills = ledger.fills(key)
+                    self.assertEqual(len(original_fills), 1)
+                    self.assertEqual(original_fills[0].qty, 100)
+                    self.assertEqual(original_fills[0].price, D("49.51"))
+                    self.assertEqual(book.reconciliation_guarded(), outcome != "CLEAN")
+                finally:
+                    ledger.close()
+                    book.close()
+
+                # Cold-reopen both local financial stores. The accepted fill
+                # must survive even if final FATAL publication was interrupted.
+                reopened = OfflineReservations(book_path, session_id="2026-11-02",
+                                               storage_mode="reopen")
+                reopened_ledger = OrderLedger(ledger_path, session_id="2026-11-02")
+                try:
+                    snap = reopened.snapshot()
+                    self.assertEqual(snap.cash, D("95049"))
+                    self.assertEqual(snap.positions, (("SPY", 100, D("4951")),))
+                    self.assertEqual(snap.reserved_cash, D(0))
+                    self.assertEqual(snap.pending, ())
+                    self.assertEqual(reopened_ledger.fills(key), original_fills)
+                    self.assertEqual(reopened_ledger.get(key).status, "FILLED")
+                    self.assertEqual(snap.halted, outcome != "CLEAN")
+                    fresh = PaperSessionRunner(book=reopened, ledger=reopened_ledger,
+                                               adapter=venue)
+                    if outcome != "CLEAN":
+                        self.assertIsNone(reopened.begin_reconciliation())
+                        self.assertTrue(fresh._fatal_recon_seen)
+                    else:
+                        self.assertEqual(fresh._mgr.sync(now=now), ())
+                        self.assertEqual(reopened.snapshot(), snap)
+                        self.assertEqual(reopened_ledger.fills(key), original_fills)
+                finally:
+                    reopened_ledger.close()
+                    reopened.close()
+
     def test_failed_begin_publication_latches_warm_runner(self):
         from unittest.mock import patch
 
