@@ -26,7 +26,8 @@ from .decision import (EntryCandidate, ExitQuote, FilledPosition,
                        propose_entry, propose_exit)
 from .killswitch import KillSwitch
 from .orders import OrderLedger
-from .reconcile import _observe_reconciliation as reconcile
+from .reconcile import (_observe_reconciliation as reconcile,
+                        _require_reconciliation_verdict)
 from .reservations import OfflineReservations
 from .research.backtest import Bar
 from .risk import INITIAL_EQUITY, PaperAccount
@@ -202,6 +203,8 @@ class PaperSessionRunner:
             return None
         try:
             certificate = reconcile(self._book, self._ledger, self._adapter, at=at)
+            _require_reconciliation_verdict(
+                certificate, session_id=self._ledger.session_id, at=at)
             if (startup_action is not None and token is not None
                     and not self._fatal_recon_seen
                     and certificate.status in ("CLEAN", "WARN")):
@@ -211,6 +214,8 @@ class PaperSessionRunner:
                 startup_action(token)
                 certificate = reconcile(self._book, self._ledger,
                                         self._adapter, at=at)
+                _require_reconciliation_verdict(
+                    certificate, session_id=self._ledger.session_id, at=at)
         except BaseException:
             # Leave the persisted CHECKING token unresolved on any exception.
             self._fatal_recon_seen = True
