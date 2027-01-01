@@ -280,6 +280,54 @@ class PinnedRolloverPlan:
     settled_policy_revision: str
     request_digest: str
 
+    @property
+    def boundary_request_digest(self):
+        """Receipt-local identity, NOT the full-state registry request pin.
+
+        The boundary row is included in the full successor commitment.
+        Persisting request_digest in that row would require hashing the
+        successor before its own request digest exists. This inner digest
+        binds the same predecessor and opening evidence without the full
+        successor. The externally pinned outer request still authenticates
+        the complete successor including the boundary and its commitments.
+        """
+        return _rollover_boundary_digest(
+            self.valuation, registry_identity=self.registry_identity,
+            registry_revision=self.registry_revision,
+            predecessor_financial_receipt=self.predecessor_financial_receipt,
+            origin_history_pin=self.origin_history_pin,
+            settled_policy_revision=self.settled_policy_revision)
+
+
+def _rollover_request_fields(
+    valuation, *, registry_identity, registry_revision,
+    predecessor_financial_receipt, origin_history_pin, settled_policy_revision,
+):
+    return {
+        "registry_identity": list(registry_identity),
+        "registry_revision": registry_revision,
+        "previous_session": valuation.previous_session,
+        "next_session": valuation.next_session,
+        "checkpoint_revision": valuation.predecessor_revision,
+        "predecessor_financial_receipt": predecessor_financial_receipt,
+        "opening_evidence_receipt": valuation.evidence_receipt,
+        "origin_history_pin": list(origin_history_pin),
+        "settled_policy_revision": settled_policy_revision,
+    }
+
+
+def _rollover_boundary_digest(valuation, **fields):
+    """Derive a non-self-referential boundary identity; no authorization.
+
+    An offline pin producer can derive this before staging the boundary.
+    The protected writer must compare the actual full successor separately.
+    """
+    payload = _rollover_request_fields(valuation, **fields)
+    payload["domain"] = "alphora-paper-rollover-boundary-v1"
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")).hexdigest()
+
 
 def _bind_rollover_request(
     valuation, *, registry_identity, registry_revision,
@@ -315,19 +363,14 @@ def _bind_rollover_request(
         _receipt(digest)
     if predecessor_financial_receipt == successor_financial_receipt:
         raise ValueError("ROLLOVER_SUCCESSOR_MUST_CHANGE")
-    payload = {
-        "domain": "alphora-paper-rollover-request-v1",
-        "registry_identity": list(registry_identity),
-        "registry_revision": registry_revision,
-        "previous_session": valuation.previous_session,
-        "next_session": valuation.next_session,
-        "checkpoint_revision": valuation.predecessor_revision,
-        "predecessor_financial_receipt": predecessor_financial_receipt,
-        "successor_financial_receipt": successor_financial_receipt,
-        "opening_evidence_receipt": valuation.evidence_receipt,
-        "origin_history_pin": list(origin_history_pin),
-        "settled_policy_revision": settled_policy_revision,
-    }
+    payload = _rollover_request_fields(
+        valuation, registry_identity=registry_identity,
+        registry_revision=registry_revision,
+        predecessor_financial_receipt=predecessor_financial_receipt,
+        origin_history_pin=origin_history_pin,
+        settled_policy_revision=settled_policy_revision)
+    payload.update(domain="alphora-paper-rollover-request-v1",
+                   successor_financial_receipt=successor_financial_receipt)
     digest = hashlib.sha256(json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("ascii")).hexdigest()

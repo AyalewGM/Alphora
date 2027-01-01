@@ -28,6 +28,9 @@ class _SessionBoundaryV3:
     expected: str
     economic_prior: str
     economic_expected: str
+    # Receipt-local boundary digest, not the outer registry request digest
+    # that includes the full successor commitment (which includes this row).
+    # Structural readers do not authenticate either digest.
     rollover_request: str
     opening_evidence: str
     origin_history_receipt: str

@@ -541,13 +541,46 @@ class OpeningValuationTests(unittest.TestCase):
                         successor_financial_receipt=M,
                         opening_evidence_receipt=result.evidence_receipt,
                         origin_history_pin=[0, origin], settled_policy_revision="r1")
+                    # The full digest includes the boundary row itself. Compute
+                    # its inner identity before the outer request; never embed
+                    # an outer digest containing its own successor commitment.
+                    from alphora._session_segment_history import _SessionBoundaryV3
+                    from alphora._session_opening_valuation import _rollover_boundary_digest
+                    inner_payload = dict(payload)
+                    del inner_payload["successor_financial_receipt"]
+                    inner_payload["domain"] = "alphora-paper-rollover-boundary-v1"
+                    inner = digest(inner_payload)
+                    self.assertEqual(_rollover_boundary_digest(
+                        result, registry_identity=scope[:3], registry_revision=1,
+                        predecessor_financial_receipt=expected,
+                        origin_history_pin=(0, origin), settled_policy_revision="r1"), inner)
+                    # Receipt-only staging deliberately does not change session
+                    # metadata or assert operational successor validity.
+                    boundary = _SessionBoundaryV3(
+                        2, "boundary-2", session, "2026-11-30", 0, 1, 0,
+                        after, M, econ, econ, inner, result.evidence_receipt, origin)
+                    with closing(fixture.connect(path, journal)) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("INSERT INTO main.financial_operation_receipts_v3 VALUES (?,?,?)",
+                                   (2, boundary.instance, _encode(boundary)))
+                        full_successor = _financial_state_evidence_locked(db, catalog)[0]
+                        self.assertNotEqual(full_successor, expected)
+                        db.execute("UPDATE main.financial_operation_receipts_v3 SET evidence=? "
+                                   "WHERE successor=2", (_encode(replace(boundary,
+                                       rollover_request=A)),))
+                        self.assertNotEqual(_financial_state_evidence_locked(db, catalog)[0],
+                                            full_successor)
+                        db.rollback()
+                    payload["successor_financial_receipt"] = full_successor
                     planned = manifest | dict(domain="offline-v3-rollover-plan-v1",
-                        successor_commitment=M, rollover_request=digest(payload))
+                        successor_commitment=full_successor, rollover_request=digest(payload))
                     provision(planned)
                     plan = owner_opening.inspect_owner_pinned_rollover_plan(**args)
                     self.assertEqual(plan.valuation, result)
-                    self.assertEqual(plan.successor_financial_receipt, M)
+                    self.assertEqual(plan.successor_financial_receipt, full_successor)
                     self.assertEqual(plan.request_digest, digest(payload))
+                    self.assertEqual(plan.boundary_request_digest, inner)
+                    self.assertNotEqual(plan.request_digest, inner)
                     self.assertEqual(owner_opening.inspect_owner_pinned_rollover_plan(**args), plan)
                     with self.assertRaises(ValueError):
                         owner_opening.inspect_owner_pinned_opening(**args)
