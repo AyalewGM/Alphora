@@ -149,3 +149,120 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                             db.execute("ROLLBACK")
                         self.assertFalse(any("SELECT instance,evidence FROM" in sql
                                              for sql in statements), statements)
+
+
+    def test_observation_stage_real_checkpoint_receipt_and_rollback(self):
+        from alphora._segment_receipt_persistence_v3 import (
+            _stage_v3_positive_observation_locked, _V3ObservedLoss,
+        )
+        from alphora.session_equity import SessionEquityCheckpoint
+
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "stage.db"
+                args = dict(session_id=SESSION, venue_config=CONFIG,
+                            checkpoint_opening_receipt="a" * 64, segment_bearing=True)
+                _create_financial_store(path, **args)
+                catalog = _reference_financial_catalog(**args)
+                scope = ("portfolio", "authority", "epoch", SESSION)
+                def frame(payload):
+                    return hashlib.sha256(json.dumps(
+                        payload, ensure_ascii=True, separators=(",", ":"),
+                        allow_nan=False).encode("ascii")).hexdigest()
+
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("PRAGMA journal_mode=" + journal)
+                    db.execute("PRAGMA foreign_keys=ON")
+                    db.execute("PRAGMA recursive_triggers=ON")
+                    db.execute("PRAGMA synchronous=FULL")
+                    def digest(domain="full"):
+                        return _financial_state_evidence_locked(db, catalog, domain=domain)[0]
+                    db.execute("BEGIN IMMEDIATE")
+                    checkpoint = SessionEquityCheckpoint(db)
+                    initial = checkpoint._snapshot_in_transaction()
+                    full = digest()
+                    prior = digest("receipt-content-v3")
+                    economics = digest("receipt-economics-v3")
+                    origin = "d" * 64
+                    chain = frame(("alphora-segment-genesis-v3", scope, 0, 0,
+                                   prior, economics, origin))
+                    pins = dict(genesis_scope=scope, genesis_session_revision=0,
+                                policy_revision=0, genesis=prior, economic_genesis=economics,
+                                origin_history_receipt=origin, pinned_revision=0,
+                                pinned_scope=scope, pinned_session_revision=0,
+                                pinned_head=prior, pinned_economic_head=economics,
+                                pinned_chain=chain)
+                    mark = dict(session_id=SESSION, equity=D("99999.99"),
+                                receipt="b" * 64, expected_revision=0,
+                                reconciled=True, marks_verified=True)
+                    # Independently construct expected state in a rolled-back
+                    # fixture transaction, not with the stage being tested.
+                    expected_state = checkpoint._observe_in_transaction(**mark)
+                    after = digest("receipt-content-v3")
+                    self.assertEqual(digest("receipt-economics-v3"), economics)
+                    row = _ReceiptV2(scope, 0, 0, 1, "observe-mark", "mark-1",
+                                     "0" * 64, prior, after, economics, economics)
+                    row = replace(row, request_digest=_request_digest_v2(row))
+                    successor = pins | dict(pinned_revision=1, pinned_head=after,
+                        pinned_chain=frame(("alphora-segment-chain-v3", chain,
+                                            "observation-or-order-v2", astuple(row))))
+                    db.execute("INSERT INTO main.financial_operation_receipts_v3 VALUES (?,?,?)",
+                               (row.successor, row.instance, _encode(row)))
+                    expected = digest()
+                    db.rollback()
+
+                    def stage(**overrides):
+                        inputs = dict(candidate=row, predecessor_pins=pins,
+                                      successor_pins=successor, pinned_full_prior=full,
+                                      pinned_full_expected=expected, equity=mark["equity"],
+                                      mark_receipt=mark["receipt"], expected_checkpoint_revision=0,
+                                      expected_policy_receipt=initial.policy_receipt,
+                                      reconciled=True, marks_verified=True)
+                        return _stage_v3_positive_observation_locked(
+                            db, catalog, **(inputs | overrides))
+
+                    for overrides in (
+                        dict(pinned_full_prior="f" * 64),
+                        dict(pinned_full_expected="f" * 64),  # after receipt INSERT
+                        dict(successor_pins=successor | dict(pinned_chain="f" * 64)),
+                        dict(expected_checkpoint_revision=1),
+                        dict(expected_policy_receipt="f" * 64),
+                        dict(marks_verified=False),
+                        dict(equity=D("98000.01")),
+                    ):
+                        with self.subTest(overrides=overrides):
+                            db.execute("BEGIN IMMEDIATE")
+                            with self.assertRaises(ValueError):
+                                stage(**overrides)
+                            self.assertFalse(db.in_transaction)
+                            db.commit()  # cannot commit a partial stage
+                            db.execute("BEGIN IMMEDIATE")
+                            self.assertEqual(digest(), full)
+                            self.assertEqual(_segment_history_locked(db, catalog, pins=pins), ())
+                            self.assertEqual(checkpoint._snapshot_in_transaction(), initial)
+                            db.rollback()
+
+                    db.execute("BEGIN IMMEDIATE")
+                    with self.assertRaises(_V3ObservedLoss):
+                        stage(equity=D("98000"))
+                    self.assertFalse(db.in_transaction)
+                    db.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(digest(), full)
+                    self.assertEqual(stage(), expected_state)
+                    self.assertTrue(db.in_transaction)
+                    self.assertEqual(digest(), expected)
+                    db.commit()  # fixture only: no operational registry authority
+
+                    # Replay is not a second fresh mutation.
+                    db.execute("BEGIN IMMEDIATE")
+                    with self.assertRaises(ValueError):
+                        stage()
+                    self.assertFalse(db.in_transaction)
+                with closing(sqlite3.connect(path, isolation_level=None)) as cold:
+                    cold.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(_segment_history_locked(cold, catalog, pins=successor), (row,))
+                    self.assertEqual(_financial_state_evidence_locked(cold, catalog)[0], expected)
+                    self.assertEqual(SessionEquityCheckpoint(cold)._snapshot_in_transaction(),
+                                     expected_state)
+                    self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    cold.rollback()
