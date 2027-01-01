@@ -526,6 +526,12 @@ class OpeningValuationTests(unittest.TestCase):
                 # Patch only fixed-root resolution in this fixture; installed
                 # owner/path permissions require separate verification.
                 with patch.object(owner_opening, "_configured_root", return_value=root):
+                    self.assertEqual(owner_opening.inspect_owner_pinned_opening(**args), result)
+                    for supplied_mode in (False, True, None, 1):
+                        for inspect in (owner_opening.inspect_owner_pinned_opening,
+                                        owner_opening.inspect_owner_pinned_rollover_plan):
+                            with self.subTest(mode=supplied_mode), self.assertRaises(ValueError):
+                                inspect(**args, plan=supplied_mode)
                     with self.assertRaises(ValueError):
                         owner_opening.inspect_owner_pinned_rollover_plan(**args)
                     payload = dict(domain="alphora-paper-rollover-request-v1",
@@ -545,6 +551,11 @@ class OpeningValuationTests(unittest.TestCase):
                     self.assertEqual(owner_opening.inspect_owner_pinned_rollover_plan(**args), plan)
                     with self.assertRaises(ValueError):
                         owner_opening.inspect_owner_pinned_opening(**args)
+                    for supplied_mode in (False, True, None, 1):
+                        for inspect in (owner_opening.inspect_owner_pinned_opening,
+                                        owner_opening.inspect_owner_pinned_rollover_plan):
+                            with self.subTest(mode=supplied_mode), self.assertRaises(ValueError):
+                                inspect(**args, plan=supplied_mode)
                     for key, value in (("successor_commitment", expected),
                                        ("successor_commitment", A),
                                        ("rollover_request", A)):

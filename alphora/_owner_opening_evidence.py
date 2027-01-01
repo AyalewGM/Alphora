@@ -119,7 +119,9 @@ def inspect_owner_pinned_opening(**evidence):
     observation, not fresh authorization. The future rollover writer must
     reauthenticate the same evidence under its own commit fence.
     """
-    return _inspect_at_root(_configured_root(), **evidence)
+    if "plan" in evidence:
+        raise ValueError(_ERROR)
+    return _inspect_at_root(_configured_root(), plan=False, **evidence)
 
 
 def inspect_owner_pinned_rollover_plan(**evidence):
@@ -130,6 +132,8 @@ def inspect_owner_pinned_rollover_plan(**evidence):
     is authorized. The future writer must reverify and construct the exact
     successor under its own durable prearm/commit fence.
     """
+    if "plan" in evidence:
+        raise ValueError(_ERROR)
     return _inspect_at_root(_configured_root(), plan=True, **evidence)
 
 
