@@ -17,6 +17,7 @@ from ._independent_veto_prepare import (
 
 _ERROR = "FINANCIAL_OPERATION_REGISTRY_UNVERIFIED"
 _V2_PENDING_PREFIX = "v2-observation-"
+_V3_PENDING_PREFIX = "v3-observation-"
 _OPERATION_DDL = """CREATE TABLE veto_registry_v3 (
     id INTEGER PRIMARY KEY CHECK (id=1),
     portfolio TEXT NOT NULL,
@@ -89,7 +90,7 @@ def _digest(value):
 def _legacy_operation(value):
     """Reserve the typed PENDING namespace from legacy mutation."""
     _identity(value)
-    if value.startswith(_V2_PENDING_PREFIX):
+    if value.startswith((_V2_PENDING_PREFIX, _V3_PENDING_PREFIX)):
         raise ValueError(_ERROR)
     return value
 
@@ -178,10 +179,16 @@ def _read(db, identity, *, require_terminal=None):
         if (row[9] > _MAX_HISTORY or count != row[9]
                 or (low, high) != ((1, row[9]) if row[9] else (None, None))
                 or (row[11] is not None and
-                    not row[11].startswith(_V2_PENDING_PREFIX))):
+                    not row[11].startswith((_V2_PENDING_PREFIX, _V3_PENDING_PREFIX)))):
             raise ValueError(_ERROR)
         if row[11] is not None:
-            _digest(row[11][len(_V2_PENDING_PREFIX):])
+            prefix = (_V3_PENDING_PREFIX if row[11].startswith(_V3_PENDING_PREFIX)
+                      else _V2_PENDING_PREFIX)
+            # V3 is restricted to its first observation until a typed
+            # terminal witness and subsequent-revision recovery exist.
+            if prefix == _V3_PENDING_PREFIX and row[9] != 0:
+                raise ValueError(_ERROR)
+            _digest(row[11][len(prefix):])
         if row[9] and _terminal_record(db, row[9])[3] != row[10]:
             raise ValueError(_ERROR)
     return row

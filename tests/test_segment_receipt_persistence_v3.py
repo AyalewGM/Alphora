@@ -157,8 +157,10 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         )
         from alphora.session_equity import SessionEquityCheckpoint
 
-        for journal in ("DELETE", "WAL"):
-            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+        for journal, mode in ((j, m) for j in ("DELETE", "WAL")
+                              for m in ("stage", "owner-positive", "owner-loss",
+                                        "owner-invalid", "owner-mutated", "owner-interrupted")):
+            with self.subTest(journal=journal, mode=mode), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "stage.db"
                 args = dict(session_id=SESSION, venue_config=CONFIG,
                             checkpoint_opening_receipt="a" * 64, segment_bearing=True)
@@ -221,6 +223,12 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                         return _stage_v3_positive_observation_locked(
                             db, catalog, **(inputs | overrides))
 
+                    if mode != "stage":
+                        self._exercise_first_owner(
+                            path, catalog, row, pins, successor, full, expected,
+                            initial, expected_state, mark, mode, journal)
+                        continue
+
                     for overrides in (
                         dict(pinned_full_prior="f" * 64),
                         dict(pinned_full_expected="f" * 64),  # after receipt INSERT
@@ -266,3 +274,99 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
                                      expected_state)
                     self.assertEqual(cold.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
                     cold.rollback()
+
+
+    def _exercise_first_owner(self, path, catalog, row, pins, successor, full,
+                              expected, initial, expected_state, mark, mode, journal):
+        from time import monotonic_ns
+        from unittest.mock import patch
+        from alphora._independent_veto_prepare import _REGISTERED_DDL
+        from alphora._financial_operation_registry import (
+            _OPERATION_DDL, _TERMINAL_DDL, _legacy_operation,
+        )
+        from alphora._segment_observation_owner_v3 import _commit_first_pinned_v3_observation
+        from alphora import _segment_receipt_persistence_v3 as stage_module
+        from alphora.session_equity import SessionEquityCheckpoint
+
+        registry, authority = (path.with_name(name) for name in
+                               ("registry.db", "authority.db"))
+        with closing(sqlite3.connect(authority)) as db:
+            db.execute(_REGISTERED_DDL)
+            db.execute("INSERT INTO veto_prepare_v2 VALUES "
+                       "(1,'portfolio','authority',0,'CLEAR',NULL)")
+            db.commit()
+        stat = path.stat()
+        original = (1, "portfolio", "authority", str(authority), "epoch", None,
+                    str(path), stat.st_dev, stat.st_ino, 0, full, None, None, 0)
+        with closing(sqlite3.connect(registry)) as db:
+            db.execute("PRAGMA journal_mode=" + journal)
+            db.execute(_OPERATION_DDL)
+            db.execute(_TERMINAL_DDL)
+            db.execute("INSERT INTO veto_registry_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       original)
+            db.commit()
+
+        inputs = dict(original_row=original, expected_catalog=catalog,
+                      candidate=row, predecessor_pins=pins, successor_pins=successor,
+                      expected=expected, equity=(D("98000") if mode in
+                          ("owner-loss", "owner-interrupted") else mark["equity"]),
+                      mark_receipt=mark["receipt"], expected_checkpoint_revision=0,
+                      expected_policy_receipt=initial.policy_receipt,
+                      deadline_ns=monotonic_ns() + 60_000_000_000,
+                      reconciled=True, marks_verified=(mode != "owner-invalid"))
+        def invoke():
+            return _commit_first_pinned_v3_observation(registry, **inputs)
+
+        if mode == "owner-positive":
+            result = invoke()
+            self.assertEqual(result[12:], (expected, 1))
+        elif mode == "owner-mutated":
+            real_stage = stage_module._stage_v3_positive_observation_locked
+            def adjacent_mutation(db, *args, **kwargs):
+                result = real_stage(db, *args, **kwargs)
+                db.execute("DELETE FROM main.financial_operation_receipts_v3")
+                return result
+            with patch.object(stage_module, "_stage_v3_positive_observation_locked",
+                              side_effect=adjacent_mutation):
+                with self.assertRaises(ValueError):
+                    invoke()
+        elif mode == "owner-interrupted":
+            with patch("alphora._segment_observation_owner_v3._publish_pinned_loss",
+                       side_effect=RuntimeError("interrupted publication")):
+                with self.assertRaisesRegex(RuntimeError, "interrupted publication"):
+                    invoke()
+        else:
+            with self.assertRaises(ValueError):
+                invoke()
+
+        # A cold read must see the exact durable quarantine even when
+        # financial DML or LOSS publication failed. No fresh retry.
+        with closing(sqlite3.connect(registry)) as db:
+            pending = db.execute("SELECT * FROM veto_registry_v3").fetchone()
+            self.assertEqual(pending[9:11], (0, full))
+            self.assertTrue(pending[11].startswith("v3-observation-"))
+            self.assertEqual(pending[12:], (expected, 1) if mode in
+                             ("owner-positive", "owner-mutated") else (None, 0))
+            self.assertEqual(db.execute("SELECT count(*) FROM veto_registry_v3_terminal").fetchone(), (0,))
+        with self.assertRaises(ValueError):
+            _legacy_operation(pending[11])
+        with closing(sqlite3.connect(authority)) as db:
+            veto = db.execute("SELECT state,token FROM veto_prepare_v2").fetchone()
+            if mode == "owner-loss":
+                self.assertEqual(veto, ("PENDING", pending[5]))
+                self.assertTrue(pending[5].startswith("v3-loss-"))
+            else:
+                self.assertEqual(veto, ("CLEAR", None))
+                self.assertIsNone(pending[5])
+        with self.assertRaises(ValueError):
+            invoke()
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            positive = mode == "owner-positive"
+            self.assertEqual(_financial_state_evidence_locked(db, catalog)[0],
+                             expected if positive else full)
+            self.assertEqual(_segment_history_locked(db, catalog, pins=successor if positive else pins),
+                             (row,) if positive else ())
+            self.assertEqual(SessionEquityCheckpoint(db)._snapshot_in_transaction(),
+                             expected_state if positive else initial)
+            db.rollback()
