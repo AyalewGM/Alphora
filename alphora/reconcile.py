@@ -19,7 +19,8 @@ the dataclass directly; the point is that honest callers must produce one.
 """
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal as D
+from decimal import (Context, Decimal as D, DivisionByZero, Inexact,
+                     InvalidOperation, Overflow, ROUND_HALF_EVEN, localcontext)
 
 from .broker.base import BrokerAdapter, VENUE_TERMINAL
 from .orders import OrderLedger
@@ -135,6 +136,20 @@ def _observe_reconciliation(book: OfflineReservations, ledger: OrderLedger,
                             adapter: BrokerAdapter, *, at,
                             cash_epsilon: D = D("0.01")) -> Reconciliation:
     """Internal observation only; runner owns the surrounding guard lifecycle."""
+    # Financial differences and unsettled fill arithmetic must not depend on
+    # caller Decimal precision, rounding, exponent limits or mutable defaults.
+    # 160 digits covers the bounded paper valuation domain (scale 62 and
+    # aggregate magnitude below 10**79). Reject inexact arithmetic rather
+    # than classify a rounded cash/reserve discrepancy as CLEAN or WARN.
+    context = Context(prec=160, rounding=ROUND_HALF_EVEN, Emin=-999999,
+                      Emax=999999, capitals=1, clamp=0, flags=[],
+                      traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
+    with localcontext(context):
+        return _observe_reconciliation_exact(book, ledger, adapter, at=at,
+                                             cash_epsilon=cash_epsilon)
+
+
+def _observe_reconciliation_exact(book, ledger, adapter, *, at, cash_epsilon):
     _validate_reconciliation_input(book, ledger, adapter, at, cash_epsilon)
     diffs = []
     book_snap = book.snapshot()

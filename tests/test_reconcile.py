@@ -3,7 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal as D
+from decimal import Decimal as D, localcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -307,6 +307,50 @@ class ReconcileTests(unittest.TestCase):
             conn.execute("UPDATE book_meta SET value='1' WHERE key='cash'")
         with self.assertRaisesRegex(ValueError, "BOOK_STATE_CORRUPT"):
             self.recon()
+
+    def test_reserve_discrepancy_is_fatal_under_low_decimal_precision(self):
+        from dataclasses import replace
+
+        # A legitimate book-only hold explains all $500 of its reservation.
+        # An additional venue reserve of two cents is therefore unexplained.
+        self.book.reserve_buy(KEY, self.account(),
+                              BuyProposal("SPY", D("10"), D("50"), D("48")),
+                              reconciled=True)
+        before = self.book.snapshot()
+        self.assertEqual(before.reserved_cash, D("500"))
+        venue = replace(self.venue.account_snapshot(), reserved_cash=D("0.02"),
+                        available_cash=D("99999.98"))
+        with patch.object(self.venue, "account_snapshot", return_value=venue):
+            with localcontext() as ctx:
+                ctx.prec = 2
+                recon = self.recon()
+                self.assertEqual(ctx.prec, 2)
+        self.assertEqual(recon.status, "FATAL")
+        self.assertIn("RESERVED_MISMATCH", kinds(recon))
+        reopened = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                       session_id=before.session_id,
+                                       storage_mode="reopen")
+        try:
+            self.assertTrue(reopened.snapshot().halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertEqual(reopened.snapshot().cash, before.cash)
+            self.assertEqual(reopened.snapshot().pending, before.pending)
+        finally:
+            reopened.close()
+
+    def test_unsettled_fill_reconciliation_is_precision_independent(self):
+        self.enter()
+        self.venue.advance({"SPY": D("49.01")}, at=at(1))
+        expected = self.recon()
+        self.assertEqual(expected.status, "WARN")
+        with localcontext() as ctx:
+            ctx.prec = 2
+            actual = self.recon()
+            self.assertEqual(ctx.prec, 2)
+        self.assertEqual(actual, expected)
+        self.assertNotIn("CASH_MISMATCH", kinds(actual))
+        self.mgr.sync(now=at(2))
+        self.assertEqual(self.recon().status, "CLEAN")
 
     def test_session_mismatch_and_input_validation(self):
         with self.assertRaisesRegex(ValueError, "INVALID_RECONCILE_INPUT"):
