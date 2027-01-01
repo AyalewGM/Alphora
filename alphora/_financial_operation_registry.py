@@ -73,9 +73,15 @@ def _terminal_record(db, revision):
         "FROM main.veto_registry_v3_terminal WHERE revision=?", (revision,)
     ).fetchone()
     if (row is None or row[0] != revision
-            or type(row[1]) is not str or not row[1].startswith(_V2_PENDING_PREFIX)):
+            or type(row[1]) is not str
+            or not row[1].startswith((_V2_PENDING_PREFIX, _V3_PENDING_PREFIX))):
         raise ValueError(_ERROR)
-    _digest(row[1][len(_V2_PENDING_PREFIX):])
+    prefix = (_V3_PENDING_PREFIX if row[1].startswith(_V3_PENDING_PREFIX)
+              else _V2_PENDING_PREFIX)
+    # Only the restricted first V3 observation can be finalized.
+    if prefix == _V3_PENDING_PREFIX and revision != 1:
+        raise ValueError(_ERROR)
+    _digest(row[1][len(prefix):])
     if _digest(row[2]) == _digest(row[3]):
         raise ValueError(_ERROR)
     return row
@@ -189,8 +195,12 @@ def _read(db, identity, *, require_terminal=None):
             if prefix == _V3_PENDING_PREFIX and row[9] != 0:
                 raise ValueError(_ERROR)
             _digest(row[11][len(prefix):])
-        if row[9] and _terminal_record(db, row[9])[3] != row[10]:
-            raise ValueError(_ERROR)
+        if row[9]:
+            terminal_row = _terminal_record(db, row[9])
+            if terminal_row[3] != row[10]:
+                raise ValueError(_ERROR)
+            if terminal_row[1].startswith(_V3_PENDING_PREFIX) and row[11] is not None:
+                raise ValueError(_ERROR)
     return row
 
 

@@ -2,10 +2,10 @@
 
 The caller must independently authenticate the original enrollment, catalog,
 full and segment pins, valuation evidence and same-invocation deadline.
-No externally authenticated enrollment provider, terminal finalizer,
-settlement, rollover, resumed PENDING or dispatch path is supplied here.
-A consumed attempt is intentionally quarantined until separately verified
-terminal reconciliation is implemented. All participating writers must
+No externally authenticated enrollment provider, settlement, rollover,
+resumed PENDING write or dispatch path is supplied here.
+A consumed attempt is quarantined until exact typed terminal reconciliation.
+Neither a terminal record nor this module authorizes runtime admission. All participating writers must
 obey the established financial -> authority -> registry lock order.
 """
 from contextlib import closing
@@ -30,20 +30,15 @@ from ._segment_receipt_persistence_v3 import (
 _ERROR = "V3_OBSERVATION_OWNER_UNVERIFIED"
 
 
-def _commit_first_pinned_v3_observation(
-        registry, *, original_row, expected_catalog, candidate,
-        predecessor_pins, successor_pins, expected, equity, mark_receipt,
+def _first_v3_request(
+        original_row, expected_catalog, candidate, predecessor_pins,
+        successor_pins, expected, equity, mark_receipt,
         expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
         reconciled, marks_verified):
-    """Prearm, stage and consume exactly once; never clear the quarantine."""
-    # Import here so the actual stage remains independently fault-injectable.
-    from ._segment_receipt_persistence_v3 import _stage_v3_positive_observation_locked
+    """Reconstruct the original token from independently trusted evidence.
 
-    def fresh():
-        if type(deadline_ns) is not int or monotonic_ns() >= deadline_ns:
-            raise ValueError(_ERROR)
-
-    fresh()
+    Historical deadlines bind the original request, not fresh authorization.
+    """
     _revision(deadline_ns)
     _revision(expected_checkpoint_revision)
     _digest(expected_policy_receipt)
@@ -68,8 +63,6 @@ def _commit_first_pinned_v3_observation(
         raise ValueError(_ERROR)
     identity = tuple(map(_identity, candidate.scope[:3]))
     store = _path(original_row[6])
-    enrollment = original_row[:5] + original_row[6:9]
-    registry = Path(registry).absolute()
     # The request hash binds evidence, not the identity of its supplier.
     # A fresh caller must authenticate every input outside these stores.
     payload = ("alphora-v3-first-observation-pending-v1", original_row,
@@ -80,6 +73,32 @@ def _commit_first_pinned_v3_observation(
     operation = _V3_PENDING_PREFIX + hashlib.sha256(json.dumps(
         payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("ascii")).hexdigest()
+
+    return operation, identity, store
+
+
+def _commit_first_pinned_v3_observation(
+        registry, *, original_row, expected_catalog, candidate,
+        predecessor_pins, successor_pins, expected, equity, mark_receipt,
+        expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
+        reconciled, marks_verified):
+    """Prearm, stage and consume exactly once; never clear the quarantine."""
+    # Import here so the actual stage remains independently fault-injectable.
+    from ._segment_receipt_persistence_v3 import _stage_v3_positive_observation_locked
+
+    def fresh():
+        if type(deadline_ns) is not int or monotonic_ns() >= deadline_ns:
+            raise ValueError(_ERROR)
+
+    fresh()
+    operation, identity, store = _first_v3_request(
+        original_row, expected_catalog, candidate, predecessor_pins,
+        successor_pins, expected, equity, mark_receipt,
+        expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
+        reconciled, marks_verified)
+    predecessor_pins, successor_pins = dict(predecessor_pins), dict(successor_pins)
+    enrollment = original_row[:5] + original_row[6:9]
+    registry = Path(registry).absolute()
     pending = original_row[:11] + (operation, None, 0)
     consumed = pending[:12] + (expected, 1)
 
@@ -152,3 +171,88 @@ def _commit_first_pinned_v3_observation(
                              require_terminal=True)
         raise
     return consumed
+
+
+def _finalize_first_pinned_v3_observation(
+        registry, *, original_row, expected_catalog, candidate,
+        predecessor_pins, successor_pins, expected, equity, mark_receipt,
+        expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
+        reconciled, marks_verified):
+    """Finalize only an exact already-committed first positive observation.
+
+    Original enrollment, request and both pin sets must be independently
+    authenticated by the caller. Never replay financial DML or treat a
+    historical monotonic deadline as fresh permission. A predecessor,
+    unconsumed attempt, independent LOSS, third state or mismatched evidence
+    remains quarantined. Terminal evidence is not execution authority.
+    """
+    from ._financial_operation_finalization import _record_terminal
+    from ._financial_operation_registry import _terminal_record
+    from ._financial_preflight import _financial_state_evidence_locked
+    from ._segment_receipt_persistence_v3 import _segment_history_locked
+    from .session_equity import SessionEquityCheckpoint
+
+    operation, identity, store = _first_v3_request(
+        original_row, expected_catalog, candidate, predecessor_pins,
+        successor_pins, expected, equity, mark_receipt,
+        expected_checkpoint_revision, expected_policy_receipt, deadline_ns,
+        reconciled, marks_verified)
+    if reconciled is not True or marks_verified is not True:
+        raise ValueError(_ERROR)
+    registry = Path(registry).absolute()
+    if registry.resolve(strict=True) != registry:
+        raise ValueError(_ERROR)
+    enrollment = original_row[:5] + original_row[6:9]
+    consumed = original_row[:11] + (operation, expected, 1)
+    finalized = original_row[:9] + (1, expected, None, None, 0)
+    terminal = (1, operation, original_row[10], expected)
+    # No preliminary registry lock may be retained when acquiring financial.
+    with _open_enrolled_financial_connection(
+            str(store), device=original_row[7], inode=original_row[8]) as financial:
+        financial.execute("BEGIN IMMEDIATE")
+        if _financial_state_commitment_locked(financial, expected_catalog) != expected:
+            raise ValueError(_ERROR)
+        if _segment_history_locked(financial, expected_catalog, pins=successor_pins) != (candidate,):
+            raise ValueError(_ERROR)
+        actual = tuple(_financial_state_evidence_locked(
+            financial, expected_catalog, domain=domain)[0]
+            for domain in ("receipt-content-v3", "receipt-economics-v3"))
+        state = SessionEquityCheckpoint(financial)._snapshot_in_transaction()
+        if (actual != (candidate.expected, candidate.economic_expected)
+                or state.revision != expected_checkpoint_revision + 1
+                or state.session_id != candidate.scope[3]
+                or state.policy_receipt != expected_policy_receipt
+                or state.last_mark_receipt != mark_receipt
+                or state.last_equity != equity
+                or state.halted or state.permanent_veto_reason is not None
+                or financial.execute("PRAGMA main.foreign_key_check").fetchall()
+                or financial.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
+            raise ValueError(_ERROR)
+        with _pinned_authority_clear(registry, enrollment):
+            with closing(_open(registry)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                old = _read(db, identity, require_terminal=True)
+                _store(registry, old, store)
+                if old != consumed:
+                    raise ValueError(_ERROR)
+                before = db.total_changes
+                cursor = db.execute(
+                    "UPDATE main.veto_registry_v3 SET revision=1, commitment=?, "
+                    "operation=NULL, expected=NULL, commit_started=0 WHERE id=1 "
+                    "AND revision=0 AND commitment=? AND operation=? "
+                    "AND expected=? AND commit_started=1 AND veto IS NULL",
+                    (expected, original_row[10], operation, expected))
+                _record_terminal(db, terminal)
+                if (cursor.rowcount != 1 or db.total_changes - before != 2
+                        or _read(db, identity, require_terminal=True) != finalized):
+                    raise ValueError(_ERROR)
+                _store(registry, finalized, store)
+                db.commit()
+            with closing(_open(registry)) as cold:
+                cold.execute("BEGIN IMMEDIATE")
+                observed = _read(cold, identity, require_terminal=True)
+                _store(registry, observed, store)
+                if (observed != finalized or _terminal_record(cold, 1) != terminal
+                        or cold.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]):
+                    raise ValueError(_ERROR)
+                return observed

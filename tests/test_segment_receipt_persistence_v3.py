@@ -284,7 +284,9 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
         from alphora._financial_operation_registry import (
             _OPERATION_DDL, _TERMINAL_DDL, _legacy_operation,
         )
-        from alphora._segment_observation_owner_v3 import _commit_first_pinned_v3_observation
+        from alphora._segment_observation_owner_v3 import (
+            _commit_first_pinned_v3_observation, _finalize_first_pinned_v3_observation,
+        )
         from alphora import _segment_receipt_persistence_v3 as stage_module
         from alphora.session_equity import SessionEquityCheckpoint
 
@@ -370,3 +372,33 @@ class SegmentReceiptPersistenceTests(unittest.TestCase):
             self.assertEqual(SessionEquityCheckpoint(db)._snapshot_in_transaction(),
                              expected_state if positive else initial)
             db.rollback()
+
+        # Recovery may finalize only the exact already committed successor.
+        # All rejected attempts leave the original registry and financial
+        # state unchanged, including an observed or interrupted LOSS.
+        def finalize(**overrides):
+            return _finalize_first_pinned_v3_observation(registry, **(inputs | overrides))
+        if mode == "owner-positive":
+            for overrides in (dict(mark_receipt="c" * 64),
+                              dict(deadline_ns=inputs["deadline_ns"] + 1),
+                              dict(successor_pins=successor | dict(pinned_chain="f" * 64))):
+                with self.assertRaises(ValueError):
+                    finalize(**overrides)
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), pending)
+            result = finalize()
+            self.assertEqual(result[9:], (1, expected, None, None, 0))
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), result)
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3_terminal").fetchall(),
+                                 [(1, pending[11], full, expected)])
+            with self.assertRaises(ValueError):
+                finalize()
+            with self.assertRaises(ValueError):
+                invoke()
+        else:
+            with self.assertRaises(ValueError):
+                finalize()
+            with closing(sqlite3.connect(registry)) as db:
+                self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(), pending)
+                self.assertEqual(db.execute("SELECT count(*) FROM veto_registry_v3_terminal").fetchone(), (0,))
