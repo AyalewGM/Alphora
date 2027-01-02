@@ -19,7 +19,8 @@ import test_checkpoint_admission_pin_regressions as fixture
 class FinalCheckpointVetoDiscrimination(unittest.TestCase):
     def test_final_veto_and_independent_no_dml_fence(self):
         for journal in ("DELETE", "WAL"):
-            for scenario in ("no_loss", "late_loss", "late_loss_skip_final_veto"):
+            for scenario in ("no_loss", "late_loss", "late_loss_skip_final_veto",
+                             "late_clear_mark", "late_same_equity_revision"):
                 with self.subTest(journal=journal, scenario=scenario), \
                         tempfile.TemporaryDirectory() as root:
                     path = Path(root) / "financial.db"
@@ -29,16 +30,18 @@ class FinalCheckpointVetoDiscrimination(unittest.TestCase):
                         checkpoint_opening_receipt=fixture.OPENING)
                     late = scenario != "no_loss"
                     skip = scenario == "late_loss_skip_final_veto"
+                    loss = scenario in ("late_loss", "late_loss_skip_final_veto")
+                    same_equity = scenario == "late_same_equity_revision"
                     events = []
                     phase = "early"
                     original = admission._require_checkpoint_buy_veto
 
-                    def instrument(tx, db, session):
+                    def instrument(tx, db, session, *, account=None):
                         if phase == "final" and skip:
                             events.append((phase, "suppressed"))
                             return
                         try:
-                            original(tx, db, session)
+                            original(tx, db, session, account=account)
                         except FinancialTransactionError:
                             events.append((phase, "rejected"))
                             raise
@@ -64,10 +67,13 @@ class FinalCheckpointVetoDiscrimination(unittest.TestCase):
                                             "session_checkpoint",
                                             SessionEquityCheckpoint(db)._observe_in_transaction,
                                             session_id=fixture.SESSION,
-                                            equity=D("98000"), receipt=fixture.MARK,
+                                            equity=D("98000" if loss else
+                                                     "100000" if same_equity else "99000"),
+                                            receipt=fixture.MARK,
                                             expected_revision=0, reconciled=True,
                                             marks_verified=True)
-                                        self.assertTrue(state.halted)
+                                        self.assertEqual(state.halted, loss)
+                                        self.assertEqual(state.revision, old[0].revision + 1)
                                     phase = "final"
 
                             if late:
@@ -84,7 +90,7 @@ class FinalCheckpointVetoDiscrimination(unittest.TestCase):
                     self.assertEqual(events, [
                         ("early", "accepted"), ("early", "accepted"),
                         ("final", "suppressed" if skip else
-                         "rejected" if late else "accepted")])
+                         "rejected" if late and not same_equity else "accepted")])
                     with closing(fixture.connect(path, journal)) as db:
                         self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(),
                                          (journal.lower(),))

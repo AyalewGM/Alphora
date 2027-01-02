@@ -4,6 +4,7 @@ No registration, repair, migration, continuity proof, manager capability or
 execution permission. Callers must not treat success as operational admission.
 """
 from collections import Counter
+from functools import partial
 from contextlib import closing, contextmanager
 from pathlib import Path
 import hashlib
@@ -17,6 +18,7 @@ from ._scoped_financial_transaction import _scoped_financial_write
 from ._local_fill_evidence import _require_posted_full_fill_concordance_locked
 from ._local_settlement_cursor import (
     _SettlementCursor, _observed_rows, _verify_posted_ids,
+    _require_replay_matches_book, _require_journal_prefix,
 )
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle
 from .reservations import OfflineReservations
@@ -126,7 +128,7 @@ def _commitment_row(row):
                       separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
-def _financial_state_commitment_locked(db, expected_catalog):
+def _financial_state_evidence_locked(db, expected_catalog, *, domain="full"):
     """Hash all catalog entries and table row multisets on one transaction.
 
     The catalog must come from trusted reference code. The caller owns the
@@ -147,6 +149,29 @@ def _financial_state_commitment_locked(db, expected_catalog):
     actual = _catalog(db)
     if actual != expected_catalog:
         raise ValueError("FINANCIAL_STORE_SCHEMA_MISMATCH")
+    # The registry commitment remains full-state. V2 receipt content uses
+    # a separate domain so the receipt never contains its own full-state hash.
+    omitted = ()
+    version = _FINANCIAL_COMMITMENT_VERSION
+    if domain in ("receipt-content-v3", "receipt-economics-v3"):
+        from ._segment_receipt_persistence_v3 import _require_segment_catalog
+        _require_segment_catalog(actual)
+        omitted = ("financial_operation_receipts_v3",)
+        version = (b"alphora-financial-receipt-content-v3" if domain == "receipt-content-v3"
+                   else b"alphora-financial-receipt-economics-v3")
+        if domain == "receipt-economics-v3":
+            omitted += _CHECKPOINT_WRITE_TABLES
+    elif domain != "full":
+        from ._receipt_persistence_v2 import _require_v2_catalog
+        _require_v2_catalog(actual)
+        omitted = ("financial_operation_receipts_v2",)
+        if domain == "receipt-content-v2":
+            version = b"alphora-financial-receipt-content-v2"
+        elif domain == "receipt-economics-v2":
+            version = b"alphora-financial-receipt-economics-v2"
+            omitted += _CHECKPOINT_WRITE_TABLES
+        else:
+            raise ValueError("FINANCIAL_COMMITMENT_DOMAIN_UNSUPPORTED")
     digest = hashlib.sha256()
     encoded_bytes = 0
     total_rows = 0
@@ -163,14 +188,14 @@ def _financial_state_commitment_locked(db, expected_catalog):
         digest.update(len(payload).to_bytes(8, "big"))
         digest.update(payload)
 
-    frame(_FINANCIAL_COMMITMENT_VERSION)
+    frame(version)
     frame(_commitment_row(actual[0]))
     frame(_commitment_row(actual[1]))
     frame(str(len(actual[2])).encode("ascii"))
     for entry in actual[2]:
         frame(_commitment_row(entry))
     for kind, name, _, _ in actual[2]:
-        if kind != "table":
+        if kind != "table" or name in omitted:
             continue
         frame(_commitment_row((name,)))
         rows = []
@@ -187,7 +212,37 @@ def _financial_state_commitment_locked(db, expected_catalog):
             frame(row, charged=True)
     if not db.in_transaction:
         raise ValueError("FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED")
-    return digest.hexdigest()
+    return digest.hexdigest(), total_rows, encoded_bytes
+
+
+def _financial_state_commitment_locked(db, expected_catalog):
+    # Preserve the exact V1 commitment and existing caller contract.
+    return _financial_state_evidence_locked(db, expected_catalog)[0]
+
+
+def _require_financial_capacity_locked(db, expected_catalog, *,
+                                       additional_rows, additional_encoded_bytes):
+    """Check a conservative successor envelope against the exact V1 framing.
+
+    The protected owner must supply independently derived nonnegative upper
+    bounds for ALL outstanding obligations, successor receipts, halt writes,
+    row-count frame growth, and any enlarged or inserted values. No credit
+    for deletions. Call under the owner's serialized write transaction.
+    This only measures headroom; it is not durable reservation, authentication,
+    admission permission, or a replacement for the final exact commitment.
+    Unbounded obligations must not be admitted by a future caller.
+    """
+    if (type(additional_rows) is not int or additional_rows < 0
+            or type(additional_encoded_bytes) is not int
+            or additional_encoded_bytes < 0):
+        raise ValueError("FINANCIAL_CAPACITY_ENVELOPE_INVALID")
+    commitment, rows, encoded_bytes = _financial_state_evidence_locked(
+        db, expected_catalog)
+    if (rows + additional_rows > _COMMITMENT_MAX_ROWS
+            or encoded_bytes + additional_encoded_bytes
+            > _COMMITMENT_MAX_ENCODED_BYTES):
+        raise ValueError("FINANCIAL_COMMITMENT_BUDGET_EXCEEDED")
+    return commitment, rows, encoded_bytes
 
 
 def _require_pristine_genesis_rows(db, expected_rows):
@@ -205,25 +260,29 @@ def _require_pristine_genesis_rows(db, expected_rows):
 
 def _reference_financial_catalog(*, session_id, venue_config,
                                  checkpoint_opening_receipt=None,
-                                 receipt_bearing=False):
+                                 receipt_bearing=False, capacity_bearing=False,
+                                 segment_bearing=False):
     """Build the trusted catalog outside the target financial write lock."""
     catalog, _ = _reference_financial_evidence(
         session_id=session_id, venue_config=venue_config,
         checkpoint_opening_receipt=checkpoint_opening_receipt,
-        receipt_bearing=receipt_bearing)
+        receipt_bearing=receipt_bearing, capacity_bearing=capacity_bearing,
+        segment_bearing=segment_bearing)
     return catalog
 
 
 def _reference_financial_evidence(*, session_id, venue_config,
                                   checkpoint_opening_receipt=None,
-                                  receipt_bearing=False):
+                                  receipt_bearing=False, capacity_bearing=False,
+                                  segment_bearing=False):
     """Capture pristine rows only for the explicit provisional genesis path."""
     with TemporaryDirectory() as directory:
         reference = Path(directory) / "reference.db"
         _create_financial_store(reference, session_id=session_id,
                                 venue_config=venue_config,
                                 checkpoint_opening_receipt=checkpoint_opening_receipt,
-                                receipt_bearing=receipt_bearing)
+                                receipt_bearing=receipt_bearing,
+                                capacity_bearing=capacity_bearing, segment_bearing=segment_bearing)
         with closing(sqlite3.connect(reference.as_uri() + "?mode=ro",
                                      uri=True)) as db:
             catalog = _catalog(db)
@@ -258,12 +317,10 @@ def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config
             or meta["starting_cash"] != str(INITIAL_EQUITY)
             or meta["risk_policy"] != DEFAULT_RISK_POLICY.fingerprint()):
         raise ValueError("FINANCIAL_STORE_BOOK_IDENTITY_MISMATCH")
-    book = OfflineReservations.__new__(OfflineReservations)
-    book._db = db
-    book._policy = DEFAULT_RISK_POLICY
-    book._dispatch_fence_active = False
+    book = OfflineReservations._from_bound_connection(
+        db, session_id=session_id, policy=DEFAULT_RISK_POLICY)
     book._guard_state()
-    book._snapshot()
+    book_snapshot = book._snapshot()
     ledger = OrderLedger.__new__(OrderLedger)
     ledger._db = db
     ledger._session = session_id
@@ -277,9 +334,11 @@ def _require_financial_snapshot_locked(db, expected, *, session_id, venue_config
         # Do not infer posted cursor progress from matching aggregates.
         # Verify every tuple against the same observed snapshot, including
         # a genuinely empty history. This does not authenticate continuity.
-        _verify_posted_ids(
-            _SettlementCursor(db),
-            _observed_rows(venue, session_id, settled_policy_revision))
+        cursor = _SettlementCursor(db)
+        observed = _observed_rows(venue, session_id, settled_policy_revision)
+        _require_journal_prefix(cursor, venue, observed)
+        replay = _verify_posted_ids(cursor, observed)
+        _require_replay_matches_book(replay, book_snapshot)
 
 
 _CHECKPOINT_COMPONENT = "session_checkpoint"
@@ -319,7 +378,8 @@ def _require_checkpoint_continuation(checkpoint, pin):
 @contextmanager
 def _verified_settled_financial_write(db, snapshots, write_tables, *,
                                       session_id, venue_config,
-                                      settled_policy_revision, checkpoint_pin=None):
+                                      settled_policy_revision, checkpoint_pin=None,
+                                      commit_fence=None, capacity_admission_pins=None):
     """Compose connection policy and full settled preflight before yielding.
 
     For an exclusively owned, trusted local connection only. The reference
@@ -332,7 +392,39 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
     checkpoint-bearing catalog and registers the existing checkpoint as a
     component of this same transaction. It is not authenticated continuity,
     mark provenance, a BUY veto, a rollover, or runtime dispatch authority.
+
+    An explicit, catalog-bound V3 fence requires the checkpoint and trusted
+    request digest. Register and append its provisional receipt BEFORE any
+    caller mutation/final checkpoint. Forward the fence to the same scoped
+    writer; do not nest this mode in the V2 epoch. The caller must still
+    independently authenticate enrollment and stage the expected successor,
+    reserve capacity, finalize and enforce durable PENDING/LOSS at admission.
+    Optional independently classified capacity pins select a distinct fresh
+    catalog and bind actual CREATED BUY orders/holds to reservations. This
+    admission-only mode cannot settle, release capacity or dispatch. It is not
+    authentication and cannot replace the eventual typed recovery protocol.
+    This restricted composition is not an operational manager or recovery path.
     """
+    receipt_bearing = commit_fence is not None
+    capacity_bearing = capacity_admission_pins is not None
+    if capacity_bearing and not receipt_bearing:
+        raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
+    if receipt_bearing:
+        from ._financial_operation_registry import _StagedCommitFence
+        if (type(commit_fence) is not _StagedCommitFence
+                or checkpoint_pin is None
+                or commit_fence._expected_catalog is None
+                or commit_fence._trusted_request_digest is None):
+            raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
+        # Reserved settlement and SELL-admission tokens belong exclusively
+        # to their typed owners, even if capacity pins are omitted. A generic
+        # receipt-only successor cannot establish economics or prove a share
+        # reservation. Keep the first BUY admission composition unchanged.
+        operation = commit_fence._state[2]
+        if operation in ("settle", "settle-sell"):
+            raise ValueError("FINANCIAL_TYPED_SETTLEMENT_REQUIRED")
+        if operation == "admit-sell":
+            raise ValueError("FINANCIAL_TYPED_SELL_ADMISSION_REQUIRED")
     if (type(settled_policy_revision) is not str
             or not settled_policy_revision.strip()):
         raise ValueError("FINANCIAL_SETTLED_POLICY_REQUIRED")
@@ -358,9 +450,35 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
         write_tables = {**write_tables, _CHECKPOINT_COMPONENT: _CHECKPOINT_WRITE_TABLES}
     expected = _reference_financial_catalog(
         session_id=session_id, venue_config=venue_config,
-        checkpoint_opening_receipt=opening_receipt)
+        checkpoint_opening_receipt=opening_receipt,
+        receipt_bearing=receipt_bearing, capacity_bearing=capacity_bearing)
+    if receipt_bearing:
+        from ._financial_operation_receipt import (
+            _append_receipt_locked, _receipt_history_locked,
+        )
+        receipt_component = "operation_receipt"
+        if (commit_fence._expected_catalog != expected
+                or receipt_component in snapshots
+                or receipt_component in write_tables):
+            raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
+        snapshots = {**snapshots, receipt_component:
+                     lambda: _receipt_history_locked(db, expected)}
+        write_tables = {**write_tables, receipt_component:
+                        ("financial_operation_receipts_v1",)}
+    if capacity_bearing:
+        from ._financial_capacity_reservation import (
+            _capacity_history_locked, _require_created_buy_capacity_locked,
+        )
+        component = "capacity_reservation"
+        if component in snapshots or component in write_tables:
+            raise ValueError("FINANCIAL_V3_COMPOSITION_UNVERIFIED")
+        snapshots = {**snapshots, component: lambda: _capacity_history_locked(db, expected)}
+        write_tables = {**write_tables, component: ("financial_capacity_reservations_v1",)}
     verify_financial_connection(db)
-    with _scoped_financial_write(db, snapshots, write_tables) as tx:
+    with _scoped_financial_write(
+            db, snapshots, write_tables, commit_fence=commit_fence,
+            capacity_catalog=expected if capacity_bearing else None,
+            capacity_admission_pins=capacity_admission_pins) as tx:
         tx.check(_require_financial_snapshot_locked, db, expected,
                  session_id=session_id, venue_config=venue_config,
                  settled_policy_revision=settled_policy_revision)
@@ -368,6 +486,25 @@ def _verified_settled_financial_write(db, snapshots, write_tables, *,
             tx.check(_require_checkpoint_pin, checkpoint, checkpoint_pin)
             tx.require_at_commit(_require_checkpoint_continuation,
                                  checkpoint, checkpoint_pin)
+        if capacity_bearing:
+            tx.require_at_commit(_require_created_buy_capacity_locked, db, expected,
+                                 session=session_id, policy=settled_policy_revision)
+            # The scoped owner has already validated the append-only pin
+            # pair. New admissions must not bypass checkpoint LOSS merely
+            # by using individually checked book/ledger writes instead of
+            # the typed pair helper. Preserve existing holds on a LOSS:
+            # do not require CLEAR for a transaction with no new admission.
+            if capacity_admission_pins[0] != capacity_admission_pins[1]:
+                from ._local_buy_admission import _require_checkpoint_buy_veto
+                tx.require_at_commit(_require_checkpoint_buy_veto, tx, db, session_id)
+        if receipt_bearing:
+            revision, prior, operation, _ = commit_fence._state
+            portfolio, authority, epoch = commit_fence._identity
+            tx.apply(receipt_component, partial(
+                _append_receipt_locked, db, expected,
+                portfolio=portfolio, authority=authority, epoch=epoch,
+                revision=revision, prior=prior, operation=operation,
+                request_digest=commit_fence._trusted_request_digest))
         yield tx
 
 
@@ -378,9 +515,13 @@ def _epoch_checkpoint_financial_write(
     """Compose the existing one-shot epoch and checkpoint-aware writer.
 
     Restricted local composition, not runtime authority. The caller must
-    establish the protected registry and financial-store identity outside
-    the restoration domain and supply an independently trusted checkpoint
-    pin. No legacy fallback, dispatch, adapter I/O, replay, session rollover
+    establish the protected registry and initial financial-store identity
+    outside the restoration domain and supply an independently trusted
+    checkpoint pin. This prototype retains first-use filesystem identity
+    and the last committed exact state in the in-process epoch only. It
+    rejects cold substitution and rollback, not live path replacement,
+    initial-store spoofing, registry rollback or restart. No legacy
+    fallback, dispatch, adapter I/O, replay, session rollover
     or clean-restart recovery. All results remain provisional until both
     scopes have exited normally.
 
@@ -404,13 +545,37 @@ def _epoch_checkpoint_financial_write(
         path = Path(rows[0][2]).resolve(strict=True)
         if path.samefile(epoch._registry) or path.samefile(epoch._path):
             raise ValueError("FINANCIAL_EPOCH_STORE_ALIAS")
+        def store_identity():
+            info = path.stat()
+            return path, info.st_dev, info.st_ino
+
+        identity = store_identity()
+        prior = epoch._financial_continuity
+        if prior is not None and prior[0] != identity:
+            raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
         with _verified_settled_financial_write(
                 db, snapshots, write_tables, session_id=session_id,
                 venue_config=venue_config,
                 settled_policy_revision=settled_policy_revision,
                 checkpoint_pin=checkpoint_pin) as tx:
             tx.check(epoch._check)
+            # The writer already compared this catalog to a trusted
+            # reference under the same transaction.
+            catalog = tx.check(_catalog, db)
+            before = tx.check(_financial_state_commitment_locked, db, catalog)
+            if prior is not None and prior[1] != before:
+                raise ValueError("FINANCIAL_EPOCH_STATE_CONTINUITY_MISMATCH")
+            if store_identity() != identity:
+                raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
             yield tx
             tx.check(epoch._check)
+            after = tx.check(_financial_state_commitment_locked, db, catalog)
+            if store_identity() != identity:
+                raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
+        # Advance only after a normally acknowledged COMMIT, still inside
+        # the serialized epoch. Later failure poisons it, not the commit.
+        if store_identity() != identity:
+            raise ValueError("FINANCIAL_EPOCH_STORE_IDENTITY_MISMATCH")
+        epoch._financial_continuity = (identity, after)
         # clear_scope also checks poison and registry identity on exit.
         # If that check fails after COMMIT, retain the committed obligations.

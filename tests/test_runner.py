@@ -49,6 +49,332 @@ class RunnerTests(unittest.TestCase):
         self.ledger.close()
         self.tmp.cleanup()
 
+    def test_reconciliation_owner_isolates_prearm_and_post_startup_context(self):
+        from dataclasses import replace
+        from decimal import Overflow, ROUND_DOWN
+        from unittest.mock import patch
+        from alphora.risk import BuyProposal, PaperAccount
+
+        # Use actual book, ledger, observation and guard writes. A low
+        # caller precision or exponent limit must not defeat prearm.
+        for hostile_exponent in (False, True):
+            for expected, stage in (("CLEAN", 0), ("WARN", 0),
+                                    ("FATAL", 1), ("FATAL", 2)):
+                with self.subTest(exponent=hostile_exponent, status=expected,
+                                  stage=stage), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    book = OfflineReservations(root / "book.sqlite",
+                                               session_id="2026-11-02")
+                    ledger = OrderLedger(root / "orders.sqlite",
+                                         session_id="2026-11-02")
+                    try:
+                        venue = PaperBrokerAdapter()
+                        runner = PaperSessionRunner(book=book, ledger=ledger,
+                                                    adapter=venue)
+                        if expected != "CLEAN":
+                            book.reserve_buy("a" * 64, PaperAccount(
+                                D("100000"), D("100000"), D("100000"), D(0),
+                                "2026-11-02"), BuyProposal(
+                                    "SPY", D("10"), D("50"), D("48")),
+                                reconciled=True)
+                        before = book.snapshot()
+                        pristine = venue.account_snapshot()
+                        mismatch = replace(pristine, reserved_cash=D("0.02"),
+                                           available_cash=D("99999.98"))
+                        checks = []
+                        actions = []
+
+                        def observe():
+                            checks.append(book.reconciliation_guarded())
+                            if stage and len(checks) >= stage:
+                                return mismatch
+                            return pristine
+
+                        def startup(token):
+                            self.assertTrue(book.reconciliation_guarded())
+                            actions.append(token)
+                            # No new intents or venue mutation are needed
+                            # to exercise the post-startup observation.
+
+                        with patch.object(venue, "account_snapshot",
+                                          side_effect=observe), \
+                             patch.object(venue, "dispatch",
+                                          side_effect=AssertionError("dispatch")) as dispatch:
+                            with localcontext() as ctx:
+                                ctx.prec = 2
+                                ctx.rounding = ROUND_DOWN
+                                if hostile_exponent:
+                                    ctx.Emax = 2
+                                    ctx.traps[Overflow] = True
+                                settings = (ctx.prec, ctx.rounding, ctx.Emax,
+                                            dict(ctx.traps), dict(ctx.flags))
+                                result = runner._reconcile_observed(
+                                    at=mt(2), require_owner=True,
+                                    startup_action=startup)
+                                self.assertEqual(
+                                    (ctx.prec, ctx.rounding, ctx.Emax,
+                                     dict(ctx.traps), dict(ctx.flags)), settings)
+                            dispatch.assert_not_called()
+                        self.assertEqual(result.status, expected)
+                        self.assertEqual(checks, [True] if stage == 1 else [True, True])
+                        self.assertEqual(len(actions), 0 if stage == 1 else 1)
+                        self.assertEqual(ledger.orders(), ())
+                        reopened = OfflineReservations(root / "book.sqlite",
+                                                       session_id="2026-11-02",
+                                                       storage_mode="reopen")
+                        try:
+                            after = reopened.snapshot()
+                            self.assertEqual(after.cash, before.cash)
+                            self.assertEqual(after.pending, before.pending)
+                            self.assertEqual(after.positions, before.positions)
+                            self.assertEqual(after.halted, expected == "FATAL")
+                            self.assertEqual(reopened.reconciliation_guarded(),
+                                             expected == "FATAL")
+                            if expected == "FATAL":
+                                self.assertIsNone(reopened.begin_reconciliation())
+                        finally:
+                            reopened.close()
+                    finally:
+                        ledger.close()
+                        book.close()
+
+    def test_startup_settlement_under_hostile_context_preserves_accepted_fill(self):
+        """Exercise real paper startup advance/sync, not an inert callback."""
+        from dataclasses import replace
+        from datetime import timedelta
+        from decimal import Overflow, ROUND_DOWN
+        from unittest.mock import patch
+        from alphora.decision import EntryPlan
+        from alphora.reconcile import reconcile
+        from alphora.risk import BuyProposal, PaperAccount
+
+        for outcome in ("CLEAN", "FATAL", "INTERRUPTED"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                book_path, ledger_path = root / "book.sqlite", root / "orders.sqlite"
+                book = OfflineReservations(book_path, session_id="2026-11-02")
+                ledger = OrderLedger(ledger_path, session_id="2026-11-02")
+                try:
+                    venue = PaperBrokerAdapter()
+                    runner = PaperSessionRunner(book=book, ledger=ledger,
+                                                adapter=venue)
+                    key = "a" * 64
+                    now = mt(2)
+                    earlier = now - timedelta(seconds=1)
+                    account = PaperAccount(D("100000"), D("100000"),
+                                           D("100000"), D(0), "2026-11-02")
+                    plan = EntryPlan(True, "PAPER_BUY_ALLOWED",
+                                     BuyProposal("SPY", D("100"), D("50"), D("48")),
+                                     key)
+                    accepted = runner._mgr.execute_entry(
+                        plan, account,
+                        recon=reconcile(book, ledger, venue, at=earlier),
+                        now=earlier, reconciled=True)
+                    self.assertEqual(accepted.status, "ACKED")
+                    self.assertEqual(book.snapshot().reserved_cash, D("5000"))
+                    self.assertEqual(ledger.fills(key), ())
+                    original_snapshot = venue.account_snapshot
+                    original_finish = book.finish_reconciliation
+                    settled = []
+                    verdicts = []
+
+                    def startup(token):
+                        self.assertTrue(book.reconciliation_guarded())
+                        events = runner._mgr.advance(
+                            {"SPY": D("49.51")}, at=now,
+                            _reconciliation_token=token)
+                        self.assertEqual(len(events), 1)
+                        runner._mgr.sync(now=now, _reconciliation_token=token)
+                        self.assertTrue(book.reconciliation_guarded())
+                        self.assertEqual(ledger.get(key).status, "FILLED")
+                        self.assertEqual(book.snapshot().cash, D("95049"))
+                        settled.append(True)
+
+                    def observe():
+                        actual = original_snapshot()
+                        if settled and outcome != "CLEAN":
+                            return replace(actual, reserved_cash=D("0.02"),
+                                           available_cash=D("95048.98"))
+                        return actual
+
+                    def finish(token, *, fatal):
+                        verdicts.append(fatal)
+                        if outcome == "INTERRUPTED" and fatal:
+                            raise OSError("injected final publication interruption")
+                        return original_finish(token, fatal=fatal)
+
+                    with patch.object(venue, "account_snapshot", side_effect=observe), \
+                         patch.object(book, "finish_reconciliation", side_effect=finish), \
+                         patch.object(venue, "dispatch",
+                                      side_effect=AssertionError("new dispatch")) as dispatch:
+                        with localcontext() as ctx:
+                            ctx.prec = 2
+                            ctx.rounding = ROUND_DOWN
+                            ctx.Emax = 2
+                            ctx.traps[Overflow] = True
+                            settings = (ctx.prec, ctx.rounding, ctx.Emax,
+                                        dict(ctx.traps), dict(ctx.flags))
+                            if outcome == "INTERRUPTED":
+                                with self.assertRaisesRegex(OSError, "publication interruption"):
+                                    runner._reconcile_observed(
+                                        at=now, require_owner=True, startup_action=startup)
+                            else:
+                                result = runner._reconcile_observed(
+                                    at=now, require_owner=True, startup_action=startup)
+                                self.assertEqual(result.status, outcome)
+                            self.assertEqual(
+                                (ctx.prec, ctx.rounding, ctx.Emax,
+                                 dict(ctx.traps), dict(ctx.flags)), settings)
+                        dispatch.assert_not_called()
+                    self.assertEqual(settled, [True])
+                    self.assertEqual(verdicts, [outcome != "CLEAN"])
+                    original_fills = ledger.fills(key)
+                    self.assertEqual(len(original_fills), 1)
+                    self.assertEqual(original_fills[0].qty, 100)
+                    self.assertEqual(original_fills[0].price, D("49.51"))
+                    self.assertEqual(book.reconciliation_guarded(), outcome != "CLEAN")
+                finally:
+                    ledger.close()
+                    book.close()
+
+                # Cold-reopen both local financial stores. The accepted fill
+                # must survive even if final FATAL publication was interrupted.
+                reopened = OfflineReservations(book_path, session_id="2026-11-02",
+                                               storage_mode="reopen")
+                reopened_ledger = OrderLedger(ledger_path, session_id="2026-11-02")
+                try:
+                    snap = reopened.snapshot()
+                    self.assertEqual(snap.cash, D("95049"))
+                    self.assertEqual(snap.positions, (("SPY", 100, D("4951")),))
+                    self.assertEqual(snap.reserved_cash, D(0))
+                    self.assertEqual(snap.pending, ())
+                    self.assertEqual(reopened_ledger.fills(key), original_fills)
+                    self.assertEqual(reopened_ledger.get(key).status, "FILLED")
+                    self.assertEqual(snap.halted, outcome != "CLEAN")
+                    fresh = PaperSessionRunner(book=reopened, ledger=reopened_ledger,
+                                               adapter=venue)
+                    if outcome != "CLEAN":
+                        self.assertIsNone(reopened.begin_reconciliation())
+                        self.assertTrue(fresh._fatal_recon_seen)
+                    else:
+                        self.assertEqual(fresh._mgr.sync(now=now), ())
+                        self.assertEqual(reopened.snapshot(), snap)
+                        self.assertEqual(reopened_ledger.fills(key), original_fills)
+                finally:
+                    reopened_ledger.close()
+                    reopened.close()
+
+    def test_failed_begin_publication_latches_warm_runner(self):
+        from unittest.mock import patch
+
+        # Model a failed publication before a durable CHECKING token exists.
+        # Removal of the transient failure must not restore this runner's
+        # permission to create a new simulated position.
+        with patch.object(self.book, "begin_reconciliation",
+                          side_effect=OSError("begin publication failed")):
+            with self.assertRaisesRegex(OSError, "begin publication failed"):
+                self.runner._reconcile_observed(at=mt(2), require_owner=True)
+        self.assertTrue(self.runner._fatal_recon_seen)
+        self.assertFalse(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch",
+                          side_effect=AssertionError("unexpected dispatch")) as dispatch:
+            report = self.runner.run((day(2, "50", {"SPY": WATCH}),)).days[0]
+            dispatch.assert_not_called()
+        self.assertIn("ENTRY_VETO:SPY:FATAL_RECONCILIATION", report.actions)
+        self.assertTrue(self.runner._fatal_recon_seen)
+        self.assertEqual(self.ledger.orders(), ())
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
+    def test_failed_finish_publication_latches_warm_runner(self):
+        from unittest.mock import patch
+
+        # BEGIN and inspection execute normally; the final publication fails
+        # before clearing the persisted CHECKING state.
+        with patch.object(self.book, "finish_reconciliation",
+                          side_effect=OSError("finish publication failed")):
+            with self.assertRaisesRegex(OSError, "finish publication failed"):
+                self.runner._reconcile_observed(at=mt(2), require_owner=True)
+        self.assertTrue(self.runner._fatal_recon_seen)
+        self.assertTrue(self.book.reconciliation_guarded())
+        with patch.object(self.venue, "dispatch",
+                          side_effect=AssertionError("unexpected dispatch")) as dispatch:
+            report = self.runner.run((day(2, "50", {"SPY": WATCH}),)).days[0]
+            dispatch.assert_not_called()
+        self.assertIn("ENTRY_VETO:SPY:FATAL_RECONCILIATION", report.actions)
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.ledger.orders(), ())
+        self.assertEqual(self.book.snapshot().reserved_cash, D(0))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
+    def test_invalid_reconciliation_never_releases_startup_guard(self):
+        from dataclasses import replace
+        from datetime import timedelta
+        from unittest.mock import Mock, patch
+        import alphora.runner as runner_mod
+        from alphora.reconcile import Diff
+
+        fatal = Diff("FATAL", "CASH_MISMATCH", "synthetic")
+        warn = Diff("WARN", "CASH_DRIFT", "synthetic")
+        for stage, changes in (
+                (1, {"diffs": (fatal,)}),
+                (1, {"status": "WARN", "diffs": (fatal,)}),
+                (1, {"diffs": (warn,)}),
+                (1, {"venue_cash": D("NaN")}),
+                (1, {"venue_cash": D("99999.99")}),
+                (2, {"venue_cash": D("99999.99")}),
+                (1, {"venue_cash": D("97000"), "status": "WARN",
+                     "diffs": (Diff("WARN", "LOST_ACK", "synthetic"),)}),
+                (2, {"venue_cash": D("97000"), "status": "WARN",
+                     "diffs": (Diff("WARN", "LOST_ACK", "synthetic"),)}),
+                (1, {"open_order_count": -1}),
+                (2, {"diffs": (fatal,)}),
+                (2, {"status": "WARN", "diffs": (fatal,)}),
+                (2, {"diffs": (warn,)}),
+                (2, {"book_cash": D("Infinity")}),
+                (2, {"open_order_count": True}),
+                (1, {"status": "UNKNOWN"}),
+                (1, {"session_id": "2026-11-03"}),
+                (2, {"checked_at": mt(2) - timedelta(seconds=1)}),
+                (2, {"status": "UNKNOWN"})):
+            with self.subTest(stage=stage, changes=changes), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                book = OfflineReservations(root / "book.sqlite", session_id="2026-11-02")
+                ledger = OrderLedger(root / "orders.sqlite", session_id="2026-11-02")
+                try:
+                    venue = PaperBrokerAdapter()
+                    runner = PaperSessionRunner(book=book, ledger=ledger, adapter=venue)
+                    original = runner_mod.reconcile
+                    calls = []
+                    def observe(*args, **kwargs):
+                        result = original(*args, **kwargs)
+                        calls.append(result)
+                        return replace(result, **changes) if len(calls) == stage else result
+                    action = Mock()
+                    with patch.object(runner_mod, "reconcile", side_effect=observe), \
+                            patch.object(book, "finish_reconciliation",
+                                         wraps=book.finish_reconciliation) as finish:
+                        with self.assertRaisesRegex(ValueError, "RECONCILIATION_VERDICT_UNVERIFIED"):
+                            runner._reconcile_observed(at=mt(2), require_owner=True,
+                                                       startup_action=action)
+                        finish.assert_not_called()
+                    self.assertEqual(len(calls), stage)
+                    self.assertEqual(action.call_count, stage - 1)
+                    self.assertTrue(runner._fatal_recon_seen)
+                    reopened = OfflineReservations(root / "book.sqlite",
+                                                   session_id="2026-11-02", storage_mode="reopen")
+                    try:
+                        self.assertTrue(reopened.reconciliation_guarded())
+                        self.assertTrue(reopened.snapshot().halted)
+                        self.assertEqual(reopened.snapshot().cash, D("100000"))
+                        self.assertEqual(reopened.snapshot().pending, ())
+                        self.assertEqual(ledger.orders(), ())
+                    finally:
+                        reopened.close()
+                finally:
+                    ledger.close()
+                    book.close()
+
     def test_one_session_entry_then_cross_session_rejected_without_mutation(self):
         report = self.runner.run((day(2, "50", {"SPY": WATCH}),))
         d1, = report.days
@@ -267,14 +593,25 @@ class RunnerTests(unittest.TestCase):
                          patch.object(runner._mgr, "sync",
                                       side_effect=AssertionError("non-owner sync")) as sync, \
                          patch.object(runner._mgr, "expire_session",
-                                      side_effect=AssertionError("non-owner expire")) as expire:
+                                      side_effect=AssertionError("non-owner expire")) as expire, \
+                         patch.object(runner, "_account",
+                                      side_effect=AssertionError("non-owner valuation")) as account, \
+                         patch.object(other_ledger, "open_orders",
+                                      side_effect=AssertionError("non-owner report orders")) as report_orders:
                         result = runner.run((day(2, "50", {"SPY": WATCH}),))
+                        account.assert_not_called()
+                        report_orders.assert_not_called()
                         inspect.assert_not_called()
                         advance.assert_not_called()
                         sync.assert_not_called()
                         expire.assert_not_called()
                     self.assertTrue(result.halted)
                     self.assertEqual(result.days[0].recon_status, "FATAL")
+                    self.assertIsNone(result.final_equity)
+                    self.assertIsNone(result.days[0].equity)
+                    self.assertIsNone(result.days[0].cash)
+                    self.assertIsNone(result.days[0].positions)
+                    self.assertIsNone(result.days[0].open_orders)
                     self.assertEqual(result.days[0].actions,
                                      ("ENTRY_VETO:SPY:FATAL_RECONCILIATION",))
                     self.assertEqual(other_book.snapshot(), before)
@@ -293,6 +630,65 @@ class RunnerTests(unittest.TestCase):
                     self.assertFalse(self.book.reconciliation_guarded())
                 else:
                     self.assertTrue(self.book.reconciliation_guarded())
+
+    def test_mid_session_nonowner_does_not_observe_after_competing_clear(self):
+        from unittest.mock import patch
+        root = Path(self.tmp.name)
+        other = OfflineReservations(root / "book.sqlite",
+                                    session_id="2026-11-02")
+        begin = self.book.begin_reconciliation
+        calls = []
+
+        def compete():
+            if not calls:
+                calls.append("startup")
+                return begin()
+            calls.append("mid-session")
+            token = other.begin_reconciliation()
+            self.assertIsNotNone(token)
+            self.assertIsNone(begin())
+            # The real competing connection finishes before the loser
+            # would read venue evidence; the book is CLEAR again.
+            self.assertFalse(other.finish_reconciliation(token, fatal=False))
+            return None
+
+        try:
+            import alphora.runner as runner_mod
+            with (patch.object(self.book, "begin_reconciliation", side_effect=compete),
+                  patch("alphora.runner.reconcile", wraps=runner_mod.reconcile) as inspect,
+                  patch.object(self.runner._mgr, "execute_entry") as entry,
+                  patch.object(self.runner._mgr, "expire_session") as expire):
+                report = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+            self.assertEqual(calls, ["startup", "mid-session"])
+            self.assertEqual(inspect.call_count, 2)  # startup pre/post only
+            entry.assert_not_called()
+            expire.assert_not_called()
+            self.assertTrue(report.halted)
+            self.assertIsNone(report.final_equity)
+            self.assertEqual(report.days[0].recon_status, "FATAL")
+            self.assertEqual(self.ledger.orders(), ())
+            self.assertEqual(self.book.snapshot().cash, D("100000"))
+            self.assertFalse(other.reconciliation_guarded())
+        finally:
+            other.close()
+
+    def test_mid_session_nonowner_preserves_active_guard_without_inspection(self):
+        from unittest.mock import patch
+        token = self.book.begin_reconciliation()
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        try:
+            runner = PaperSessionRunner(book=other, ledger=self.ledger,
+                                        adapter=self.venue)
+            with patch("alphora.runner.reconcile",
+                       side_effect=AssertionError("non-owner inspection")) as inspect:
+                self.assertIsNone(runner._reconcile_observed(at=mt(2)))
+            inspect.assert_not_called()
+            self.assertTrue(runner._fatal_recon_seen)
+            self.assertTrue(other.reconciliation_guarded())
+            self.assertFalse(self.book.finish_reconciliation(token, fatal=False))
+        finally:
+            other.close()
 
     def test_startup_advance_retains_guard_until_post_check(self):
         from unittest.mock import patch
@@ -347,6 +743,30 @@ class RunnerTests(unittest.TestCase):
             other_ledger.close()
             other.close()
 
+    def test_startup_unverified_book_namespace_retains_guard_without_advance(self):
+        from unittest.mock import patch
+        self.book._db.execute(
+            "CREATE TRIGGER unsupported_book_trigger AFTER UPDATE ON book_meta "
+            "BEGIN SELECT 1; END")
+        before = (self.ledger.orders(), self.venue.account_snapshot())
+        with patch.object(self.venue, "advance",
+                          wraps=self.venue.advance) as advance:
+            with self.assertRaisesRegex(ValueError, "LEGACY_DISPATCH_SCHEMA_UNVERIFIED"):
+                self.runner.run((day(2, "50", {"SPY": WATCH}),))
+            advance.assert_not_called()
+        self.assertTrue(self.runner._fatal_recon_seen)
+        other = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                    session_id="2026-11-02")
+        try:
+            self.assertTrue(other.reconciliation_guarded())
+            self.assertIsNone(other.begin_reconciliation())
+            self.assertEqual(other.snapshot().cash, D("100000"))
+            self.assertEqual(other.snapshot().reserved_cash, D(0))
+            self.assertEqual((self.ledger.orders(),
+                              self.venue.account_snapshot()), before)
+        finally:
+            other.close()
+
     def test_startup_advance_exception_retains_guard(self):
         from unittest.mock import patch
         with patch.object(self.runner._mgr, "advance",
@@ -364,12 +784,52 @@ class RunnerTests(unittest.TestCase):
         finally:
             other.close()
 
+    def test_startup_lost_ack_warn_never_values_uncertified_account(self):
+        # A real SENT intent with no venue acknowledgement remains WARN
+        # throughout recovery. Do not value it before terminal containment.
+        from unittest.mock import patch
+        from alphora.reconcile import reconcile
+        from alphora.risk import BuyProposal, PaperAccount
+
+        key = "a" * 64
+        account = PaperAccount(D("100000"), D("100000"), D("100000"),
+                               D(0), "2026-11-02")
+        self.book.reserve_buy(key, account,
+                              BuyProposal("SPY", D("10"), D("50"), D("48")),
+                              reconciled=True)
+        self.ledger.create(key, symbol="SPY", side="BUY", qty=10,
+                           limit_price=D("50"), stop_price=D("48"), now=mt(2))
+        self.ledger.mark_sent(key, now=mt(2))
+        initial = reconcile(self.book, self.ledger, self.venue, at=mt(2))
+        self.assertEqual(initial.status, "WARN")
+        self.assertIn("LOST_ACK", {d.kind for d in initial.diffs})
+        with patch.object(self.runner, "_account",
+                          side_effect=ValueError("UNVERIFIED_OR_STALE_MARK")) as value, \
+             patch.object(self.venue, "dispatch",
+                          side_effect=AssertionError("unexpected dispatch")) as dispatch:
+            result = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        value.assert_not_called()
+        dispatch.assert_not_called()
+        report = result.days[0]
+        self.assertEqual(report.recon_status, "WARN")
+        self.assertTrue(report.halted)
+        self.assertIsNone(report.equity)
+        self.assertIsNone(report.cash)
+        self.assertIsNone(report.positions)
+        self.assertIsNone(report.open_orders)
+        self.assertIn("ENTRY_VETO:SPY:UNRECONCILED_ACCOUNT_MARK", report.actions)
+        self.assertEqual(self.ledger.get(key).status, "SENT")
+        self.assertEqual(len(self.ledger.orders()), 1)
+        self.assertEqual(self.book.snapshot().reserved_cash, D("500"))
+        self.assertEqual(self.book.snapshot().cash, D("100000"))
+
     def test_post_exit_unclean_mark_is_not_observed_or_used_for_entries(self):
         # Inject only the post-exit observation verdict; the actual runner,
         # book, manager and local venue still execute their ordinary paths.
         from dataclasses import replace
         from unittest.mock import patch
         import alphora.runner as runner_mod
+        from alphora.reconcile import Diff
 
         for status in ("WARN", "FATAL"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
@@ -395,8 +855,19 @@ class RunnerTests(unittest.TestCase):
                         result = real_reconcile(*args, **kwargs)
                         if len(advances) == 2:
                             self.assertEqual(result.status, "CLEAN")
-                            return replace(result, status=status)
+                            # A valid non-CLEAN verdict carries matching evidence.
+                            kind = "CASH_DRIFT" if status == "WARN" else "CASH_MISMATCH"
+                            return replace(result, status=status,
+                                           diffs=(Diff(status, kind, "synthetic"),))
                         return result
+
+                    real_account = runner._account
+
+                    def account(*args, **kwargs):
+                        if len(advances) == 2:
+                            raise AssertionError(
+                                "UNCERTIFIED_POST_EXIT_VALUATION")
+                        return real_account(*args, **kwargs)
 
                     real_observe = book.observe_daily_loss
 
@@ -407,6 +878,7 @@ class RunnerTests(unittest.TestCase):
                     with patch.object(runner._mgr, "advance", side_effect=advance), \
                             patch.object(runner_mod, "reconcile", side_effect=reconcile), \
                             patch.object(book, "observe_daily_loss", side_effect=observe), \
+                            patch.object(runner, "_account", side_effect=account), \
                             patch.object(runner._mgr, "execute_entry",
                                          wraps=runner._mgr.execute_entry) as entry:
                         report = runner.run((day(2, "50", {"SPY": WATCH}),))
@@ -519,10 +991,56 @@ class RunnerTests(unittest.TestCase):
                             for a in actions), actions)
         self.assertEqual(len(called), 1)
         self.assertEqual({o.symbol for o in self.ledger.orders()}, {"QQQ"})
-        # The newly observed FATAL must stay latched even if expiration
-        # removes the unknown venue order before terminal reconciliation.
+        # The newly observed FATAL must stay latched; broad matching and
+        # expiry cannot mutate either the unknown order or the known hold.
         self.assertTrue(report.halted)
         self.assertTrue(self.book.snapshot().halted)
+        unknown = self.venue.order_by_client("z" * 64)
+        self.assertEqual((unknown.status, unknown.filled), ("ACCEPTED", 0))
+        self.assertFalse(self.venue.fills(unknown.broker_order_id))
+        known = self.ledger.orders()[0]
+        self.assertEqual((known.status, known.filled), ("ACKED", 0))
+        self.assertGreater(self.book.snapshot().reserved_cash, D(0))
+        self.assertIsNone(report.final_equity)
+        self.assertFalse(any(a.startswith(("FILL:", "EXPIRED:")) for a in actions))
+
+    def test_mid_session_fatal_preserves_incurred_receipts_without_bulk_mutation(self):
+        from alphora.broker.base import DispatchRequest
+        from unittest.mock import patch
+        mgr = self.runner._mgr
+        actual_entry = mgr.execute_entry
+        incurred = []
+
+        def faulty_entry(*args, **kwargs):
+            view = actual_entry(*args, **kwargs)
+            # A known accepted local fill is incurred before FATAL is observed.
+            incurred.extend(self.venue.advance({"QQQ": D("40")}, at=mt(2)))
+            self.assertEqual(len(incurred), 1)
+            self.venue.dispatch(DispatchRequest("QQQ", "BUY", 1, D("10")),
+                                client_order_id="z" * 64)
+            return view
+
+        with patch.object(mgr, "execute_entry", side_effect=faulty_entry), \
+                patch.object(mgr, "expire_session", wraps=mgr.expire_session) as expire:
+            report = self.runner.run((self._two_entry_session(),))
+        expire.assert_not_called()
+        self.assertTrue(report.halted)
+        self.assertEqual(report.days[0].recon_status, "FATAL")
+        self.assertIsNone(report.final_equity)
+        unknown = self.venue.order_by_client("z" * 64)
+        self.assertEqual((unknown.status, unknown.filled), ("ACCEPTED", 0))
+        self.assertEqual(self.venue.fills(incurred[0].broker_order_id), tuple(incurred))
+        known = self.ledger.orders()[0]
+        self.assertEqual(known.broker_order_id, incurred[0].broker_order_id)
+        self.assertEqual((known.status, known.filled), ("ACKED", 0))
+        self.assertGreater(self.book.snapshot().reserved_cash, D(0))
+        with_reopen = OfflineReservations(
+            Path(self.tmp.name) / "book.sqlite", session_id="2026-11-02")
+        try:
+            self.assertTrue(with_reopen.snapshot().halted)
+            self.assertEqual(with_reopen.snapshot().pending, self.book.snapshot().pending)
+        finally:
+            with_reopen.close()
 
     def test_terminal_reconciliation_detects_new_post_expiration_discrepancy(self):
         # Post-expiration rogue venue order must be exposed by final
@@ -542,7 +1060,58 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("ENTRY:SPY:ACKED", report.days[0].actions)
         self.assertEqual(report.days[0].recon_status, "FATAL")
         self.assertTrue(report.days[0].halted)
+        self.assertIsNone(report.final_equity)
+        self.assertIsNone(report.days[0].equity)
+        self.assertIsNone(report.days[0].cash)
+        self.assertIsNone(report.days[0].positions)
+        self.assertIsNone(report.days[0].open_orders)
         self.assertTrue(self.book.snapshot().halted)
+
+    def test_terminal_warn_withholds_figures_before_valuation(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        mgr = self.runner._mgr
+        original_expire = mgr.expire_session
+        original_reconcile = self.runner._reconcile_observed
+        original_account = self.runner._account
+        terminal = []
+        reconciled = []
+
+        def expire(*args, **kwargs):
+            result = original_expire(*args, **kwargs)
+            terminal.append(True)
+            return result
+
+        def reconcile(*args, **kwargs):
+            result = original_reconcile(*args, **kwargs)
+            if terminal:
+                self.assertEqual(result.status, "CLEAN")
+                reconciled.append(True)
+                return replace(result, status="WARN")
+            return result
+
+        def account(*args, **kwargs):
+            if terminal:
+                raise ValueError("UNVERIFIED_OR_STALE_MARK")
+            return original_account(*args, **kwargs)
+
+        with (patch.object(mgr, "expire_session", side_effect=expire),
+              patch.object(self.runner, "_reconcile_observed", side_effect=reconcile),
+              patch.object(self.runner, "_account", side_effect=account)):
+            report = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        self.assertEqual(reconciled, [True])
+        d = report.days[0]
+        self.assertEqual(d.recon_status, "WARN")
+        self.assertTrue(d.halted)
+        self.assertTrue(report.halted)
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertIn("ENTRY:SPY:ACKED", d.actions)
+        self.assertIsNone(d.equity)
+        self.assertIsNone(d.cash)
+        self.assertIsNone(d.positions)
+        self.assertIsNone(d.open_orders)
+        self.assertIsNone(report.final_equity)
 
     def test_terminal_loss_observation_rejects_changed_book_after_reconciliation(self):
         from unittest.mock import patch
@@ -579,9 +1148,156 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(other.snapshot().pending,
                              (("competing-hold", "SPY", 1, D("50")),))
             self.assertFalse(self.ledger.orders())
-            self.assertFalse(other.snapshot().halted)
+            # A changed snapshot now leaves the prearmed loss observation
+            # quarantined rather than returning to CLEAR on failed evidence.
+            self.assertTrue(other.snapshot().halted)
+            self.assertTrue(other.reconciliation_guarded())
         finally:
             other.close()
+
+    def test_failed_loss_publication_retains_guard_on_reopen(self):
+        from unittest.mock import patch
+
+        first = self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        self.assertEqual(first.days[0].positions, (("SPY", 200, D("10000")),))
+        original_orders = self.ledger.orders()
+        later = PaperSessionRunner(book=self.book, ledger=self.ledger,
+                                   adapter=self.venue, take_profit_pct=D("100"))
+        snap = self.book.snapshot()
+        # At $40 the existing 200 shares lose exactly $2,000. The actual
+        # guarded observation must prearm before evaluating and publishing
+        # this LOSS. Model failure of the terminal flag write itself.
+        with patch.object(self.book, "_persist_halt_in_transaction",
+                          side_effect=OSError("loss publication failed")) as fail:
+            with self.assertRaisesRegex(OSError, "loss publication failed"):
+                later._observe_guarded_daily_loss(snap, {"SPY": D("40")})
+            fail.assert_called_once()
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertTrue(self.book.snapshot().halted)
+        self.assertEqual(self.book.snapshot().cash, snap.cash)
+        self.assertEqual(self.book.snapshot().positions, snap.positions)
+        self.assertEqual(self.ledger.orders(), original_orders)
+
+        # A fresh local runtime cannot treat the transient write failure
+        # as CLEAR. Do not re-evaluate or dispatch another BUY.
+        reopened = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                       session_id="2026-11-02")
+        try:
+            fresh = PaperSessionRunner(book=reopened, ledger=self.ledger,
+                                       adapter=self.venue)
+            with patch.object(self.venue, "dispatch",
+                              side_effect=AssertionError("unexpected dispatch")) as dispatch:
+                report = fresh.run((day(2, "40", {"SPY": WATCH}),))
+                dispatch.assert_not_called()
+            self.assertTrue(report.halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertEqual(self.ledger.orders(), original_orders)
+            self.assertEqual(reopened.snapshot().positions, snap.positions)
+        finally:
+            reopened.close()
+
+    def test_guarded_loss_success_commits_halt_and_clears_only_checking(self):
+        self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        snap = self.book.snapshot()
+        # Above the inclusive threshold, the guard completes without a halt.
+        clear = self.runner._observe_guarded_daily_loss(snap, {"SPY": D("40.01")})
+        self.assertFalse(clear.halted)
+        self.assertFalse(self.book.reconciliation_guarded())
+        halted = self.runner._observe_guarded_daily_loss(clear, {"SPY": D("40")})
+        self.assertTrue(halted.halted)
+        self.assertFalse(self.book.reconciliation_guarded())
+        self.assertEqual(self.book._meta("halted"), "1")
+
+    def test_loss_guard_cannot_be_cleared_by_generic_reconciliation(self):
+        self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        snap = self.book.snapshot()
+        account = self.runner._account(snap, {"SPY": D("40")})
+        ordinary = self.book.begin_reconciliation()
+        with self.assertRaisesRegex(ValueError, "STALE_RECONCILED_BOOK_SNAPSHOT"):
+            self.book.observe_daily_loss(account, reconciled=True,
+                                         expected_snapshot=snap,
+                                         _reconciliation_token=ordinary)
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertFalse(self.book.finish_reconciliation(ordinary, fatal=False))
+
+        loss = self.book._begin_loss_observation()
+        self.assertIsNotNone(loss)
+        with self.assertRaisesRegex(ValueError, "INVALID_RECONCILIATION_RECEIPT"):
+            self.book.finish_reconciliation(loss, fatal=False)
+        self.assertTrue(self.book.finish_reconciliation(None, fatal=False))
+        with self.assertRaisesRegex(ValueError, "RECONCILIATION_GUARD_CONFLICT"):
+            self.book.finish_reconciliation(ordinary, fatal=False)
+        wrong = "loss:" + ("0" * 32 if loss != "loss:" + "0" * 32 else "1" * 32)
+        with self.assertRaisesRegex(ValueError, "STALE_RECONCILED_BOOK_SNAPSHOT"):
+            self.book.observe_daily_loss(account, reconciled=True,
+                                         expected_snapshot=snap,
+                                         _reconciliation_token=wrong)
+        self.assertTrue(self.book.reconciliation_guarded())
+        self.assertEqual(self.book._meta("halted"), "0")
+        self.assertEqual(self.book.snapshot().positions, snap.positions)
+        result = self.book.observe_daily_loss(account, reconciled=True,
+                                              expected_snapshot=snap,
+                                              _reconciliation_token=loss)
+        self.assertTrue(result.halted)
+        self.assertFalse(self.book.reconciliation_guarded())
+        self.assertEqual(self.book._meta("halted"), "1")
+        with self.assertRaisesRegex(ValueError, "STALE_RECONCILED_BOOK_SNAPSHOT"):
+            self.book.observe_daily_loss(account, reconciled=True,
+                                         expected_snapshot=snap,
+                                         _reconciliation_token=loss)
+
+    def test_process_death_after_loss_prearm_preserves_quarantine(self):
+        import subprocess
+        import sys
+        from unittest.mock import patch
+
+        self.runner.run((day(2, "50", {"SPY": WATCH}),))
+        snap = self.book.snapshot()
+        original_orders = self.ledger.orders()
+        # Kill a real child after durable prearm, at the account-evaluation
+        # boundary. The helper runs the actual local runner path, not a
+        # stand-alone SQLite model. No venue dispatch is made in the child.
+        script = """
+import os
+import sys
+from pathlib import Path
+from decimal import Decimal as D
+from alphora.reservations import OfflineReservations
+from alphora.orders import OrderLedger
+from alphora.broker.paper import PaperBrokerAdapter
+from alphora.runner import PaperSessionRunner
+root = Path(sys.argv[1])
+book = OfflineReservations(root / "book.sqlite", session_id="2026-11-02",
+                           storage_mode="reopen")
+ledger = OrderLedger(root / "orders.sqlite", session_id="2026-11-02")
+runner = PaperSessionRunner(book=book, ledger=ledger, adapter=PaperBrokerAdapter())
+def die(*args):
+    os._exit(73)
+runner._account = die
+runner._observe_guarded_daily_loss(book.snapshot(), {"SPY": D("40")})
+raise AssertionError("did not reach crash boundary")
+"""
+        child = subprocess.run([sys.executable, "-c", script, self.tmp.name],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(child.returncode, 73, child.stderr)
+        reopened = OfflineReservations(Path(self.tmp.name) / "book.sqlite",
+                                       session_id="2026-11-02", storage_mode="reopen")
+        try:
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertEqual(reopened._meta("halted"), "0")
+            self.assertEqual(reopened.snapshot().cash, snap.cash)
+            self.assertEqual(reopened.snapshot().positions, snap.positions)
+            fresh = PaperSessionRunner(book=reopened, ledger=self.ledger,
+                                       adapter=self.venue)
+            with patch.object(self.venue, "dispatch",
+                              side_effect=AssertionError("unexpected dispatch")) as dispatch:
+                report = fresh.run((day(2, "40", {"SPY": WATCH}),))
+                dispatch.assert_not_called()
+            self.assertTrue(report.halted)
+            self.assertTrue(reopened.reconciliation_guarded())
+            self.assertEqual(self.ledger.orders(), original_orders)
+        finally:
+            reopened.close()
 
     def test_clean_terminal_reconciliation_allows_precise_fee_loss_observation(self):
         # The paper report must value settled positions and the order fee,

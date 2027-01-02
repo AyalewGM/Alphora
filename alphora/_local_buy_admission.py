@@ -52,7 +52,7 @@ def _require_existing_open_buy_pairs(db, ledger, venue, session):
              and not any(row[2] in holds for row in venue_fills))
 
 
-def _require_checkpoint_buy_veto(tx, db, session):
+def _require_checkpoint_buy_veto(tx, db, session, *, account=None):
     """Refuse new exposure when the same writer sees a persisted LOSS.
 
     Preserve legacy checkpoint-free component tests. A checkpoint-bearing
@@ -77,6 +77,15 @@ def _require_checkpoint_buy_veto(tx, db, session):
                  "session_equity_halt_events")))
     state = SessionEquityCheckpoint(db)._snapshot_in_transaction()
     _require(state.session_id == session and not state.halted)
+    # The typed admission must use the very opening and current equity
+    # recorded by this checkpoint. A CLEAR checkpoint is not a license
+    # to substitute a different (potentially stale) account valuation.
+    # This comparison does not authenticate the mark or allow rollover.
+    if account is not None:
+        _require(account.session_id == state.session_id
+                 and account.session_open_equity == state.opening_equity
+                 and account.equity == state.last_equity
+                 and account.halted is False)
 
 
 def _apply_fresh_local_buy_admission_locked(
@@ -117,7 +126,8 @@ def _apply_fresh_local_buy_admission_locked(
                  and expected_snapshot.session_id == ledger.session_id
                  == account.session_id)
     tx.check(fresh)
-    tx.check(_require_checkpoint_buy_veto, tx, db, expected_snapshot.session_id)
+    tx.check(_require_checkpoint_buy_veto, tx, db, expected_snapshot.session_id,
+             account=account)
     tx.check(_require_existing_open_buy_pairs, db, ledger, venue,
              expected_snapshot.session_id)
     venue_before = tx.check(venue.snapshot)
@@ -142,7 +152,7 @@ def _apply_fresh_local_buy_admission_locked(
     changes_after = db.total_changes
 
     def final_pair():
-        _require_checkpoint_buy_veto(tx, db, session)
+        _require_checkpoint_buy_veto(tx, db, session, account=account)
         _require(db.total_changes == changes_after
                  and book._transaction_rows() == book_after
                  and ledger._transaction_rows() == ledger_after)

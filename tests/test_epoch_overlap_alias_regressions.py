@@ -106,7 +106,7 @@ class EpochOverlapAliasRegressions(unittest.TestCase):
                         self.assertEqual(db.execute(
                             "SELECT status FROM main.buy_intents").fetchall(),
                             [("OPEN",)] if late else [])
-                        book = fixture.components(db)[0]._snapshot()
+                        book = fixture.components(db)[0].snapshot()
                         self.assertEqual(book.reserved_cash, D(5001 if late else 0))
                         if not late:
                             self.assertEqual(tuple(db.iterdump()), before)

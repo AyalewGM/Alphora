@@ -107,8 +107,35 @@ def _recover_failed_write(db, original):
             raise original from disposal
 
 
+def _receipt_namespace_entries(db):
+    """Reserve the complete namespace; SQL LIKE underscores are wildcards."""
+    prefix = "financial_operation_receipts_"
+    return tuple(db.execute(
+        "SELECT name,tbl_name FROM main.sqlite_master WHERE "
+        "substr(lower(name),1,?)=? OR substr(lower(tbl_name),1,?)=?",
+        (len(prefix), prefix, len(prefix), prefix)))
+
+
+def _reject_unsupported_receipt_store(db):
+    # Preserve V1 behavior. Do not mistake V2/unknown catalogs for fixtures.
+    if any(table != "financial_operation_receipts_v1"
+           for name, table in _receipt_namespace_entries(db)):
+        raise ValueError("FINANCIAL_RECEIPT_VERSION_UNSUPPORTED")
+
+
+def _reject_receipt_store(db):
+    """Reject the protected namespace, even if empty or malformed.
+
+    Constructors also call this before persistent journal configuration.
+    This observation is not enrollment evidence or a cross-connection lock;
+    the writer must repeat it inside BEGIN IMMEDIATE.
+    """
+    if _receipt_namespace_entries(db):
+        raise ValueError("PROTECTED_FINANCIAL_OWNER_REQUIRED")
+
+
 @contextmanager
-def _legacy_financial_write(db):
+def _legacy_financial_write(db, *, reject_receipt_store=False):
     """Contain acknowledgements for standalone writers; not admission authority.
 
     Legacy callers remain outside protected financial continuity. Never retry
@@ -118,6 +145,8 @@ def _legacy_financial_write(db):
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
     try:
         db.execute("BEGIN IMMEDIATE")
+        if reject_receipt_store:
+            _reject_receipt_store(db)
         yield
         db.execute("COMMIT")
     except BaseException as original:
@@ -138,13 +167,15 @@ def _financial_write(db, snapshots, *, commit_fence=None):
     """
     if commit_fence is not None:
         from ._financial_operation_registry import _StagedCommitFence
-        if type(commit_fence) is not _StagedCommitFence:
+        from ._pinned_loss_incurred import _LossIncurredCommitFence
+        if type(commit_fence) not in (_StagedCommitFence, _LossIncurredCommitFence):
             raise FinancialTransactionError("INVALID_FINANCIAL_COMMIT_FENCE")
     if db.in_transaction:
         raise FinancialTransactionError("NESTED_FINANCIAL_TRANSACTION")
     tx = None
     try:
         db.execute("BEGIN IMMEDIATE")
+        _reject_unsupported_receipt_store(db)
         if commit_fence is not None:
             commit_fence._require_unconsumed(db)
         tx = _FinancialWrite(db, snapshots)
@@ -154,6 +185,11 @@ def _financial_write(db, snapshots, *, commit_fence=None):
             db.execute("COMMIT")
         else:
             with commit_fence.hold(db):
+                # The locked final check immediately before submitting COMMIT
+                # is the observation authorization linearization point, not
+                # a claim that fsync/acknowledgement completes by the deadline.
+                # A later error cannot retroactively roll back a durable commit.
+                commit_fence._require_observation_fresh()
                 db.execute("COMMIT")
     except BaseException as original:
         if tx is not None:

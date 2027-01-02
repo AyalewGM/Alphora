@@ -44,6 +44,25 @@ def _read_lifecycle_full_fill_locked(db, ledger, venue, order_id, *,
              and order.broker_order_id is not None
              and ((order.status == "ACKED" and order.filled == 0)
                   or (order.status == "FILLED" and order.filled == order.qty)))
+    return _read_verified_order_full_fill_locked(
+        db, venue, order, terminal_event_id=terminal_event_id,
+        expected_session=expected_session,
+        expected_policy_revision=expected_policy_revision)
+
+
+def _read_verified_order_full_fill_locked(db, venue, order, *, terminal_event_id,
+                                          expected_session, expected_policy_revision):
+    """Shared receipt comparison, not a ledger or history verifier.
+
+    Call only after the appropriate legacy or V3 ledger replay has succeeded.
+    The origin pair must come from the enclosing verified history.
+    """
+    _require(db.in_transaction and type(venue) is _LocalVenueLifecycle
+             and venue._db is db and order.session_id == expected_session
+             and order.mode == "paper" and order.broker_order_id is not None
+             and ((order.status == "ACKED" and order.filled == 0)
+                  or (order.status == "FILLED" and order.filled == order.qty)))
+    order_id = order.client_order_id
     binding = _LocalOrderBinding(order.broker_order_id, order_id,
                                  expected_session, expected_policy_revision,
                                  order.symbol, order.side, order.qty,

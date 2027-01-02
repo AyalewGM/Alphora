@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from alphora._financial_preflight import (
     _catalog, _financial_state_commitment_locked, _reference_financial_catalog,
+    _require_financial_capacity_locked, _commitment_row, _FINANCIAL_COMMITMENT_VERSION,
 )
 import test_checkpoint_admission_pin_regressions as fixture
 
@@ -152,3 +153,58 @@ class FinancialStateCommitmentTests(unittest.TestCase):
             db.execute("UPDATE sqlite_sequence SET seq=2 WHERE name='holds'")
             self.assertEqual(db.execute("SELECT * FROM holds").fetchall(), [(1, "1.00")])
             self.assertNotEqual(read_commitment(db, expected), before)
+
+
+class FinancialCapacityEnvelopeTests(unittest.TestCase):
+    def test_exact_framing_and_independent_row_byte_limits(self):
+        module = "alphora._financial_preflight."
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute("CREATE TABLE a(value)")
+            db.execute("CREATE TABLE b(value)")
+            db.execute("INSERT INTO a VALUES (?)", ("é",))
+            db.execute("INSERT INTO b VALUES (?)", (b"abc",))
+            expected = _catalog(db)
+            frames = [_FINANCIAL_COMMITMENT_VERSION,
+                      _commitment_row(expected[0]), _commitment_row(expected[1]),
+                      str(len(expected[2])).encode("ascii")]
+            frames.extend(_commitment_row(entry) for entry in expected[2])
+            for name, value in (("a", "é"), ("b", b"abc")):
+                frames.extend((_commitment_row((name,)), b"1",
+                               _commitment_row((value,))))
+            exact_bytes = sum(8 + len(frame) for frame in frames)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                digest = _financial_state_commitment_locked(db, expected)
+                with patch(module + "_COMMITMENT_MAX_ROWS", 3), patch(
+                        module + "_COMMITMENT_MAX_ENCODED_BYTES", exact_bytes + 20):
+                    self.assertEqual(_require_financial_capacity_locked(
+                        db, expected, additional_rows=1, additional_encoded_bytes=20),
+                        (digest, 2, exact_bytes))
+                    for rows, size in ((2, 20), (1, 21)):
+                        with self.subTest(rows=rows, size=size), self.assertRaisesRegex(
+                                ValueError, "FINANCIAL_COMMITMENT_BUDGET_EXCEEDED"):
+                            _require_financial_capacity_locked(
+                                db, expected, additional_rows=rows,
+                                additional_encoded_bytes=size)
+                self.assertEqual(_financial_state_commitment_locked(db, expected), digest)
+            finally:
+                db.execute("ROLLBACK")
+
+    def test_envelope_is_not_negative_credit_or_implicit_boolean(self):
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute("CREATE TABLE a(value)")
+            expected = _catalog(db)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                for rows, size in ((-1, 0), (0, -1), (True, 0), (0, False),
+                                   (1.0, 0), (0, "1")):
+                    with self.subTest(rows=rows, size=size), self.assertRaisesRegex(
+                            ValueError, "FINANCIAL_CAPACITY_ENVELOPE_INVALID"):
+                        _require_financial_capacity_locked(
+                            db, expected, additional_rows=rows,
+                            additional_encoded_bytes=size)
+            finally:
+                db.execute("ROLLBACK")
+            with self.assertRaisesRegex(ValueError, "FINANCIAL_COMMITMENT_TRANSACTION_REQUIRED"):
+                _require_financial_capacity_locked(
+                    db, expected, additional_rows=0, additional_encoded_bytes=0)

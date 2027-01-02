@@ -65,6 +65,54 @@ class GuardPublicationTests(unittest.TestCase):
                         finally:
                             reopened.close()
 
+    def test_rejected_checking_rolls_back_side_effect_before_fatal_latch(self):
+        # A conditional trigger can corrupt CHECKING without affecting FATAL.
+        # Retain the original refusal, rollback even a real cash change, and
+        # persist the one-way local veto before returning to the caller.
+        from alphora.risk import BuyProposal
+        for initial_mode in ("DELETE", "WAL"):
+            with self.subTest(initial_mode=initial_mode), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "book.sqlite"
+                book = OfflineReservations(path, session_id="2026-11-02")
+                try:
+                    book._db.execute("PRAGMA journal_mode=" + initial_mode)
+                    before = book.snapshot()
+                    book._db.execute(
+                        "CREATE TRIGGER fault AFTER UPDATE ON reconciliation_guard "
+                        "WHEN NEW.state='CHECKING' BEGIN "
+                        "UPDATE book_meta SET value='99999' WHERE key='cash'; END")
+                    with self.assertRaisesRegex(ValueError, "^GUARD_POSTCONDITION_FAILED$"):
+                        book.begin_reconciliation()
+                    self.assertFalse(book._db.in_transaction)
+                    self.assertEqual(book._db.execute(
+                        "SELECT * FROM main.reconciliation_guard").fetchall(),
+                        [(1, "FATAL", None)])
+                    self.assertEqual(book.snapshot().cash, before.cash)
+                    self.assertEqual(book.snapshot().pending, before.pending)
+                    book._db.execute("DROP TRIGGER fault")
+                finally:
+                    book.close()
+                reopened = OfflineReservations(
+                    path, session_id="2026-11-02", storage_mode="reopen")
+                try:
+                    self.assertTrue(reopened.reconciliation_guarded())
+                    self.assertTrue(reopened.snapshot().halted)
+                    self.assertEqual(reopened.snapshot().cash, before.cash)
+                    self.assertIsNone(reopened.begin_reconciliation())
+                    self.assertTrue(reopened.finish_reconciliation(None, fatal=False))
+                    account = PaperAccount(D("100000"), D("100000"),
+                                           D("100000"), D("0"), "2026-11-02")
+                    with self.assertRaisesRegex(ValueError, "^PAPER_BOOK_HALTED$"):
+                        reopened.reserve_buy("new-intent", account,
+                            BuyProposal("SPY", D("20"), D("50"), D("48")),
+                            reconciled=True)
+                    with self.assertRaisesRegex(ValueError, "^RECONCILIATION_GUARDED$"):
+                        with reopened.local_new_sell_intent_fence():
+                            self.fail("local FATAL did not fence new SELL")
+                    self.assertEqual(reopened.snapshot().pending, before.pending)
+                finally:
+                    reopened.close()
+
     def test_temp_guard_cannot_shadow_durable_fatal_or_absorb_publication(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "book.sqlite"

@@ -19,7 +19,7 @@ import re
 import sqlite3
 from time import monotonic, sleep
 
-from ._financial_transaction import _legacy_financial_write
+from ._financial_transaction import _legacy_financial_write, _reject_receipt_store
 
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _ORDER_ID = re.compile(r"[0-9a-f]{64}\Z")
@@ -185,6 +185,20 @@ def _digest(previous, canonical):
     return sha256((previous + "\n" + canonical).encode("utf-8")).hexdigest()
 
 
+def _created_detail_matches(actual, legacy_detail, originating_session):
+    """V2 binds session identity into the hashed CREATED receipt.
+
+    Retain byte-identical legacy receipts under the existing single-session
+    verifier. Before rollover the common owner must independently pin legacy
+    historical origin. This helper never authorizes a new session or replay.
+    """
+    if actual == legacy_detail:
+        return True
+    return (type(actual.get("receipt_version")) is int
+            and actual == {**legacy_detail, "receipt_version": 2,
+                           "originating_session": originating_session})
+
+
 class OrderLedger:
     """SQLite-transactional paper order ledger; no execution methods exist.
 
@@ -206,6 +220,9 @@ class OrderLedger:
         try:
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
+            # Do not persistently reconfigure an observed protected store.
+            # The transaction writer repeats this check under its lock.
+            _reject_receipt_store(self._db)
             _configure_wal(self._db)
             self._db.execute("PRAGMA synchronous=FULL")
             with self._write():
@@ -263,7 +280,7 @@ class OrderLedger:
 
     @contextmanager
     def _write(self):
-        with _legacy_financial_write(self._db):
+        with _legacy_financial_write(self._db, reject_receipt_store=True):
             yield
 
     def close(self):
@@ -276,7 +293,47 @@ class OrderLedger:
     # ---- persistence verification -------------------------------------
 
     def _verify(self):
-        """Fail closed on any structurally invalid persisted state."""
+        """Legacy active-session verifier; never follows a segment boundary."""
+        return self._verify_rows()
+
+    def _verify_settled_segment_rows_locked(self, expected_catalog, *, pins):
+        """Replay actual settled ledger rows against retained V3 history.
+
+        Read-only prerequisite for a future common rollover owner. The owner
+        must independently authenticate pins, verify the complete financial
+        commitment, venue/cursor economics, policy and veto, and own the
+        transaction. No metadata advance or order admission is authorized.
+        Initially support zero legacy events and fully settled single fills.
+        """
+        from ._segment_receipt_persistence_v3 import _segment_history_locked
+        from ._receipt_transition_v2 import _ReceiptV2
+
+        history = _segment_history_locked(self._db, expected_catalog, pins=pins)
+        if pins["pinned_scope"][3] != self._session:
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+        payload = json.dumps({
+            "domain": "alphora-order-origin-history-v1",
+            "session_id": pins["genesis_scope"][3],
+            "event_count": 0,
+            "tip": _GENESIS,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if sha256(payload.encode("ascii")).hexdigest() != pins["origin_history_receipt"]:
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+        origins, settled = {}, set()
+        for receipt in history:
+            if type(receipt) is _ReceiptV2:
+                if receipt.kind.startswith("admit-"):
+                    origins[receipt.order] = (receipt.scope[3], receipt.kind[6:].upper())
+                elif receipt.kind.startswith("settle-"):
+                    settled.add(receipt.order)
+        # History verification already checks links, scope, unique identities
+        # and no pending at boundaries. Reject even current pending orders here.
+        if set(origins) != settled:
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+        return self._verify_rows(settled_origins=origins)
+
+    def _verify_rows(self, *, settled_origins=None):
+        """Common lifecycle replay; public callers retain the V1 restriction."""
         meta = dict(self._db.execute("SELECT key,value FROM ledger_meta"))
         if (set(meta) != {"session_id"} or not _session_date(meta["session_id"])
                 or meta["session_id"] != self._session):
@@ -307,7 +364,11 @@ class OrderLedger:
                 "EXPIRED": (view.filled < view.qty
                             and view.broker_order_id is not None),
             }[view.status]
-            if (not coherent or view.session_id != meta["session_id"]
+            valid_origin = (view.session_id == meta["session_id"]
+                            if settled_origins is None else
+                            settled_origins.get(view.client_order_id) ==
+                            (view.session_id, view.side) and view.status == "FILLED")
+            if (not coherent or not valid_origin
                     or view.created_at > view.updated_at
                     or (view.terminal_reason is not None
                         and view.status != "REJECTED")):
@@ -320,6 +381,8 @@ class OrderLedger:
                 "limit_price": row[5], "stop_price": row[6],
                 "time_in_force": view.time_in_force,
             }, row[14])
+        if settled_origins is not None and set(orders) != set(settled_origins):
+            raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
         fill_totals = {}
         # Every materialized fill must correspond to exactly one canonical
         # FILL event. Retain its persisted textual amounts and occurrence
@@ -331,7 +394,9 @@ class OrderLedger:
         ):
             fill = self._fill_view(row)
             order = orders.get(fill.client_order_id)
-            if (order is None or order.session_id != meta["session_id"]
+            if (order is None
+                    or (settled_origins is None and order.session_id != meta["session_id"])
+                    or (settled_origins is not None and fill.client_order_id in fill_totals)
                     or (order.side == "BUY" and fill.price > order.limit_price)
                     or (order.side == "SELL" and fill.price < order.limit_price)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
@@ -354,6 +419,7 @@ class OrderLedger:
         if type(issued) is not int or issued != retained:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         previous = _GENESIS
+        last_origin = None
         for expected, (sequence, event_id, order_id, canonical, prev, digest) in enumerate(rows, 1):
             try:
                 obj = json.loads(canonical)
@@ -373,13 +439,24 @@ class OrderLedger:
             if (not valid or sequence != expected or prev != previous
                     or digest != _digest(previous, canonical)):
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
+            if settled_origins is not None:
+                origin = orders[order_id].session_id
+                if last_origin is not None and origin < last_origin:
+                    raise LedgerIntegrityError("LEDGER_SEGMENT_HISTORY_UNVERIFIED")
+                last_origin = origin
             if order_id in unmatched_created:
                 # The first event for every order must be its unique CREATED.
-                # LIMIT, paper mode and session are enforced by row validation.
+                # V1 bytes retained; V2 also binds the originating session.
+                # Single-session row checks remain mandatory for both.
+                legacy, created_at = unmatched_created.pop(order_id)
                 if (obj["kind"] != "CREATED"
                         or type(obj["detail"].get("qty")) is not int
-                        or unmatched_created.pop(order_id) !=
-                        (obj["detail"], obj["occurred_at"])):
+                        or obj["occurred_at"] != created_at
+                        or (settled_origins is not None and
+                            (type(obj["detail"].get("receipt_version")) is not int
+                             or obj["detail"]["receipt_version"] != 2))
+                        or not _created_detail_matches(
+                            obj["detail"], legacy, orders[order_id].session_id)):
                     raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
             elif obj["kind"] == "CREATED":
                 raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
@@ -403,6 +480,58 @@ class OrderLedger:
         if unmatched_fills or unmatched_created or replayed != orders:
             raise LedgerIntegrityError("LEDGER_STATE_CORRUPT")
         return orders
+
+    def _require_origin_history_locked(self, *, expected_session,
+                                       legacy_prefix_count, expected_prefix_receipt):
+        """Verify an independently retained legacy-history boundary.
+
+        The pin binds the originating session, exact event count and chain tip
+        (including every historical order ID and receipt). All CREATED events
+        after that boundary must use V2. This is a read-only prerequisite on
+        the caller's serialized transaction, NOT a source of trust, permission
+        to roll over, or a replacement for the common financial-owner pin.
+        The current single-session restrictions remain in _verify().
+        """
+        # Do not initialize SQLite's temp database on an otherwise clean
+        # connection: common-owner financial commitments require main only.
+        databases = [row[1] for row in self._db.execute("PRAGMA database_list")]
+        if (not self._db.in_transaction
+                or [name for name in databases if name != "temp"] != ["main"]
+                or ("temp" in databases and self._db.execute(
+                    "SELECT 1 FROM sqlite_temp_master LIMIT 1").fetchone())):
+            raise LedgerIntegrityError("ORIGIN_HISTORY_TRANSACTION_REQUIRED")
+        if (not _session_date(expected_session)
+                or expected_session != self._session
+                or type(legacy_prefix_count) is not int
+                or not 0 <= legacy_prefix_count <= 2**63 - 1
+                or type(expected_prefix_receipt) is not str
+                or not _EVENT_ID.fullmatch(expected_prefix_receipt)):
+            raise LedgerIntegrityError("ORIGIN_HISTORY_PIN_INVALID")
+        self._verify()
+        if legacy_prefix_count:
+            row = self._db.execute(
+                "SELECT record_hash FROM main.order_events WHERE sequence=?",
+                (legacy_prefix_count,)).fetchone()
+            if row is None:
+                raise LedgerIntegrityError("ORIGIN_HISTORY_PIN_MISMATCH")
+            tip = row[0]
+        else:
+            tip = _GENESIS
+        payload = json.dumps({
+            "domain": "alphora-order-origin-history-v1",
+            "session_id": expected_session,
+            "event_count": legacy_prefix_count,
+            "tip": tip,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if sha256(payload.encode("ascii")).hexdigest() != expected_prefix_receipt:
+            raise LedgerIntegrityError("ORIGIN_HISTORY_PIN_MISMATCH")
+        for (canonical,) in self._db.execute(
+                "SELECT canonical FROM main.order_events WHERE sequence>? "
+                "ORDER BY sequence", (legacy_prefix_count,)):
+            event = json.loads(canonical)
+            if (event["kind"] == "CREATED"
+                    and type(event["detail"].get("receipt_version")) is not int):
+                raise LedgerIntegrityError("ORIGIN_HISTORY_VERSION_DOWNGRADE")
 
     @staticmethod
     def _replay_lifecycle(view, event):
@@ -643,7 +772,8 @@ class OrderLedger:
             "symbol": symbol, "side": side, "qty": qty,
             "limit_price": str(limit_price),
             "stop_price": str(stop_price) if stop_price is not None else None,
-            "time_in_force": time_in_force}
+            "time_in_force": time_in_force,
+            "receipt_version": 2, "originating_session": self._session}
         self._append_event(client_order_id, "CREATED", detail, now)
         actual = self._order_row(client_order_id)
         stamp = now.astimezone(timezone.utc)
@@ -865,9 +995,18 @@ class OrderLedger:
                 detail={"confirmed_absent": confirmed_absent})
 
     def mark_rejected(self, client_order_id, reason, *, now,
-                      require_created=False):
-        """Terminal rejection; local vetoes must require an unsent order."""
-        if type(require_created) is not bool:
+                      require_created=False, expected_sent=None):
+        """Terminal rejection; local vetoes require an unsent order.
+
+        An immediate dispatch refusal may bind its exact SENT observation.
+        This does not authenticate a refusal or establish cross-store atomicity.
+        """
+        if (type(require_created) is not bool
+                or (expected_sent is not None
+                    and (require_created or not isinstance(expected_sent, OrderView)
+                         or expected_sent.status != "SENT"
+                         or expected_sent.broker_order_id is not None
+                         or expected_sent.filled != 0))):
             raise ValueError("INVALID_CONFIRMATION")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 256:
             raise ValueError("INVALID_REASON")
@@ -877,6 +1016,8 @@ class OrderLedger:
             self._verify()
             view = self._order_row(client_order_id)
             if require_created and view.status != "CREATED":
+                raise ValueError("REJECT_STATE_CHANGED")
+            if expected_sent is not None and view != expected_sent:
                 raise ValueError("REJECT_STATE_CHANGED")
             if view.status == "REJECTED":
                 if view.terminal_reason != reason:
@@ -933,11 +1074,50 @@ class OrderLedger:
                     "stop_price": str(view.stop_price) if view.stop_price is not None else None,
                     "time_in_force": view.time_in_force,
                 }
-                if (events[0]["detail"] != created
+                if (not _created_detail_matches(
+                            events[0]["detail"], created, view.session_id)
                         or events[1]["detail"].get("reason") != view.terminal_reason
                         or events[0]["occurred_at"] != _iso(view.created_at)
                         or events[1]["occurred_at"] != _iso(view.updated_at)):
                     raise LedgerIntegrityError("LOCAL_REJECTION_DIVERGENCE")
+                receipt = view
+            self._db.execute("COMMIT")
+            return receipt
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def local_cancellation_receipt(self, client_order_id):
+        """Return a proven never-dispatched local BUY cancellation.
+
+        Read the validated event chain and immutable order in one snapshot.
+        Venue absence and any prior SENT are deliberately excluded.
+        """
+        self._db.execute("BEGIN")
+        try:
+            self._verify()
+            view = self._order_row(client_order_id)
+            events = [json.loads(row[0]) for row in self._db.execute(
+                "SELECT canonical FROM order_events WHERE client_order_id=? "
+                "ORDER BY sequence", (client_order_id,))]
+            receipt = None
+            if (view.side == "BUY" and view.status == "CANCELLED"
+                    and view.filled == 0 and view.broker_order_id is None
+                    and len(events) == 2
+                    and [event["kind"] for event in events] == ["CREATED", "CANCELLED"]
+                    and events[1]["detail"] == {"venue": "local"}):
+                created = {
+                    "symbol": view.symbol, "side": view.side, "qty": view.qty,
+                    "limit_price": str(view.limit_price),
+                    "stop_price": str(view.stop_price) if view.stop_price is not None else None,
+                    "time_in_force": view.time_in_force,
+                }
+                if (not _created_detail_matches(
+                            events[0]["detail"], created, view.session_id)
+                        or view.terminal_reason is not None
+                        or events[0]["occurred_at"] != _iso(view.created_at)
+                        or events[1]["occurred_at"] != _iso(view.updated_at)):
+                    raise LedgerIntegrityError("LOCAL_CANCEL_DIVERGENCE")
                 receipt = view
             self._db.execute("COMMIT")
             return receipt

@@ -6,8 +6,10 @@ import sqlite3
 import tempfile
 import unittest
 
+from alphora._independent_veto_prepare import _REGISTERED_DDL
 from alphora._financial_operation_registry import (
     _OPERATION_DDL, _prearm_operation, _stage_expected, _publish_loss,
+    _publish_pinned_loss,
     _StagedCommitFence,
 )
 from alphora._financial_transaction import _financial_write, FinancialTransactionError
@@ -21,7 +23,11 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                                          ("registry.db", "authority.db", "financial.db"))
         for path in (authority, financial):
             with closing(sqlite3.connect(path)) as db:
-                db.execute("CREATE TABLE evidence (value TEXT)")
+                if path == authority:
+                    db.execute(_REGISTERED_DDL)
+                    db.execute("INSERT INTO veto_prepare_v2 VALUES (1, 'portfolio', 'authority', 0, 'CLEAR', NULL)")
+                else:
+                    db.execute("CREATE TABLE evidence (value TEXT)")
                 db.commit()
         stat = financial.stat()
         with closing(sqlite3.connect(registry)) as db:
@@ -40,6 +46,69 @@ class FinancialOperationRegistryTests(unittest.TestCase):
         with closing(sqlite3.connect(registry)) as db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             return db.execute("SELECT * FROM veto_registry_v3").fetchone()
+
+
+    def test_pinned_loss_busy_retry_preserves_pending_and_denies_distinct_intent(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+                registry, financial, identity, op = self.fixture(directory, journal)
+                pin = self.read(registry)
+                _prearm_operation(registry, **op)
+                staged = _stage_expected(registry, **op, expected="b"*64)
+                with closing(sqlite3.connect(registry, isolation_level=None)) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    with self.assertRaises(sqlite3.OperationalError) as error:
+                        _publish_pinned_loss(registry, expected_row=pin, token="loss")
+                    self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                    blocker.execute("ROLLBACK")
+                # A blocked write is not a published LOSS. The previously
+                # durable pending operation is unchanged and a different
+                # intent cannot claim it while publication is unresolved.
+                self.assertEqual(self.read(registry), staged)
+                with self.assertRaises(ValueError):
+                    _prearm_operation(registry, **dict(op, operation="other"))
+                with closing(sqlite3.connect(financial, isolation_level=None)) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    # Registry-only publication must not wait on or inspect
+                    # the locked financial store. The test explicitly retries;
+                    # no runtime retry or authenticated monitor is implied.
+                    halted = _publish_pinned_loss(registry, expected_row=pin, token="loss")
+                    self.assertEqual(halted, staged[:5] + ("loss",) + staged[6:])
+                    self.assertEqual(
+                        _publish_pinned_loss(registry, expected_row=pin, token="loss"),
+                        halted)
+                    blocker.execute("ROLLBACK")
+                with self.assertRaises(ValueError):
+                    _publish_pinned_loss(registry, expected_row=pin, token="other")
+                with self.assertRaises(ValueError):
+                    _prearm_operation(registry, **dict(op, operation="other"))
+                self.assertEqual(self.read(registry), halted)
+                with closing(sqlite3.connect(financial)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM evidence").fetchall(), [])
+
+    def test_pinned_loss_rejects_conflicting_enrollment_and_revision(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as directory:
+                registry, financial, identity, op = self.fixture(directory, journal)
+                pin = self.read(registry)
+                for wrong in (
+                        pin[:3] + (str(financial),) + pin[4:],
+                        pin[:9] + (1,) + pin[10:],
+                        pin[:10] + ("c"*64,) + pin[11:]):
+                    with self.assertRaises(ValueError):
+                        _publish_pinned_loss(registry, expected_row=wrong, token="loss")
+                self.assertEqual(self.read(registry), pin)
+                # A real observation remains a veto after a later revision
+                # within the same independently enrolled epoch.
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute("UPDATE veto_registry_v3 SET revision=1, commitment=?",
+                               ("b"*64,))
+                    db.commit()
+                advanced = self.read(registry)
+                financial.unlink()
+                halted = _publish_pinned_loss(registry, expected_row=pin, token="loss")
+                self.assertEqual(halted, advanced[:5] + ("loss",) + advanced[6:])
+                self.assertEqual(self.read(registry), halted)
 
     def test_pending_staging_and_loss_are_one_way(self):
         for journal in ("DELETE", "WAL"):
@@ -393,6 +462,46 @@ class FinancialOperationRegistryTests(unittest.TestCase):
                     self.assertEqual(row[13], int(scenario == "valid"))
                     self.assertEqual(row[5], "loss" if scenario == "loss" else None)
                     self.assertEqual(row[9:13], staged[9:13])
+
+    def test_receipt_fence_rejects_homogeneous_wrong_epoch_before_consumption(self):
+        from alphora._financial_operation_receipt import (
+            _RECEIPT_DDL, _append_receipt_locked,
+        )
+        for journal in ("DELETE", "WAL"):
+            for history_epoch in ("epoch", "other-epoch"):
+                with (self.subTest(journal=journal, history_epoch=history_epoch),
+                      tempfile.TemporaryDirectory() as directory):
+                    registry, financial, identity, op = self.fixture(directory, journal)
+                    with closing(sqlite3.connect(financial, isolation_level=None)) as db:
+                        db.execute("PRAGMA journal_mode=" + journal)
+                        db.execute(_RECEIPT_DDL)
+                        catalog = _catalog(db)
+                        db.execute("BEGIN IMMEDIATE")
+                        initial = _financial_state_commitment_locked(db, catalog)
+                        _append_receipt_locked(db, catalog, **dict(identity, epoch=history_epoch),
+                            revision=0, prior=initial, operation="first", request_digest="b"*64)
+                        prior = _financial_state_commitment_locked(db, catalog)
+                        db.execute("COMMIT")
+                        op = dict(op, revision=1, prior=prior)
+                        with closing(sqlite3.connect(registry)) as reg:
+                            reg.execute("UPDATE veto_registry_v3 SET revision=1, commitment=?",
+                                        (prior,))
+                            reg.commit()
+                        _prearm_operation(registry, **op)
+                        staged = _stage_expected(registry, **op, expected="c"*64)
+                        fence = _StagedCommitFence(registry, **op, expected="c"*64,
+                            expected_catalog=catalog, trusted_request_digest="d"*64)
+                        db.execute("BEGIN IMMEDIATE")
+                        before = db.total_changes
+                        if history_epoch == "epoch":
+                            fence._require_unconsumed(db)
+                        else:
+                            with self.assertRaises(ValueError):
+                                fence._require_unconsumed(db)
+                        self.assertEqual(db.total_changes, before)
+                        self.assertEqual(_financial_state_commitment_locked(db, catalog), prior)
+                        db.execute("ROLLBACK")
+                    self.assertEqual(self.read(registry), staged)
 
 if __name__ == "__main__":
     unittest.main()

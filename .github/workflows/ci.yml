@@ -49,6 +49,7 @@ jobs:
           print("Evidence only: vendor patch provenance and concurrent WAL acceptance require independent review.")
           PY
       - name: Verify Python loads the Ubuntu security package before tests
+        id: sqlite_preflight
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -93,6 +94,10 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Record loaded SQLite library and concurrent WAL smoke evidence
+        # Retain diagnostics after application-test failure, but never after a
+        # failed/skipped security preflight or cancellation. The test step
+        # remains mandatory; its failure still fails the job.
+        if: ${{ !cancelled() && steps.sqlite_preflight.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           python - <<'PY'
@@ -172,3 +177,59 @@ jobs:
                   print(f"WAL smoke: 400 commits, 200 nonempty checkpoint observations; full={full}, partial={partial}; exact totals and integrity_check OK")
           print("Smoke is not deterministic WAL-reset reproduction or vendor patch attestation.")
           PY
+
+      - name: Verify installed fixed-root LOSS status on isolated Linux runner
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          parent=/var/lib/alphora
+          root="$parent/loss-recovery-v1"
+          made_parent=0
+          made_root=0
+          cleanup() {
+            if [ "$made_root" = 1 ]; then sudo rmdir "$root"; fi
+            if [ "$made_parent" = 1 ]; then sudo rmdir "$parent"; fi
+            rm -rf -- "$tmp"
+          }
+          trap cleanup EXIT
+          test "$(id -u)" != 0
+          # Do not reuse or alter an existing trust root.
+          sudo mkdir -m 0755 "$parent"
+          made_parent=1
+          sudo mkdir -m 0700 "$root"
+          made_root=1
+          sudo chown "$(id -u):$(id -g)" "$root"
+          python -m venv --system-site-packages "$tmp/venv"
+          "$tmp/venv/bin/python" -m pip install --no-deps .
+          cd "$tmp"
+          unset PYTHONPATH
+          "$tmp/venv/bin/python" "$GITHUB_WORKSPACE/tests/installed_loss_status_smoke.py"
+
+      - name: Verify installed V2 fixed-root quarantine status on isolated Linux runner
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          parent=/var/lib/alphora
+          root="$parent/v2-quarantine-v1"
+          made_parent=0
+          made_root=0
+          cleanup() {
+            if [ "$made_root" = 1 ]; then sudo rmdir "$root"; fi
+            if [ "$made_parent" = 1 ]; then sudo rmdir "$parent"; fi
+            rm -rf -- "$tmp"
+          }
+          trap cleanup EXIT
+          test "$(id -u)" != 0
+          # Refuse to reuse any existing trust root. Synthetic runner only.
+          sudo mkdir -m 0755 "$parent"
+          made_parent=1
+          sudo mkdir -m 0700 "$root"
+          made_root=1
+          sudo chown "$(id -u):$(id -g)" "$root"
+          python -m venv --system-site-packages "$tmp/venv"
+          "$tmp/venv/bin/python" -m pip install --no-deps .
+          cd "$tmp"
+          unset PYTHONPATH
+          "$tmp/venv/bin/python" "$GITHUB_WORKSPACE/tests/installed_v2_quarantine_smoke.py"
