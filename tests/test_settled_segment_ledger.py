@@ -22,6 +22,7 @@ from alphora._session_segment_history import _SessionBoundaryV3
 OLD = "2026-12-29"
 NEW = "2026-12-30"
 OID = "a" * 64
+OID2 = "b" * 64
 AT = datetime(2026, 12, 29, 15, tzinfo=timezone.utc)
 
 
@@ -35,7 +36,8 @@ def frame(value, *, sort=False):
 
 
 class SettledSegmentLedgerTests(unittest.TestCase):
-    def receipts(self, *, side="buy", order=OID, head=None, economic_head=None):
+    def receipts(self, *, side="buy", order=OID, head=None, economic_head=None,
+                 second=None):
         scope = ("portfolio", "authority", "epoch", OLD)
         origin = frame(dict(domain="alphora-order-origin-history-v1",
                             session_id=OLD, event_count=0, tip=digest(0)), sort=True)
@@ -46,11 +48,22 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                             digest(0), digest(2), digest(3), digest(11), digest(12),
                             order, "admission")
         settle = replace(settle, request_digest=_request_digest_v2(settle))
-        boundary = _SessionBoundaryV3(3, "boundary", OLD, NEW, 1, 2, 1,
-                                      digest(3), head or digest(4), digest(12),
+        history = (admit, settle)
+        if second is not None:
+            a2 = _ReceiptV2(scope, 1, 1, 3, "admit-buy", "admission2",
+                            digest(0), digest(3), digest(5), digest(12), digest(15), second)
+            a2 = replace(a2, request_digest=_request_digest_v2(a2))
+            s2 = _ReceiptV2(scope, 1, 1, 4, "settle-buy", "settlement2",
+                            digest(0), digest(5), digest(6), digest(15), digest(16),
+                            second, "admission2")
+            s2 = replace(s2, request_digest=_request_digest_v2(s2))
+            history += (a2, s2)
+        boundary = _SessionBoundaryV3(len(history) + 1, "boundary", OLD, NEW, 1, 2, 1,
+                                      history[-1].expected, head or digest(4),
+                                      history[-1].economic_expected,
                                       economic_head or digest(13),
                                       digest(80), digest(81), origin)
-        history = (admit, settle, boundary)
+        history += (boundary,)
         chain = frame(("alphora-segment-genesis-v3", scope, 1, 1,
                        digest(1), digest(10), origin))
         for row in history:
@@ -178,12 +191,37 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                     old.mark_acked(OID, binding.broker_order_id, now=ack)
                     old.record_fill(OID, "f1", 10, D("49"), fee=D(".25"),
                                     occurred_at=stamp, now=stamp)
+                    # A second real order and venue fill make settlement
+                    # chronology distinguishable from set membership.
+                    start2 = AT + timedelta(seconds=4)
+                    ack2 = start2 + timedelta(seconds=2)
+                    stamp2 = start2 + timedelta(seconds=3)
+                    old.create(OID2, symbol="SPY", side="BUY", qty=10,
+                               limit_price=D("50"), stop_price=D("48"), now=start2)
+                    old.mark_sent(OID2, now=start2 + timedelta(seconds=1))
+                    db.execute("BEGIN IMMEDIATE")
+                    binding2 = venue.accept(event_id="accept2", client_order_id=OID2,
+                                            session_id=OLD, policy_revision="r1",
+                                            symbol="SPY", side="BUY", quantity=10,
+                                            limit_price=D("50"), at=ack2)
+                    venue.terminate(binding2, event_id="terminal2", kind="FILLED",
+                                    at=stamp2, fill=FillEvent(
+                                        "f2", binding2.broker_order_id, OID2, "SPY",
+                                        "BUY", 10, D("49"), D(".25"), stamp2))
+                    db.commit()
+                    old.mark_acked(OID2, binding2.broker_order_id, now=ack2)
+                    old.record_fill(OID2, "f2", 10, D("49"), fee=D(".25"),
+                                    occurred_at=stamp2, now=stamp2)
                     db.execute("BEGIN IMMEDIATE")
                     # Detached accounting fixture; no operational settlement.
                     db.execute("INSERT INTO buy_intents VALUES (?,?,?,?,?,?,?,?,?)",
                                (OID, "SPY", 10, "50", "48", "1", 10, "0.25", "FILLED"))
                     db.execute("INSERT INTO hypothetical_fills VALUES (?,?,?,?,?)",
                                ("f1", OID, 10, "49", "0.25"))
+                    db.execute("INSERT INTO buy_intents VALUES (?,?,?,?,?,?,?,?,?)",
+                               (OID2, "SPY", 10, "50", "48", "1", 10, "0.25", "FILLED"))
+                    db.execute("INSERT INTO hypothetical_fills VALUES (?,?,?,?,?)",
+                               ("f2", OID2, 10, "49", "0.25"))
                     observed = _observed_rows(venue, OLD, "r1")
                     db.executemany("INSERT INTO local_settlement_cursor_v1 VALUES (?,?,?,?,?,?)",
                                    observed)
@@ -194,7 +232,8 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                     catalog = _catalog(db)
                     head, economic = (_financial_state_evidence_locked(db, catalog, domain=d)[0]
                                       for d in ("receipt-content-v3", "receipt-economics-v3"))
-                    history, pins = self.receipts(head=head, economic_head=economic)
+                    history, pins = self.receipts(head=head, economic_head=economic,
+                                                  second=OID2)
                     self.set_history(db, history)
                     full = _financial_state_evidence_locked(db, catalog)[0]
                     db.commit()
@@ -209,9 +248,9 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                     for _ in range(2):
                         rows, replay = _verify_settled_segment_cursor_locked(db, catalog, **args)
                         self.assertEqual(rows, observed)
-                        self.assertEqual(replay.holdings, {"SPY": (10, D("490.25"))})
+                        self.assertEqual(replay.holdings, {"SPY": (20, D("980.50"))})
                         self.assertEqual(D(100000) - replay.spent_cash + replay.sold_cash,
-                                         D("99509.75"))
+                                         D("99019.50"))
                     self.assertEqual(tuple(db.iterdump()), before)
                     with self.assertRaises((ValueError, FinancialTransactionError)):
                         _verify_settled_segment_cursor_locked(
@@ -229,6 +268,29 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                         db.execute("ROLLBACK TO mutation")
                         db.execute("RELEASE mutation")
                     self.assertEqual(tuple(db.iterdump()), before)
+                    # Rebuild the complete structural chain with the two
+                    # valid order/settlement pairs reversed. The economic
+                    # and content heads remain identical; only the persisted
+                    # history and full commitment change.
+                    db.execute("SAVEPOINT chronology")
+                    try:
+                        swapped, swapped_pins = self.receipts(
+                            order=OID2, second=OID, head=pins["pinned_head"],
+                            economic_head=pins["pinned_economic_head"])
+                        self.set_history(db, swapped)
+                        swapped_full = _financial_state_evidence_locked(db, catalog)[0]
+                        self.assertNotEqual(swapped_full, full)
+                        changed = db.total_changes
+                        with self.assertRaisesRegex(
+                                FinancialTransactionError,
+                                "^LOCAL_SETTLEMENT_CURSOR_MISMATCH$"):
+                            _verify_settled_segment_cursor_locked(
+                                db, catalog, **dict(args, pins=swapped_pins,
+                                                    pinned_full_commitment=swapped_full))
+                        self.assertEqual(db.total_changes, changed)
+                    finally:
+                        db.execute("ROLLBACK TO chronology")
+                        db.execute("RELEASE chronology")
                     # Deliberately construct inconsistent-but-pinned synthetic
                     # states. Refresh ALL commitment domains and chain pins,
                     # so a stale digest cannot satisfy semantic rejection.
@@ -253,7 +315,7 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                                     db, catalog, domain=d)[0] for d in
                                     ("receipt-content-v3", "receipt-economics-v3"))
                                 bad_history, bad_pins = self.receipts(
-                                    head=h, economic_head=e)
+                                    head=h, economic_head=e, second=OID2)
                                 self.set_history(db, bad_history)
                                 bad_full = _financial_state_evidence_locked(db, catalog)[0]
                                 self.assertNotEqual(bad_full, full)

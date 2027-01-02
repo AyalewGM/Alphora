@@ -246,6 +246,7 @@ def _verify_settled_segment_cursor_locked(db, expected_catalog, *, ledger, venue
              and all(e[3] in ("ACCEPTED", "FILLED") for e in events))
     by_fill = {r[0]: r for r in fills}
     observed, seen = [], set()
+    settled_order_ids = []
     settled_buys = {}
     for event in events:
         if event[3] != "FILLED":
@@ -263,9 +264,16 @@ def _verify_settled_segment_cursor_locked(db, expected_catalog, *, ledger, venue
         if order.side == "BUY":
             settled_buys[order.client_order_id] = (order, receipt)
         seen.add(raw[2])
+        settled_order_ids.append(raw[2])
         observed.append((event[0], event[1], event[5], event[6],
                          origin, settled_policy_revision))
     _require(seen == set(orders))
+    # The guarded full-fill writer commits only the next cursor prefix.
+    # A matching set of orders cannot establish that V3 receipt history
+    # preserves that economic posting chronology (including across sessions).
+    _require(tuple(settled_order_ids) == tuple(
+        r.order for r in history if type(r) is _ReceiptV2
+        and r.kind.startswith("settle-")))
     _require_settled_buy_intents_locked(db, settled_buys)
     observed = tuple(observed)
     cursor = _SettlementCursor(db)
