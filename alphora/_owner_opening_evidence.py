@@ -199,6 +199,36 @@ def _inspect_at_root(root, *, plan=False, expected_catalog, segment_pins, venue_
                               pins["pinned_economic_head"]):
                     raise ValueError(_ERROR)
                 changes = db.total_changes
+                # Authenticate the actual V3 order/cursor projection on the
+                # same enrolled connection, not just the structural history
+                # and aggregate store commitment. For the current observation-
+                # only owner this means zero admitted/settled orders. Do not
+                # let a matching legacy ledger disguise untyped financial
+                # history. The legacy snapshot check below remains mandatory.
+                from .orders import OrderLedger
+                from .broker._local_venue_lifecycle import _LocalVenueLifecycle
+                from .reservations import OfflineReservations
+                from .risk import DEFAULT_RISK_POLICY
+                from ._local_settlement_cursor import (
+                    _verify_settled_segment_cursor_locked,
+                    _require_replay_matches_book,
+                )
+                if doc["origin_history"][0] != 0:
+                    raise ValueError(_ERROR)
+                ledger = OrderLedger.__new__(OrderLedger)
+                ledger._db = db
+                ledger._session = doc["previous_session"]
+                _, replay = _verify_settled_segment_cursor_locked(
+                    db, expected_catalog, ledger=ledger,
+                    venue=_LocalVenueLifecycle(db), pins=pins,
+                    settled_policy_revision=doc["settled_policy_revision"],
+                    pinned_full_commitment=doc["commitment"])
+                book = OfflineReservations._from_bound_connection(
+                    db, session_id=doc["previous_session"],
+                    policy=DEFAULT_RISK_POLICY)
+                _require_replay_matches_book(replay, book._snapshot())
+                if db.total_changes != changes or not db.in_transaction:
+                    raise ValueError(_ERROR)
                 valuation = _inspect_opening_snapshot_locked(
                     db, expected_catalog=expected_catalog,
                     previous_session=doc["previous_session"], venue_config=venue_config,

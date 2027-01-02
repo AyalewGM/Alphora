@@ -690,3 +690,61 @@ class OpeningValuationTests(unittest.TestCase):
                     db.execute("BEGIN IMMEDIATE")
                     self.assertEqual(_financial_state_evidence_locked(db, catalog)[0], expected)
                     db.rollback()
+
+                # Re-pin an inconsistent synthetic predecessor with an
+                # unmatched BUY intent. All three state commitments, the
+                # structural chain and the owner manifest agree with the
+                # altered bytes. The authenticated owner must still reject
+                # the absence of a corresponding typed admission/settlement,
+                # before invoking the legacy opening snapshot.
+                from alphora._financial_transaction import FinancialTransactionError
+                with closing(fixture.connect(path, journal)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("INSERT INTO main.buy_intents VALUES (?,?,?,?,?,?,?,?,?)",
+                               ("untyped", "SPY", 1, "50", "48", "1", 0, "0", "OPEN"))
+                    altered_content, altered_econ = (
+                        _financial_state_evidence_locked(db, catalog, domain=d)[0]
+                        for d in ("receipt-content-v3", "receipt-economics-v3"))
+                    altered_row = replace(
+                        row, expected=altered_content, economic_prior=altered_econ,
+                        economic_expected=altered_econ)
+                    altered_row = replace(altered_row,
+                                          request_digest=_request_digest_v2(altered_row))
+                    altered_chain = digest(("alphora-segment-genesis-v3", scope, 0, 0,
+                                            prior, altered_econ, origin), False)
+                    altered_pins = successor | dict(
+                        economic_genesis=altered_econ, pinned_head=altered_content,
+                        pinned_economic_head=altered_econ,
+                        pinned_chain=digest(("alphora-segment-chain-v3", altered_chain,
+                                            "observation-or-order-v2", astuple(altered_row)), False))
+                    db.execute("UPDATE main.financial_operation_receipts_v3 SET evidence=? "
+                               "WHERE successor=1", (_encode(altered_row),))
+                    altered_full = _financial_state_evidence_locked(db, catalog)[0]
+                    db.commit()
+                altered_terminal = terminals[0][:3] + (altered_full,)
+                with closing(sqlite3.connect(registry)) as db:
+                    db.execute("UPDATE veto_registry_v3 SET commitment=? WHERE id=1",
+                               (altered_full,))
+                    db.execute("UPDATE veto_registry_v3_terminal SET commitment=? WHERE revision=1",
+                               (altered_full,))
+                    db.commit()
+                provision(manifest | dict(commitment=altered_full,
+                    terminals=digest((altered_terminal,)), segment_pins=digest(altered_pins),
+                    opening_evidence=self.pin("", "100000", cash="100000", positions=[],
+                                              predecessor=altered_full)))
+                with patch.object(owner_opening, "_inspect_opening_snapshot_locked",
+                                  side_effect=AssertionError("V3 replay must reject first")):
+                    with self.assertRaisesRegex(FinancialTransactionError,
+                                                "^LOCAL_SETTLEMENT_CURSOR_MISMATCH$"):
+                        _inspect_at_root(root, **(args | dict(segment_pins=altered_pins)))
+                with closing(fixture.connect(path, journal)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(_financial_state_evidence_locked(db, catalog)[0],
+                                     altered_full)
+                    db.rollback()
+                with closing(sqlite3.connect(registry)) as db:
+                    self.assertEqual(db.execute("SELECT * FROM veto_registry_v3").fetchone(),
+                                     finalized[:10] + (altered_full,) + finalized[11:])
+                    self.assertEqual(tuple(db.execute(
+                        "SELECT * FROM veto_registry_v3_terminal ORDER BY revision")),
+                        (altered_terminal,))
