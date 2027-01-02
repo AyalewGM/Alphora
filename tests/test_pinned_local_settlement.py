@@ -695,7 +695,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
             self._exercise_settlement("legacy_upgrade",
                                       legacy_factory=legacy_genesis)
 
-    def _check_settled_opening_valuation(self, db, catalog):
+    def _check_settled_opening_valuation(self, db, catalog, *, liquidated=False):
         """Detached synthetic copy of actual posted state; no rollover authority."""
         from datetime import date, datetime, timezone
         import hashlib
@@ -721,8 +721,13 @@ class PinnedFirstSettlementTests(unittest.TestCase):
             source="synthetic", revision="1", license_claim="synthetic",
             as_of=available)
         checkpoint = SessionEquityCheckpoint(db)
-        # Fixture-only previous close: $94,999 cash + 100 x $50.01.
-        # No update to the protected original or its external registry.
+        # Fixture-only final close on a detached copy of actual guarded
+        # settlement: $94,999 cash + 100 x $50.01, or $100,498 cash after
+        # the protected full SELL. Never modify the enrolled original.
+        cash = "100498" if liquidated else "94999"
+        close_equity = "100498" if liquidated else "100000"
+        scenarios = ((None, "100498", "0"),) if liquidated else (
+            ("100.01", "105000", "5000"), ("0.01", "95000", "-5000"))
         origin = hashlib.sha256(json.dumps({
             "domain": "alphora-order-origin-history-v1",
             "session_id": fixture.SESSION, "event_count": 0, "tip": "0" * 64,
@@ -731,14 +736,13 @@ class PinnedFirstSettlementTests(unittest.TestCase):
         verified = []
         with _financial_write(db, snapshots) as owner:
             owner.apply("financial", checkpoint._observe_in_transaction,
-                session_id=fixture.SESSION, equity=D("100000"),
+                session_id=fixture.SESSION, equity=D(close_equity),
                 receipt=fixture.MARK, expected_revision=0,
                 reconciled=True, marks_verified=True)
             prior = checkpoint._snapshot_in_transaction()
             commitment = _financial_state_commitment_locked(db, catalog)
             before = tuple(db.iterdump())
-            for price, equity, gap in (("100.01", "105000", "5000"),
-                                       ("0.01", "95000", "-5000")):
+            for price, equity, gap in scenarios:
                 with self.subTest(opening=equity):
                     mark_receipt = "d" * 64
                     utc = lambda t: t.astimezone(timezone.utc).isoformat()
@@ -750,14 +754,15 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         "previous_opening_receipt": prior.opening_receipt,
                         "previous_mark_receipt": prior.last_mark_receipt,
                         "previous_opening_equity": "100000",
-                        "previous_close_equity": "100000",
+                        "previous_close_equity": close_equity,
                         "policy_receipt": prior.policy_receipt,
                         "predecessor_financial_receipt": commitment,
                         "calendar_receipt": calendar.sha256, "venue": "XNYS",
                         "previous_close_at": utc(close), "opening_at": utc(opening),
                         "final_mark_received_at": utc(close), "decision_cutoff": utc(opening),
-                        "cash": "94999",
-                        "positions": [["SPY", 100, price, mark_receipt, utc(opening)]],
+                        "cash": cash,
+                        "positions": [] if liquidated else [
+                            ["SPY", 100, price, mark_receipt, utc(opening)]],
                         "opening_equity": equity,
                     }
                     evidence = hashlib.sha256(json.dumps(
@@ -770,7 +775,7 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         calendar=calendar, expected_calendar_sha256=calendar.sha256,
                         expected_venue_mic="XNYS", final_mark_at=close,
                         final_mark_received_at=close, opening_at=opening,
-                        decision_cutoff=opening, marks=(OpeningMark(
+                        decision_cutoff=opening, marks=() if liquidated else (OpeningMark(
                             "SPY", D(price), opening, mark_receipt, opening),),
                         expected_revision=prior.revision, expected_evidence_receipt=evidence)
                     result = _inspect_common_owner_opening_locked(db, owner=owner, **args)
@@ -802,10 +807,41 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                                 zero_pending=True, verified_calendar=True)
                 self.assertEqual(tuple(db.iterdump()), before)
                 self.assertEqual(checkpoint.snapshot(), prior)
-        with self.assertRaises(ValueError):
+        if not liquidated:
+            with self.assertRaises(ValueError):
+                with _financial_write(db, snapshots) as owner:
+                    _inspect_common_owner_opening_locked(db, owner=owner, **dict(args, marks=()))
+            self.assertEqual(tuple(db.iterdump()), before)
+        else:
+            # Persist a safe but stale closing observation on this detached
+            # copy, then independently re-pin both the store and valuation.
+            # The cash-only close still cannot differ from settled cash.
             with _financial_write(db, snapshots) as owner:
-                _inspect_common_owner_opening_locked(db, owner=owner, **dict(args, marks=()))
-        self.assertEqual(tuple(db.iterdump()), before)
+                owner.apply("financial", checkpoint._observe_in_transaction,
+                    session_id=fixture.SESSION, equity=D("100000"),
+                    receipt="e" * 64, expected_revision=prior.revision,
+                    reconciled=True, marks_verified=True)
+                stale = checkpoint._snapshot_in_transaction()
+                stale_commitment = _financial_state_commitment_locked(db, catalog)
+            stale_payload = dict(payload, previous_revision=stale.revision,
+                previous_mark_receipt=stale.last_mark_receipt,
+                previous_close_equity="100000",
+                predecessor_financial_receipt=stale_commitment)
+            stale_digest = hashlib.sha256(json.dumps(
+                stale_payload, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True).encode("ascii")).hexdigest()
+            stale_args = dict(args, expected_revision=stale.revision,
+                predecessor_financial_receipt=stale_commitment,
+                expected_evidence_receipt=stale_digest)
+            stale_before = tuple(db.iterdump())
+            with self.assertRaisesRegex(FinancialTransactionError,
+                                        "FINANCIAL_TRANSACTION_UNUSABLE"):
+                with _financial_write(db, snapshots) as owner:
+                    with self.assertRaisesRegex(ValueError,
+                                                "OPENING_FLAT_BOOK_CLOSE_MISMATCH"):
+                        _inspect_common_owner_opening_locked(db, owner=owner, **stale_args)
+            self.assertEqual(tuple(db.iterdump()), stale_before)
+            self.assertEqual(checkpoint.snapshot(), stale)
 
     def _exercise_settlement(self, mode, *, persisted_book_halt=False,
                              legacy_factory=None):
@@ -2231,6 +2267,18 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         registry, **recovery, required_loss=None), settled)
                     with closing(fixture.connect(store, journal)) as db:
                         self.assertEqual(tuple(db.iterdump()), settled_dump)
+                        with closing(sqlite3.connect(root / "liquidated-opening.db",
+                                                     isolation_level=None)) as copy:
+                            db.backup(copy)
+                            self.assertEqual(copy.execute(
+                                "PRAGMA journal_mode=" + journal).fetchone()[0].upper(), journal)
+                            copy.execute("PRAGMA foreign_keys=ON")
+                            self._check_settled_opening_valuation(copy, catalog,
+                                                                  liquidated=True)
+                        self.assertEqual(tuple(db.iterdump()), settled_dump)
+                    with closing(sqlite3.connect(registry)) as reg:
+                        self.assertEqual(reg.execute(
+                            "SELECT * FROM veto_registry_v3").fetchone(), settled)
                 if mode == "opening_valuation":
                     with closing(fixture.connect(store, journal)) as original:
                         with closing(sqlite3.connect(root / "opening-copy.db", isolation_level=None)) as copy:

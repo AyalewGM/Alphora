@@ -255,6 +255,12 @@ def _inspect_opening_snapshot_locked(
             or db.execute("SELECT 1 FROM main.orders WHERE status != 'FILLED' LIMIT 1").fetchone()
             or db.execute("SELECT 1 FROM main.buy_intents WHERE status != 'FILLED' LIMIT 1").fetchone()):
         raise ValueError("OPENING_OBLIGATIONS_OR_HALT_UNRESOLVED")
+    # With no holdings and no pending obligations, the closing equity is
+    # exactly durable cash. A matching store commitment cannot turn a stale
+    # pre-liquidation mark into the final close of a fully settled book.
+    # No external cash flows are supported by this bounded owner.
+    if not snapshot.positions and prior.last_equity != snapshot.cash:
+        raise ValueError("OPENING_FLAT_BOOK_CLOSE_MISMATCH")
     # Require all venue bindings to have a corresponding fully posted ledger
     # order. Full-fill economics and settlement cursor were checked above.
     ledger_ids = set(db.execute("SELECT broker_order_id FROM main.orders"))
