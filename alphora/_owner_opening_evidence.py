@@ -139,7 +139,7 @@ def inspect_owner_pinned_rollover_plan(**evidence):
 
 def _inspect_at_root(root, *, plan=False, expected_catalog, segment_pins, venue_config,
                      calendar, final_mark_at, final_mark_received_at, opening_at,
-                     decision_cutoff, marks):
+                     decision_cutoff, marks, closing_marks=()):
     # Read independent pins before locking. Unlike the legacy shared writer,
     # this dedicated V3 inspection path never invokes a financial mutation.
     # Stable owner-controlled directories are assumed, as in installed LOSS.
@@ -210,7 +210,7 @@ def _inspect_at_root(root, *, plan=False, expected_catalog, segment_pins, venue_
                     expected_venue_mic=doc["venue"], final_mark_at=final_mark_at,
                     final_mark_received_at=final_mark_received_at, opening_at=opening_at,
                     decision_cutoff=decision_cutoff, marks=marks,
-                    expected_revision=doc["checkpoint_revision"],
+                    closing_marks=closing_marks, expected_revision=doc["checkpoint_revision"],
                     expected_evidence_receipt=doc["opening_evidence"])
                 result = valuation
                 if plan:

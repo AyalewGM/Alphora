@@ -58,12 +58,16 @@ def inspect_opening_valuation(
     expected_venue_mic, final_mark_at, final_mark_received_at, opening_at,
     decision_cutoff, cash, positions, marks,
     predecessor_financial_receipt, expected_revision, expected_evidence_receipt,
+    closing_marks=(),
 ):
     """Compare a complete opening valuation to an independently retained pin.
 
     Inputs are canonical offline evidence, not attestations of authenticity.
     Positions are (symbol, integer shares) pairs. Marks must cover exactly
     those positions at the verified opening instant, with source receipts.
+    A retained-position book also requires one closing mark per durable
+    position at the previous verified close, bound into the evidence pin.
+    OpeningMark is the shared timestamped quote record for both boundaries.
     Availability timestamps must precede the pinned decision cutoff. They
     are claims until verified against independently retained source records.
     No rounding to fit the current cent-only checkpoint is permitted.
@@ -119,6 +123,31 @@ def inspect_opening_valuation(
             raise ValueError("INVALID_OPENING_POSITION")
         quantities[symbol] = quantity
     cash_units = cash_scaled(cash)
+    # A non-flat checkpoint's last equity is not sufficient evidence of
+    # its final close. Recompute from the same reconciled holdings and
+    # independently pinned closing quotes, without rounding.
+    if type(closing_marks) is not tuple or len(closing_marks) != len(quantities):
+        raise ValueError("INCOMPLETE_CLOSING_MARKS")
+    closing_entries = {}
+    closing_equity = cash_units
+    for mark in closing_marks:
+        if type(mark) is not OpeningMark:
+            raise ValueError("INVALID_CLOSING_MARK")
+        symbol = _symbol(mark.symbol)
+        if (symbol not in quantities or symbol in closing_entries
+                or _utc(mark.observed_at) != window.previous_close_utc):
+            raise ValueError("INCOMPLETE_OR_STALE_CLOSING_MARK")
+        received = _utc(mark.received_at)
+        if not window.previous_close_utc <= received <= final_received:
+            raise ValueError("CLOSING_MARK_UNAVAILABLE_AT_OBSERVATION")
+        _receipt(mark.source_receipt)
+        price = quote_scaled(mark.price)
+        closing_equity += quantities[symbol] * price
+        closing_entries[symbol] = [symbol, quantities[symbol],
+                                   encode_valuation(price), mark.source_receipt,
+                                   received.isoformat()]
+    if closing_entries.keys() != quantities.keys() or closing_equity != previous_close:
+        raise ValueError("OPENING_CLOSE_EQUITY_MISMATCH")
     equity = cash_units
     entries = {}
     for mark in marks:
@@ -160,6 +189,11 @@ def inspect_opening_valuation(
         "positions": [entries[symbol] for symbol in sorted(entries)],
         "opening_equity": encode_valuation(equity),
     }
+    # Flat v2 pins retain their existing representation. Non-flat v2 pins
+    # cannot authenticate close quotes; require a distinct evidence domain.
+    if quantities:
+        payload["domain"] = "alphora-paper-opening-valuation-v3"
+        payload["closing_positions"] = [closing_entries[s] for s in sorted(closing_entries)]
     digest = hashlib.sha256(json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("ascii")).hexdigest()

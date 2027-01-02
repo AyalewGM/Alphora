@@ -40,7 +40,8 @@ class OpeningValuationTests(unittest.TestCase):
             False, policy, policy.receipt())
 
     def pin(self, price, equity, *, cash="90000", positions=None,
-            predecessor=C, received=None, cutoff=None):
+            predecessor=C, received=None, cutoff=None, close_equity="100000",
+            closing_positions=None):
         received = received or self.open
         cutoff = cutoff or self.open
         if positions is None:
@@ -53,7 +54,7 @@ class OpeningValuationTests(unittest.TestCase):
             "previous_session": "2026-11-27", "next_session": "2026-11-30",
             "previous_revision": 1, "previous_opening_receipt": A,
             "previous_mark_receipt": B, "previous_opening_equity": "100000",
-            "previous_close_equity": "100000",
+            "previous_close_equity": close_equity,
             "policy_receipt": self.prior.policy_receipt,
             "predecessor_financial_receipt": predecessor,
             "calendar_receipt": self.calendar.sha256, "venue": "XNYS",
@@ -64,6 +65,10 @@ class OpeningValuationTests(unittest.TestCase):
             "cash": cash, "positions": positions,
             "opening_equity": equity,
         }
+        if positions:
+            payload["domain"] = "alphora-paper-opening-valuation-v3"
+            payload["closing_positions"] = closing_positions if closing_positions is not None else [
+                ["ABC", 100, "100", B, self.close.astimezone(timezone.utc).isoformat()]]
         return hashlib.sha256(json.dumps(payload, sort_keys=True,
             separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
 
@@ -74,6 +79,7 @@ class OpeningValuationTests(unittest.TestCase):
                     opening_at=self.open, final_mark_received_at=self.close,
                     decision_cutoff=self.open, cash=D("90000"), positions=(("ABC", 100),),
                     marks=(OpeningMark("ABC", D(price), self.open, M, self.open),),
+                    closing_marks=(OpeningMark("ABC", D("100"), self.close, B, self.close),),
                     predecessor_financial_receipt=C, expected_revision=1,
                     expected_evidence_receipt=self.pin(price, equity))
         args.update(changes)
@@ -108,6 +114,21 @@ class OpeningValuationTests(unittest.TestCase):
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.check(**changes)
+
+    def test_retained_position_close_requires_exact_pinned_quotes(self):
+        close = OpeningMark("ABC", D("100"), self.close, B, self.close)
+        for marks in ((), (replace(close, observed_at=self.close - timedelta(seconds=1)),),
+                      (replace(close, received_at=self.close + timedelta(seconds=1)),),
+                      (replace(close, symbol="XYZ"),)):
+            with self.subTest(marks=marks), self.assertRaises(ValueError):
+                self.check(closing_marks=marks)
+        with self.assertRaisesRegex(ValueError, "OPENING_EVIDENCE_PIN_MISMATCH"):
+            self.check(closing_marks=(replace(close, source_receipt=M),))
+        # Re-pin the stale checkpoint, not the true close: matching hashes
+        # must not override independently supplied exact financial evidence.
+        with self.assertRaisesRegex(ValueError, "OPENING_CLOSE_EQUITY_MISMATCH"):
+            self.check(prior=replace(self.prior, last_equity=D("101000")),
+                       expected_evidence_receipt=self.pin("150", "105000", close_equity="101000"))
 
     def test_pin_binds_financial_lineage_calendar_policy_and_values(self):
         for changes in (

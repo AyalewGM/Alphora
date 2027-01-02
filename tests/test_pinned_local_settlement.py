@@ -765,6 +765,10 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             ["SPY", 100, price, mark_receipt, utc(opening)]],
                         "opening_equity": equity,
                     }
+                    if not liquidated:
+                        payload["domain"] = "alphora-paper-opening-valuation-v3"
+                        payload["closing_positions"] = [
+                            ["SPY", 100, "50.01", fixture.MARK, utc(close)]]
                     evidence = hashlib.sha256(json.dumps(
                         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
                     ).encode("ascii")).hexdigest()
@@ -777,6 +781,8 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                         final_mark_received_at=close, opening_at=opening,
                         decision_cutoff=opening, marks=() if liquidated else (OpeningMark(
                             "SPY", D(price), opening, mark_receipt, opening),),
+                        closing_marks=() if liquidated else (OpeningMark(
+                            "SPY", D("50.01"), close, fixture.MARK, close),),
                         expected_revision=prior.revision, expected_evidence_receipt=evidence)
                     result = _inspect_common_owner_opening_locked(db, owner=owner, **args)
                     self.assertEqual((result.opening_equity, result.overnight_change),
@@ -812,36 +818,38 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                 with _financial_write(db, snapshots) as owner:
                     _inspect_common_owner_opening_locked(db, owner=owner, **dict(args, marks=()))
             self.assertEqual(tuple(db.iterdump()), before)
-        else:
-            # Persist a safe but stale closing observation on this detached
-            # copy, then independently re-pin both the store and valuation.
-            # The cash-only close still cannot differ from settled cash.
+        # Persist a safe but stale closing observation on this detached
+        # copy, then independently re-pin both the store and valuation.
+        # Neither a cash-only nor retained-position book can contradict
+        # the reconciled cash and independently pinned closing marks.
+        stale_equity = "100000" if liquidated else "101000"
+        with _financial_write(db, snapshots) as owner:
+            owner.apply("financial", checkpoint._observe_in_transaction,
+                session_id=fixture.SESSION, equity=D(stale_equity),
+                receipt="e" * 64, expected_revision=prior.revision,
+                reconciled=True, marks_verified=True)
+            stale = checkpoint._snapshot_in_transaction()
+            stale_commitment = _financial_state_commitment_locked(db, catalog)
+        stale_payload = dict(payload, previous_revision=stale.revision,
+            previous_mark_receipt=stale.last_mark_receipt,
+            previous_close_equity=stale_equity,
+            predecessor_financial_receipt=stale_commitment)
+        stale_digest = hashlib.sha256(json.dumps(
+            stale_payload, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True).encode("ascii")).hexdigest()
+        stale_args = dict(args, expected_revision=stale.revision,
+            predecessor_financial_receipt=stale_commitment,
+            expected_evidence_receipt=stale_digest)
+        stale_before = tuple(db.iterdump())
+        with self.assertRaisesRegex(FinancialTransactionError,
+                                    "FINANCIAL_TRANSACTION_UNUSABLE"):
             with _financial_write(db, snapshots) as owner:
-                owner.apply("financial", checkpoint._observe_in_transaction,
-                    session_id=fixture.SESSION, equity=D("100000"),
-                    receipt="e" * 64, expected_revision=prior.revision,
-                    reconciled=True, marks_verified=True)
-                stale = checkpoint._snapshot_in_transaction()
-                stale_commitment = _financial_state_commitment_locked(db, catalog)
-            stale_payload = dict(payload, previous_revision=stale.revision,
-                previous_mark_receipt=stale.last_mark_receipt,
-                previous_close_equity="100000",
-                predecessor_financial_receipt=stale_commitment)
-            stale_digest = hashlib.sha256(json.dumps(
-                stale_payload, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=True).encode("ascii")).hexdigest()
-            stale_args = dict(args, expected_revision=stale.revision,
-                predecessor_financial_receipt=stale_commitment,
-                expected_evidence_receipt=stale_digest)
-            stale_before = tuple(db.iterdump())
-            with self.assertRaisesRegex(FinancialTransactionError,
-                                        "FINANCIAL_TRANSACTION_UNUSABLE"):
-                with _financial_write(db, snapshots) as owner:
-                    with self.assertRaisesRegex(ValueError,
-                                                "OPENING_FLAT_BOOK_CLOSE_MISMATCH"):
-                        _inspect_common_owner_opening_locked(db, owner=owner, **stale_args)
-            self.assertEqual(tuple(db.iterdump()), stale_before)
-            self.assertEqual(checkpoint.snapshot(), stale)
+                with self.assertRaisesRegex(ValueError,
+                                            "OPENING_FLAT_BOOK_CLOSE_MISMATCH" if liquidated
+                                            else "OPENING_CLOSE_EQUITY_MISMATCH"):
+                    _inspect_common_owner_opening_locked(db, owner=owner, **stale_args)
+        self.assertEqual(tuple(db.iterdump()), stale_before)
+        self.assertEqual(checkpoint.snapshot(), stale)
 
     def _exercise_settlement(self, mode, *, persisted_book_halt=False,
                              legacy_factory=None):
