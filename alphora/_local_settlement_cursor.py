@@ -245,6 +245,7 @@ def _verify_settled_segment_cursor_locked(db, expected_catalog, *, ledger, venue
              and all(e[3] in ("ACCEPTED", "FILLED") for e in events))
     by_fill = {r[0]: r for r in fills}
     observed, seen = [], set()
+    settled_buys = {}
     for event in events:
         if event[3] != "FILLED":
             continue
@@ -258,10 +259,13 @@ def _verify_settled_segment_cursor_locked(db, expected_catalog, *, ledger, venue
             db, venue, order, terminal_event_id=event[1],
             expected_session=origin, expected_policy_revision=settled_policy_revision)
         _require(receipt.fill_id == event[5] and raw[1] == event[2])
+        if order.side == "BUY":
+            settled_buys[order.client_order_id] = (order, receipt)
         seen.add(raw[2])
         observed.append((event[0], event[1], event[5], event[6],
                          origin, settled_policy_revision))
     _require(seen == set(orders))
+    _require_settled_buy_intents_locked(db, settled_buys)
     observed = tuple(observed)
     cursor = _SettlementCursor(db)
     _require_journal_prefix(cursor, venue, observed)
@@ -271,6 +275,33 @@ def _verify_settled_segment_cursor_locked(db, expected_catalog, *, ledger, venue
     # The common owner still must compare replay against the guarded book
     # snapshot, checkpoint, registry and veto. No mutation is made here.
     return observed, replay
+
+
+def _require_settled_buy_intents_locked(db, expected):
+    """V3 settled-only intent concordance, not a guarded book snapshot.
+
+    An authenticated commitment establishes identity of bytes, not their
+    financial semantics. Reject unmatched or unsettled intents and bind
+    reservation terms to the replayed order and its one full fill.
+    The existing V1 posting path and all operational vetoes are unchanged.
+    """
+    _require(db.in_transaction)
+    rows = tuple(db.execute(
+        "SELECT id,symbol,qty,limit_price,stop_price,fee_budget,filled,"
+        "fees_paid,status FROM main.buy_intents"))
+    _require(len(rows) == len(expected)
+             and {row[0] for row in rows} == set(expected))
+    for ident, symbol, qty, limit, stop, budget, filled, paid, status in rows:
+        order, receipt = expected[ident]
+        limit, stop, budget, paid = map(_decimal, (limit, stop, budget, paid))
+        _require(all(value.is_finite() for value in (limit, stop, budget, paid))
+                 and type(qty) is int and type(filled) is int
+                 and (symbol, qty, limit, stop, filled, status) ==
+                 (order.symbol, order.qty, order.limit_price, order.stop_price,
+                  order.filled, "FILLED")
+                 and filled == receipt.qty == qty
+                 and 0 < stop < receipt.price <= limit
+                 and 0 <= paid == receipt.fee <= budget)
 
 
 def _verify_posted_ids(cursor, expected):

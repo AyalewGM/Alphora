@@ -229,4 +229,43 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                         db.execute("ROLLBACK TO mutation")
                         db.execute("RELEASE mutation")
                     self.assertEqual(tuple(db.iterdump()), before)
+                    # Deliberately construct inconsistent-but-pinned synthetic
+                    # states. Refresh ALL commitment domains and chain pins,
+                    # so a stale digest cannot satisfy semantic rejection.
+                    for mutation in (
+                            "UPDATE buy_intents SET limit_price='51'",
+                            "UPDATE buy_intents SET stop_price='47'",
+                            "UPDATE buy_intents SET qty=11",
+                            "UPDATE buy_intents SET filled=9",
+                            "UPDATE buy_intents SET status='OPEN'",
+                            "UPDATE buy_intents SET fees_paid='0.26'",
+                            "UPDATE buy_intents SET fee_budget='0.24'",
+                            "UPDATE buy_intents SET symbol='QQQ'",
+                            "INSERT INTO buy_intents VALUES "
+                            "('unmatched','SPY',1,'50','48','1',0,'0','OPEN')"):
+                        with self.subTest(semantic=mutation):
+                            db.execute("SAVEPOINT semantic")
+                            try:
+                                db.execute(mutation)
+                                h, e = (_financial_state_evidence_locked(
+                                    db, catalog, domain=d)[0] for d in
+                                    ("receipt-content-v3", "receipt-economics-v3"))
+                                bad_history, bad_pins = self.receipts(
+                                    head=h, economic_head=e)
+                                self.set_history(db, bad_history)
+                                bad_full = _financial_state_evidence_locked(db, catalog)[0]
+                                self.assertNotEqual(bad_full, full)
+                                bad_args = dict(args, pins=bad_pins,
+                                                pinned_full_commitment=bad_full)
+                                changed = db.total_changes
+                                with self.assertRaisesRegex(
+                                        FinancialTransactionError,
+                                        "^LOCAL_SETTLEMENT_CURSOR_MISMATCH$"):
+                                    _verify_settled_segment_cursor_locked(
+                                        db, catalog, **bad_args)
+                                self.assertEqual(db.total_changes, changed)
+                            finally:
+                                db.execute("ROLLBACK TO semantic")
+                                db.execute("RELEASE semantic")
+                    self.assertEqual(tuple(db.iterdump()), before)
                     db.rollback()
