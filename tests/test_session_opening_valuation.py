@@ -130,6 +130,47 @@ class OpeningValuationTests(unittest.TestCase):
             self.check(prior=replace(self.prior, last_equity=D("101000")),
                        expected_evidence_receipt=self.pin("150", "105000", close_equity="101000"))
 
+    def test_equal_total_closing_quotes_cannot_replace_pinned_symbol_evidence(self):
+        # Same aggregate close is insufficient: the independent pin binds
+        # each symbol's quantity, price, receipt and availability.
+        close_at = self.close.astimezone(timezone.utc).isoformat()
+        open_at = self.open.astimezone(timezone.utc).isoformat()
+        positions = (("ABC", 100), ("XYZ", 100))
+        opening = (OpeningMark("ABC", D("50"), self.open, M, self.open),
+                   OpeningMark("XYZ", D("100"), self.open, C, self.open))
+        closing = (OpeningMark("ABC", D("40"), self.close, B, self.close),
+                   OpeningMark("XYZ", D("60"), self.close, A, self.close))
+        pin = self.pin("", "105000", positions=[
+            ["ABC", 100, "50", M, open_at],
+            ["XYZ", 100, "100", C, open_at]],
+            closing_positions=[
+                ["ABC", 100, "40", B, close_at],
+                ["XYZ", 100, "60", A, close_at]])
+        args = dict(positions=positions, marks=opening, closing_marks=closing,
+                    expected_evidence_receipt=pin)
+        for precision in (3, 28, 80):
+            with self.subTest(precision=precision), localcontext() as ctx:
+                ctx.prec = precision
+                result = self.check(**args)
+                self.assertEqual(result.opening_equity, D("105000"))
+                self.assertEqual(result.overnight_change, D("5000"))
+                self.assertEqual(result.evidence_receipt, pin)
+                self.assertEqual(self.check(**(args | dict(
+                    positions=positions[::-1], marks=opening[::-1],
+                    closing_marks=closing[::-1]))), result)
+                # Swapping or offsetting prices preserves the closing total;
+                # changing source receipts does not change it either.
+                for altered in (
+                    (replace(closing[0], price=D("60")),
+                     replace(closing[1], price=D("40"))),
+                    (replace(closing[0], price=D("40.01")),
+                     replace(closing[1], price=D("59.99"))),
+                    (replace(closing[0], source_receipt=A),
+                     replace(closing[1], source_receipt=B)),
+                ):
+                    with self.assertRaisesRegex(ValueError, "OPENING_EVIDENCE_PIN_MISMATCH"):
+                        self.check(**(args | dict(closing_marks=altered)))
+
     def test_pin_binds_financial_lineage_calendar_policy_and_values(self):
         for changes in (
             {"cash": D("90001")},
