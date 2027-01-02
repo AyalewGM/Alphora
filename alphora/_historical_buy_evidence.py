@@ -89,7 +89,8 @@ def _require_cash_only_buy_evidence(evidence, *, expected_digest):
     establish zero positions. No external marks, partial holds, policy
     activation, SELL authorization or persisted halt transitions here.
     """
-    if not compare_digest(_cash_only_buy_digest(evidence), _digest(expected_digest)):
+    _digest(expected_digest)
+    if not compare_digest(_cash_only_buy_digest(evidence), expected_digest):
         raise ValueError(_ERROR)
     cash = cash_scaled(evidence.cash)
     opening = scaled(evidence.opening, positive=True)

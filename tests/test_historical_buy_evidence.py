@@ -83,6 +83,15 @@ class HistoricalBuyEvidenceTests(unittest.TestCase):
                 _require_cash_only_buy_evidence(altered, expected_digest=pin)
         self.assertIsNone(_require_cash_only_buy_evidence(ev, expected_digest=pin))
 
+    def test_invalid_expected_digest_rejected(self):
+        ev = sample(quantity=10)
+        pin = _cash_only_buy_digest(ev)
+        for bad in (None, 123, True, b"0" * 64, "0" * 63, "0" * 65,
+                    "G" * 64, pin.upper(), "0" * 64):
+            with self.subTest(pin=bad), self.assertRaises(ValueError):
+                _require_cash_only_buy_evidence(ev, expected_digest=bad)
+        self.assertIsNone(_require_cash_only_buy_evidence(ev, expected_digest=pin))
+
     def test_malformed_and_duplicate_pending_rejected(self):
         for ev in (sample(quantity=True), sample(fee=D("NaN")),
                    sample(limit=D("100.001")), sample(halted=0),
