@@ -121,16 +121,22 @@ class _BookReplay:
                 or not _money(basis_retired, positive=True)):
             raise ValueError("BOOK_STATE_CORRUPT")
         old_qty, old_cost = self.holdings.get(symbol, (0, D(0)))
-        if qty > old_qty or fee > price * qty:
+        if qty > old_qty:
             raise ValueError("BOOK_STATE_CORRUPT")
         try:
             with localcontext() as context:
                 context.prec = 50
+                # Compare the fee to the exact gross, not a product rounded
+                # by the caller's ambient Decimal context.
+                context.traps[Inexact] = True
+                gross = qty * price
+                if fee > gross:
+                    raise ValueError("BOOK_STATE_CORRUPT")
+                proceeds = gross - fee
                 context.traps[Inexact] = False
                 expected_basis = (old_cost if qty == old_qty else
                                   (old_cost * qty / old_qty).quantize(
                                       D("0.01"), rounding=ROUND_HALF_EVEN))
-                proceeds = qty * price - fee
                 sold = self.sold_cash + proceeds
                 realized = self.realized + (proceeds - expected_basis)
                 remaining_cost = old_cost - expected_basis

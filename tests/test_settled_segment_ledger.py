@@ -88,6 +88,41 @@ class SettledSegmentLedgerTests(unittest.TestCase):
         return tuple(tuple(db.execute("SELECT * FROM main." + table + " ORDER BY rowid"))
                      for table in ("orders", "order_events", "order_fills", "sqlite_sequence"))
 
+    def test_ordered_book_replay_buy_sell_reentry_and_exact_sell_fee(self):
+        from decimal import localcontext
+        from alphora.reservations import _BookReplay
+
+        # Actual shared economic replay helper, not a committed rollover.
+        replay = _BookReplay()
+        replay.buy("SPY", 10, D("50"), D(".50"))
+        replay.sell("SPY", 5, D("60"), D(".25"), D("250.25"))
+        replay.buy("SPY", 10, D("70"), D(".50"))
+        self.assertEqual(replay.holdings, {"SPY": (15, D("950.75"))})
+        self.assertEqual(replay.realized, D("49.50"))
+        self.assertEqual(D("100000") - replay.spent_cash + replay.sold_cash,
+                         D("99098.75"))
+        for precision in (3, 28, 80):
+            with self.subTest(precision=precision):
+                invalid = _BookReplay()
+                invalid.buy("SPY", 1, D("10"), D("0"))
+                valid = _BookReplay()
+                valid.buy("SPY", 1, D("10"), D("0"))
+                with localcontext() as context:
+                    context.prec = precision
+                    # At precision 3, 99.99 rounds up to 100 during
+                    # multiplication; an excess fee must still fail.
+                    with self.assertRaisesRegex(ValueError, "^BOOK_STATE_CORRUPT$"):
+                        invalid.sell("SPY", 1, D("99.99"), D("100"), D("10"))
+                    self.assertEqual(invalid.holdings, {"SPY": (1, D("10"))})
+                    self.assertEqual(invalid.sold_cash, D("0"))
+                    self.assertEqual(invalid.realized, D("0"))
+                    # At precision 3, 100.49 rounds down to 100; an
+                    # exactly equal fee must not be falsely rejected.
+                    valid.sell("SPY", 1, D("100.49"), D("100.49"), D("10"))
+                    self.assertEqual(valid.holdings, {})
+                    self.assertEqual(valid.sold_cash, D("0"))
+                    self.assertEqual(valid.realized, D("-10"))
+
     def test_settled_old_origin_replay_without_relabel_or_legacy_bypass(self):
         for journal in ("DELETE", "WAL"):
             with self.subTest(journal=journal), TemporaryDirectory() as directory:
