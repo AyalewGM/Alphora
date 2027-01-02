@@ -1722,6 +1722,18 @@ class PinnedFirstSettlementTests(unittest.TestCase):
                             replay = _verify_posted_ids(cursor, observed)
                             snapshot = book._snapshot()
                             _require_replay_matches_book(replay, snapshot)
+                            from dataclasses import replace
+                            from decimal import Inexact, Rounded, localcontext
+                            wrong_cash = replace(snapshot, cash=snapshot.cash + D("0.01"))
+                            for precision in (3, 28, 80):
+                                with localcontext() as context:
+                                    context.prec = precision
+                                    context.traps[Inexact] = context.traps[Rounded] = True
+                                    _require_replay_matches_book(replay, snapshot)
+                                    with self.assertRaisesRegex(
+                                            FinancialTransactionError,
+                                            "^LOCAL_SETTLEMENT_CURSOR_MISMATCH$"):
+                                        _require_replay_matches_book(replay, wrong_cash)
                             replay.realized += D("0.01")
                             with self.assertRaises(FinancialTransactionError):
                                 _require_replay_matches_book(replay, snapshot)

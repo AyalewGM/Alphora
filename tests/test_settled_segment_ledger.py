@@ -36,6 +36,35 @@ def frame(value, *, sort=False):
 
 
 class SettledSegmentLedgerTests(unittest.TestCase):
+    def test_cumulative_cash_anchor_is_exact_not_marked_opening_equity(self):
+        from decimal import Inexact, Rounded, localcontext
+        from alphora._financial_transaction import FinancialTransactionError
+        from alphora._local_settlement_cursor import _require_replay_matches_book
+        from alphora.reservations import _BookReplay, PaperBookSnapshot
+
+        # Synthetic economic history only, not authenticated session rollover.
+        with localcontext() as context:
+            context.prec = 50
+            replay = _BookReplay()
+            replay.buy("SPY", 100, D("50"), D("1"))
+            replay.sell("SPY", 40, D("60"), D("1"), D("2000.40"))
+            replay.buy("SPY", 20, D("55"), D("1"))
+        snapshot = PaperBookSnapshot(
+            cash=D("96297"), reserved_cash=D("0"), available_cash=D("96297"),
+            positions=(("SPY", 80, D("4101.60")),), pending=(),
+            halted=False, session_id=NEW, realized_pnl=D("398.60"))
+        for precision in (3, 28, 80):
+            with self.subTest(precision=precision), localcontext() as context:
+                context.prec = precision
+                context.traps[Inexact] = context.traps[Rounded] = True
+                _require_replay_matches_book(replay, snapshot)
+                for cash in (D("96296.99"), D("96297.01"), D("100697"),
+                             D("NaN"), D("1e999999")):
+                    with self.assertRaisesRegex(
+                            FinancialTransactionError,
+                            "^LOCAL_SETTLEMENT_CURSOR_MISMATCH$"):
+                        _require_replay_matches_book(replay, replace(snapshot, cash=cash))
+
     def receipts(self, *, side="buy", order=OID, head=None, economic_head=None,
                  second=None):
         scope = ("portfolio", "authority", "epoch", OLD)

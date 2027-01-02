@@ -4,13 +4,12 @@ Only a fresh common store, one observed unposted full fill, and the existing
 restricted BUY/SELL accounting helpers are supported. No automatic replay,
 migration, partial/interleaved fills, authenticated history or broker access.
 """
-from decimal import Inexact, localcontext
 from types import MethodType
 import re
 import hashlib
 import json
 
-from ._exact_valuation import cash_scaled
+from ._exact_valuation import cash_scaled, scaled
 from ._financial_connection_policy import verify_financial_connection
 from ._financial_transaction import FinancialTransactionError
 from ._local_fill_evidence import (
@@ -400,12 +399,20 @@ def _require_replay_matches_book(replay, snapshot):
     This is an additional invariant, not a replacement for history authority,
     pending-obligation checks or the existing genesis cash anchor.
     """
-    with localcontext() as context:
-        context.traps[Inexact] = True
-        _require(snapshot.cash + replay.spent_cash - replay.sold_cash == INITIAL_EQUITY
-                 and snapshot.positions == tuple((sym, *replay.holdings[sym])
-                                                 for sym in sorted(replay.holdings))
-                 and snapshot.realized_pnl == replay.realized)
+    # Cumulative replay retains the original cash seed across sessions.
+    # Marked opening equity is a separate risk anchor, never a cash seed.
+    # Use the existing bounded exact domain to avoid ambient Decimal
+    # rounding/traps; do not impose cent rounding on historical values.
+    try:
+        cash, spent, sold, seed = map(
+            scaled, (snapshot.cash, replay.spent_cash, replay.sold_cash,
+                     INITIAL_EQUITY))
+    except ValueError as exc:
+        raise FinancialTransactionError("LOCAL_SETTLEMENT_CURSOR_MISMATCH") from exc
+    _require(cash + spent - sold == seed
+             and snapshot.positions == tuple((sym, *replay.holdings[sym])
+                                             for sym in sorted(replay.holdings))
+             and snapshot.realized_pnl == replay.realized)
 
 
 def _cursor_settlement_scope(book, ledger, venue, cursor):
