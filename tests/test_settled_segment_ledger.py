@@ -35,7 +35,7 @@ def frame(value, *, sort=False):
 
 
 class SettledSegmentLedgerTests(unittest.TestCase):
-    def receipts(self, *, side="buy", order=OID):
+    def receipts(self, *, side="buy", order=OID, head=None, economic_head=None):
         scope = ("portfolio", "authority", "epoch", OLD)
         origin = frame(dict(domain="alphora-order-origin-history-v1",
                             session_id=OLD, event_count=0, tip=digest(0)), sort=True)
@@ -47,7 +47,8 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                             order, "admission")
         settle = replace(settle, request_digest=_request_digest_v2(settle))
         boundary = _SessionBoundaryV3(3, "boundary", OLD, NEW, 1, 2, 1,
-                                      digest(3), digest(4), digest(12), digest(13),
+                                      digest(3), head or digest(4), digest(12),
+                                      economic_head or digest(13),
                                       digest(80), digest(81), origin)
         history = (admit, settle, boundary)
         chain = frame(("alphora-segment-genesis-v3", scope, 1, 1,
@@ -127,4 +128,105 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                     db.execute("BEGIN IMMEDIATE")
                     self.assertEqual(active._verify_settled_segment_rows_locked(catalog, pins=pins),
                                      {OID: filled})
+                    db.rollback()
+
+    def test_settled_cursor_preserves_origin_and_economics(self):
+        """Real ledger and venue, detached book rows and synthetic pinned boundary."""
+        from alphora._financial_preflight import _financial_state_evidence_locked
+        from alphora._financial_transaction import FinancialTransactionError
+        from alphora._local_settlement_cursor import (
+            _install_local_settlement_cursor, _journal_projection, _observed_rows,
+            _verify_settled_segment_cursor_locked,
+        )
+        from alphora.broker._local_venue_events import _install_local_venue_events
+        from alphora.broker._local_venue_lifecycle import (
+            _install_local_venue_lifecycle, _LocalVenueLifecycle,
+        )
+        from alphora.broker.base import FillEvent
+        from alphora.reservations import _BOOK_TABLE_DDL
+
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal), TemporaryDirectory() as directory:
+                path = Path(directory) / "cursor.db"
+                with closing(OrderLedger(path, session_id=OLD)) as old:
+                    db = old._db
+                    db.execute("PRAGMA journal_mode=" + journal)
+                    db.execute("BEGIN IMMEDIATE")
+                    for name in ("book_meta", "buy_intents", "hypothetical_fills",
+                                 "hypothetical_sells"):
+                        db.execute(_BOOK_TABLE_DDL[name])
+                    _install_local_venue_events(db)
+                    _install_local_venue_lifecycle(db)
+                    _install_local_settlement_cursor(db)
+                    db.commit()
+                    old.create(OID, symbol="SPY", side="BUY", qty=10,
+                               limit_price=D("50"), stop_price=D("48"), now=AT)
+                    old.mark_sent(OID, now=AT + timedelta(seconds=1))
+                    ack = AT + timedelta(seconds=2)
+                    stamp = AT + timedelta(seconds=3)
+                    db.execute("BEGIN IMMEDIATE")
+                    venue = _LocalVenueLifecycle(db)
+                    binding = venue.accept(event_id="accept", client_order_id=OID,
+                                           session_id=OLD, policy_revision="r1",
+                                           symbol="SPY", side="BUY", quantity=10,
+                                           limit_price=D("50"), at=ack)
+                    venue.terminate(binding, event_id="terminal", kind="FILLED",
+                                    at=stamp, fill=FillEvent(
+                                        "f1", binding.broker_order_id, OID, "SPY",
+                                        "BUY", 10, D("49"), D(".25"), stamp))
+                    db.commit()
+                    old.mark_acked(OID, binding.broker_order_id, now=ack)
+                    old.record_fill(OID, "f1", 10, D("49"), fee=D(".25"),
+                                    occurred_at=stamp, now=stamp)
+                    db.execute("BEGIN IMMEDIATE")
+                    # Detached accounting fixture; no operational settlement.
+                    db.execute("INSERT INTO buy_intents VALUES (?,?,?,?,?,?,?,?,?)",
+                               (OID, "SPY", 10, "50", "48", "1", 10, "0.25", "FILLED"))
+                    db.execute("INSERT INTO hypothetical_fills VALUES (?,?,?,?,?)",
+                               ("f1", OID, 10, "49", "0.25"))
+                    observed = _observed_rows(venue, OLD, "r1")
+                    db.executemany("INSERT INTO local_settlement_cursor_v1 VALUES (?,?,?,?,?,?)",
+                                   observed)
+                    db.executemany("INSERT INTO local_settlement_journal_v1 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                   _journal_projection(venue, observed))
+                    _install_segment_receipts_locked(db)
+                    db.execute("UPDATE ledger_meta SET value=? WHERE key='session_id'", (NEW,))
+                    catalog = _catalog(db)
+                    head, economic = (_financial_state_evidence_locked(db, catalog, domain=d)[0]
+                                      for d in ("receipt-content-v3", "receipt-economics-v3"))
+                    history, pins = self.receipts(head=head, economic_head=economic)
+                    self.set_history(db, history)
+                    full = _financial_state_evidence_locked(db, catalog)[0]
+                    db.commit()
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    ledger = OrderLedger.__new__(OrderLedger)
+                    ledger._db, ledger._session = db, NEW
+                    venue = _LocalVenueLifecycle(db)
+                    args = dict(ledger=ledger, venue=venue, pins=pins,
+                                settled_policy_revision="r1", pinned_full_commitment=full)
+                    before = tuple(db.iterdump())
+                    for _ in range(2):
+                        rows, replay = _verify_settled_segment_cursor_locked(db, catalog, **args)
+                        self.assertEqual(rows, observed)
+                        self.assertEqual(replay.holdings, {"SPY": (10, D("490.25"))})
+                        self.assertEqual(D(100000) - replay.spent_cash + replay.sold_cash,
+                                         D("99509.75"))
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    with self.assertRaises((ValueError, FinancialTransactionError)):
+                        _verify_settled_segment_cursor_locked(
+                            db, catalog, **dict(args, settled_policy_revision="r2"))
+                    for mutation in (
+                            "UPDATE local_venue_fill_v1 SET fee='0.26'",
+                            "UPDATE local_venue_order_v1 SET policy_revision='r2'",
+                            "UPDATE local_venue_order_v1 SET session_id='2026-12-30'",
+                            "DELETE FROM local_settlement_cursor_v1",
+                            "DELETE FROM local_settlement_journal_v1 WHERE sequence=2"):
+                        db.execute("SAVEPOINT mutation")
+                        db.execute(mutation)
+                        with self.assertRaises((ValueError, FinancialTransactionError)):
+                            _verify_settled_segment_cursor_locked(db, catalog, **args)
+                        db.execute("ROLLBACK TO mutation")
+                        db.execute("RELEASE mutation")
+                    self.assertEqual(tuple(db.iterdump()), before)
                     db.rollback()

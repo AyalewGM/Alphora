@@ -198,6 +198,81 @@ def _observed_rows(venue, session, policy):
     return tuple(rows)
 
 
+def _verify_settled_segment_cursor_locked(db, expected_catalog, *, ledger, venue,
+                                           pins, settled_policy_revision,
+                                           pinned_full_commitment):
+    """Read-only V3 settled replay, never a settlement or rollover authority.
+
+    The enclosing owner must independently authenticate the catalog, history
+    pins, full commitment and venue policy token and hold the common lock.
+    V3 currently forbids policy activation; the one authenticated token is
+    used for every originating segment, never inferred from venue rows.
+    Keep all V1 operational callers on their existing stricter path.
+    """
+    from ._financial_preflight import _financial_state_evidence_locked
+    from ._local_fill_evidence import _read_verified_order_full_fill_locked
+    from ._segment_receipt_persistence_v3 import _segment_history_locked
+    from ._receipt_transition_v2 import _ReceiptV2, _digest
+    from .broker._local_venue_events import _ident
+
+    _require(db.in_transaction and type(ledger) is OrderLedger
+             and type(venue) is _LocalVenueLifecycle
+             and ledger._db is venue._db is db)
+    _ident(settled_policy_revision)
+    _digest(pinned_full_commitment)
+    domains = ("full", "receipt-content-v3", "receipt-economics-v3")
+
+    def commitments():
+        return tuple(_financial_state_evidence_locked(
+            db, expected_catalog, domain=d)[0] for d in domains)
+
+    before = (pinned_full_commitment, pins["pinned_head"],
+              pins["pinned_economic_head"])
+    _require(commitments() == before)
+    changes = db.total_changes
+    history = _segment_history_locked(db, expected_catalog, pins=pins)
+    orders = ledger._verify_settled_segment_rows_locked(expected_catalog, pins=pins)
+    origins = {r.order: (r.scope[3], r.kind[6:].upper())
+               for r in history if type(r) is _ReceiptV2
+               and r.kind.startswith("admit-")}
+    venue_orders, fills, events = venue.snapshot()
+    _require(len(venue_orders) == len(orders) == len(fills)
+             and len(events) == 2 * len(orders)
+             and {r[1] for r in venue_orders} == set(orders) == set(origins)
+             and len({r[0] for r in fills}) == len(fills)
+             and all(type(e[0]) is int and e[0] == n
+                     for n, e in enumerate(events, 1))
+             and all(e[3] in ("ACCEPTED", "FILLED") for e in events))
+    by_fill = {r[0]: r for r in fills}
+    observed, seen = [], set()
+    for event in events:
+        if event[3] != "FILLED":
+            continue
+        raw = by_fill.get(event[5])
+        _require(raw is not None and raw[2] in orders and raw[2] not in seen)
+        order = orders[raw[2]]
+        origin, side = origins[raw[2]]
+        _require(order.side == side and order.status == "FILLED"
+                 and raw[3:5] == (origin, settled_policy_revision))
+        receipt = _read_verified_order_full_fill_locked(
+            db, venue, order, terminal_event_id=event[1],
+            expected_session=origin, expected_policy_revision=settled_policy_revision)
+        _require(receipt.fill_id == event[5] and raw[1] == event[2])
+        seen.add(raw[2])
+        observed.append((event[0], event[1], event[5], event[6],
+                         origin, settled_policy_revision))
+    _require(seen == set(orders))
+    observed = tuple(observed)
+    cursor = _SettlementCursor(db)
+    _require_journal_prefix(cursor, venue, observed)
+    replay = _verify_posted_ids(cursor, observed)
+    _require(db.in_transaction and db.total_changes == changes
+             and commitments() == before)
+    # The common owner still must compare replay against the guarded book
+    # snapshot, checkpoint, registry and veto. No mutation is made here.
+    return observed, replay
+
+
 def _verify_posted_ids(cursor, expected):
     _require(cursor.snapshot() == expected)
     db = cursor._db
