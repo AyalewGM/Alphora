@@ -240,6 +240,8 @@ class SettledSegmentLedgerTests(unittest.TestCase):
                             "UPDATE buy_intents SET status='OPEN'",
                             "UPDATE buy_intents SET fees_paid='0.26'",
                             "UPDATE buy_intents SET fee_budget='0.24'",
+                            "UPDATE buy_intents SET fee_budget='0.251'",
+                            "UPDATE buy_intents SET fee_budget='1.001'",
                             "UPDATE buy_intents SET symbol='QQQ'",
                             "INSERT INTO buy_intents VALUES "
                             "('unmatched','SPY',1,'50','48','1',0,'0','OPEN')"):

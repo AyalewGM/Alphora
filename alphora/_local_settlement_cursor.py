@@ -10,6 +10,7 @@ import re
 import hashlib
 import json
 
+from ._exact_valuation import cash_scaled
 from ._financial_connection_policy import verify_financial_connection
 from ._financial_transaction import FinancialTransactionError
 from ._local_fill_evidence import (
@@ -302,6 +303,15 @@ def _require_settled_buy_intents_locked(db, expected):
                  and filled == receipt.qty == qty
                  and 0 < stop < receipt.price <= limit
                  and 0 <= paid == receipt.fee <= budget)
+
+        # V3 only accepts executable cent-denominated fee budgets. Reject
+        # rather than normalize historical bytes; matching commitments do
+        # not establish original admission-time cash or risk authority.
+        try:
+            cash_scaled(budget)
+        except ValueError as exc:
+            raise FinancialTransactionError(
+                "LOCAL_SETTLEMENT_CURSOR_MISMATCH") from exc
 
 
 def _verify_posted_ids(cursor, expected):
