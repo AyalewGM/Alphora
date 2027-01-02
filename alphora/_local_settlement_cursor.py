@@ -9,7 +9,7 @@ import re
 import hashlib
 import json
 
-from ._exact_valuation import cash_scaled, scaled
+from ._exact_valuation import UNIT, as_decimal, cash_scaled, scaled
 from ._financial_connection_policy import verify_financial_connection
 from ._financial_transaction import FinancialTransactionError
 from ._local_fill_evidence import (
@@ -25,7 +25,9 @@ from ._scoped_financial_transaction import (
 from .broker._local_venue_lifecycle import _LocalVenueLifecycle, _full_fill_digest
 from .orders import OrderLedger, _parse_dt
 from .risk import INITIAL_EQUITY
-from .reservations import OfflineReservations, _BookReplay, _decimal
+from .reservations import (
+    OfflineReservations, _BookReplay, _decimal, _integer_shares, _SYMBOL,
+)
 
 _TABLE = "local_settlement_cursor_v1"
 _JOURNAL = "local_settlement_journal_v1"
@@ -277,7 +279,7 @@ def _verify_settled_segment_cursor_locked(db, expected_catalog, *, ledger, venue
     observed = tuple(observed)
     cursor = _SettlementCursor(db)
     _require_journal_prefix(cursor, venue, observed)
-    replay = _verify_posted_ids(cursor, observed)
+    replay = _verify_posted_ids(cursor, observed, exact_v3=True)
     _require(db.in_transaction and db.total_changes == changes
              and commitments() == before)
     # The common owner still must compare replay against the guarded book
@@ -321,7 +323,60 @@ def _require_settled_buy_intents_locked(db, expected):
                 "LOCAL_SETTLEMENT_CURSOR_MISMATCH") from exc
 
 
-def _verify_posted_ids(cursor, expected):
+class _ExactSegmentReplay(_BookReplay):
+    """Bounded exact V3 projection; legacy posting arithmetic is unchanged.
+
+    The original cash seed and cumulative turnover are distinct from marked
+    equity. No Decimal arithmetic depends on the ambient context. Partial
+    basis retirement uses exact rational half-even cents; disagreement with
+    a persisted historical basis fails closed rather than rewriting it.
+    This is read-only economic validation, not admission or settlement proof.
+    """
+
+    @staticmethod
+    def _terms(symbol, qty, price, fee):
+        _require(isinstance(symbol, str) and _SYMBOL.fullmatch(symbol)
+                 and _integer_shares(qty))
+        return qty * scaled(price, positive=True), scaled(fee)
+
+    def buy(self, symbol, qty, price, fee):
+        gross, fee = self._terms(symbol, qty, price, fee)
+        held, cost = self.holdings.get(symbol, (0, as_decimal(0)))
+        _require(_integer_shares(held + qty))
+        cost = as_decimal(scaled(cost) + gross + fee)
+        spent = as_decimal(scaled(self.spent_cash) + gross + fee)
+        self.holdings[symbol] = (held + qty, cost)
+        self.spent_cash = spent
+
+    def sell(self, symbol, qty, price, fee, basis_retired):
+        gross, fee = self._terms(symbol, qty, price, fee)
+        held, cost = self.holdings.get(symbol, (0, as_decimal(0)))
+        _require(0 < qty <= held and fee <= gross)
+        cost = scaled(cost, positive=True)
+        if qty == held:
+            basis = cost
+        else:
+            cent = UNIT // 100
+            denominator = held * cent
+            rounded, remainder = divmod(cost * qty, denominator)
+            if 2 * remainder > denominator or (
+                    2 * remainder == denominator and rounded % 2):
+                rounded += 1
+            basis = rounded * cent
+        _require(basis == scaled(basis_retired, positive=True)
+                 and (qty == held or 0 < basis < cost))
+        proceeds = gross - fee
+        sold = as_decimal(scaled(self.sold_cash) + proceeds)
+        realized = as_decimal(scaled(self.realized, signed=True) + proceeds - basis)
+        remaining = as_decimal(cost - basis)
+        if qty == held:
+            del self.holdings[symbol]
+        else:
+            self.holdings[symbol] = (held - qty, remaining)
+        self.sold_cash, self.realized = sold, realized
+
+
+def _verify_posted_ids(cursor, expected, *, exact_v3=False):
     _require(cursor.snapshot() == expected)
     db = cursor._db
     ids = {r[2] for r in expected}
@@ -360,7 +415,7 @@ def _verify_posted_ids(cursor, expected):
     events = {r[0]: r[1:] for r in db.execute(
         "SELECT sequence,event_id,kind,fill_id,fill_digest "
         "FROM main.local_venue_lifecycle_v1")}
-    replay = _BookReplay()
+    replay = _ExactSegmentReplay() if exact_v3 else _BookReplay()
     previous_sequence = sell_sequence = 0
     for sequence, event, fill, digest, session, policy in expected:
         _require(type(sequence) is int and sequence > previous_sequence
